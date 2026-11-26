@@ -6784,6 +6784,68 @@ class TestGirdersAndBootstrap(unittest.TestCase):
         self.assertLessEqual(len(Repository._ov_cache), Repository.OV_TABLES_MAX)
         self.assertTrue(all(k[1] is None for k in Repository._machines))       # overlay не попадает в основной
 
+    def _ideal_tight(self):
+        import co_existence as cx, facility_report as frep
+        from synchrotronsim.convergence import cockpit_slices
+        inf = dict(frep.info_of(26)); inf["_id"] = 26
+        r = cx.ring_of(inf, 8, cockpit_slices(26)[0]); self.addCleanup(r.close)
+        r.set_threads(0)
+        return r
+
+    def test_loco_orm_matches_closed_orbit_differences(self):
+        """ORM из матриц переноса (loco.orm: строка j = выход элемента j, кик корректора в его центре) совпадает
+        с разностями замкнутых орбит с малым киком — на машине с возмущённой оптикой и ненулевой орбитой."""
+        import loco, orbit_correct as oc, ring_analysis as ra
+        r = self._ideal_tight()
+        q = [j for j, k in enumerate(r.kinds) if k == "quad"]
+        kk = oc.corrector_indices(r)
+        r.set_base([("DK", q[5], 0.02), ("DSK", q[9], 0.01), ("KICK", kk[3], 2e-5), ("VKICK", kk[40], -1e-5)])
+        co = ra.closed_orbit(r, dims=4)
+        sel = loco.setup(r, corr_step=40)
+        O = loco.orm(r, co, sel["corr"], sel["rows"], sel["lengths"])
+        TH = 1e-6
+        base = list(r._perturb)
+
+        def orbit_with(c, pl, th):                           # пробный кик ПОВЕРХ базовых (KICK задаёт, не прибавляет)
+            cmd = "KICK" if pl == "x" else "VKICK"
+            th0 = sum(v for cm, j, v in base if cm == cmd and j == c)
+            r.set_base([p for p in base if not (p[0] == cmd and p[1] == c)] + [(cmd, c, th0 + th)])
+            c1 = oc._closed_orbit_seeded(r, co[:4])
+            return r.track_elements([c1])[0][sel["rows"]]
+        for j, c in enumerate(sel["corr"][:2]):
+            for pl, blk in (("x", ("xx", "xy")), ("y", ("yx", "yy"))):
+                # центральная разность: квадратичный член (орбита в секступолях ∝ θ²) сокращается — он даёт
+                # перекрёстным блокам ошибку ~6 % при одностороннем кике 1e-6
+                d = (orbit_with(c, pl, TH) - orbit_with(c, pl, -TH)) / (2 * TH)
+                for b, col_ in zip(blk, (0, 2)):
+                    ref = d[:, col_]
+                    if np.linalg.norm(ref) > 1e-3:
+                        self.assertLess(np.linalg.norm(O[b][:, j] - ref) / np.linalg.norm(ref), 5e-3, (c, pl, b))
+            r.set_base(base)
+
+    def test_loco_recovers_injected_gradients(self):
+        """Внесённые ошибки градиента трёх квадруполей LOCO находит и компенсирует: Δk₁ ≈ −внесённое,
+        невязка ORM падает на порядки."""
+        import tempfile, shutil
+        import loco, orbit_correct as oc, ring_analysis as ra
+        r = self._ideal_tight()
+        resp = oc.cached_response_matrix(r, 26)
+        sel = loco.setup(r, corr_step=10)
+        sel["quads"] = sel["quads"][:30]; sel["k1"] = sel["k1"][:30]; sel["skews"] = []
+        d = tempfile.mkdtemp(prefix="ss_loco_"); self.addCleanup(shutil.rmtree, d, True)
+        jd = loco.jacobians(r, sel, 26, cache_dir=d)
+        inj = {sel["quads"][4]: 0.01 * sel["k1"][4], sel["quads"][11]: -0.008 * sel["k1"][11],
+               sel["quads"][23]: 0.012 * sel["k1"][23]}
+        r.set_base([("DK", j, v) for j, v in inj.items()])
+        co = ra.closed_orbit(r, dims=4)
+        z = np.zeros(len(resp["corr"]))
+        lr = loco.correct(r, resp, jd, z, z, co, iters=2, rcond_q=1e-4, skew=False)
+        self.assertIsNotNone(lr["co"])
+        got = dict(zip(sel["quads"], lr["dk"]))
+        for j, v in inj.items():
+            self.assertAlmostEqual(got[j] / v, -1.0, delta=0.05)
+        self.assertLess(lr["rel_m"][-1], 0.02 * lr["rel_m"][0])
+
     def test_set_base_and_sext_ramp(self):
         """Базовые DK2 переживают apply_perturb (кики коррекции); подъём секступолей с нуля возвращает орбиту
         машины с ошибками APS-U ×0,2 и снимает базовые возмущения на полной силе."""

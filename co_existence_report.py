@@ -88,8 +88,10 @@ def fig_conditions(raw, boot, meta):
         ("ДА", "медиана по машинам", f"по осям ±x, ±y от орбиты, {int(meta.get('turns', 512))} об., первые "
          f"{int(meta.get('da_seeds', 30))} машин доли; потеря |x|,|y| > 50 мм (камеры нет)"),
         ("Наладка", "BPM со смещениями 0,5 мм и шумом; корректоры ≤ 160–300 мкрад; секступоли выключены, затем подъём; "
-         "оптика, связь", "BPM — выходы всех магнитов без ошибок; пределов корректоров нет (нагрузка в таблице); "
-         "без коррекции оптики"),
+         "LOCO по измеренной ORM (шум, калибровка 5 %), все квадруполи + 4 скью на сектор",
+         "BPM — выходы всех магнитов без ошибок; пределов корректоров нет (нагрузка в таблице); подъём секступолей "
+         "с коррекцией тюнов (дублеты QF1/QD2); LOCO по ORM без шума: 322 квадруполя + 81 скью-обмотка, 24 корр. × "
+         "400 BPM"),
     ]
     return _table(["", "APS-U (Sajaev 2019)", "SynchrotronSim"], [list(t) for t in zip(*rows)],
                   "Условия опыта и отличия от APS-U", widths=[1.1, 3, 3.6])
@@ -286,12 +288,76 @@ def fig_boot_table(boot):
                   "Бутстрап: доля машин, где орбита возвращена (медианы — по подъёму секступолей)")
 
 
-def build(raw, boot, meta):
+def fig_loco_table(lc):
+    """LOCO после подъёма секступолей: невязка ORM, ручки, биения и ДА до → после (медианы по машинам)."""
+    bf, bg = by_frac(lc)
+
+    def med(rr, k, s, fmt="{:.1f}"):
+        v = col(rr, k)
+        return fmt.format(np.median(v) * s) if v.size else "—"
+
+    def arrow(rr, a, b, s, fmt="{:.1f}"):
+        return f"{med(rr, a, s, fmt)} → {med(rr, b, s, fmt)}"
+
+    def pct(rr, k):
+        v = [r[k] for r in rr if k in r]
+        return f"{100 * sum(v) / len(v):.0f} % ({int(sum(v))}/{len(v)})" if v else "—"
+    cells = [[f"{f:.2f}" for f in bf], [str(len(bg[f])) for f in bf],
+             [pct(bg[f], "loco_ok") for f in bf],
+             [arrow(bg[f], "loco_rel_m0", "loco_rel_m", 100) for f in bf],
+             [arrow(bg[f], "loco_rel_c0", "loco_rel_c", 100) for f in bf],
+             [f"{med(bg[f], 'loco_dk_rms', 100, '{:.2f}')} / {med(bg[f], 'loco_dk_max', 100, '{:.1f}')}" for f in bf],
+             [f"{arrow(bg[f], 'sext_bb_x', 'loco_bb_x', 100)}" for f in bf],
+             [f"{arrow(bg[f], 'sext_bb_y', 'loco_bb_y', 100)}" for f in bf],
+             [f"{arrow(bg[f], 'sext_da_xp', 'loco_da_xp', 1e3, '{:.2f}')}" for f in bf],
+             [f"{arrow(bg[f], 'sext_da_yp', 'loco_da_yp', 1e3, '{:.2f}')}" for f in bf],
+             [f"{med(bg[f], 'loco_kx_max', 1e6, '{:.0f}')}/{med(bg[f], 'loco_ky_max', 1e6, '{:.0f}')}" for f in bf],
+             [pct([r for r in bg[f] if r.get("loco_ok")], "loco_stable") for f in bf]]
+    return _table(["f", "машин", "LOCO прошёл", "невязка ORM диаг., %", "связь ORM, %", "|Δk₁/k₁| СКО/макс, %",
+                   "биения x, %", "биения y, %", "ДА +x, мм", "ДА +y, мм", "корр. макс, мкрад x/y", "устойчивы"],
+                  cells, "Коррекция оптики (LOCO: квадруполи + скью-обмотки) после подъёма секступолей — "
+                         "до → после, медианы", widths=[0.5, 0.6, 1, 1.2, 1.1, 1.1, 1, 1, 1, 1, 1.1, 1])
+
+
+def fig_stages(raw, boot, lc, ideal_da=None):
+    """Медианная ДА по этапам наладки от f: без коррекции (машины с орбитой), после орбиты (подъём секступолей
+    + тюн), после LOCO; пунктир — идеальная машина."""
+    fig = go.Figure()
+    for rows, key, name, c, dash in ((raw, "raw", "без коррекции (машины с орбитой)", C[5], "dot"),
+                                     (boot or lc, "sext", "после орбиты + тюна", C[2], "dash"),
+                                     (lc, "loco", "после LOCO", C[3], "solid")):
+        if not rows:
+            continue
+        fr_, g = by_frac(rows)
+        for pl, sym in (("x", "circle"), ("y", "diamond")):
+            k = f"{key}_da_{pl}p"
+            y = [np.median(col(g[f], k)) * 1e3 if col(g[f], k).size else None for f in fr_]
+            nn = [col(g[f], k).size for f in fr_]
+            fig.add_trace(go.Scatter(x=fr_, y=y, mode="lines+markers", name=f"ДА +{pl}: {name}", customdata=nn,
+                                     line=dict(color=c, width=2 if pl == "x" else 1.4, dash=dash),
+                                     marker=dict(size=7, symbol=sym),
+                                     hovertemplate="f = %{x:.2f}<br>медиана %{y:.2f} мм<br>машин %{customdata}"
+                                                   "<extra>" + f"+{pl}, {name}" + "</extra>"))
+    if ideal_da:
+        for v, pl in ((ideal_da[0], "x"), (ideal_da[2], "y")):
+            fig.add_trace(go.Scatter(x=[0, 1], y=[v * 1e3, v * 1e3], mode="lines", name=f"идеал +{pl}",
+                                     line=dict(color="#777", width=1, dash="dot" if pl == "x" else "dashdot"),
+                                     hovertemplate=f"идеальная машина +{pl}: " + "%{y:.2f} мм<extra></extra>"))
+    fig.update_layout(title="ДА по этапам наладки (медиана по машинам)", xaxis_title="доля допусков f",
+                      yaxis_title="ДА, мм", legend=dict(orientation="h", y=-0.22, x=0))
+    ta._grid(fig)
+    return fig
+
+
+def build(raw, boot, meta, lc=None):
     figs = [(fig_conditions(raw, boot, meta), 580), (fig_existence(raw, boot), 640)]
     if boot:
         figs.append((fig_boot_table(boot), 170 + 52 * len({r["frac"] for r in boot})))
         if any("lin_id_x" in r for r in boot):
             figs.append((fig_linear_orbit(boot, meta.get("boot_meta", {})), 560))
+    if lc:
+        figs.append((fig_loco_table(lc), 170 + 52 * len({r["frac"] for r in lc})))
+        figs.append((fig_stages(raw, boot, lc, meta.get("ideal_da")), 560))
     figs += [(fig_orbit_vs_f(raw), 420),
              (fig_vs_orbit(raw, "raw_bb_x", "raw_bb_y", "Бета-биения от искажения орбиты (≈ рис. 3 слева)",
                            "СКО Δβ/β, %", 100, ylog=True), 440),
@@ -301,7 +367,7 @@ def build(raw, boot, meta):
     n = len(raw); fo = sum(r.get("raw_found", 0) for r in raw)
     title = "SynchrotronSim — опыт APS-U: существование замкнутой орбиты при ошибках установки"
     sub = (f"решётка {meta.get('lattice', 26)} · {n} машин без коррекции (орбита у {fo:.0f})"
-           + (f" · бутстрап {len(boot)} машин" if boot else "")
+           + (f" · бутстрап {len(boot)} машин" if boot else "") + (f" · LOCO {len(lc)} машин" if lc else "")
            + " · эталон: V. Sajaev, PRAB 22, 040102 (2019)")
     html = ta._assemble(meta.get("lattice", 26), "co", title, sub, figs)
     return html.replace(f"Анализ траектории {meta.get('lattice', 26)}·co", "Опыт APS-U: существование орбиты")
@@ -313,6 +379,7 @@ def main():
     ap.add_argument("--raw", default=None)
     ap.add_argument("--boot", default=None, help="CSV бутстрапа (несколько — через запятую; по умолч. все "
                                                    "co_existence_exp{N}_boot*.csv)")
+    ap.add_argument("--loco", default=None, help="CSV серии с LOCO (по умолч. co_existence_exp{N}_loco.csv)")
     ap.add_argument("--turns", type=int, default=512)
     ap.add_argument("--da-seeds", type=int, default=30)
     ap.add_argument("--out", default=None)
@@ -326,6 +393,8 @@ def main():
     else:
         bps = sorted(glob.glob(os.path.join(RES, f"co_existence_exp{a.lattice}_boot*.csv")))
     raw, boot = load(rp), [r for p in bps for r in load(p)]
+    lp = a.loco or os.path.join(RES, f"co_existence_exp{a.lattice}_loco.csv")
+    lc = load(lp)
 
     def meta_of(p):
         m = os.path.splitext(p)[0] + "_meta.json"
@@ -337,7 +406,10 @@ def main():
     with open(out, "w", encoding="utf-8") as f:
         meta = dict(lattice=a.lattice, turns=a.turns, da_seeds=a.da_seeds)
         meta.update(meta_of(rp)); meta["boot_meta"] = next((m for m in map(meta_of, bps) if m), {})
-        f.write(build(raw, boot, meta))
+        ideal = os.path.join(RES, f"co_existence_exp{a.lattice}_ideal.json")
+        if os.path.exists(ideal):
+            meta["ideal_da"] = json.load(open(ideal, encoding="utf-8")).get("da")
+        f.write(build(raw, boot, meta, lc))
     print("→", out)
 
 

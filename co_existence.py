@@ -54,6 +54,7 @@ import facility_report as fr
 import orbit_correct as oc
 import ring_analysis as ra
 import ring_cpp
+import loco
 
 RES = os.path.join("workspace", "results")
 G = {}                                                        # глобальные рабочего процесса (initializer)
@@ -117,7 +118,7 @@ def assess(ring, co, tag, da=True):
     if co is None:
         return out
     orb = ring.track_elements([co])[0]
-    ox, oy = orb[1 + G["mon"], 0], orb[1 + G["mon"], 2]
+    ox, oy = orb[G["mon"], 0], orb[G["mon"], 2]
     out.update({f"{tag}_orb_x": oc.rms(ox), f"{tag}_orb_y": oc.rms(oy),
                 f"{tag}_orbmax_x": float(np.nanmax(np.abs(orb[:, 0]))),
                 f"{tag}_orbmax_y": float(np.nanmax(np.abs(orb[:, 2])))})
@@ -218,9 +219,9 @@ def machine(task):
                 def lin(s_, ring, co_, how):                  # s = 0: линейная машина без коррекции
                     if s_ == 0.0 and how != "thread":
                         o = ring.track_elements([co_])[0]
-                        row.update(lin_orb_x=oc.rms(o[1 + G["mon"], 0]), lin_orb_y=oc.rms(o[1 + G["mon"], 2]),
-                                   lin_id_x=oc.rms(o[1 + G["idc"], 0]) if G["idc"].size else float("nan"),
-                                   lin_id_y=oc.rms(o[1 + G["idc"], 2]) if G["idc"].size else float("nan"))
+                        row.update(lin_orb_x=oc.rms(o[G["mon"], 0]), lin_orb_y=oc.rms(o[G["mon"], 2]),
+                                   lin_id_x=oc.rms(o[G["idc"], 0]) if G["idc"].size else float("nan"),
+                                   lin_id_y=oc.rms(o[G["idc"], 2]) if G["idc"].size else float("nan"))
                 try:
                     res = oc.sext_ramp(r, resp, G["thread_ap"], G["nonlin"], on_step=lin, tune=G.get("tune"))
                 except Exception:
@@ -232,6 +233,24 @@ def machine(task):
                 if ok:
                     row.update(_kick_stats("sext", res["thx"], res["thy"]))
                     row.update(assess(r, res["co"], "sext", da=do_da))   # ДА — у полного рецепта
+                if ok and "loco" in boot:                     # LOCO: оптика и связь по матрице отклика
+                    try:
+                        lr = loco.correct(r, resp, _loco_jd(), res["thx"], res["thy"], res["co"],
+                                          iters=G["loco_iters"], rcond_q=G["loco_rcond"], tune=G.get("tune"))
+                    except Exception as e:
+                        lr = dict(co=None, rel_m=[], rel_c=[], dk=np.zeros(0), ks=np.zeros(0))
+                        row["loco_error"] = f"{type(e).__name__}: {e}"[:200]
+                    row["loco_ok"] = int(lr["co"] is not None)
+                    if lr["rel_m"]:
+                        row.update(loco_rel_m0=lr["rel_m"][0], loco_rel_m=lr["rel_m"][-1],
+                                   loco_rel_c0=lr["rel_c"][0], loco_rel_c=lr["rel_c"][-1])
+                    if np.size(lr["dk"]):
+                        rel = np.asarray(lr["dk"]) / G["loco_k1"]
+                        row.update(loco_dk_rms=oc.rms(rel), loco_dk_max=float(np.max(np.abs(rel))),
+                                   loco_ks_rms=oc.rms(lr["ks"]))
+                    if lr["co"] is not None:
+                        row.update(_kick_stats("loco", lr["thx"], lr["thy"]))
+                        row.update(assess(r, lr["co"], "loco", da=do_da))
         finally:
             r.close()
         if "homotopy" in boot:
@@ -254,10 +273,38 @@ def machine(task):
     return row
 
 
+def _loco_jd():
+    """Якобианы LOCO — лениво из кэша в каждом рабочем процессе (не копией через initargs: ~60 МБ)."""
+    if "loco_jd" not in G:
+        import pickle
+        with open(G["loco_path"], "rb") as fh:
+            G["loco_jd"] = pickle.load(fh)
+    return G["loco_jd"]
+
+
 def _kick_stats(tag, thx, thy):
     thx, thy = np.asarray(thx), np.asarray(thy)
     return {f"{tag}_kx_rms": oc.rms(thx), f"{tag}_ky_rms": oc.rms(thy),
             f"{tag}_kx_max": float(np.max(np.abs(thx))), f"{tag}_ky_max": float(np.max(np.abs(thy)))}
+
+
+def ideal_da(ideal, inf, lattice, turns):
+    """ДА идеальной машины по осям (+x, −x, +y, −y) той же конфигурации — опорная линия отчёта; кэш JSON."""
+    import json
+    path = os.path.join(RES, f"co_existence_exp{lattice}_ideal.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        if d.get("turns") == turns and d.get("n_mag") == ideal.n_mag:
+            return d["da"]
+    ideal.set_threads(0)
+    co = ra.closed_orbit(ideal, dims=4)
+    da = da_lines(ideal, co, turns, inf["loss_m"])
+    ideal.set_threads(1)
+    os.makedirs(RES, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(dict(da=da, turns=turns, n_mag=ideal.n_mag), fh)
+    return da
 
 
 def environment(args):
@@ -284,7 +331,7 @@ def environment(args):
     idc = np.array([], int)                                   # середины ондуляторов (индексы кольца)
     if groups and len(order) == ideal.n_mag:
         idc = np.array(sorted(int(np.median([pos[i] for i in g["insts"] if i in pos])) for g in groups), int)
-    bx_id = (float(np.mean(np.asarray(tw["betax"])[1 + idc])), float(np.mean(np.asarray(tw["betay"])[1 + idc]))) \
+    bx_id = (float(np.mean(np.asarray(tw["betax"])[idc])), float(np.mean(np.asarray(tw["betay"])[idc]))) \
         if idc.size else None
     nonlin = [("DK2", i, float(ideal.mags[i].k2)) for i, k in enumerate(ideal.kinds) if k == "sext"] + \
              [("DK3", i, float(ideal.mags[i].k3)) for i, k in enumerate(ideal.kinds) if k == "oct"]
@@ -295,6 +342,14 @@ def environment(args):
                nonlin=nonlin, ideal_nu=(float(tw["nux"]), float(tw["nuy"])))
     if args.boot:
         env["resp"] = oc.cached_response_matrix(ideal, lat)
+    if "loco" in args.boot:
+        sel = loco.setup(ideal, corr_step=args.loco_corr_step, skew_step=args.loco_skew_step)
+        ideal.set_threads(0)
+        jd = loco.jacobians(ideal, sel, lat)
+        ideal.set_threads(1)
+        env.update(loco_path=jd["path"], loco_k1=sel["k1"], loco_iters=args.loco_iters, loco_rcond=args.loco_rcond,
+                   loco_note=f"LOCO: {len(sel['corr'])} корр. × {len(sel['rows'])} BPM, {len(sel['quads'])} "
+                             f"квадруполей, {len(sel['skews'])} скью-обмоток, rcond {args.loco_rcond}")
     if "sext" in args.boot and args.tune_fam:
         fams = []
         for part in args.tune_fam.split(":"):
@@ -306,6 +361,8 @@ def environment(args):
         env["tune"]["k1F"] = float(np.mean([ideal.mags[j].k1 for j in fams[0]]))
         env["tune"]["k1D"] = float(np.mean([ideal.mags[j].k1 for j in fams[1]]))
         env["tune_note"] = f"коррекция тюнов: {len(fams[0])}+{len(fams[1])} квадруполей ({args.tune_fam})"
+    if args.da_seeds > 0:
+        env["ideal_da"] = ideal_da(ideal, inf, lat, args.turns)
     ideal.close()
     return env
 
@@ -325,6 +382,11 @@ def summary(rows, boot):
             for k in ("thread_ok", "sext_ok", "homo_ok", "real_ok", "union_ok"):
                 v = [r[k] for r in rr if k in r]
                 s += f" {(100 * sum(v) / len(v) if v else float('nan')):7.0f}%"
+        if any("loco_ok" in r for r in rr):
+            med = lambda k, sc: (np.median([r[k] for r in rr if k in r]) * sc) if any(k in r for r in rr) else float("nan")
+            s += (f" | LOCO {100 * sum(r.get('loco_ok', 0) for r in rr) / n:.0f}%: биения "
+                  f"{med('sext_bb_x', 100):.0f}/{med('sext_bb_y', 100):.0f} → {med('loco_bb_x', 100):.1f}/"
+                  f"{med('loco_bb_y', 100):.1f} %, ДА+x {med('sext_da_xp', 1e3):.2f} → {med('loco_da_xp', 1e3):.2f} мм")
         print(s)
     errs = [r for r in rows if "error" in r]
     if errs:
@@ -348,7 +410,11 @@ def main():
                     help="tight — набор срезов по типам кокпита (workspace/configs/slices_<N>.json)")
     ap.add_argument("--turns", type=int, default=512, help="оборотов для ДА")
     ap.add_argument("--da-seeds", type=int, default=30, help="ДА считать у первых N машин каждой доли (0 — нигде)")
-    ap.add_argument("--boot", default="", help="бутстрап: thread,homotopy,sext")
+    ap.add_argument("--boot", default="", help="бутстрап: thread,homotopy,sext[,loco — после sext]")
+    ap.add_argument("--loco-iters", type=int, default=3)
+    ap.add_argument("--loco-rcond", type=float, default=1e-2)
+    ap.add_argument("--loco-corr-step", type=int, default=5, help="LOCO: каждый N-й корректор")
+    ap.add_argument("--loco-skew-step", type=int, default=4, help="LOCO: скью-обмотка на каждом N-м квадруполе")
     ap.add_argument("--boot-fracs", default="", help="доли для бутстрапа (пусто — все)")
     ap.add_argument("--tune-fam", default="QF1A,QF1E:QD2A,QD2E",
                     help="семейства квадруполей для коррекции тюнов при подъёме секступолей «F:D» (по окончанию "
@@ -361,9 +427,11 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     fracs = [float(v) for v in args.fracs.split(",") if v.strip()]
     boot = tuple(m.strip() for m in args.boot.split(",") if m.strip())
-    bad = [m for m in boot if m not in ("thread", "homotopy", "sext")]
+    bad = [m for m in boot if m not in ("thread", "homotopy", "sext", "loco")]
+    if "loco" in boot and "sext" not in boot:
+        raise SystemExit("--boot loco идёт после подъёма секступолей: добавьте sext")
     if bad:
-        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext)")
+        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext, loco)")
     bfr = {float(v) for v in args.boot_fracs.split(",") if v.strip()} or set(fracs)
     t0 = time.time()
     env = environment(args)
@@ -373,6 +441,7 @@ def main():
           f"{env['ideal_nu'][0]:.3f}/{env['ideal_nu'][1]:.3f}"
           + (f"; β в серединах ИД {env['b_id'][0]:.2f}/{env['b_id'][1]:.2f} м ({env['idc'].size} шт.)" if env["b_id"] else "")
           + (f"; {env['tune_note']}" if env.get("tune_note") else "")
+          + (f"; {env['loco_note']}" if env.get("loco_note") else "")
           + f"; подготовка {time.time() - t0:.0f} с", flush=True)
     tasks = [(f, args.seed0 + s, boot if f in bfr else (), s < args.da_seeds) for f in fracs for s in range(args.seeds)]
     out = args.out or os.path.join(RES, f"co_existence_exp{args.lattice}{('_' + args.tag) if args.tag else ''}.csv")
@@ -413,7 +482,7 @@ def main():
                 cutoff=args.cutoff, girder_gap=args.girder_gap, n_girders=len(g) if g else 0,
                 n_bodies=len(env["bodies"] or []), n_skip=len(env["skip"]), nsl=args.nsl,
                 slices=env["slices_note"], ideal_nu=env["ideal_nu"], b_id=env["b_id"], n_id=int(env["idc"].size),
-                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"),
+                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"), loco=env.get("loco_note"),
                 thread_ap_mm=args.thread_ap, minutes=round((time.time() - t0) / 60, 1))
     with open(os.path.splitext(out)[0] + "_meta.json", "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)
