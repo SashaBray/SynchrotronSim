@@ -13,8 +13,10 @@
      корректоров, иначе они дают гигантские углы), применить кики, повторить 2–4 раза (отклик линейный
      лишь приближённо на искажённой орбите). Настройка СТАЦИОНАРНА для данной машины.
 
-Точки наблюдения (BPM) — выходы всех магнитов (track_elements): least-squares минимизирует орбиту по
-всему кольцу, а не в отдельных мониторах. Один сервер ядра переиспользуется через CppRing.apply_perturb
+Точки наблюдения (BPM) — все строки track_elements (строка j — выход магнита j, строка n_mag — плоскость
+после оборота): least-squares минимизирует орбиту по всему кольцу, а не в отдельных мониторах. Строка
+матрицы отклика = строка track_elements (с 2026-11-26; прежде строки 1..n_mag со сдвигом на одну — у
+потребителей было `Rx[mon − 1]`); выборка по строкам — `resp_rows`. Один сервер ядра переиспользуется через CppRing.apply_perturb
 (RESET сохраняет ошибки в ws, сбрасывает лишь кики), так что ни матрица отклика, ни итерации не плодят
 процессы.
 
@@ -50,9 +52,9 @@ def _orbit(ring, bpm):
 def response_matrix(ideal, corr=None, bpm=None, theta=1e-5):
     """Матрицы отклика на ИДЕАЛЬНОЙ решётке: Rx, Ry [м/рад] размера (BPM × корректоры).
     ideal мутируется (apply_perturb: RESET + единичный кик), в конце сбрасывается. bpm — индексы строк
-    в выводе track_elements (по умолчанию выходы всех магнитов, строки 1..n_mag)."""
+    в выводе track_elements (по умолчанию ВСЕ строки 0..n_mag: выходы всех магнитов + плоскость)."""
     corr = corrector_indices(ideal) if corr is None else corr
-    bpm = np.arange(1, ideal.n_mag + 1) if bpm is None else np.asarray(bpm)
+    bpm = np.arange(ideal.n_mag + 1) if bpm is None else np.asarray(bpm)
     ideal.apply_perturb()                                       # чистая решётка, без киков
     co0, base = _orbit(ideal, bpm)
     if co0 is None:
@@ -113,7 +115,9 @@ def threading_response(ideal, corr, bpm, theta=1e-5):
 def cached_response_matrix(ideal, lattice, theta=1e-5, rebuild=False):
     """Матрица отклика с кэшем на диске (workspace/results/orbit_resp_exp{lattice}_nsl{nsl}.pkl).
     Кэш свой на каждое число срезов nsl (отклик слегка зависит от точности интегратора). Инвалидируется,
-    если сменились геометрия (n_mag/периметр) или число корректоров — считается заново (≈2-3 мин)."""
+    если сменились геометрия (n_mag/периметр), число корректоров или раскладка строк (bpm = все строки
+    track_elements 0..n_mag, метка rows) — считается заново (≈2-3 мин)."""
+    from orbit_infer import ROWS_TAG
     nsl = int(getattr(ideal, "nsl", 40))
     path = os.path.join(RESP_DIR, f"orbit_resp_exp{int(lattice)}_nsl{nsl}.pkl")
     corr = corrector_indices(ideal)
@@ -122,17 +126,28 @@ def cached_response_matrix(ideal, lattice, theta=1e-5, rebuild=False):
             with open(path, "rb") as f:
                 r = pickle.load(f)
             if (r.get("n_mag") == ideal.n_mag and abs(r.get("circ", -1) - ideal.circumference) < 1e-6
-                    and r.get("corr") == list(corr) and r.get("nsl") == nsl and "Tx" in r):
+                    and r.get("corr") == list(corr) and r.get("nsl") == nsl and "Tx" in r
+                    and r.get("rows") == ROWS_TAG and np.array_equal(r.get("bpm"), np.arange(ideal.n_mag + 1))):
                 return r
         except Exception:
             pass
     r = response_matrix(ideal, corr=corr, theta=theta)
     r["Tx"], r["Ty"] = threading_response(ideal, corr, r["bpm"], theta=theta)   # для протяжки
-    r["n_mag"] = ideal.n_mag; r["circ"] = ideal.circumference; r["nsl"] = nsl
+    r["n_mag"] = ideal.n_mag; r["circ"] = ideal.circumference; r["nsl"] = nsl; r["rows"] = ROWS_TAG
     os.makedirs(RESP_DIR, exist_ok=True)
     with open(path, "wb") as f:
         pickle.dump(r, f)
     return r
+
+
+def resp_rows(resp, rows):
+    """Индексы строк матрицы отклика resp (Rx/Ry/Tx/Ty) для строк track_elements rows: resp["Rx"][resp_rows(resp,
+    mon)] — отклик в мониторах. Строки, которых в resp нет, — ошибка (а не тихий сдвиг)."""
+    at = {int(b): k for k, b in enumerate(np.asarray(resp["bpm"]))}
+    try:
+        return np.array([at[int(j)] for j in np.ravel(rows)], int)
+    except KeyError as e:
+        raise KeyError(f"resp_rows: в матрице отклика нет строки track_elements {e} (кэш на другой раскладке?)")
 
 
 def _closed_orbit_seeded(ring, seed=None, eps=1e-8, tol=1e-12, max_iter=20):

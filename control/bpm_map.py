@@ -21,16 +21,17 @@ DEFAULT_SP = {26: 10, 25: 10}                                 # СИЛА — 10 
 
 
 def from_ring(ring, mon, n_superperiods=10):
-    """Список записей BPM из готового кольца + индексов мониторов (monitor_rows). Без тяжёлых импортов."""
+    """Список записей BPM из готового кольца + строк мониторов (monitor_rows). Без тяжёлых импортов.
+    Строка track_elements j — выход элемента j, поэтому монитор строки row — это ring.mags[row]."""
     mon = [int(m) for m in mon]
     per = max(1, len(mon) // max(1, n_superperiods))
     out = []
     for j, row in enumerate(mon):
-        m = ring.mags[row - 1]
+        m = ring.mags[row]
         c = [float(x) for x in getattr(m, "center", [0.0, 0.0, 0.0])]
         out.append({"index": j, "name": f"SP{j // per + 1:02d}.BPM{j % per + 1:02d}",
                     "sensor_id": str(getattr(m, "sensor_id", "") or ""),
-                    "s": round(float(ring.s_out[row - 1]), 4), "x": round(c[0], 6), "y": round(c[1], 6)})
+                    "s": round(float(ring.s_out[row]), 4), "x": round(c[0], 6), "y": round(c[1], 6)})
     return out
 
 
@@ -53,7 +54,7 @@ def corrector_entries(ring, corr, n_superperiods=10):
 
 def magnet_entries(ring, n_superperiods=10):
     """Записи ВСЕХ элементов кольца: имя SP<nn>.<dev> (+ .<k> при повторе dev в СП) ↔ индекс элемента +
-    dev/kind/s/x,y. index = индекс в ring.mags (= строка входа в снимке track_elements; выход = index+1).
+    dev/kind/s/x,y. index = индекс в ring.mags (= строка ВЫХОДА в снимке track_elements; вход — у выхода index−1).
     Для адресного запроса положения/поля произвольного магнита по имени (state.machine / state.beam)."""
     from collections import defaultdict
     n = ring.n_mag

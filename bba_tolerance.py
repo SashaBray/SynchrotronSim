@@ -27,7 +27,7 @@ def cx_cy(ring):
     if not np.all(np.isfinite(co)):
         return None
     o = ring.track_elements([co])[0]
-    cx = 0.5 * (o[elems, 0] + o[elems + 1, 0]); cy = 0.5 * (o[elems, 2] + o[elems + 1, 2])
+    cx, cy = oi.element_centers(ring, o, elems)                  # центр квадруполя: (вход+выход)/2, выход — строка q
     return cx, cy, float(np.sqrt(np.mean(o[bpm, 0] ** 2 + o[bpm, 2] ** 2)))
 
 

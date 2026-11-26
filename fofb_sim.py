@@ -34,7 +34,7 @@ inf = dict(fr.info_of(26)); inf["_id"] = 26
 # 4D-кольцо: индексы, матрица отклика, feed-down, геометрия источника
 r4 = fr._ring(inf, nsl=8); resp = oc.cached_response_matrix(r4, 26); corr = resp["corr"]
 mon = oi.monitor_rows(r4)
-Pmx = np.linalg.pinv(resp["Rx"][mon - 1], rcond=1e-2); Pmy = np.linalg.pinv(resp["Ry"][mon - 1], rcond=1e-2)
+Pmx = np.linalg.pinv(resp["Rx"][oc.resp_rows(resp, mon)], rcond=1e-2); Pmy = np.linalg.pinv(resp["Ry"][oc.resp_rows(resp, mon)], rcond=1e-2)
 # rcond=1e-2 — компромисс авторитет/устойчивость: 1e-3 включает слабые моды SVD → огромные кики → петля расходится
 quads = oi.quad_indices(r4, kinds=("quad",))
 K1L = np.array([float(r4.mags[q].k1) * float(r4.mags[q].Leff) for q in quads])

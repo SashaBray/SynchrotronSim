@@ -21,7 +21,7 @@ resp = oc.cached_response_matrix(ideal, 26)
 loco = tn.load_loco(26, 8); octx = tn.octupole_context(ideal)
 bpm = oi.monitor_rows(ideal)
 corr = np.array(resp["corr"])
-Px = np.linalg.pinv(resp["Rx"][bpm - 1], rcond=1e-2); Py = np.linalg.pinv(resp["Ry"][bpm - 1], rcond=1e-2)
+Px = np.linalg.pinv(resp["Rx"][oc.resp_rows(resp, bpm)], rcond=1e-2); Py = np.linalg.pinv(resp["Ry"][oc.resp_rows(resp, bpm)], rcond=1e-2)
 SCR = os.path.join("workspace", "results", "_ws")
 
 

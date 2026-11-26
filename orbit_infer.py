@@ -17,6 +17,12 @@
   • сдвиги секступолей/октуполей — дают градиент, не кик → орбите не видны.
 Версия 1: только пуре-квадруполи (несекторные, кикаются напрямую). DQ/диполи (секторные) — отдельным
 базисом через сдвиг в ws (следующий шаг).
+
+СТРОКИ track_elements (соглашение, проверено 2026-11-26): строка j — ВЫХОД элемента j (ring.mags[j]),
+строка n_mag — снова плоскость наблюдения после оборота. Кик корректора c впервые виден в строке c; монитор i
+(L=0) читается строкой i. До 2026-11-26 monitor_rows/bpm_rows_at_quads ошибочно возвращали i+1 (выход
+СЛЕДУЮЩЕГО элемента, 0,15–2,7 м ниже по пучку — чаще всего за квадруполем/DQ). Кэши, зависящие от строк,
+несут метку ROWS_TAG и сверяют сами строки — кэш на прежних строках пересобирается.
 """
 import os
 import pickle
@@ -26,6 +32,8 @@ import numpy as np
 import ring_analysis as ra
 
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workspace", "results")
+# метка соглашения о строках track_elements в кэшах (строка j = выход элемента j); кэш без неё — на старых строках
+ROWS_TAG = "exit-j/2026-11-26"
 
 
 def quad_indices(ring, kinds=("quad",)):
@@ -39,18 +47,19 @@ def quad_indices(ring, kinds=("quad",)):
 
 def shift_basis(ideal, elems=None, bpm=None, theta=1e-5, lattice=None, nsl=None, rebuild=False):
     """Базис B (орбита в BPM от единичного СДВИГА каждого элемента), [n_bpm × n_elem], для x и y.
-    Строится на ИДЕАЛЬНОЙ решётке через кик (apply_perturb на одном сервере) с масштабом K1·L. Кэш на диске.
+    Строится на ИДЕАЛЬНОЙ решётке через кик (apply_perturb на одном сервере) с масштабом K1·L. Кэш на диске
+    (сверяет сами строки bpm и метку ROWS_TAG). bpm — строки track_elements (по умолчанию все, 0..n_mag).
     Возврат dict(elems, bpm, Bx, By, k1l)."""
     nsl = int(getattr(ideal, "nsl", 40)) if nsl is None else nsl
     path = os.path.join(CACHE, f"shift_basis_exp{int(lattice)}_nsl{nsl}.pkl") if lattice is not None else None
     elems = quad_indices(ideal) if elems is None else list(elems)
-    bpm = np.arange(1, ideal.n_mag + 1) if bpm is None else np.asarray(bpm)
+    bpm = np.arange(ideal.n_mag + 1) if bpm is None else np.asarray(bpm)
     if path and not rebuild and os.path.exists(path):
         try:
             with open(path, "rb") as f:
                 b = pickle.load(f)
-            if (b.get("elems") == elems and len(b.get("bpm", [])) == len(bpm)
-                    and b.get("n_mag") == ideal.n_mag and "k1" in b):
+            if (b.get("elems") == elems and np.array_equal(b.get("bpm", []), bpm)
+                    and b.get("rows") == ROWS_TAG and b.get("n_mag") == ideal.n_mag and "k1" in b):
                 return b
         except Exception:
             pass
@@ -78,7 +87,7 @@ def shift_basis(ideal, elems=None, bpm=None, theta=1e-5, lattice=None, nsl=None,
     for k, (bx, by) in enumerate(parallel_columns(ideal, len(elems_l), column)):
         Bx[:, k] = bx; By[:, k] = by
     ideal.apply_perturb()
-    b = dict(elems=elems, bpm=bpm, Bx=Bx, By=By, k1l=k1l, k1=k1, n_mag=ideal.n_mag, nsl=nsl)
+    b = dict(elems=elems, bpm=bpm, Bx=Bx, By=By, k1l=k1l, k1=k1, n_mag=ideal.n_mag, nsl=nsl, rows=ROWS_TAG)
     if path:
         os.makedirs(CACHE, exist_ok=True)
         with open(path, "wb") as f:
@@ -88,13 +97,26 @@ def shift_basis(ideal, elems=None, bpm=None, theta=1e-5, lattice=None, nsl=None,
 
 def bpm_rows_at_quads(ring):
     """Строки track_elements (выходы квадруполей) как реалистичный набор точек наблюдения ~322, по BPM
-    на квадруполь (естественная пара к BBA). Выход магнита i — строка i+1."""
-    return np.array([i + 1 for i in quad_indices(ring)])
+    на квадруполь (естественная пара к BBA). Выход магнита i — строка i (не i+1: см. докстринг модуля)."""
+    return np.array([i for i in quad_indices(ring)], int)
 
 
 def monitor_rows(ring):
-    """Строки track_elements на РЕАЛЬНЫХ датчиках (kind=monitor) — проектные позиции BPM из .lte."""
-    return np.array([i + 1 for i, k in enumerate(ring.kinds) if k == "monitor"])
+    """Строки track_elements на РЕАЛЬНЫХ датчиках (kind=monitor) — проектные позиции BPM из .lte.
+    Монитор i (нулевой длины) читается строкой i — его выходом (= положением)."""
+    return np.array([i for i, k in enumerate(ring.kinds) if k == "monitor"], int)
+
+
+def element_centers(ring, o, elems):
+    """Орбита (x, y) в центрах элементов elems по снимку o = track_elements(...)[0]: среднее входа и выхода.
+    Выход элемента q — строка q; вход — выход предыдущего (строка q−1; у q=0 — плоскость, строка n_mag:
+    для замкнутой орбиты это старт), пронесённый дрейфом промежутка s_in[q] − s_out[q−1]."""
+    q = np.asarray(elems, int)
+    prev = np.where(q > 0, q - 1, len(o) - 1)
+    s_out = np.asarray(ring.s_out, float); s_in = np.asarray(ring.s_in, float)
+    g = s_in[q] - np.where(q > 0, s_out[np.maximum(q - 1, 0)], 0.0)
+    xin = o[prev, 0] + o[prev, 1] * g; yin = o[prev, 2] + o[prev, 3] * g
+    return 0.5 * (xin + o[q, 0]), 0.5 * (yin + o[q, 2])
 
 
 def draw_bpm_offsets(n_bpm, seed, sigma, cutoff=2.5):
@@ -178,9 +200,8 @@ def beam_in_quads_true(ring, basis):
     co = ra.closed_orbit(ring, dims=4)
     if not np.all(np.isfinite(co)):
         return None, None
-    o = ring.track_elements([co])[0]                           # (n_mag+1, 6)
-    cx = 0.5 * (o[np.array(elems), 0] + o[np.array(elems) + 1, 0])   # орбита в центре квадруполя (вход+выход)/2
-    cy = 0.5 * (o[np.array(elems), 2] + o[np.array(elems) + 1, 2])
+    o = ring.track_elements([co])[0]                           # (n_mag+1, 6): строка j — выход элемента j
+    cx, cy = element_centers(ring, o, elems)                   # орбита в центре квадруполя (вход+выход)/2
     ws = ring.ws
     dxt, dyt = load_truth(ws, elems)
     return cx - dxt, cy - dyt                                  # положение пучка в рамке квадруполя

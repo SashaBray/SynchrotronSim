@@ -32,6 +32,10 @@ def load_loco(lattice=26, nsl=8, rcond=LOCO_RCOND):
     """LOCO-контекст из кэша loco_jac_exp{lat}_nsl{nsl}.pkl (J, M0, quads, corr, bpm) + Pl=pinv(J)."""
     path = os.path.join(RESP_DIR, f"loco_jac_exp{int(lattice)}_nsl{int(nsl)}.pkl")
     JD = pickle.load(open(path, "rb"))
+    from orbit_infer import ROWS_TAG
+    if JD.get("rows") != ROWS_TAG:      # самосогласован (меряем в тех же строках), но «BPM» — выходы СЛЕДУЮЩИХ элементов
+        print(f"[!] {os.path.basename(path)} снят на прежних строках BPM (i+1, до 2026-11-26) — пересоберите "
+              f"build_loco_jac.py", flush=True)
     return dict(Pl=np.linalg.pinv(JD["J"], rcond=rcond), M0=JD["M0"],
                 quads=JD["quads"], corr=JD["corr"], bpm=np.asarray(JD["bpm"]))
 

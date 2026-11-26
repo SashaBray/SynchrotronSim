@@ -34,13 +34,14 @@ CLIGHT = 2.99792458e8
 
 def source_rows(ring, lattice):
     """Строка track_elements в центре каждого ондулятора (по ближайшему mag.center к pivot группы).
-    Возврат: (gids, obs_rows) — список групп и индексы строк-наблюдателей (row = индекс элемента +1)."""
+    Возврат: (gids, obs_rows) — список групп и индексы строк-наблюдателей (row = индекс элемента: строка j
+    track_elements — выход элемента j; до 2026-11-26 было ошибочно +1)."""
     cen = np.array([m.center for m in ring.mags])
     gids, rows = [], []
     for g in sorted(er.load_groups(lattice), key=lambda x: x["group_id"]):
         piv = np.asarray(g["pivot"], float)
         i = int(np.argmin(np.linalg.norm(cen - piv, axis=1)))
-        gids.append(g["group_id"]); rows.append(i + 1)
+        gids.append(g["group_id"]); rows.append(i)
     return gids, np.array(rows)
 
 
@@ -135,8 +136,8 @@ def main():
     # электронная матрица отклика (кэш): положение во всех строках → берём мониторы и источники
     resp = oc.cached_response_matrix(ring, a.lattice, rebuild=a.rebuild)
     Rx, Ry = resp["Rx"], resp["Ry"]
-    Re_x, Re_y = Rx[mon - 1], Ry[mon - 1]                        # [n_mon × n_corr], положение e⁻ в мониторах
-    Pe_x = Rx[obs - 1], Ry[obs - 1]                             # положение в источниках
+    Re_x, Re_y = Rx[oc.resp_rows(resp, mon)], Ry[oc.resp_rows(resp, mon)]   # [n_mon × n_corr], e⁻ в мониторах
+    Pe_x = Rx[oc.resp_rows(resp, obs)], Ry[oc.resp_rows(resp, obs)]         # положение в источниках
     # угол в источниках (прогон + кэш)
     print("строю отклик УГЛА орбиты в источниках (прогон по корректорам)…", flush=True)
     Ax, Ay = angle_response(ring, corr, obs, lattice=a.lattice, nsl=a.nsl, rebuild=a.rebuild)

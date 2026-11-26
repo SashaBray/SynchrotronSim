@@ -126,11 +126,12 @@ class RingModel:
             raise ValueError(f"RingModel.applier: неизвестный тип актуатора {kind}")
 
     def _source_rows(self, n_photon, d):
-        """Строки track_elements в центрах первых n_photon ондуляторов (ближайший mag.center к pivot группы)."""
+        """Строки track_elements в центрах первых n_photon ондуляторов (ближайший mag.center к pivot группы):
+        строка = индекс этого элемента (строка j — выход элемента j; до 2026-11-26 было ошибочно +1)."""
         cen = np.array([m.center for m in self.ring.mags])
         from synchrotronsim.machines import groups_of
         groups = sorted(groups_of(self.machine), key=lambda x: x["group_id"])[:n_photon]
-        rows = [int(np.argmin(np.linalg.norm(cen - np.asarray(g["pivot"], float), axis=1))) + 1 for g in groups]
+        rows = [int(np.argmin(np.linalg.norm(cen - np.asarray(g["pivot"], float), axis=1))) for g in groups]
         return np.array(rows, int), float(d)
 
     def reader(self, oid, orbit):
@@ -149,7 +150,9 @@ class RingModel:
         raise ValueError(f"RingModel: наблюдаемая {oid} не поддержана")
 
     def response(self, actuators, observables, rebuild=False):
-        key = (self.lattice, self.nsl, tuple(int(r) for r in self.photon_rows), self.photon_d)
+        # строки мониторов — в ключе (reader читает orbit[self.mon]): кэш на прежних строках (i+1) не подхватится
+        key = (self.lattice, self.nsl, tuple(int(r) for r in self.photon_rows), self.photon_d,
+               oi.ROWS_TAG, tuple(int(r) for r in self.mon))
         return resp.cached_build(key, self.ring, list(actuators), list(observables),
                                  self.applier, self.reader, rebuild=rebuild)
 

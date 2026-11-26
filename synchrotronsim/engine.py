@@ -17,7 +17,7 @@
   ExtRing(lattice, start_before_first_m, sr, isr, rf, design_mev, nsl, order, seed, ws, nsl_dev, machine, source)
     track(states, n_turns)            → (n, 6), NaN у потерянных
     track_tbt(states, n_turns, limit) → (n, n_turns+1, 6)
-    track_elements(states)            → (n, n_mag+1, 6)
+    track_elements(states)            → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
     track_pieces(states)              → (n, n_pieces+1, 6)
     piece_meta(), junction(states, A, B)
     apply_perturb(...), add_perturb(...), set_kicks(...), set_bend_scale(...), set_rf(...), reset()

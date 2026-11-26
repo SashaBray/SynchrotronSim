@@ -25,7 +25,7 @@ inf = dict(fr.info_of(26)); inf["_id"] = 26
 r = fr._ring(inf, nsl=8)
 resp = oc.cached_response_matrix(r, 26); corr = resp["corr"]
 mon = oi.monitor_rows(r)
-Pmx = np.linalg.pinv(resp["Rx"][mon - 1], rcond=1e-2); Pmy = np.linalg.pinv(resp["Ry"][mon - 1], rcond=1e-2)
+Pmx = np.linalg.pinv(resp["Rx"][oc.resp_rows(resp, mon)], rcond=1e-2); Pmy = np.linalg.pinv(resp["Ry"][oc.resp_rows(resp, mon)], rcond=1e-2)
 quads = oi.quad_indices(r, kinds=("quad",))
 K1L = np.array([float(r.mags[q].k1) * float(r.mags[q].Leff) for q in quads])
 s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])

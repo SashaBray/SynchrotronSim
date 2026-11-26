@@ -60,7 +60,8 @@ def build_response():
     print("строю отклик корректоров (X+Y) ...", flush=True); Hc, hc, Hcy, hcy = resp_of(corr)
     print("строю отклик квадруполей feed-down (X+Y) ...", flush=True); Hq, hq, Hqy, hqy = resp_of(list(quads))
     r.apply_perturb(); r.close()
-    out = dict(Hc=Hc, hc=hc, Hq=Hq, hq=hq, Hcy=Hcy, hcy=hcy, Hqy=Hqy, hqy=hqy, K1L=K1L)
+    out = dict(Hc=Hc, hc=hc, Hq=Hq, hq=hq, Hcy=Hcy, hcy=hcy, Hqy=Hqy, hqy=hqy, K1L=K1L,
+               mon=np.asarray(mon, int), rows=np.array(oi.ROWS_TAG))   # строки мониторов + метка соглашения
     np.savez(CACHE, **out)
     print(f"сохранено: {CACHE} (обе плоскости)", flush=True)
     return out
@@ -71,6 +72,8 @@ if __name__ == "__main__":
         R = build_response()
     else:
         R = dict(np.load(CACHE))
+        if str(R.get("rows", "")) != oi.ROWS_TAG:          # кэш на прежних строках мониторов (i+1) — пересобрать
+            print("кэш отклика снят на прежних строках мониторов — пересобираю ...", flush=True); R = build_response()
     Hc, hc, Hq, hq, K1L = R["Hc"], R["hc"], R["Hq"], R["hq"], R["K1L"]
     nmon, ncorr = Hc.shape; nquad = Hq.shape[1]
     print(f"отклик: {nmon} мониторов, {ncorr} корректоров, {nquad} квадруполей; "

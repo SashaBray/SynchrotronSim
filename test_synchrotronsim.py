@@ -2286,14 +2286,15 @@ class TestFacilityState(unittest.TestCase):
         from control import BeamSnapshot
         from control.bpm_map import BpmMap
         mm = BpmMap([{"index": 0, "name": "m0"}, {"index": 1, "name": "m1"}, {"index": 2, "name": "m2"}])
-        s1 = np.arange(4 * 6, dtype=float).reshape(4, 6)      # 4 границы (3 магнита + вход)
+        s1 = np.arange(4 * 6, dtype=float).reshape(4, 6)      # 4 строки: выходы 3 магнитов + плоскость
         s2 = s1 + 10.0
         bs = BeamSnapshot(deque([s1, s2], maxlen=9), mm)
         np.testing.assert_array_equal(bs.snap, s2)            # snap = последний
         np.testing.assert_allclose(bs.avg, (s1 + s2) / 2)     # avg = среднее по окну
         self.assertEqual(bs.plane(1, "x"), s2[1][0])
-        np.testing.assert_array_equal(bs.at_magnet("m1", "entry"), s2[1])   # вход m1 = строка 1
-        np.testing.assert_array_equal(bs.at_magnet("m1", "exit"), s2[2])    # выход m1 = строка 2
+        np.testing.assert_array_equal(bs.at_magnet("m1", "exit"), s2[1])    # выход m1 = строка 1 (строка j — выход j)
+        np.testing.assert_array_equal(bs.at_magnet("m1", "entry"), s2[0])   # вход m1 = выход m0, строка 0
+        np.testing.assert_array_equal(bs.at_magnet("m0", "entry"), s2[3])   # вход первого = плоскость (последняя)
 
     def test_machine_view_position_and_field(self):
         import types
@@ -6612,7 +6613,7 @@ class TestParallelColumnsAndClosedOrbit(unittest.TestCase):
         import orbit_correct as oc
         r = self._ring()
         kick = [j for j, k in enumerate(r.kinds) if k in ("kicker", "quad")][:6]
-        mon = np.arange(1, r.n_mag + 1)
+        mon = np.arange(r.n_mag + 1)
         applier = lambda ring, j, eps: ring.apply_perturb(kicks=[(j, eps)])
         reader = lambda o, orb: orb[mon, 0]
         R1 = resp.build_response(r, kick, ["x"], applier, reader, workers=1)["x"]
@@ -6876,6 +6877,87 @@ class TestGirdersAndBootstrap(unittest.TestCase):
         self.assertLess(np.max(np.abs(fin - res["co"][:4])), 1e-9)
         orb = r.track_elements([res["co"]])[0]
         self.assertLess(oc.rms(orb[resp["bpm"], 0]), 2e-4)                  # орбита выправлена до ~0,1 мм
+
+
+class TestTrackRowConvention(unittest.TestCase):
+    """Соглашение о строках track_elements (2026-11-26): строка j — ВЫХОД элемента j, строка n_mag — плоскость
+    после оборота. Кик корректора c впервые виден в строке c; monitor_rows указывает на сами мониторы (прежде
+    i+1 — выход следующего элемента); матрица отклика orbit_correct — по тем же строкам (resp_rows)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not (_engine_ext_available() and os.path.exists(os.path.join(mt.TB, "lattice_configs.csv"))):
+            raise unittest.SkipTest("нет собранного расширения или БД")
+        import ring_cpp as rc
+        cls.r = rc.CppRing(lattice=26, design_mev=6000.0, nsl=5)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.r.close()
+
+    def test_corrector_kick_first_seen_in_row_c(self):
+        """Однопроходная траектория из нуля: кик θ корректора c не трогает строки < c, а в строке c даёт
+        скачок (L/2·θ, θ) — кик в центре корректора, строка c — его выход."""
+        r = self.r
+        kk = [j for j, k in enumerate(r.kinds) if k == "kicker"]
+        c, th = kk[len(kk) // 2], 1e-6
+        r.apply_perturb()
+        base = r.track_elements([np.zeros(6)])[0]
+        r.apply_perturb(kicks=[(c, th)])
+        kick = r.track_elements([np.zeros(6)])[0]
+        r.apply_perturb()
+        d = kick - base
+        self.assertEqual(d.shape, (r.n_mag + 1, 6))
+        self.assertEqual(float(np.max(np.abs(d[:c, :4]))), 0.0, "выше по пучку кика нет")
+        self.assertAlmostEqual(d[c, 1] / th, 1.0, delta=1e-6)                 # x' в строке c — весь кик
+        L = float(r.mags[c].L)
+        self.assertAlmostEqual(d[c, 0], 0.5 * L * th, delta=1e-3 * th)       # x на выходе = L/2·θ
+        self.assertNotEqual(float(d[c - 1, 1]), d[c, 1])
+
+    def test_transfer_matrix_row0_is_drift_to_first_element(self):
+        """R[0] — от плоскости до выхода элемента 0: у СИЛА-26 это монитор нулевой длины в дрейфе ⇒ R12 = s_out[0]."""
+        import ring_analysis as ra
+        r = self.r
+        self.assertEqual(r.kinds[0], "monitor")
+        _, R, _ = ra.transfer_matrices(r)
+        self.assertEqual(R.shape[0], r.n_mag + 1)
+        self.assertAlmostEqual(R[0][0, 1], float(r.s_out[0]), delta=1e-6)
+        self.assertAlmostEqual(R[0][0, 0], 1.0, delta=1e-9)
+
+    def test_monitor_rows_point_at_monitors(self):
+        import orbit_infer as oi
+        from control.bpm_map import from_ring
+        r = self.r
+        mon = oi.monitor_rows(r)
+        self.assertEqual(len(mon), sum(k == "monitor" for k in r.kinds))
+        self.assertTrue(all(r.kinds[int(j)] == "monitor" for j in mon), "строка монитора — сам монитор")
+        self.assertEqual(int(mon[0]), 0)
+        self.assertTrue(all(r.kinds[int(j)] == "quad" for j in oi.bpm_rows_at_quads(r)))
+        ent = from_ring(r, mon, 10)
+        for e, j in zip(ent[:5], mon[:5]):
+            self.assertAlmostEqual(e["s"], round(float(r.s_out[int(j)]), 4))
+            self.assertEqual(e["sensor_id"], str(getattr(r.mags[int(j)], "sensor_id", "") or ""))
+
+    def test_resp_rows_maps_track_rows(self):
+        import orbit_correct as oc
+        resp = {"bpm": np.arange(11), "Rx": np.arange(11.0)[:, None]}
+        rows = np.array([0, 3, 10])
+        np.testing.assert_array_equal(resp["Rx"][oc.resp_rows(resp, rows), 0], [0.0, 3.0, 10.0])
+        with self.assertRaises(KeyError):                                     # старая раскладка 1..n_mag: строки 0 нет
+            oc.resp_rows({"bpm": np.arange(1, 11)}, [0])
+
+    def test_element_centers_on_straight_line(self):
+        """Центр элемента — среднее входа (выход предыдущего + дрейф) и выхода; на прямой x(s)=a+b·s — точно."""
+        import types
+        import orbit_infer as oi
+        s_in = np.array([1.0, 3.0, 6.0]); s_out = np.array([2.0, 4.0, 6.5])
+        ring = types.SimpleNamespace(s_in=s_in, s_out=s_out)
+        a, b = 1e-4, 2e-5
+        o = np.zeros((4, 6))
+        o[:3, 0] = a + b * s_out; o[:3, 1] = b
+        o[3, 0] = a; o[3, 1] = b                                              # плоскость: s=0 (замкнутый старт)
+        cx, _ = oi.element_centers(ring, o, [0, 1, 2])
+        np.testing.assert_allclose(cx, a + b * 0.5 * (s_in + s_out), rtol=0, atol=1e-15)
 
 
 if __name__ == "__main__":

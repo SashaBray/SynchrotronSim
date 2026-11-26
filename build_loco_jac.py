@@ -56,7 +56,8 @@ if os.path.exists(OUT):
     try:
         prev = pickle.load(open(OUT, "rb"))
         if prev.get("J", np.empty(0)).shape == J.shape and list(prev.get("quads", [])) == list(quads) \
-           and list(prev.get("corr", [])) == list(corr) and len(prev.get("bpm", [])) == len(bpm):
+           and list(prev.get("corr", [])) == list(corr) and np.array_equal(prev.get("bpm", []), bpm) \
+           and prev.get("rows") == oi.ROWS_TAG:                # строки BPM — по содержимому (не по числу)
             J = prev["J"]; M0 = prev["M0"]; done = int(prev.get("done", 0))
             print(f"  резюм: уже готово {done}/{len(quads)} столбцов", flush=True)
     except Exception:
@@ -71,7 +72,7 @@ if M0 is None:
 def save(complete):
     with open(OUT, "wb") as f:
         pickle.dump(dict(J=J, M0=M0, quads=list(quads), corr=list(corr),
-                         bpm=np.asarray(bpm), done=done, complete=complete), f)
+                         bpm=np.asarray(bpm), done=done, complete=complete, rows=oi.ROWS_TAG), f)
 
 
 t0 = time.time()

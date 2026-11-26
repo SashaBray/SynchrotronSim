@@ -289,7 +289,8 @@ class UndulatorConfig:
 class BeamSnapshot:
     """Пучок по ВСЕЙ линии: центроид (x,px,y,py,z,δ) на КАЖDОЙ границе элемента + бегущее среднее по окну.
     Хранит ОКНО снимков (ссылки на массивы plant'а, не копии); `snap` = последний, `avg` считается lazy.
-    Запрос по строке или по имени магнита (вход = строка index, выход = index+1) через карту magnets.
+    Запрос по строке или по имени магнита (выход = строка index, вход = выход предыдущего, строка index−1;
+    у первого — плоскость, последняя строка) через карту magnets. Строка j снимка track_elements — выход элемента j.
     Принцип «текущее + агрегат, без истории»: окно ограничено (deque maxlen)."""
 
     _COMP = {"x": 0, "px": 1, "y": 2, "py": 3, "z": 4, "delta": 5}
@@ -313,9 +314,10 @@ class BeamSnapshot:
         return float(self.at(row, avg)[self._COMP[comp]])
 
     def at_magnet(self, magnet, where="entry", avg=False):
-        """Центроид на входе/выходе магнита (по имени/индексу через карту magnets)."""
-        i = self.magnets.index(magnet)
-        return self.at(i if where == "entry" else i + 1, avg)
+        """Центроид на входе/выходе магнита (по имени/индексу через карту magnets). Выход — строка i; вход — выход
+        предыдущего элемента (строка i−1, без дрейфа промежутка), у первого — плоскость (строка −1)."""
+        i = int(self.magnets.index(magnet))
+        return self.at(i if where != "entry" else (i - 1 if i > 0 else -1), avg)
 
 
 class OpticsView:

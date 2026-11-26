@@ -11,7 +11,8 @@
 
 Интерфейс трекера:
   track(states, n_turns=1)      → (n, 6) после n_turns, NaN у потерянных
-  track_elements(states)        → (n, n_mag+1, 6) на выходе каждого магнита за один оборот + у плоскости
+  track_elements(states)        → (n, n_mag+1, 6) на выходе каждого магнита за один оборот + у плоскости:
+                                  строка j — ВЫХОД mags[j] (монитор i — строка i), строка n_mag — плоскость
   s_out, circumference, names   — опорная s выхода магнитов, периметр, имена
 
 Координаты — канонические SynchrotronSim: x, px=(1+δ)·x'/√(1+x'²+y'²), y, py, t, δ.
@@ -322,7 +323,8 @@ def _fd_collect(tr, cols, eps, axis_shape):
 
 
 def transfer_matrices(ring, delta=0.0, orbit=None, eps=FD_EPS):
-    """(orbit, R, orbit_s): R формы (n_mag+1, 6, 6) — от плоскости до выхода магнита j; последняя — оборот.
+    """(orbit, R, orbit_s): R формы (n_mag+1, 6, 6) — R[j] от плоскости до ВЫХОДА магнита j (та же строка j, что
+    в track_elements; кик в магните c впервые виден в R[c]); последняя R[n_mag] — оборот (снова плоскость).
     Столбец t (путь) не влияет на поперечное движение без ВЧ ⇒ его производная берётся как единичная."""
     if orbit is None:
         orbit = closed_orbit(ring, delta)

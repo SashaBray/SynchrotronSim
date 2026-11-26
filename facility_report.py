@@ -302,7 +302,7 @@ def ensemble(lattice, inf, lin, turns, n_seeds, tol, cutoff, seed0=1000, correct
         import orbit_correct as oc
         resp = oc.cached_response_matrix(ideal, lattice)
         n_corr = len(resp["corr"])
-    bpm_rows = np.arange(1, ideal.n_mag + 1)                   # выходы всех магнитов — точки наблюдения орбиты
+    bpm_rows = np.arange(ideal.n_mag)                          # выходы всех магнитов (строка j — выход j) — точки наблюдения
     da_sum = np.zeros((len(ys_h), len(xs)))
     fdiff_sum = np.zeros((len(fys_h), len(fxs))); fdiff_cnt = np.zeros_like(fdiff_sum)
     mom_sum = np.zeros(len(ds))

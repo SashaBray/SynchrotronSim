@@ -36,7 +36,7 @@ def main():
 
     print(f"независимый эталон orbit_correct.response_matrix (тот же шаг 1e-6) на том же кольце…", flush=True)
     r = oc.response_matrix(rm.ring, corr=rm.corr, theta=1e-6)           # тот же пробный шаг, что у построителя
-    Rx, Ry = r["Rx"][rm.mon - 1], r["Ry"][rm.mon - 1]
+    Rx, Ry = r["Rx"][oc.resp_rows(r, rm.mon)], r["Ry"][oc.resp_rows(r, rm.mon)]
 
     dx, dy = reldiff(Hc, Rx), reldiff(Hcy, Ry)
     print(f"\nHc  vs orbit_correct Rx[mon]: отн. расхождение {dx:.2e}")

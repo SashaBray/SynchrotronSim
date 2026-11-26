@@ -21,7 +21,7 @@ r = fr._ring(inf, nsl=8)
 resp = oc.cached_response_matrix(r, 26)
 corr = resp["corr"]
 mon = oi.monitor_rows(r)                                   # реальные датчики (kind=monitor)
-Rmx = resp["Rx"][mon - 1]; Rmy = resp["Ry"][mon - 1]       # отклик монитор×корректор (гор/вер)
+Rmx = resp["Rx"][oc.resp_rows(resp, mon)]; Rmy = resp["Ry"][oc.resp_rows(resp, mon)]       # отклик монитор×корректор (гор/вер)
 Pmx = np.linalg.pinv(Rmx, rcond=RCOND); Pmy = np.linalg.pinv(Rmy, rcond=RCOND)
 # ИД-промежутки (центры длинных дрейфов) — как в combo_pointing
 s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])

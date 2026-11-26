@@ -19,6 +19,9 @@ GVALS = [0.25, 0.0, -0.5, -0.75, -1.0]                 # dk3=g·k3₀ ⇒ k3/k3�
 inf = dict(fr.info_of(26)); inf["_id"] = 26
 JD = pickle.load(open("workspace/results/loco_jac_exp26_nsl8.pkl", "rb"))
 Jl, M0, quads, corr_rm, bpm_rm = JD["J"], JD["M0"], JD["quads"], JD["corr"], JD["bpm"]
+from orbit_infer import ROWS_TAG
+if JD.get("rows") != ROWS_TAG:                                  # самосогласован, но «BPM» — выходы следующих элементов
+    print("[!] loco_jac снят на прежних строках BPM (i+1) — пересоберите build_loco_jac.py", flush=True)
 Pl = np.linalg.pinv(Jl, rcond=1e-2)
 ideal = fr._ring(inf, nsl=NSL); resp = oc.cached_response_matrix(ideal, 26)
 co0, xe, ye, _, _ = fr.auto_ranges(ideal, inf, 512)

@@ -10,7 +10,7 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
 
   CppRing(lattice, start_before_first_m, sr, isr, rf, design_mev, nsl, order, seed)
     track(states, n_turns)            → (n, 6), NaN у потерянных
-    track_elements(states)            → (n, n_mag+1, 6)
+    track_elements(states)            → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
     track_tbt(states, n_turns, limit) → (n, n_turns+1, 6)
     track_pieces(states)              → (n, n_pieces+1, 6) — после каждого среза изгиба
     with_kick(j, θ) / with_yaw(j, α)  → новое кольцо с возмущением (C++ и описание магнитов)

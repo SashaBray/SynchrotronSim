@@ -332,8 +332,10 @@ class TbtPlant:
         from .response import ring_fingerprint, CACHE_DIR
         self.ring.apply_perturb(); self._last_kick = None        # чистое кольцо (отпечаток без транзитных)
         self._set_rf(0.0, 0.0); self._rf_key = (0.0, 0.0)
+        import orbit_infer as oi                                 # строки мониторов/источников — в ключе кэша
+        rows = (oi.ROWS_TAG, tuple(int(r) for r in self.mon), tuple(int(r) for r in self.SIDX))
         tag = hashlib.md5(repr((ring_fingerprint(self.ring), "rfresp", self.relative_orbit, list(observables),
-                                eps)).encode()).hexdigest()[:12]
+                                eps, rows)).encode()).hexdigest()[:12]
         path = os.path.join(CACHE_DIR, f"resp_{tag}.pkl")
         if os.path.exists(path):
             try:
@@ -378,7 +380,8 @@ class TbtPlant:
         def reader(_oid, orbit):
             return orbit[self.mon, xcol]
 
-        key = (self.lattice, self.nsl, "tbt6d", kind)
+        import orbit_infer as oi
+        key = (self.lattice, self.nsl, "tbt6d", kind, oi.ROWS_TAG, tuple(int(r) for r in self.mon))
         return rsp.cached_build(key, self.ring, list(acts), [obs], applier, reader, dims=6)[obs]
 
     # --- живой подхват настроек из доски (бесконечный режим) -------------------------------------

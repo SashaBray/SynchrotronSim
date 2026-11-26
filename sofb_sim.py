@@ -32,7 +32,7 @@ inf = dict(fr.info_of(26)); inf["_id"] = 26
 r = fr._ring(inf, nsl=8)
 resp = oc.cached_response_matrix(r, 26); corr = resp["corr"]
 mon = oi.monitor_rows(r)
-Rmx = resp["Rx"][mon - 1]; Rmy = resp["Ry"][mon - 1]
+Rmx = resp["Rx"][oc.resp_rows(resp, mon)]; Rmy = resp["Ry"][oc.resp_rows(resp, mon)]
 Pmx = np.linalg.pinv(Rmx, rcond=1e-2); Pmy = np.linalg.pinv(Rmy, rcond=1e-2)
 # квадруполи-источники дрейфа: feed-down коэф K1·L (с идеала)
 quads = oi.quad_indices(r, kinds=("quad",))
