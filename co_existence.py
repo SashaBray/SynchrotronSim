@@ -1,0 +1,425 @@
+# -*- coding: utf-8 -*-
+"""Опыт APS-U на наших решётках: есть ли замкнутая орбита при ошибках установки и как её вернуть.
+
+Источник: V. Sajaev, «Commissioning simulations for the Argonne Advanced Photon Source upgrade lattice»,
+Phys. Rev. Accel. Beams 22, 040102 (2019).
+  Разд. II: ошибки табл. II (опоры 100 мкм, элементы на опоре 30 мкм, поле диполей и квадруполей 1e-3, крены
+  диполей/квадруполей/секступолей 0,4 мрад; гаусс с обрезкой 2σ) масштабируют долей f, на каждую долю — сотня
+  машин. Рис. 2 — доля машин с замкнутой орбитой (f = 1 → 0 %, f = 0,5 → 10 %); рис. 3 — бета-биения и
+  медианная ДА от СКО орбиты (ДА < 1 мм, когда орбита > 1 мм); рис. 4 — медианная ДА от f.
+  Разд. III: наладка с протяжкой первого оборота и ВЫКЛЮЧЕННЫМИ секступолями с последующим подъёмом —
+  успех 95 % из 200 машин.
+
+Что делает скрипт (на каждую машину = доля f + seed):
+  • сырое существование — Ньютон с нуля (как поиск орбиты в elegant), успех = невязка оборота < 1e-9 м;
+    устойчивость — |cos μ| < 1 в обеих плоскостях;
+  • у машин с орбитой — СКО и максимум орбиты в BPM, бета-биения (СКО Δβ/β по кольцу), тюны, ДА по осям
+    (+x, −x, +y, −y) за --turns оборотов;
+  • бутстрап (--boot thread,homotopy,sext на долях --boot-fracs): протяжка + SVD (orbit_correct.correct),
+    гомотопия по амплитуде ошибки (численный приём, orbit_correct.homotopy), подъём секступолей и октуполей
+    от нуля с коррекцией тюнов двумя семействами квадруполей после каждого шага (рецепт APS-U,
+    orbit_correct.sext_ramp, --tune-fam) и объединение; ДА скорректированной машины — у подъёма секступолей.
+    На первом шаге подъёма (секступоли и октуполи выключены, коррекции ещё нет) записывается орбита линейной
+    машины в BPM и в серединах ондуляторов — прямая сверка с оценкой APS-U (7 мм / 4 мм при f = 1).
+
+Идеализации относительно APS-U (печатаются в отчёте): BPM — выходы всех магнитов, без смещений и шума;
+пределов корректоров нет (их нагрузка записывается); камеры нет — потеря по loss_m решётки; опоры — по
+промежуткам > --girder-gap (предположение до КД); полюса ондуляторов без собственных ошибок; инжекция и
+захват пучка (протяжка первого оборота живым пучком) не моделируются — протяжка идёт одной частицей из нуля.
+
+Запуск:  py -3.14 co_existence.py --lattice 26 --seeds 100 --workers 12
+         py -3.14 co_existence.py --boot thread,homotopy,sext --fracs 0.3,0.5,0.7,1 --seeds 40 --tag boot
+Итог: workspace/results/co_existence_exp{N}[_tag].csv (машина на строку, машинный файл: «;», точка) и
+сводка в консоли; HTML — co_existence_report.py.
+"""
+import argparse
+import csv
+import multiprocessing as mp
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+os.environ.setdefault("SS_SECTOR", "1")
+# ОДИН поток BLAS/OpenMP на процесс — ДО импорта numpy (рабочие пула наследуют окружение): с 16 потоками
+# OpenBLAS импорт numpy резервирует ~0,5 ГБ, facility_report — ещё ~0,5 ГБ; 17 процессов × 1 ГБ + рост кэшей
+# БД довели машину до нехватки памяти (2026-11-26). Параллелизм опыта — процессами, не потоками.
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+import numpy as np
+
+import errors as errmod
+import facility_report as fr
+import orbit_correct as oc
+import ring_analysis as ra
+import ring_cpp
+
+RES = os.path.join("workspace", "results")
+G = {}                                                        # глобальные рабочего процесса (initializer)
+
+
+def scale(tol, m):
+    """Допуски ×m (все строки, включая опоры): та же машина seed с ошибками ×m (поток RNG общий)."""
+    return {k: {c: v * m for c, v in d.items()} for k, d in tol.items()}
+
+
+def co_raw(ring, max_iter=30, tol=1e-9):
+    """Замкнутая 4D-орбита Ньютоном С НУЛЯ. Возврат (co, найдена?) — найдена = невязка оборота < tol, конечна."""
+    try:
+        co = ra.closed_orbit(ring, dims=4, max_iter=max_iter)
+    except np.linalg.LinAlgError:
+        return None, False
+    if not np.all(np.isfinite(co)):
+        return None, False
+    fin = ring.track([co])[0][:4]
+    ok = bool(np.all(np.isfinite(fin)) and np.max(np.abs(fin - co[:4])) < tol)
+    return (co if ok else None), ok
+
+
+def _survive(ring, co, plane_amp, turns, limit):
+    """Выживание за turns оборотов стартов co + сдвиг по осям: plane_amp = [(плоскость, амплитуда со знаком)]."""
+    st = np.tile(co, (len(plane_amp), 1)).astype(float)
+    for k, (p, a) in enumerate(plane_amp):
+        st[k, p] += a
+    return ra.survived_turns(ring.track_tbt(st, turns, limit=limit), limit=limit) >= turns
+
+
+def da_lines(ring, co, turns, limit, xmax=12e-3, ymax=8e-3, coarse=10, fine=5):
+    """ДА по осям от замкнутой орбиты: +x, −x, +y, −y [м] — последняя выжившая амплитуда до первой потери.
+    Два пакетных прохода на все 4 направления: грубая сетка (coarse точек до xmax/ymax), затем мелкая (fine)
+    между последней выжившей и первой потерянной — шаг xmax/(coarse·fine)."""
+    dirs = [(0, +1, xmax), (0, -1, xmax), (2, +1, ymax), (2, -1, ymax)]
+    grids = [np.linspace(m / coarse, m, coarse) for _, _, m in dirs]
+    ok = _survive(ring, co, [(p, sg * a) for (p, sg, _), g in zip(dirs, grids) for a in g], turns, limit)
+    lo, hi, k = [], [], 0
+    for g in grids:
+        o = ok[k:k + len(g)]; k += len(g)
+        lost = np.where(~o)[0]
+        if not lost.size:
+            lo.append(g[-1]); hi.append(None)
+        else:
+            lo.append(g[lost[0] - 1] if lost[0] > 0 else 0.0); hi.append(g[lost[0]])
+    fg = [np.linspace(a, b, fine + 1)[1:-1] if b is not None else np.array([]) for a, b in zip(lo, hi)]
+    pa = [(p, sg * a) for (p, sg, _), g in zip(dirs, fg) for a in g]
+    okf = _survive(ring, co, pa, turns, limit) if pa else np.array([], bool)
+    out, k = [], 0
+    for a0, g in zip(lo, fg):
+        o = okf[k:k + len(g)]; k += len(g)
+        lost = np.where(~o)[0]
+        out.append(float(g[-1] if not lost.size and g.size else (g[lost[0] - 1] if lost.size and lost[0] > 0 else a0)))
+    return out
+
+
+def assess(ring, co, tag, da=True):
+    """Сводка машины с орбитой co (кольцо в текущем состоянии): орбита в BPM, устойчивость, тюны, биения, ДА."""
+    out = {f"{tag}_found": int(co is not None)}
+    if co is None:
+        return out
+    orb = ring.track_elements([co])[0]
+    ox, oy = orb[1 + G["mon"], 0], orb[1 + G["mon"], 2]
+    out.update({f"{tag}_orb_x": oc.rms(ox), f"{tag}_orb_y": oc.rms(oy),
+                f"{tag}_orbmax_x": float(np.nanmax(np.abs(orb[:, 0]))),
+                f"{tag}_orbmax_y": float(np.nanmax(np.abs(orb[:, 2])))})
+    try:
+        tw = ra.twiss(ring, orbit=co)
+        stable = True
+    except (RuntimeError, np.linalg.LinAlgError, ValueError):
+        stable = False
+    out[f"{tag}_stable"] = int(stable)
+    if not stable:
+        return out
+    bx = (tw["betax"] - G["bx0"]) / G["bx0"]; by = (tw["betay"] - G["by0"]) / G["by0"]
+    out.update({f"{tag}_nux": float(tw["nux"]), f"{tag}_nuy": float(tw["nuy"]),
+                f"{tag}_bb_x": oc.rms(bx), f"{tag}_bb_y": oc.rms(by)})
+    if da:
+        d = da_lines(ring, co, G["turns"], G["limit"])
+        out.update({f"{tag}_da_xp": d[0], f"{tag}_da_xm": d[1], f"{tag}_da_yp": d[2], f"{tag}_da_ym": d[3]})
+    return out
+
+
+def private_mb():
+    """Частная память процесса, МБ (Windows; иначе NaN) — пишется в строку машины для контроля утечек."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        names = ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                 "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                 "PrivateUsage")
+
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + \
+                       [(n, ctypes.c_size_t) for n in names]
+        k = ctypes.WinDLL("kernel32")
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
+        c = PMC(); c.cb = ctypes.sizeof(PMC)
+        ok = k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb)
+        return c.PrivateUsage / 2**20 if ok else float("nan")
+    except Exception:
+        return float("nan")
+
+
+def _init(env):
+    G.update(env)
+    try:                                                      # пониженный приоритет: рабочий стол остаётся отзывчивым
+        import ctypes
+        k = ctypes.WinDLL("kernel32")
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)    # BELOW_NORMAL_PRIORITY_CLASS
+    except Exception:
+        pass
+
+
+def ring_of(inf, nsl, nsl_dev, ws=None):
+    """Кольцо C++-ядра: базовые срезы nsl + срезы по типам nsl_dev (набор кокпита, сверен с nsl = 40)."""
+    kw = dict(lattice=inf["_id"], design_mev=inf["energy_mev"], nsl=nsl, order=4)
+    if nsl_dev:
+        kw["nsl_dev"] = dict(nsl_dev)
+    if ws:
+        kw["ws"] = ws
+    return ring_cpp.CppRing(**kw)
+
+
+def _build(seed, f, root):
+    ws = os.path.join(root, f"f{f:.4f}")
+    errmod.perturbed_workspace(G["lat"], seed, scale(G["tol"], f), ws, G["cutoff"],
+                               girders=G["girders"], bodies=G["bodies"], skip=G["skip"])
+    r = ring_of(G["inf"], G["nsl"], G["nsl_dev"], ws)
+    r.set_threads(1)
+    return r
+
+
+def machine(task):
+    """Одна машина: сырое существование + (опционально) бутстрап. Возврат строки результата."""
+    f, seed, boot, do_da = task
+    t0 = time.time()
+    root = tempfile.mkdtemp(prefix="coex_")
+    row = dict(frac=f, seed=seed)
+    try:
+        r = _build(seed, f, root)
+        try:
+            co, _ = co_raw(r)
+            row.update(assess(r, co, "raw", da=do_da))
+            resp, ap = G.get("resp"), G["limit"]
+            if "thread" in boot:
+                try:
+                    res = oc.correct(r, resp, aperture=G["thread_ap"])
+                except Exception:
+                    res = None
+                ok = res is not None
+                row["thread_ok"] = int(ok)
+                if ok:
+                    row.update(_kick_stats("thread", res["thx"], res["thy"]))
+                    row.update(assess(r, res["co"], "thread", da=False))
+            if "sext" in boot:
+                r.apply_perturb()
+                def lin(s_, ring, co_, how):                  # s = 0: линейная машина без коррекции
+                    if s_ == 0.0 and how != "thread":
+                        o = ring.track_elements([co_])[0]
+                        row.update(lin_orb_x=oc.rms(o[1 + G["mon"], 0]), lin_orb_y=oc.rms(o[1 + G["mon"], 2]),
+                                   lin_id_x=oc.rms(o[1 + G["idc"], 0]) if G["idc"].size else float("nan"),
+                                   lin_id_y=oc.rms(o[1 + G["idc"], 2]) if G["idc"].size else float("nan"))
+                try:
+                    res = oc.sext_ramp(r, resp, G["thread_ap"], G["nonlin"], on_step=lin, tune=G.get("tune"))
+                except Exception:
+                    res = dict(co=None, step=-2.0, path=[])
+                ok = res["co"] is not None
+                row["sext_ok"] = int(ok); row["sext_step"] = res["step"]; row["sext_path"] = "/".join(res["path"])
+                if G.get("tune") is not None and "dkF" in res:
+                    row["sext_dkF_rel"] = res["dkF"] / G["tune"]["k1F"]; row["sext_dkD_rel"] = res["dkD"] / G["tune"]["k1D"]
+                if ok:
+                    row.update(_kick_stats("sext", res["thx"], res["thy"]))
+                    row.update(assess(r, res["co"], "sext", da=do_da))   # ДА — у полного рецепта
+        finally:
+            r.close()
+        if "homotopy" in boot:
+            try:
+                res = oc.homotopy(lambda ff: _build(seed, f * ff, root), resp, G["thread_ap"])
+            except Exception:
+                res = None
+            row["homo_ok"] = int(res is not None)
+            if res is not None:
+                row.update(_kick_stats("homo", res["thx"], res["thy"])); row["homo_path"] = "/".join(res["path"])
+        if boot:
+            row["union_ok"] = int(any(row.get(k, 0) for k in ("thread_ok", "sext_ok", "homo_ok")))
+            row["real_ok"] = int(any(row.get(k, 0) for k in ("thread_ok", "sext_ok")))
+    except Exception as e:                                    # машина-патология: фиксируем и идём дальше
+        row["error"] = f"{type(e).__name__}: {e}"[:200]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    row["sec"] = round(time.time() - t0, 2)
+    row["mem_mb"] = round(private_mb())
+    return row
+
+
+def _kick_stats(tag, thx, thy):
+    thx, thy = np.asarray(thx), np.asarray(thy)
+    return {f"{tag}_kx_rms": oc.rms(thx), f"{tag}_ky_rms": oc.rms(thy),
+            f"{tag}_kx_max": float(np.max(np.abs(thx))), f"{tag}_ky_max": float(np.max(np.abs(thy)))}
+
+
+def environment(args):
+    """Всё общее для рабочих процессов: решётка, допуски, опоры, тела, идеальная оптика, (отклик)."""
+    lat = args.lattice
+    inf = dict(fr.info_of(lat)); inf["_id"] = lat
+    tol = errmod.load_tolerances(args.table)
+    groups = errmod.load_groups(lat)
+    skip = set().union(*[g["insts"] for g in groups]) if groups else set()
+    girders = errmod.girders_by_gap(lat, args.girder_gap, skip) if args.girder_gap > 0 else None
+    bodies = errmod.magnet_bodies(lat, 1e-3, skip) if args.bodies else None
+    nsl_dev, note = (None, "срезы: только nsl")
+    if args.slices == "tight":
+        from synchrotronsim.convergence import cockpit_slices
+        nsl_dev, note = cockpit_slices(lat)
+    ideal = ring_of(inf, args.nsl, nsl_dev)
+    rows_ = errmod._read_rows(); ci_ = {c: i for i, c in enumerate(rows_[0])}
+    tw = ra.twiss(ideal)
+    mon = np.array([i for i, k in enumerate(ideal.kinds) if k == "monitor"], int)
+    if not mon.size:                                          # решётка без BPM — орбита по выходам всех магнитов
+        mon = np.arange(ideal.n_mag)
+    order = [r_[ci_["instance_id"]] for r_ in rows_[1:] if r_ and r_[ci_["lattice_id"]] == str(lat)]
+    pos = {iid: k for k, iid in enumerate(order)}
+    idc = np.array([], int)                                   # середины ондуляторов (индексы кольца)
+    if groups and len(order) == ideal.n_mag:
+        idc = np.array(sorted(int(np.median([pos[i] for i in g["insts"] if i in pos])) for g in groups), int)
+    bx_id = (float(np.mean(np.asarray(tw["betax"])[1 + idc])), float(np.mean(np.asarray(tw["betay"])[1 + idc]))) \
+        if idc.size else None
+    nonlin = [("DK2", i, float(ideal.mags[i].k2)) for i, k in enumerate(ideal.kinds) if k == "sext"] + \
+             [("DK3", i, float(ideal.mags[i].k3)) for i, k in enumerate(ideal.kinds) if k == "oct"]
+    env = dict(lat=lat, inf=inf, tol=tol, cutoff=args.cutoff, girders=girders, bodies=bodies, skip=skip,
+               nsl=args.nsl, nsl_dev=nsl_dev, idc=idc, b_id=bx_id, slices_note=note,
+               bx0=np.asarray(tw["betax"]), by0=np.asarray(tw["betay"]), mon=mon,
+               turns=args.turns, limit=inf["loss_m"], thread_ap=args.thread_ap * 1e-3,
+               nonlin=nonlin, ideal_nu=(float(tw["nux"]), float(tw["nuy"])))
+    if args.boot:
+        env["resp"] = oc.cached_response_matrix(ideal, lat)
+    if "sext" in args.boot and args.tune_fam:
+        fams = []
+        for part in args.tune_fam.split(":"):
+            names = tuple(n.strip() for n in part.split(",") if n.strip())
+            fams.append([j for j, m in enumerate(ideal.mags) if m.kind == "quad" and str(m.dev).endswith(names)])
+        if len(fams) != 2 or not all(fams):
+            raise SystemExit(f"--tune-fam {args.tune_fam}: нужны два непустых семейства квадруполей")
+        env["tune"] = oc.tune_knobs(ideal, fams[0], fams[1])
+        env["tune"]["k1F"] = float(np.mean([ideal.mags[j].k1 for j in fams[0]]))
+        env["tune"]["k1D"] = float(np.mean([ideal.mags[j].k1 for j in fams[1]]))
+        env["tune_note"] = f"коррекция тюнов: {len(fams[0])}+{len(fams[1])} квадруполей ({args.tune_fam})"
+    ideal.close()
+    return env
+
+
+def summary(rows, boot):
+    print(f"\n{'f':>5} {'машин':>5} {'орбита':>7} {'устойч':>7} {'СКО x/y, мкм':>15} {'ДА+x мед, мм':>12}"
+          + ("".join(f" {m:>8}" for m in ("протяжка", "подъём", "гомотоп", "реализ", "объедин")) if boot else ""))
+    for f in sorted({r["frac"] for r in rows}):
+        rr = [r for r in rows if r["frac"] == f]; n = len(rr)
+        fo = sum(r.get("raw_found", 0) for r in rr); st = sum(r.get("raw_stable", 0) for r in rr)
+        ox = [r["raw_orb_x"] for r in rr if "raw_orb_x" in r]; oy = [r["raw_orb_y"] for r in rr if "raw_orb_y" in r]
+        da = [r["raw_da_xp"] for r in rr if "raw_da_xp" in r]
+        s = (f"{f:5.2f} {n:5d} {100 * fo / n:6.0f}% {100 * st / n:6.0f}% "
+             f"{(np.median(ox) * 1e6 if ox else float('nan')):7.0f}/{(np.median(oy) * 1e6 if oy else float('nan')):<7.0f}"
+             f"{(np.median(da) * 1e3 if da else float('nan')):12.2f}")
+        if boot and any("union_ok" in r for r in rr):
+            for k in ("thread_ok", "sext_ok", "homo_ok", "real_ok", "union_ok"):
+                v = [r[k] for r in rr if k in r]
+                s += f" {(100 * sum(v) / len(v) if v else float('nan')):7.0f}%"
+        print(s)
+    errs = [r for r in rows if "error" in r]
+    if errs:
+        print(f"\nошибок счёта: {len(errs)} (первая: {errs[0]['error']})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--lattice", type=int, default=26)
+    ap.add_argument("--table", default=os.path.join("workspace", "tables", "element_errors_apsu.csv"),
+                    help="допуски (СКО) по виду + строка girder (σ концов опоры)")
+    ap.add_argument("--fracs", default="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0", help="доли допусков f")
+    ap.add_argument("--seeds", type=int, default=100, help="машин на долю")
+    ap.add_argument("--seed0", type=int, default=20000)
+    ap.add_argument("--cutoff", type=float, default=2.0, help="обрезка гаусса, σ (APS-U: 2)")
+    ap.add_argument("--girder-gap", type=float, default=0.3, help="промежуток, рвущий опору, м (0 — без опор)")
+    ap.add_argument("--no-bodies", dest="bodies", action="store_false",
+                    help="модули многомодульного магнита — независимо (как прежние ансамбли)")
+    ap.add_argument("--nsl", type=int, default=8, help="базовые срезы (типы вне набора --slices)")
+    ap.add_argument("--slices", choices=("tight", "none"), default="tight",
+                    help="tight — набор срезов по типам кокпита (workspace/configs/slices_<N>.json)")
+    ap.add_argument("--turns", type=int, default=512, help="оборотов для ДА")
+    ap.add_argument("--da-seeds", type=int, default=30, help="ДА считать у первых N машин каждой доли (0 — нигде)")
+    ap.add_argument("--boot", default="", help="бутстрап: thread,homotopy,sext")
+    ap.add_argument("--boot-fracs", default="", help="доли для бутстрапа (пусто — все)")
+    ap.add_argument("--tune-fam", default="QF1A,QF1E:QD2A,QD2E",
+                    help="семейства квадруполей для коррекции тюнов при подъёме секступолей «F:D» (по окончанию "
+                         "типа устройства); пусто — без коррекции тюнов")
+    ap.add_argument("--thread-ap", type=float, default=12.0, help="апертура протяжки, мм")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 4))
+    ap.add_argument("--tag", default="")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    fracs = [float(v) for v in args.fracs.split(",") if v.strip()]
+    boot = tuple(m.strip() for m in args.boot.split(",") if m.strip())
+    bad = [m for m in boot if m not in ("thread", "homotopy", "sext")]
+    if bad:
+        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext)")
+    bfr = {float(v) for v in args.boot_fracs.split(",") if v.strip()} or set(fracs)
+    t0 = time.time()
+    env = environment(args)
+    g = env["girders"]
+    print(f"решётка {args.lattice}: допуски {args.table}; опор {len(g) if g else 0}, многомодульных тел "
+          f"{len(env['bodies'] or [])}, без ошибок (ИД) {len(env['skip'])}; nsl {args.nsl}, {env['slices_note']}; идеал ν "
+          f"{env['ideal_nu'][0]:.3f}/{env['ideal_nu'][1]:.3f}"
+          + (f"; β в серединах ИД {env['b_id'][0]:.2f}/{env['b_id'][1]:.2f} м ({env['idc'].size} шт.)" if env["b_id"] else "")
+          + (f"; {env['tune_note']}" if env.get("tune_note") else "")
+          + f"; подготовка {time.time() - t0:.0f} с", flush=True)
+    tasks = [(f, args.seed0 + s, boot if f in bfr else (), s < args.da_seeds) for f in fracs for s in range(args.seeds)]
+    out = args.out or os.path.join(RES, f"co_existence_exp{args.lattice}{('_' + args.tag) if args.tag else ''}.csv")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    # журнал готовых машин (строка JSON на машину) — прогон переживает обрыв: повторный запуск с теми же
+    # аргументами берёт готовые из журнала и считает только остальные
+    import json
+    part = os.path.splitext(out)[0] + ".partial.jsonl"
+    rows = []
+    if os.path.exists(part):
+        with open(part, encoding="utf-8") as fh:
+            rows = [json.loads(l) for l in fh if l.strip()]
+        have = {(r["frac"], r["seed"]) for r in rows}
+        tasks = [t for t in tasks if (t[0], t[1]) not in have]
+        print(f"  из журнала {os.path.basename(part)}: {len(rows)} машин готово, осталось {len(tasks)}", flush=True)
+    done, n_all = 0, len(tasks)
+    with mp.get_context("spawn").Pool(args.workers, initializer=_init, initargs=(env,),
+                                      maxtasksperchild=40) as pool, \
+            open(part, "a", encoding="utf-8") as jl:
+        for row in pool.imap_unordered(machine, tasks):
+            rows.append(row); done += 1
+            jl.write(json.dumps(row, ensure_ascii=False) + "\n"); jl.flush()
+            if done % max(1, n_all // 20) == 0 or done == n_all:
+                el = time.time() - t0
+                print(f"  {done}/{n_all} машин, {el / 60:.1f} мин (≈{el / done * (n_all - done) / 60:.0f} мин осталось)",
+                      flush=True)
+    rows.sort(key=lambda r: (r["frac"], r["seed"]))
+    cols = []
+    for r in rows:
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, delimiter=";")
+        w.writeheader(); w.writerows(rows)
+    os.remove(part)                                           # CSV записан — журнал больше не нужен
+    meta = dict(lattice=args.lattice, table=args.table, fracs=fracs, seeds=args.seeds, seed0=args.seed0,
+                cutoff=args.cutoff, girder_gap=args.girder_gap, n_girders=len(g) if g else 0,
+                n_bodies=len(env["bodies"] or []), n_skip=len(env["skip"]), nsl=args.nsl,
+                slices=env["slices_note"], ideal_nu=env["ideal_nu"], b_id=env["b_id"], n_id=int(env["idc"].size),
+                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"),
+                thread_ap_mm=args.thread_ap, minutes=round((time.time() - t0) / 60, 1))
+    with open(os.path.splitext(out)[0] + "_meta.json", "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=1)
+    summary(rows, bool(boot))
+    print(f"\n→ {out}  ({(time.time() - t0) / 60:.1f} мин)")
+
+
+if __name__ == "__main__":
+    main()

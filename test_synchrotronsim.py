@@ -6689,5 +6689,132 @@ class TestSliceConvergence(unittest.TestCase):
         self.assertEqual(d, {"X": 3}); self.assertIn("решётка изменилась", note)
 
 
+@unittest.skipUnless(os.path.exists(os.path.join(mt.TB, "lattice_configs.csv")), "нет БД")
+class TestGirdersAndBootstrap(unittest.TestCase):
+    """Опыт APS-U (co_existence.py): опоры (концы случайно, магниты по прямой), многомодульные магниты одним
+    телом, исключённые экземпляры (полюса ИД); подъём секступолей при наладке (set_base + sext_ramp)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import errors as E
+        cls.E = E
+        groups = E.load_groups(26)
+        cls.skip = set().union(*[g["insts"] for g in groups]) if groups else set()
+        cls.G = E.girders_by_gap(26, 0.3, cls.skip)
+        cls.B = E.magnet_bodies(26, 1e-3, cls.skip)
+
+    def _ws(self, tol, **kw):
+        import tempfile, shutil
+        d = tempfile.mkdtemp(prefix="ss_gird_"); self.addCleanup(shutil.rmtree, d, True)
+        self.E.perturbed_workspace(26, 7, tol, d, 2.0, **kw)
+        return d
+
+    @staticmethod
+    def _rows(path):
+        import csv as _csv
+        rows = list(_csv.reader(open(path, encoding="utf-8-sig"), delimiter=";"))
+        ci = {c: i for i, c in enumerate(rows[0])}
+        return ci, {r[ci["instance_id"]]: r for r in rows[1:] if r and r[ci["lattice_id"]] == "26"}
+
+    def test_layout(self):
+        """Реш. 26: 5 опор на ячейку при разрыве 0,3 м (+ особые промежутки), все магниты вне ИД — на опорах;
+        тела — цепочки модулей одного вида (DL ×5, DQ2C ×2, SBM ×2)."""
+        self.assertTrue(195 <= len(self.G) <= 215, len(self.G))
+        members = [i for g in self.G for i in g]
+        self.assertEqual(len(members), len(set(members)))
+        self.assertFalse(set(members) & self.skip)
+        self.assertTrue(all(2 <= len(b) <= 5 for b in self.B))
+        self.assertGreaterEqual(sum(len(b) == 5 for b in self.B), 2 * 39)
+
+    def test_girder_line_and_bitwise_default(self):
+        """Сдвиги магнитов опоры лежат на прямой между концами (истина girders_truth.csv), наклон оси — (Δконцов)/L;
+        без опор/тел/skip — прежний розыгрыш бит-в-бит (ошибки элементов не зависят от опор)."""
+        import csv as _csv, filecmp
+        tol = {"girder": {"dx": 100e-6, "dy": 100e-6}}
+        d = self._ws(tol, girders=self.G)
+        ci, r0 = self._rows(os.path.join(mt.TB, "lattice_configs.csv"))
+        _, r1 = self._rows(os.path.join(d, "tables", "lattice_configs.csv"))
+        gt = list(_csv.DictReader(open(os.path.join(d, "tables", "girders_truth.csv"), encoding="utf-8"), delimiter=";"))
+        g = max(range(len(self.G)), key=lambda k: len(self.G[k]))           # самая длинная опора
+        t = gt[g]; L = float(t["length_m"])
+        xs, sh = [], []
+        for i in self.G[g]:
+            ax, u, v = mt.frame(*(float(r0[i][ci[k]] or 0) for k in ("yaw", "pitch", "roll")))
+            dd = np.array([float(r1[i][ci[k]]) - float(r0[i][ci[k]]) for k in "xyz"])
+            sh.append((dd @ u, dd @ v))
+            a1, _, _ = mt.frame(*(float(r1[i][ci[k]] or 0) for k in ("yaw", "pitch", "roll")))
+            self.assertAlmostEqual(float(a1 @ u), (float(t["dx_dn"]) - float(t["dx_up"])) / L, delta=1e-9)
+            self.assertAlmostEqual(float(a1 @ v), (float(t["dy_dn"]) - float(t["dy_up"])) / L, delta=1e-9)
+        sh = np.array(sh)
+        for k, (a, b) in enumerate((("dx_up", "dx_dn"), ("dy_up", "dy_dn"))):
+            lo, hi = sorted((float(t[a]), float(t[b])))
+            self.assertTrue(np.all((sh[:, k] >= lo - 1e-9) & (sh[:, k] <= hi + 1e-9)))   # между концами
+        tol_e = {"quad": {"dx": 30e-6, "dy": 30e-6, "droll": 0.4e-3, "field_pct": 0.1}}
+        a = self._ws(tol_e)
+        b = self._ws(dict(tol_e, girder={"dx": 100e-6, "dy": 100e-6}), girders=self.G)
+        with open(os.path.join(a, "tables", "errors_truth.csv"), encoding="utf-8") as fa:
+            ta = list(_csv.reader(fa, delimiter=";"))
+        with open(os.path.join(b, "tables", "errors_truth.csv"), encoding="utf-8") as fb:
+            tb = list(_csv.reader(fb, delimiter=";"))
+        self.assertEqual(ta, tb)                                             # отдельный поток RNG опор
+
+    def test_bodies_share_draw_and_skip(self):
+        import csv as _csv
+        tol = {"dipole": {"dx": 30e-6, "dy": 30e-6, "droll": 0.4e-3, "field_pct": 0.1}}
+        d = self._ws(tol, bodies=self.B, skip=self.skip)
+        tr = list(_csv.DictReader(open(os.path.join(d, "tables", "errors_truth.csv"), encoding="utf-8"), delimiter=";"))
+        _, rows = self._rows(os.path.join(mt.TB, "lattice_configs.csv"))
+        order = list(rows)                                                   # instance_id в порядке кольца
+        pos = {i: k for k, i in enumerate(order)}
+        for b in self.B[:20]:
+            vals = {tuple(tr[pos[i]][c] for c in ("dx", "dy", "droll", "field")) for i in b}
+            self.assertEqual(len(vals), 1, b)
+        und = [pos[i] for i in self.skip]
+        self.assertTrue(all(float(tr[k]["dx"]) == 0 and float(tr[k]["field"]) == 0 for k in und))
+
+    def test_overlay_cache_bounded(self):
+        """Кэш БД для возмущённых машин ограничен: у каждой машины своя временная папка, и безразмерный кэш по
+        пути рос на ~25 МБ на машину (ансамбль 1500 машин исчерпал ОЗУ, 2026-11-26). Основной кэш — прежний."""
+        from synchrotronsim.db import Repository
+        for k in range(Repository.OV_MACHINES_MAX + 3):
+            d = self._ws({"quad": {"dx": 1e-6}})
+            m = Repository(overlay=d).machine(26)
+            self.assertIs(Repository(overlay=d).machine(26), m)                # повтор той же папки — из кэша
+        self.assertLessEqual(len(Repository._ov_machines), Repository.OV_MACHINES_MAX)
+        self.assertLessEqual(len(Repository._ov_cache), Repository.OV_TABLES_MAX)
+        self.assertTrue(all(k[1] is None for k in Repository._machines))       # overlay не попадает в основной
+
+    def test_set_base_and_sext_ramp(self):
+        """Базовые DK2 переживают apply_perturb (кики коррекции); подъём секступолей с нуля возвращает орбиту
+        машины с ошибками APS-U ×0,2 и снимает базовые возмущения на полной силе."""
+        import tempfile, shutil
+        import co_existence as cx, orbit_correct as oc, facility_report as frep
+        from synchrotronsim.convergence import cockpit_slices
+        inf = dict(frep.info_of(26)); inf["_id"] = 26
+        nd, _ = cockpit_slices(26)
+        ideal = cx.ring_of(inf, 8, nd); self.addCleanup(ideal.close)
+        sx = [j for j, k in enumerate(ideal.kinds) if k == "sext"]
+        k20 = float(ideal.mags[sx[0]].k2)
+        ideal.set_base([("DK2", sx[0], -k20)])
+        kk = oc.corrector_indices(ideal)
+        ideal.apply_perturb(kicks=[(kk[0], 1e-6)])
+        self.assertAlmostEqual(float(ideal.mags[sx[0]].k2), 0.0, places=9)  # база пережила apply_perturb
+        ideal.set_base([])
+        self.assertAlmostEqual(float(ideal.mags[sx[0]].k2), k20, places=9)
+        resp = oc.cached_response_matrix(ideal, 26)
+        tol = cx.scale(self.E.load_tolerances(os.path.join(mt.TB, "element_errors_apsu.csv")), 0.2)
+        d = tempfile.mkdtemp(prefix="ss_ramp_"); self.addCleanup(shutil.rmtree, d, True)
+        self.E.perturbed_workspace(26, 20000, tol, d, 2.0, girders=self.G, bodies=self.B, skip=self.skip)
+        r = cx.ring_of(inf, 8, nd, d); self.addCleanup(r.close)
+        nonlin = [("DK2", j, float(ideal.mags[j].k2)) for j in sx]
+        res = oc.sext_ramp(r, resp, 0.012, nonlin, steps=(0.0, 0.5, 1.0))
+        self.assertIsNotNone(res["co"]); self.assertEqual(res["step"], 1.0)
+        self.assertEqual([p for p in r._perturb if p[0] == "DK2"], [])
+        fin = r.track([res["co"]])[0][:4]
+        self.assertLess(np.max(np.abs(fin - res["co"][:4])), 1e-9)
+        orb = r.track_elements([res["co"]])[0]
+        self.assertLess(oc.rms(orb[resp["bpm"], 0]), 2e-4)                  # орбита выправлена до ~0,1 мм
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

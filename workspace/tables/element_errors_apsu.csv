@@ -1,0 +1,9 @@
+kind;dx;dy;dz;dyaw;dpitch;droll;field_pct
+girder;100e-6;100e-6;0;0;0;0;0
+dipole;30e-6;30e-6;0;0;0;0.4e-3;0.1
+dq;30e-6;30e-6;0;0;0;0.4e-3;0.1
+quad;30e-6;30e-6;0;0;0;0.4e-3;0.1
+sext;30e-6;30e-6;0;0;0;0.4e-3;0
+oct;30e-6;30e-6;0;0;0;0.4e-3;0
+kicker;0;0;0;0;0;0;0
+corrector;0;0;0;0;0;0;0

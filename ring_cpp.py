@@ -656,6 +656,23 @@ class CppRing:
         self._py = None
         return self
 
+    def set_base(self, perturb):
+        """ЗАМЕНИТЬ базовые возмущения целиком: perturb=[(cmd, j, v)] (KICK/VKICK/DK/DKV/DSK/DK2/DK3). RESET +
+        новые базовые + прежние транзитные (кики коррекции сохраняются). Для ступенчатых сценариев (подъём
+        секступолей при наладке), где следующий apply_perturb не должен их сбросить. Возврат self."""
+        new = [(str(c).upper(), int(j), float(v)) for c, j, v in perturb]
+        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3")]
+        if bad:
+            raise ValueError(f"set_base: {bad[0]} не базовое возмущение")
+        tr = list(self._transient)
+        self._py = None
+        self._perturb, self._transient = new, []
+        self._be.reset()
+        self._replay(self._perturb)
+        self._replay(tr)
+        self._transient = tr
+        return self
+
     def set_threads(self, n):
         """Потоков OpenMP на пакетный запрос этого кольца (0 — все). Только ext (у сервера — все потоки)."""
         if self.backend == "ext":

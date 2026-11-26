@@ -236,3 +236,141 @@ def correct(ring, resp, iters=4, rcond=1e-2, aperture=0.012):
 def rms(a):
     a = np.asarray(a, float)
     return float(np.sqrt(np.mean(a * a))) if a.size else float("nan")
+
+
+def _set_kicks(ring, corr, thx, thy):
+    ring.apply_perturb(kicks=list(zip(corr, np.asarray(thx).tolist())),
+                       vkicks=list(zip(corr, np.asarray(thy).tolist())))
+
+
+def refine(ring, resp, thx, thy, seed_co, iters=4, rcond=1e-2):
+    """SVD-доводка орбиты от АБСОЛЮТНЫХ уставок (thx, thy) с посевом Ньютона seed_co (4-вектор). Ring остаётся
+    с итоговыми киками. Возврат (co, thx, thy); co = None, если орбита потерялась."""
+    corr, bpm = resp["corr"], resp["bpm"]
+    Px = np.linalg.pinv(resp["Rx"], rcond=rcond); Py = np.linalg.pinv(resp["Ry"], rcond=rcond)
+    thx, thy = np.array(thx, float), np.array(thy, float)
+    for _ in range(iters):
+        _set_kicks(ring, corr, thx, thy)
+        co = _closed_orbit_seeded(ring, seed_co)
+        if co is None:
+            return None, thx, thy
+        seed_co = co[:4]
+        orb = ring.track_elements([co])[0]
+        thx = thx - Px @ orb[bpm, 0]; thy = thy - Py @ orb[bpm, 2]
+    _set_kicks(ring, corr, thx, thy)
+    return _closed_orbit_seeded(ring, seed_co), thx, thy
+
+
+def _start_orbit(ring, resp, aperture, thx, thy, seed_co):
+    """Орбита на текущем кольце от уставок (thx, thy): тёплый Ньютон → холодный с нуля → протяжка с нуля.
+    Возврат (co, thx, thy, how) или (None, …, None)."""
+    corr = resp["corr"]
+    _set_kicks(ring, corr, thx, thy)
+    co = _closed_orbit_seeded(ring, seed_co)
+    if co is not None:
+        return co, thx, thy, "warm"
+    co = _closed_orbit_seeded(ring, None)
+    if co is not None:
+        return co, thx, thy, "cold"
+    tx, ty, co = _thread(ring, resp, aperture)
+    if co is not None:
+        return co, tx, ty, "thread"
+    return None, thx, thy, None
+
+
+def homotopy(build, resp, aperture, fracs=(0.5, 0.75, 1.0), iters=4, rcond=1e-2):
+    """Бутстрап ГОМОТОПИЕЙ по амплитуде ошибки (ЧИСЛЕННЫЙ приём — на реальной машине ошибки не масштабируют):
+    build(f) → кольцо той же машины с ошибками ×f (errors.perturbed_workspace(seed, tol×f) — один поток RNG).
+    На каждой доле: орбита от уставок прошлой доли (тёплый старт; иначе холодный/протяжка) → SVD-доводка.
+    Возврат dict(co, thx, thy, path) на полной доле (кольцо закрыто) или None."""
+    corr = resp["corr"]
+    thx = np.zeros(len(corr)); thy = np.zeros(len(corr)); seed_co = np.zeros(4); path = []
+    for f in fracs:
+        ring = build(f)
+        try:
+            co, thx, thy, how = _start_orbit(ring, resp, aperture, thx, thy, seed_co)
+            if co is None:
+                return None
+            co, thx, thy = refine(ring, resp, thx, thy, co[:4], iters, rcond)
+            if co is None:
+                return None
+            seed_co = co[:4]; path.append(how)
+        finally:
+            ring.close()
+    return dict(co=co, thx=thx, thy=thy, path=path)
+
+
+def frac_tunes(ring, co=None):
+    """Дробные тюны (νx, νy) по матрице оборота около орбиты co (None — найти с нуля); NaN — неустойчиво."""
+    _, M = ra.one_turn_matrix(ring, orbit=co)
+    return np.array(ra.tunes_from_matrix(M), float)
+
+
+def tune_knobs(ideal, fam_f, fam_d, dk=1e-4):
+    """Ручки тюна для наладки: два семейства квадруполей (индексы; у APS-U — дублеты у прямых промежутков).
+    J = ∂(νx, νy)/∂(Δk₁_F, Δk₁_D) разностями на идеальном кольце; цель — проектные дробные тюны."""
+    nu0 = frac_tunes(ideal)
+    J = np.zeros((2, 2))
+    for c, fam in enumerate((fam_f, fam_d)):
+        ideal.apply_perturb(dks=[(j, dk) for j in fam])
+        J[:, c] = (frac_tunes(ideal) - nu0) / dk
+    ideal.apply_perturb()
+    return dict(F=[int(j) for j in fam_f], D=[int(j) for j in fam_d], J=J, target=nu0)
+
+
+def sext_ramp(ring, resp, aperture, nonlin, steps=(0.0, 0.25, 0.5, 0.75, 1.0), iters=4, rcond=1e-2,
+              on_step=None, tune=None, tune_iters=2):
+    """Бутстрап ПОДЪЁМОМ НЕЛИНЕЙНЫХ МАГНИТОВ (рецепт APS-U, Sajaev 2019, разд. III A: наладку начинают с
+    выключенными секступолями — ДА велика, орбита есть, — затем секступоли поднимают ступенями). Реализуем на
+    реальной машине, в отличие от гомотопии. nonlin = [(cmd, j, v_проект)], cmd ∈ {DK2, DK3}: на шаге s сила
+    = s·проект (базовое возмущение −(1−s)·v). На каждом шаге: орбита от уставок прошлого шага → SVD-доводка.
+    ring мутируется (в конце — полные силы и итоговые кики). Возврат dict(co, thx, thy, path, step) — при
+    неудаче co=None, step — последний пройденный шаг (−1 — не взяли даже без нелинейности).
+    on_step(s, ring, co, how) — наблюдатель: орбита шага ДО SVD-доводки (на s = 0 при how ≠ thread это
+    некорректированная орбита линейной машины — оценка APS-U «орбита при выключенных секступолях»).
+    tune — ручки tune_knobs: после SVD-доводки каждого шага тюны возвращаются к проектным двумя семействами
+    (как у APS-U после каждой итерации орбиты; без этого остаточная орбита в секступолях через feed-down
+    уводит тюн к резонансу), затем орбита доводится ещё раз. Δk₁ семейств — в ответе (dkF, dkD)."""
+    corr = resp["corr"]
+    thx = np.zeros(len(corr)); thy = np.zeros(len(corr)); seed_co = np.zeros(4); path = []
+    base0 = [p for p in ring._perturb if p[0] not in ("DK2", "DK3")]
+    last = -1.0
+    kf = kd = 0.0
+    nu = np.full(2, np.nan)
+
+    def base(s):
+        b = [(c, j, -(1.0 - s) * v) for c, j, v in nonlin if s < 1.0]
+        if tune is not None and (kf or kd):
+            b += [("DK", j, kf) for j in tune["F"]] + [("DK", j, kd) for j in tune["D"]]
+        return base0 + b
+
+    def out(co):
+        return dict(co=co, thx=thx, thy=thy, path=path, step=last, dkF=kf, dkD=kd, nu=nu)
+    try:
+        for s in steps:
+            ring.set_base(base(s))
+            co, thx, thy, how = _start_orbit(ring, resp, aperture, thx, thy, seed_co)
+            if co is None:
+                return out(None)
+            if on_step is not None:
+                on_step(s, ring, co, how)
+            co, thx, thy = refine(ring, resp, thx, thy, co[:4], iters, rcond)
+            if co is None:
+                return out(None)
+            for _ in range(tune_iters if tune is not None else 0):
+                nu = frac_tunes(ring, co)
+                if not np.all(np.isfinite(nu)):
+                    break                                       # неустойчиво — тюн не измерить, правим орбиту дальше
+                d = np.linalg.solve(tune["J"], tune["target"] - nu)
+                kf += float(d[0]); kd += float(d[1])
+                ring.set_base(base(s))
+                co, thx, thy = refine(ring, resp, thx, thy, co[:4], max(2, iters // 2), rcond)
+                if co is None:
+                    return out(None)
+            if tune is not None:
+                nu = frac_tunes(ring, co)
+            seed_co = co[:4]; path.append(how); last = s
+        return out(co)
+    except Exception:
+        ring.set_base(base0)
+        raise

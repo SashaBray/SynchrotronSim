@@ -75,17 +75,143 @@ def _angles_from_frame(axis, uhat):
     return yaw, pitch, roll
 
 
-def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5):
+def _draw_element(rng, t, cutoff):
+    """Случайные ошибки одного магнита (порядок розыгрыша неизменен: dx,dy,dz,dyaw,dpitch,droll,поле)."""
+    d = {c: _trunc_normal(rng, t.get(c, 0), cutoff) for c in ("dx", "dy", "dz", "dyaw", "dpitch", "droll")}
+    fpct = t.get("field_pct", 0)
+    d["field"] = _trunc_normal(rng, fpct / 100.0, cutoff) if fpct else 0.0
+    return d
+
+
+def _ring_rows(rows, ci, lattice):
+    """Индексы строк решётки lattice в порядке файла (= порядок кольца у импортированных решёток)."""
+    li = ci["lattice_id"]
+    return [k for k in range(1, len(rows)) if rows[k] and rows[k][li] == str(lattice)]
+
+
+def _gaps(rows, ci, idx):
+    """Промежуток [м] от конца строки idx[k] до начала idx[k+1] (по кругу): |центр−центр| − (L₁+L₂)/2."""
+    P = np.array([[float(rows[k][ci[a]] or 0) for a in ("x", "y", "z")] for k in idx])
+    L = np.array([float(rows[k][ci["eff_length"]] or 0) for k in idx])
+    nxt = np.roll(np.arange(len(idx)), -1)
+    return np.linalg.norm(P[nxt] - P, axis=1) - 0.5 * (L + L[nxt]), P, L
+
+
+def _runs(breaks, n):
+    """Связные отрезки 0..n−1 по кругу, разорванные после позиций k, где breaks[k] (последний ↔ первый — тоже)."""
+    if not np.any(breaks):
+        return [list(range(n))]
+    start = int(np.argmax(breaks)) + 1                          # начинаем сразу после первого разрыва
+    out, cur = [], []
+    for j in range(n):
+        k = (start + j) % n
+        cur.append(k)
+        if breaks[k]:
+            out.append(cur); cur = []
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _read_rows(path=None):
+    with open(path or os.path.join(TB, "lattice_configs.csv"), encoding="utf-8-sig", newline="") as f:
+        return list(csv.reader(f, delimiter=";"))
+
+
+def magnet_bodies(lattice, min_gap=1e-3, skip=(), path=None):
+    """Магнит из нескольких модулей (DL1A_1…5, DQ2C_1A/1B, SBM_1/2 …) = ОДНО тело: подряд идущие строки одного
+    вида без промежутка (≤ min_gap). Возврат [[instance_id, …], …] — только многомодульные тела.
+    skip — instance_id, не входящие ни в одно тело (полюса ондуляторов)."""
+    rows = _read_rows(path)
+    ci = {c: i for i, c in enumerate(rows[0])}
+    idx = _ring_rows(rows, ci, lattice)
+    g, _, _ = _gaps(rows, ci, idx)
+    kind = [rows[k][ci["kind"]].strip() for k in idx]
+    iid = [rows[k][ci["instance_id"]] for k in idx]
+    n = len(idx); skip = set(skip)
+    brk = np.array([g[j] > min_gap or kind[j] != kind[(j + 1) % n] or iid[j] in skip or iid[(j + 1) % n] in skip
+                    for j in range(n)])
+    return [[iid[j] for j in run] for run in _runs(brk, n) if len(run) > 1 and iid[run[0]] not in skip]
+
+
+def girders_by_gap(lattice, min_gap=0.3, skip=(), path=None):
+    """Опоры (girders) без чертежей — по промежуткам: подряд идущие строки решётки без промежутка > min_gap стоят
+    на одной опоре. skip (полюса ондуляторов) рвут опору и на опоры не попадают. Возврат [[instance_id, …], …]
+    в порядке кольца. Это ПРЕДПОЛОЖЕНИЕ о компоновке (реш. 26: 5 опор на ячейку при 0,3 м); точнее — таблица
+    из КД."""
+    rows = _read_rows(path)
+    ci = {c: i for i, c in enumerate(rows[0])}
+    idx = _ring_rows(rows, ci, lattice)
+    g, _, _ = _gaps(rows, ci, idx)
+    iid = [rows[k][ci["instance_id"]] for k in idx]
+    n = len(idx); skip = set(skip)
+    brk = np.array([g[j] > min_gap or iid[j] in skip or iid[(j + 1) % n] in skip for j in range(n)])
+    return [[iid[j] for j in run] for run in _runs(brk, n) if iid[run[0]] not in skip]
+
+
+def _apply_girders(rows, ci, lattice, girders, tg, rng, cutoff):
+    """Сдвиги опор: оба КОНЦА каждой опоры смещены случайно (σ = tg['dx'], tg['dy']), магниты на опоре — по прямой
+    между концами (как Sajaev, PRAB 22, 040102), плюс согласованный наклон оси (рыскание/тангаж опоры).
+    Сдвиг — в локальной рамке каждого магнита. Возврат истины [(n_членов, L, dxu, dyu, dxd, dyd)]."""
+    pos = {rows[k][ci["instance_id"]]: k for k in _ring_rows(rows, ci, lattice)}
+    truth = []
+    for members in girders:
+        ks = [pos[i] for i in members if i in pos]
+        if not ks:
+            continue
+        P = np.array([[float(rows[k][ci[a]] or 0) for a in ("x", "y", "z")] for k in ks])
+        L = np.array([float(rows[k][ci["eff_length"]] or 0) for k in ks])
+        sc = 0.5 * L[0] + np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]   # центры вдоль опоры
+        Lg = float(sc[-1] + 0.5 * L[-1])
+        dxu, dyu, dxd, dyd = (_trunc_normal(rng, tg.get(c, 0), cutoff) for c in ("dx", "dy", "dx", "dy"))
+        truth.append((len(ks), Lg, dxu, dyu, dxd, dyd))
+        if Lg <= 0:
+            continue
+        thx, thy = (dxd - dxu) / Lg, (dyd - dyu) / Lg
+        for k, s in zip(ks, sc):
+            t = s / Lg
+            dx, dy = dxu + (dxd - dxu) * t, dyu + (dyd - dyu) * t
+            yaw, pitch, roll = (float(rows[k][ci[c]] or 0) for c in ("yaw", "pitch", "roll"))
+            axis, uhat, vhat = (np.asarray(v, float) for v in mt.frame(yaw, pitch, roll))
+            shift = dx * uhat + dy * vhat
+            for a, d in zip(("x", "y", "z"), shift):
+                rows[k][ci[a]] = repr(float(rows[k][ci[a]] or 0) + float(d))
+            a2 = axis + thx * uhat + thy * vhat; a2 /= np.linalg.norm(a2)
+            u2 = uhat - float(np.dot(uhat, a2)) * a2; u2 /= np.linalg.norm(u2)
+            ny, npi, nro = _angles_from_frame(a2, u2)
+            rows[k][ci["yaw"]] = repr(ny); rows[k][ci["pitch"]] = repr(npi); rows[k][ci["roll"]] = repr(nro)
+    return truth
+
+
+def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5, girders=None, bodies=None, skip=()):
     """Записать возмущённую рабочую папку для одной случайной машины (seed). Возврат пути (для ws=...).
 
     tol — из load_tolerances. Для каждого магнита решётки с типом из tol: сдвиг в локальной рамке
-    (dx·u+dy·v+dz·axis), добавка к yaw/pitch/roll, множитель поля (1+δ). Прочие строки — без изменений."""
+    (dx·u+dy·v+dz·axis), добавка к yaw/pitch/roll, множитель поля (1+δ). Прочие строки — без изменений.
+
+    Необязательно (без них — прежнее поведение бит-в-бит):
+      girders — опоры [[instance_id, …], …] (girders_by_gap или таблица); σ концов — строка tol['girder']
+        (dx, dy). Розыгрыш — отдельным потоком RNG, поэтому ошибки элементов того же seed не меняются;
+        ошибки элементов накладываются ПОСЛЕ опоры (относительно сдвинутой опоры).
+      bodies — многомодульные магниты [[instance_id, …], …] (magnet_bodies): один розыгрыш на тело,
+        модули сдвигаются/поворачиваются/масштабируются согласованно.
+      skip — instance_id без собственных ошибок (полюса ондуляторов — у них свои жёсткие группы)."""
     rng = np.random.default_rng(seed)
     src_lc = os.path.join(TB, "lattice_configs.csv")
     with open(src_lc, encoding="utf-8-sig", newline="") as f:
         rows = list(csv.reader(f, delimiter=";"))
     hdr = rows[0]; ci = {c: i for i, c in enumerate(hdr)}
     li = ci["lattice_id"]; ki = ci["kind"]
+    gtruth = None
+    if girders and tol.get("girder"):
+        gtruth = _apply_girders(rows, ci, lattice, girders, tol["girder"],
+                                np.random.default_rng([int(seed), 0x6172]), cutoff)
+    body_of = {}
+    for b, members in enumerate(bodies or ()):
+        for i in members:
+            body_of[i] = b
+    body_draw = {}
+    skip = set(skip)
     truth = []                                                 # ИСТИНА по каждому магниту (в порядке кольца) — только для валидации
     for r in rows[1:]:
         if not r or r[li] != str(lattice):
@@ -94,24 +220,27 @@ def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5):
         rec = dict(kind=kind, dx=0.0, dy=0.0, dz=0.0, dyaw=0.0, dpitch=0.0, droll=0.0, field=0.0)
         truth.append(rec)                                      # запись на КАЖДЫЙ магнит решётки (нули, если без допуска)
         t = tol.get(kind)
-        if not t:
+        if not t or r[ci["instance_id"]] in skip:
             continue
+        b = body_of.get(r[ci["instance_id"]])
+        if b is None:
+            d = _draw_element(rng, t, cutoff)
+        else:                                                  # модуль тела: розыгрыш один на всё тело
+            d = body_draw.get(b)
+            if d is None:
+                d = body_draw[b] = _draw_element(rng, t, cutoff)
         # НОМИНАЛЬНАЯ орбитная рамка элемента (ось — вдоль пучка, uhat/vhat — поперечные)
         yaw, pitch, roll = (float(r[ci[c]] or 0) for c in ("yaw", "pitch", "roll"))
         axis, uhat, vhat = mt.frame(yaw, pitch, roll)
         # СДВИГ в локальной рамке: dx·uhat (попереч. гор.) + dy·vhat (попереч. верт.) + dz·axis (продольн.)
-        dx = _trunc_normal(rng, t.get("dx", 0), cutoff)
-        dy = _trunc_normal(rng, t.get("dy", 0), cutoff)
-        dz = _trunc_normal(rng, t.get("dz", 0), cutoff)
+        dx, dy, dz = d["dx"], d["dy"], d["dz"]
         rec["dx"], rec["dy"], rec["dz"] = dx, dy, dz
         shift = dx * np.asarray(uhat) + dy * np.asarray(vhat) + dz * np.asarray(axis)
         for a, s in zip(("x", "y", "z"), shift):
             r[ci[a]] = repr(float(r[ci[a]] or 0) + float(s))
         # ОРИЕНТАЦИЯ: повороты в ЛОКАЛЬНОЙ рамке (рыскание вокруг vhat, тангаж вокруг uhat, крен вокруг оси),
         # скомпонованы с номинальной тройкой → извлекаем новые глобальные yaw/pitch/roll для симулятора.
-        dyaw = _trunc_normal(rng, t.get("dyaw", 0), cutoff)
-        dpitch = _trunc_normal(rng, t.get("dpitch", 0), cutoff)
-        droll = _trunc_normal(rng, t.get("droll", 0), cutoff)
+        dyaw, dpitch, droll = d["dyaw"], d["dpitch"], d["droll"]
         rec["dyaw"], rec["dpitch"], rec["droll"] = dyaw, dpitch, droll
         if dyaw or dpitch or droll:
             ax, uu, vv = np.asarray(axis, float), np.asarray(uhat, float), np.asarray(vhat, float)
@@ -124,9 +253,8 @@ def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5):
             ny, npi, nro = _angles_from_frame(ax, uu)
             r[ci["yaw"]] = repr(ny); r[ci["pitch"]] = repr(npi); r[ci["roll"]] = repr(nro)
         # поле: один множитель возбуждения на магнит
-        fpct = t.get("field_pct", 0)
-        if fpct:
-            delta = _trunc_normal(rng, fpct / 100.0, cutoff)
+        if t.get("field_pct", 0):
+            delta = d["field"]
             rec["field"] = delta
             gain = 1.0 + delta
             for c in _FIELD:
@@ -146,6 +274,12 @@ def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5):
         for i, rec in enumerate(truth):
             w.writerow([i, rec["kind"], repr(rec["dx"]), repr(rec["dy"]), repr(rec["dz"]),
                         repr(rec["dyaw"]), repr(rec["dpitch"]), repr(rec["droll"]), repr(rec["field"])])
+    if gtruth is not None:
+        with open(os.path.join(dst_tb, "girders_truth.csv"), "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["girder", "n_members", "length_m", "dx_up", "dy_up", "dx_dn", "dy_dn"])
+            for g, (n, Lg, a, b, c, e) in enumerate(gtruth):
+                w.writerow([g, n, repr(Lg), repr(a), repr(b), repr(c), repr(e)])
     return out_dir
 
 
