@@ -19,6 +19,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -92,6 +93,11 @@ class Repository:
     overlay — рабочая папка возмущённой машины (с `tables/`): её таблицы перекрывают основные.
     """
     _cache: Dict[str, tuple] = {}                      # путь → (mtime_ns, size, Table) — общий на процесс
+    # Overlay (возмущённые машины ансамблей) — в отдельных ОГРАНИЧЕННЫХ кэшах: у каждой машины своя временная
+    # папка, и безразмерный кэш по пути рос на ~25 МБ на машину (2026-11-26: ансамбль 1500 машин в 12 процессах
+    # исчерпал ОЗУ). Основные таблицы кэшируются как прежде.
+    _ov_cache: "OrderedDict[str, tuple]" = OrderedDict()
+    OV_TABLES_MAX = 12                                 # файлов overlay (≈ 1–2 машины × таблицы)
 
     def __init__(self, root: Optional[str] = None, overlay: Optional[str] = None):
         root = os.path.abspath(root or PROJECT_ROOT)
@@ -126,15 +132,23 @@ class Repository:
                 raise FileNotFoundError(f"нет таблицы {p}")
             return Table(p, [], [])
         st = os.stat(p)
-        hit = self._cache.get(p)
+        ov = bool(self.overlay_dir) and os.path.dirname(p) == self.overlay_dir
+        cache = self._ov_cache if ov else self._cache
+        hit = cache.get(p)
         if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            if ov:
+                cache.move_to_end(p)
             return hit[2]
         with open(p, encoding="utf-8-sig", newline="") as fh:
             rd = csv.reader(fh, delimiter=";")
             header = next(rd, [])
             rows = [r for r in rd if r and any(c.strip() for c in r)]
         t = Table(p, [h.strip() for h in header], rows)
-        self._cache[p] = (st.st_mtime_ns, st.st_size, t)
+        cache[p] = (st.st_mtime_ns, st.st_size, t)
+        if ov:
+            cache.move_to_end(p)
+            while len(cache) > self.OV_TABLES_MAX:
+                cache.popitem(last=False)
         return t
 
     def lattices(self) -> List[int]:
@@ -193,6 +207,8 @@ class Repository:
     _MACHINE_TABLES = ("lattice_configs", "element_connectivity", "hardware_library", "element_transforms",
                        "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens")
     _machines: Dict[tuple, tuple] = {}                 # (папки, решётка) → (подпись таблиц, Machine) — на процесс
+    _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
+    OV_MACHINES_MAX = 2
 
     def _signature(self, lat: int) -> tuple:
         from .machines import LATTICE_INFO
@@ -211,11 +227,18 @@ class Repository:
         lat = int(lattice_id)
         key = (self.tables_dir, self.overlay_dir, lat)
         sig = self._signature(lat)
-        hit = self._machines.get(key)
+        cache = self._ov_machines if self.overlay_dir else self._machines
+        hit = cache.get(key)
         if hit and hit[0] == sig:
+            if self.overlay_dir:
+                cache.move_to_end(key)
             return hit[1]
         m = self._build_machine(lat)
-        self._machines[key] = (sig, m)
+        cache[key] = (sig, m)
+        if self.overlay_dir:
+            cache.move_to_end(key)
+            while len(cache) > self.OV_MACHINES_MAX:
+                cache.popitem(last=False)
         return m
 
     def _build_machine(self, lattice_id: int) -> Machine:
