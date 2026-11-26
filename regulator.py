@@ -28,15 +28,13 @@ def build_response():
     corr = oc.cached_response_matrix(r, 26)["corr"]; mon = oi.monitor_rows(r)
     quads = oi.quad_indices(r, kinds=("quad",))
     K1L = np.array([float(r.mags[q].k1) * float(r.mags[q].Leff) for q in quads])
-    s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])
-    gaps = np.append((s_out - Lel)[1:] - s_out[:-1], 0.0)
-    SIDX = np.where(gaps > 5.0)[0]; DVEC = gaps[SIDX] / 2.0
+    SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
 
     def sx_of(o):
-        return float(np.mean(o[SIDX, 0] + o[SIDX, 1] * DVEC))       # источник X (с дисперсионным углом)
+        return float(np.mean(oi.source_xy(o, SIDX, DVEC)[0]))       # источник X — центры ИД
 
     def sy_of(o):
-        return float(np.mean(o[SIDX, 2]))                          # источник Y (верт. дисперсия ~0)
+        return float(np.mean(oi.source_xy(o, SIDX, DVEC)[1]))       # источник Y — центры ИД
 
     r.apply_perturb()                                               # базовая (невозмущённая) орбита
     o0 = r.track_elements([ra.closed_orbit(r, dims=4)])[0]
@@ -61,7 +59,8 @@ def build_response():
     print("строю отклик квадруполей feed-down (X+Y) ...", flush=True); Hq, hq, Hqy, hqy = resp_of(list(quads))
     r.apply_perturb(); r.close()
     out = dict(Hc=Hc, hc=hc, Hq=Hq, hq=hq, Hcy=Hcy, hcy=hcy, Hqy=Hqy, hqy=hqy, K1L=K1L,
-               mon=np.asarray(mon, int), rows=np.array(oi.ROWS_TAG))   # строки мониторов + метка соглашения
+               mon=np.asarray(mon, int), rows=np.array(oi.ROWS_TAG),   # строки мониторов + метка соглашения
+               src=np.asarray(SIDX, int), src_tag=np.array(oi.SOURCE_TAG))   # строки ИД-источников + метка отбора
     np.savez(CACHE, **out)
     print(f"сохранено: {CACHE} (обе плоскости)", flush=True)
     return out
@@ -74,6 +73,8 @@ if __name__ == "__main__":
         R = dict(np.load(CACHE))
         if str(R.get("rows", "")) != oi.ROWS_TAG:          # кэш на прежних строках мониторов (i+1) — пересобрать
             print("кэш отклика снят на прежних строках мониторов — пересобираю ...", flush=True); R = build_response()
+        elif str(R.get("src_tag", "")) != oi.SOURCE_TAG:   # источник — прежние «промежутки > 5 м» (на реш.26 пусто → NaN)
+            print("кэш отклика снят на прежнем отборе ИД-источников — пересобираю ...", flush=True); R = build_response()
     Hc, hc, Hq, hq, K1L = R["Hc"], R["hc"], R["Hq"], R["hq"], R["K1L"]
     nmon, ncorr = Hc.shape; nquad = Hq.shape[1]
     print(f"отклик: {nmon} мониторов, {ncorr} корректоров, {nquad} квадруполей; "

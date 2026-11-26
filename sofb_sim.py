@@ -38,9 +38,7 @@ Pmx = np.linalg.pinv(Rmx, rcond=1e-2); Pmy = np.linalg.pinv(Rmy, rcond=1e-2)
 quads = oi.quad_indices(r, kinds=("quad",))
 K1L = np.array([float(r.mags[q].k1) * float(r.mags[q].Leff) for q in quads])
 # точки источника
-s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])
-gaps = np.append((s_out - Lel)[1:] - s_out[:-1], 0.0)
-SIDX = np.where(gaps > 5.0)[0]; DVEC = gaps[SIDX] / 2.0
+SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
 print(f"SOFB v1: {NCYC} тактов × {DT*1e3:.0f} мс, усиление {GAIN}, шум BPM {BPM_NOISE*1e6:.1f} мкм; "
       f"квадруполей-источников {len(quads)}, корректоров {len(corr)}, ИД {len(SIDX)}", flush=True)
 
@@ -54,7 +52,7 @@ def source_rms(thx, thy, dkx, dky):
     if not np.all(np.isfinite(co)):
         return None, None, None
     o = r.track_elements([co])[0]
-    x = o[SIDX, 0] + o[SIDX, 1] * DVEC; y = o[SIDX, 2] + o[SIDX, 3] * DVEC
+    x, y = oi.source_xy(o, SIDX, DVEC)
     return float(np.sqrt(np.mean(x ** 2))), float(np.sqrt(np.mean(y ** 2))), o
 
 

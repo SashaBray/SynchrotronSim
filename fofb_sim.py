@@ -38,9 +38,7 @@ Pmx = np.linalg.pinv(resp["Rx"][oc.resp_rows(resp, mon)], rcond=1e-2); Pmy = np.
 # rcond=1e-2 — компромисс авторитет/устойчивость: 1e-3 включает слабые моды SVD → огромные кики → петля расходится
 quads = oi.quad_indices(r4, kinds=("quad",))
 K1L = np.array([float(r4.mags[q].k1) * float(r4.mags[q].Leff) for q in quads])
-s_out = np.array(r4.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r4.mags])
-gaps = np.append((s_out - Lel)[1:] - s_out[:-1], 0.0)
-SIDX = np.where(gaps > 5.0)[0]; DVEC = gaps[SIDX] / 2.0
+SIDX, DVEC = oi.id_sources(r4)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
 FREV = float(getattr(r4, "circumference", 1110.0)); FREV = 2.99792458e8 / FREV; TREV = 1.0 / FREV
 r4.close()
 
@@ -102,7 +100,7 @@ def run(freq, feedback):
         vv = [(corr[j], thy[j]) for j in range(len(corr))] + [(quads[j], dky[j]) for j in range(len(quads))]
         ring.apply_perturb(kicks=kk, vkicks=vv)
         snap = np.mean(np.array(ring.track_elements(bunch.tolist())), axis=0)   # центроид по линии (read-only)
-        sig[c] = float(np.mean(snap[SIDX, 0] + snap[SIDX, 1] * DVEC))
+        sig[c] = float(np.mean(oi.source_xy(snap, SIDX, DVEC)[0]))
         monx[c] = snap[mon, 0]                                       # орбита в каждом мониторе (для по-помониторного лок-ина)
         adv = ring.track_tbt(bunch.tolist(), STRIDE)                 # (NP, STRIDE+1, 6) — ведём пучок
         bunch = adv[:, STRIDE, :]

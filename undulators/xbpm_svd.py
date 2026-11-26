@@ -26,23 +26,18 @@ os.environ.setdefault("SS_SECTOR", "1")
 import numpy as np
 import ring_cpp, facility_report as fr, orbit_correct as oc, orbit_infer as oi
 import ring_analysis as ra
-import errors as er
 from screen_analysis import RESDIR
 
 CLIGHT = 2.99792458e8
 
 
 def source_rows(ring, lattice):
-    """Строка track_elements в центре каждого ондулятора (по ближайшему mag.center к pivot группы).
-    Возврат: (gids, obs_rows) — список групп и индексы строк-наблюдателей (row = индекс элемента: строка j
-    track_elements — выход элемента j; до 2026-11-26 было ошибочно +1)."""
-    cen = np.array([m.center for m in ring.mags])
-    gids, rows = [], []
-    for g in sorted(er.load_groups(lattice), key=lambda x: x["group_id"]):
-        piv = np.asarray(g["pivot"], float)
-        i = int(np.argmin(np.linalg.norm(cen - piv, axis=1)))
-        gids.append(g["group_id"]); rows.append(i)
-    return gids, np.array(rows)
+    """Строка track_elements в центре каждого ондулятора — общий отбор orbit_infer.id_sources (ближайший
+    mag.center к pivot группы; строка j track_elements — выход элемента j; до 2026-11-26 было ошибочно +1).
+    Возврат: (gids, obs_rows) — список групп и индексы строк-наблюдателей. lattice — для совместимости
+    вызовов: машина берётся у кольца (ring.machine)."""
+    rows, _ = oi.id_sources(ring)
+    return [g.group_id for g in oi.id_groups(ring.machine)], rows
 
 
 def lever_arms(gids, lattice, default_d):

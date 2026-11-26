@@ -119,6 +119,59 @@ def element_centers(ring, o, elems):
     return 0.5 * (xin + o[q, 0]), 0.5 * (yin + o[q, 2])
 
 
+SCREEN_D_DEFAULT = 15.0     # м, плечо центр ИД → экран/XBPM, если у ондулятора нет экрана (= RingModel photon_d)
+# метка отбора ИД-источников в кэшах (центры ондуляторов, id_sources); кэш без неё — на прежних «промежутках > 5 м»
+SOURCE_TAG = "id-centers-pivot/2026-11-27"
+
+
+def id_groups(machine, n=None):
+    """Жёсткие группы-ондуляторы машины (kind=undulator) по порядку group_id (und_01, und_02, …); n — первые n."""
+    groups = sorted((g for g in machine.groups if str(getattr(g, "kind", "undulator") or "undulator") == "undulator"),
+                    key=lambda g: g.group_id)
+    return groups if n is None else groups[:int(n)]
+
+
+def id_sources(ring, machine=None, n=None, lever=0.0, default_d=SCREEN_D_DEFAULT):
+    """ИД-источники кольца → (rows, d): строки track_elements у ЦЕНТРОВ ондуляторов и плечо d [м] для каждого.
+
+    Строка = элемент, ближайший (по mag.center) к pivot жёсткой группы ондулятора (kind=undulator), по порядку
+    групп und_01, und_02, …; строка — индекс этого элемента (строка j — выход элемента j, см. шапку модуля; без
+    +1). Тот же отбор — у кокпита (control.ring_model.RingModel). Прежний отбор «центры промежутков > 5 м» после
+    вставки полюсов ондуляторов (2026-11-23) пуст: длинных пустых промежутков в кольце больше нет.
+    d = d_pivot + плечо: d_pivot = s(pivot) − s_out[row] — дрейф от выхода этого элемента до самого pivot, так что
+    source_xy при плече 0 — положение орбиты ТОЧНО в центре ИД (как прежнее «середина промежутка»). s(pivot) —
+    проекция pivot на ось элемента: s_in + (pivot − entry_pt)·axis. У СИЛА-26 pivot в зазоре двух центральных
+    полюсов, |d_pivot| ≤ ~1 см (x'·d_pivot ~ 1e-3 от x).
+    machine — документ машины (группы, экраны); None → ring.machine. n — только первые n ондуляторов.
+    lever — плечо от центра ИД (см. source_xy): число — одно на все источники (0 — положение в центре ИД);
+    "screen" — до экрана этого ондулятора (экраны машины, dist по source_ref), нет экрана — default_d."""
+    machine = ring.machine if machine is None else machine
+    groups = id_groups(machine, n)
+    cen = np.array([m.center for m in ring.mags], float)
+    piv = [np.asarray(g.pivot, float) for g in groups]
+    rows = np.array([int(np.argmin(np.linalg.norm(cen - p, axis=1))) for p in piv], int)
+    s_in, s_out = np.asarray(ring.s_in, float), np.asarray(ring.s_out, float)
+    d_pivot = np.array([s_in[j] + float(np.dot(p - np.asarray(ring.mags[j].entry_pt, float),
+                                               np.asarray(ring.mags[j].axis, float))) - s_out[j]
+                        for j, p in zip(rows, piv)], float)
+    if isinstance(lever, str):
+        if lever != "screen":
+            raise ValueError(f"id_sources: lever={lever!r} — число (м) или 'screen'")
+        arm = {s.source_ref: float(s.dist) for s in machine.screens if s.source_ref and float(s.dist or 0.0) > 0.0}
+        d = np.array([arm.get(g.group_id, float(default_d)) for g in groups], float)
+    else:
+        d = np.full(len(rows), float(lever))
+    return rows, d_pivot + d
+
+
+def source_xy(o, rows, d=0.0):
+    """Поперечное положение в ИД-источниках по снимку o = track_elements(...)[0]: (x + d·x', y + d·y').
+    d из id_sources: при плече 0 — положение орбиты в центре ИД (дрейф до pivot); с плечом до экрана —
+    центроид фотона на экране (photon.x кокпита). d = 0 — сама строка (выход элемента)."""
+    rows = np.asarray(rows, int)
+    return o[rows, 0] + o[rows, 1] * d, o[rows, 2] + o[rows, 3] * d
+
+
 def draw_bpm_offsets(n_bpm, seed, sigma, cutoff=2.5):
     """Статичные поперечные смещения датчиков (x,y) на машину: BPM меряет положение относительно СВОЕГО
     (смещённого) центра. Возврат (ox_off, oy_off) [м]. Это то, что на реальной машине разводит BBA."""

@@ -3,7 +3,7 @@
 
 Коррекция орбиты зануляет показания датчиков; шум чтения σ_bpm заставляет корректоры гасить ШУМ,
 впрыскивая реальное искажение орбиты: δθ = R⁺·шум. Остаточное движение в точках источника (центры
-ИД-промежутков) от этого — минимально достижимая «тишина» наведения, ограниченная лишь разрешением BPM.
+ондуляторов) от этого — минимально достижимая «тишина» наведения, ограниченная лишь разрешением BPM.
 Независимо от юстировочных ошибок (линейно) → считаем на ИДЕАЛЬНОЙ решётке = чистый пол.
 
 Модель: реальные мониторы (kind=monitor) с шумом → δθ=R_mon⁺·шум на корректорах → замкнутая орбита →
@@ -23,16 +23,13 @@ corr = resp["corr"]
 mon = oi.monitor_rows(r)                                   # реальные датчики (kind=monitor)
 Rmx = resp["Rx"][oc.resp_rows(resp, mon)]; Rmy = resp["Ry"][oc.resp_rows(resp, mon)]       # отклик монитор×корректор (гор/вер)
 Pmx = np.linalg.pinv(Rmx, rcond=RCOND); Pmy = np.linalg.pinv(Rmy, rcond=RCOND)
-# ИД-промежутки (центры длинных дрейфов) — как в combo_pointing
-s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])
-gaps = np.append((s_out - Lel)[1:] - s_out[:-1], 0.0)
-SIDX = np.where(gaps > 5.0)[0]; DVEC = gaps[SIDX] / 2.0
-print(f"ПОЛ ШУМА BPM (реш.26): мониторов {len(mon)}, корректоров {len(corr)}, ИД-промежутков {len(SIDX)}, реализаций {NREAL}", flush=True)
+# ИД-источники — центры ондуляторов (orbit_infer.id_sources, тот же отбор, что у кокпита)
+SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
+print(f"ПОЛ ШУМА BPM (реш.26): мониторов {len(mon)}, корректоров {len(corr)}, ИД-источников {len(SIDX)}, реализаций {NREAL}", flush=True)
 rng = np.random.default_rng(12345)
 # БАЗОВАЯ орбита идеальной решётки (нулевой шум) — вычитаем, чтобы выделить ЧИСТЫЙ вклад шума
 r.apply_perturb(); _co0 = ra.closed_orbit(r, dims=4); _o0 = r.track_elements([_co0])[0]
-BX = _o0[SIDX, 0] + _o0[SIDX, 1] * DVEC; BXP = _o0[SIDX, 1]
-BY = _o0[SIDX, 2] + _o0[SIDX, 3] * DVEC; BYP = _o0[SIDX, 3]
+BX, BY = oi.source_xy(_o0, SIDX, DVEC); BXP = _o0[SIDX, 1]; BYP = _o0[SIDX, 3]
 print(f"базовая орбита идеала в ИД: σx={np.sqrt(np.mean(BX**2))*1e6:.3f} σy={np.sqrt(np.mean(BY**2))*1e6:.3f} мкм (вычитается)", flush=True)
 
 
@@ -46,8 +43,9 @@ def floor(sigma):
         if not np.all(np.isfinite(co)):
             continue
         o = r.track_elements([co])[0]
-        X.append(o[SIDX, 0] + o[SIDX, 1] * DVEC - BX); XP.append(o[SIDX, 1] - BXP)   # ОТКЛОНЕНИЕ от базы
-        Y.append(o[SIDX, 2] + o[SIDX, 3] * DVEC - BY); YP.append(o[SIDX, 3] - BYP)
+        sx, sy = oi.source_xy(o, SIDX, DVEC)
+        X.append(sx - BX); XP.append(o[SIDX, 1] - BXP)   # ОТКЛОНЕНИЕ от базы
+        Y.append(sy - BY); YP.append(o[SIDX, 3] - BYP)
     rms = lambda a: float(np.sqrt(np.mean(np.concatenate(a) ** 2)))
     return rms(X) * 1e6, rms(Y) * 1e6, rms(XP) * 1e6, rms(YP) * 1e6   # мкм, мкрад
 

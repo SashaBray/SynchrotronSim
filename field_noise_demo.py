@@ -8,18 +8,16 @@ import os, sys
 os.environ.setdefault("SS_SECTOR", "1")
 sys.stdout.reconfigure(encoding="utf-8")
 import numpy as np
-import facility_report as fr, ring_analysis as ra
+import facility_report as fr, orbit_infer as oi, ring_analysis as ra
 import disturbance as dist
 
 inf = dict(fr.info_of(26)); inf["_id"] = 26
 r = fr._ring(inf, nsl=8)
-s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])
-gaps = np.append((s_out - Lel)[1:] - s_out[:-1], 0.0)
-SIDX = np.where(gaps > 5.0)[0]; DVEC = gaps[SIDX] / 2.0
+SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
 
 
 def source(o):
-    return float(np.mean(o[SIDX, 0] + o[SIDX, 1] * DVEC))
+    return float(np.mean(oi.source_xy(o, SIDX, DVEC)[0]))
 
 
 r.apply_perturb()

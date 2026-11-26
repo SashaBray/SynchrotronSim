@@ -28,9 +28,7 @@ mon = oi.monitor_rows(r)
 Pmx = np.linalg.pinv(resp["Rx"][oc.resp_rows(resp, mon)], rcond=1e-2); Pmy = np.linalg.pinv(resp["Ry"][oc.resp_rows(resp, mon)], rcond=1e-2)
 quads = oi.quad_indices(r, kinds=("quad",))
 K1L = np.array([float(r.mags[q].k1) * float(r.mags[q].Leff) for q in quads])
-s_out = np.array(r.s_out); Lel = np.array([float(getattr(m, "Leff", 0.0) or 0.0) for m in r.mags])
-gaps = np.append((s_out - Lel)[1:] - s_out[:-1], 0.0)
-SIDX = np.where(gaps > 5.0)[0]; DVEC = gaps[SIDX] / 2.0
+SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
 # фикс. пространственный паттерн дрейфа (один и тот же во всех опытах)
 rng = np.random.default_rng(7)
 DXP = rng.normal(0, AMP, len(quads)); DYP = rng.normal(0, AMP, len(quads))
@@ -45,7 +43,7 @@ def source_mean_x(dxq, dyq, thx, thy):
     if not np.all(np.isfinite(co)):
         return None, None
     o = r.track_elements([co])[0]
-    return float(np.mean(o[SIDX, 0] + o[SIDX, 1] * DVEC)), o   # знаковый скаляр источника
+    return float(np.mean(oi.source_xy(o, SIDX, DVEC)[0])), o   # знаковый скаляр источника
 
 
 def run_tone(f, latency, feedback):

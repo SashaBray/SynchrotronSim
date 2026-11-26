@@ -6946,6 +6946,55 @@ class TestTrackRowConvention(unittest.TestCase):
         with self.assertRaises(KeyError):                                     # старая раскладка 1..n_mag: строки 0 нет
             oc.resp_rows({"bpm": np.arange(1, 11)}, [0])
 
+    def test_id_sources_at_undulator_centers(self):
+        """ИД-источники (orbit_infer.id_sources) — центры ондуляторов: по строке на группу und_NN, строка — полюс
+        в середине прогона полюсов своей группы; тот же отбор у кокпита (RingModel._source_rows). Прежний отбор
+        «центры промежутков > 5 м» на СИЛА-26 с полюсами пуст — источник был NaN."""
+        import types
+        import orbit_infer as oi
+        from control.ring_model import RingModel, id_devices
+        r = self.r
+        rows, d = oi.id_sources(r)
+        runs = dict(id_devices(r.mags))
+        gids = [g.group_id for g in oi.id_groups(r.machine)]
+        self.assertEqual(len(rows), len(gids)); self.assertEqual(len(rows), len(runs))
+        self.assertGreater(len(rows), 0)
+        s_in, s_out = np.asarray(r.s_in), np.asarray(r.s_out)
+        for gid, j, dj in zip(gids, rows, d):
+            run = runs[gid]
+            self.assertIn(int(j), run, f"{gid}: строка-источник внутри своего ондулятора")
+            self.assertLessEqual(abs(run.index(int(j)) - (len(run) - 1) / 2.0), 1.0, f"{gid}: середина прогона")
+            # плечо 0 ⇒ d — дрейф от выхода полюса до pivot: s(pivot) внутри ондулятора, ≈ середина его полюсов
+            s_piv = s_out[j] + dj
+            self.assertLess(abs(dj), 0.02, f"{gid}: pivot рядом со строкой")
+            self.assertAlmostEqual(s_piv, 0.5 * (s_in[run[0]] + s_out[run[-1]]), delta=1e-3, msg=f"{gid}: центр ИД")
+        np.testing.assert_array_equal(oi.id_sources(r, n=3)[0], rows[:3])
+        fake = types.SimpleNamespace(ring=r, machine=r.machine)
+        rm_rows, rm_d = RingModel._source_rows(fake, 3, 15.0)                 # кокпит — тем же помощником
+        np.testing.assert_array_equal(rm_rows, rows[:3]); self.assertEqual(rm_d, 15.0)
+
+    def test_id_sources_screen_lever_and_source_xy(self):
+        """lever='screen' — плечо до экрана ондулятора (dist по source_ref), без экрана — default_d; source_xy = x + d·x'."""
+        import types
+        import orbit_infer as oi
+        r = self.r
+        gids = [g.group_id for g in oi.id_groups(r.machine)][:3]
+        scr = types.SimpleNamespace(source_ref=gids[1], dist=20.0)
+        m = types.SimpleNamespace(groups=r.machine.groups, screens=[scr])
+        rows, d = oi.id_sources(r, machine=m, n=3, lever="screen", default_d=12.5)
+        d0 = oi.id_sources(r, n=3)[1]                                          # дрейф до pivot (плечо 0)
+        np.testing.assert_allclose(d, d0 + [12.5, 20.0, 12.5], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(oi.id_sources(r, n=3, lever=5.0)[1], d0 + 5.0, rtol=0, atol=1e-12)
+        with self.assertRaises(ValueError):
+            oi.id_sources(r, n=1, lever="экран")
+        o = np.zeros((r.n_mag + 1, 6))
+        o[rows, 0] = [1e-6, 2e-6, 3e-6]; o[rows, 1] = 1e-7; o[rows, 2] = -1e-6; o[rows, 3] = 2e-7
+        x, y = oi.source_xy(o, rows, d)
+        np.testing.assert_allclose(x, np.array([1e-6, 2e-6, 3e-6]) + 1e-7 * d, rtol=0, atol=1e-18)
+        np.testing.assert_allclose(y, -1e-6 + 2e-7 * d, rtol=0, atol=1e-18)
+        x0, _ = oi.source_xy(o, rows)                                           # d = 0 — само положение
+        np.testing.assert_array_equal(x0, o[rows, 0])
+
     def test_element_centers_on_straight_line(self):
         """Центр элемента — среднее входа (выход предыдущего + дрейф) и выхода; на прямой x(s)=a+b·s — точно."""
         import types
