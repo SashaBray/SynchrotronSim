@@ -231,7 +231,7 @@ def apply_machine(m, edit: Edit):
     E2 = ElementTable(**ecol)
     return Machine(lattice_id=m.lattice_id, instances=I2, elements=E2, devices=m.devices, groups=m.groups,
                    cavities=m.cavities, kickers=m.kickers, bpms=m.bpms, screens=m.screens, meta=m.meta,
-                   source=f"{m.source}+правки" if "+правки" not in str(m.source) else m.source)
+                   apertures=m.apertures, source=f"{m.source}+правки" if "+правки" not in str(m.source) else m.source)
 
 
 def strengths(m, j: int) -> List[float]:

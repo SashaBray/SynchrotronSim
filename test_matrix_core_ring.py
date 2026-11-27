@@ -348,6 +348,149 @@ class TestMatrixCoreRing(unittest.TestCase):
         print(f"  [СИЛА-26, θ = 1 мкрад, амплитуда {amp * 1e6:.3f} мкм, {TURNS} об.] |трек − Твисс|/A = {err / amp:.2e}")
 
 
+    # ---- трекер опытов ≡ сервер кольца: квантовое излучение и импульсные кикеры (2026-11-27, инструмент 1 обзора) ----
+    LAT26, EXP_T = 26, 991
+    RF26 = dict(volt_mv=8.0, harmonic=1296.0, phase_deg=165.0)
+
+    def _cli_one(self, exp, turns, x0_mm, y0_mm):
+        out = subprocess.run([EXE, "--track", str(exp), str(turns), repr(x0_mm), repr(y0_mm)],
+                             capture_output=True, text=True, check=True).stdout
+        line = next(l for l in out.splitlines() if l and not l.startswith("#"))
+        p = line.split()
+        self.assertNotEqual(p[1], "LOST", out)
+        return np.array([float(v) for v in p[1:7]]), out
+
+    def _ring26(self, **kw):
+        import exp_planes as ep
+        import ring_cpp as rc
+        lead = ep._arcs(ep._mags(self.LAT26))[1]
+        r = rc.CppRing(lattice=self.LAT26, start_before_first_m=lead, design_mev=6000.0, rf=dict(self.RF26), **kw)
+        self.addCleanup(r.close)
+        return r
+
+    def test_isr_track_matches_ring_server(self):
+        # Квантовое возбуждение в трекере опытов (radiation_params.isr = 1): шум с тем же правилом зерна, что у
+        # сервера кольца (isrSeed(seed, запрос 1, частица)) ⇒ --track ≡ CppRing(radiation="quantum"): за оборот
+        # до 1e-12 (старт-плоскости опыта и кольца различаются в последних битах); дальше — до пола округления
+        # стыков в глобальных координатах (~1e-11 м за несколько оборотов: так же растёт и сдвиг старта на
+        # 2,5e-15 без шума), тогда как сам шум — 1e-4 по δ. .npz помечен isr = 1.
+        X0, Y0 = 0.1, 0.05
+        st = [X0 * 1e-3, 0.0, Y0 * 1e-3, 0.0, 0.0, 0.0]
+        rad = dict(isr="1", rf="sine", rf_voltage_mv="8", rf_harmonic="1296", rf_phase_deg="165")
+        res = {}
+        for turns, tol in ((1, 1e-12), (3, 1e-9)):
+            with _temp_exp(self.EXP_T, self.LAT26, rad):
+                cli, out = self._cli_one(self.EXP_T, turns, X0, Y0)
+                self.assertIn("isr=1", out)
+                npz = mte.read_local_npz(os.path.join(ROOT, "workspace", "results",
+                                                      f"trajectories_local_exp{self.EXP_T}.npz"))
+                self.assertEqual(npz["isr"], 1)
+            q = self._ring26(radiation="quantum").track([st], turns)[0]
+            m = self._ring26(radiation="mean").track([st], turns)[0]
+            w, eff = float(np.max(np.abs(cli - q))), float(abs(q[5] - m[5]))
+            self.assertLess(w, tol, f"ISR, {turns} об.: --track vs сервер кольца {w:.2e}")
+            self.assertGreater(eff, 1e-6, "квантовый шум не виден")
+            res[turns] = (w, eff)
+        print(f"\n  [СИЛА-26, ВЧ sine, ISR] --track vs CppRing(quantum): 1 об. {res[1][0]:.2e}, 3 об. {res[3][0]:.2e}; "
+              f"шум |Δδ| против mean {res[3][1]:.2e}")
+
+    def test_kickers_track_matches_ring_server(self):
+        # Импульсные кикеры в сервере кольца: тот же опыт (полусинус 2 нс на обороте 1 в середине кольца, ВЧ sine,
+        # СИ) — --track ≡ CppRing(kickers=load_kickers(...)); продолжение с turn0 ≡ трек одним запросом.
+        import exp_planes as ep
+        import beam_injection as bi
+        X0, Y0, TURNS = 0.1, 0.05, 3
+        st = np.array([[X0 * 1e-3, 0.0, Y0 * 1e-3, 0.0, 0.0, 0.0]])
+        mags = ep._mags(self.LAT26); _r, _l, s_in, s_out, _C = ep._arcs(mags)
+        j = next(k for k in range(len(mags) // 2, len(mags) - 1) if s_in[k + 1] - s_out[k] > 0.3)
+        with _temp_exp(self.EXP_T, self.LAT26, dict(isr="0", rf="sine", rf_voltage_mv="8", rf_harmonic="1296",
+                                                    rf_phase_deg="165")), _temp_kick_tables():
+            k1 = ep.write_kicker(self.LAT26, ep.plane_at_s(self.LAT26, 0.5 * (s_out[j] + s_in[j + 1]), mags), 2e-9,
+                                 note="тест")
+            ep.write_timing(self.EXP_T, k1, 1e-5, 3e-6, ep.reference_time(self.EXP_T, k1, 1) - 1e-9)
+            cli, _ = self._cli_one(self.EXP_T, TURNS, X0, Y0)
+            K = bi.load_kickers(self.LAT26, self.EXP_T)
+        r = self._ring26(radiation="mean", kickers=K)
+        r0 = self._ring26(radiation="mean")
+        one = r.track(st, TURNS)[0]
+        w = float(np.max(np.abs(cli - one)))
+        eff = float(np.max(np.abs(one[:4] - r0.track(st, TURNS)[0][:4])))
+        self.assertLess(w, 1e-12, f"кикер: --track vs сервер кольца {w:.2e}")
+        self.assertGreater(eff, 1e-7, "удар кикера не виден")
+        a = r.track(st, 1)                                       # оборот 0, затем обороты 1–2 с turn0 = 1
+        b = r.track(a, TURNS - 1, turn0=1)[0]
+        wc = float(np.max(np.abs(b - one)))
+        self.assertLess(wc, 1e-12, f"продолжение с turn0: {wc:.2e}")
+        print(f"  [СИЛА-26, кикер s={0.5 * (s_out[j] + s_in[j + 1]):.3f} м, оборот 1] --track vs CppRing: {w:.2e}; "
+              f"удар {eff:.2e}; продолжение с turn0 {wc:.2e}")
+
+
+    def test_apertures_track_matches_ring_server(self):
+        # Камеры (apertures.csv, временная): трекер опытов теряет частицу у того же элемента, на том же обороте и
+        # в том же месте (вход), что CppRing.track_loss; строка вывода «i LOST обороты узел где имя».
+        import matrix_tracker as mt
+        X0, Y0 = 1.0, 0.2
+        st = np.array([[X0 * 1e-3, 0.0, Y0 * 1e-3, 0.0, 0.0, 0.0]])
+        path = os.path.join(mt.TB, "apertures.csv"); had = os.path.exists(path)
+        if had:
+            shutil.copy2(path, path + ".testbak"); os.remove(path)
+        try:
+            r0 = self._ring26(radiation="mean", apertures=None)
+            rows = r0.track_elements(st)[0]
+            quads = [j for j, k in enumerate(r0.kinds) if k == "quad"]
+            j = max(quads[len(quads) // 2:], key=lambda q: abs(rows[q - 1][0]))
+            inst = str(r0.machine.elements.instance_id[j])
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write("lattice_id;match;shape;ax_mm;ay_mm;dx_mm;dy_mm;note\n")
+                f.write(f"{self.LAT26};*;ellipse;30;20;;;тест\n")
+                f.write(f"{self.LAT26};inst:{inst};ellipse;{float(abs(rows[j - 1][0])) * 1e3 * 0.5!r};20;;;тест\n")
+            L = self._ring26(radiation="mean").track_loss(st, 3)
+            with _temp_exp(self.EXP_T, self.LAT26, dict(isr="0", rf="sine", rf_voltage_mv="8", rf_harmonic="1296",
+                                                        rf_phase_deg="165")):
+                out = subprocess.run([EXE, "--track", str(self.EXP_T), "3", repr(X0), repr(Y0)],
+                                     capture_output=True, text=True, check=True).stdout
+        finally:
+            if had:
+                shutil.move(path + ".testbak", path)
+            elif os.path.exists(path):
+                os.remove(path)
+        line = next(l for l in out.splitlines() if l and not l.startswith("#")).split()
+        self.assertEqual(line[1], "LOST", out[-500:])
+        self.assertEqual((int(L["elem"][0]), int(L["where"][0]), int(L["turn"][0])), (j, 1, 0))
+        self.assertEqual((int(line[2]), int(line[4]), line[5]), (0, 1, r0.names[j]))
+        print(f"  [СИЛА-26, камера у {r0.names[j]} (j={j})] --track и CppRing.track_loss: оборот 0, вход, тот же элемент")
+
+
+@contextlib.contextmanager
+def _temp_exp(exp, lattice, rad):
+    """Временный опыт exp (кольцо решётки, группа 1, плоскость по умолчанию) + строка radiation_params (rad —
+    ячейки; design_energy_mev 6000). По выходе таблицы как были, .npz опыта удалён."""
+    import csv
+    import matrix_tracker as mt
+    import exp_planes as ep
+    files = [os.path.join(mt.TB, n) for n in ("experiments.csv", "radiation_params.csv")]
+    for p in files:
+        shutil.copy2(p, p + ".testbak")
+    npz = os.path.join(ROOT, "workspace", "results", f"trajectories_local_exp{exp}.npz")
+    try:
+        ep.write_experiment(exp, lattice=lattice, group=1)
+        p = files[1]
+        with open(p, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter=";"))
+            hdr = list(rows[0].keys())
+        row = dict.fromkeys(hdr, ""); row.update(exp_id=str(exp), design_energy_mev="6000")
+        row.update({k: v for k, v in rad.items() if k in hdr})
+        rows = [r for r in rows if r["exp_id"] != str(exp)] + [row]
+        with open(p, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=hdr, delimiter=";"); w.writeheader(); w.writerows(rows)
+        yield
+    finally:
+        for p in files:
+            shutil.move(p + ".testbak", p)
+        if os.path.exists(npz):
+            os.remove(npz)
+
+
 @contextlib.contextmanager
 def _temp_kick_tables():
     """pulsed_kickers.csv / kicker_timing.csv — по выходе как были (не было файла — удаляется)."""

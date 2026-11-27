@@ -157,7 +157,7 @@ run = Simulation(exp, on=lab.compute).run()
 
 | Вид | Таблицы | Замечание |
 |---|---|---|
-| машина | `lattice_configs`, `element_connectivity`, `element_groups`, `rf_cavities`, `pulsed_kickers`, `bpm_config`, `screens`, `element_errors` (допуски) | + паспорт из `synchrotronsim/machines.py`; реализация ошибок — в опыте (seed) |
+| машина | `lattice_configs`, `element_connectivity`, `element_groups`, `rf_cavities`, `pulsed_kickers`, `bpm_config`, `screens`, `apertures` (камеры, с 2026-11-27), `element_errors` (допуски) | + паспорт из `synchrotronsim/machines.py`; реализация ошибок — в опыте (seed) |
 | промежуточные импорта .lte | `lattice_layout`, `sp_elements`, `design_orbit_segments` | становятся записью «из чего собрана ревизия» |
 | справочник устройств | `hardware_library`, `element_transforms`, `field_maps` (+ файлы карт, STL) | общий для проекта |
 | калибровки ток → поле | `coupling_matrices`, `linear_coupling`, `saturation_models`, `saturation_branches`, `saturation_branch_members`, `mec_sigma_weights`, `design_currents` | при справочнике; `coupling_matrices.inputs.json` — их происхождение |
@@ -224,7 +224,7 @@ run = Simulation(exp, on=lab.compute).run()
 **Итог этапа 2 (2026-11-25):**
 - **Что хранит ревизия машины.** Не документ `Machine`, а **срез её таблиц** (`synchrotronsim/tableset.py`):
   строки её решётки в `lattice_configs`, `element_connectivity`, `element_groups`, `rf_cavities`,
-  `pulsed_kickers`, `bpm_config`, `screens` — ячейки как текст, без потерь (пусто и «-», единицы таблиц, столбцы
+  `pulsed_kickers`, `bpm_config`, `screens`, `apertures` — ячейки как текст, без потерь (пусто и «-», единицы таблиц, столбцы
   вне модели), + паспорт (из `machines.py` на момент фиксации) + ссылка на ревизию справочника устройств
   (`hardware_library`, `element_transforms`, `field_maps` — отдельный документ `library`). Причина: `Machine` —
   разобранный вид (NaN вместо пустой ячейки и «-», СИ вместо мм/мрад), по нему таблицы точно не восстановить, и

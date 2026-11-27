@@ -177,8 +177,10 @@ static mc::RfSpec makeRf(const RfRow& rr, const mc::Injection& inj, double desig
 }
 
 // Конфиг опыта (решётка/группа/плоскости/Settings/радиация) — общее для --track и --full. Пусто ⇒ err.
+// Излучение опыта: нет строки radiation_params — off; строка с isr = 0 — mean (классическое СИ); isr = 1 —
+// quantum (СИ + квантовое возбуждение; зерно — isr_seed, по умолчанию 12345 как у сервера кольца).
 struct ExpCfg { int lattice = -1, group = -1; mc::Settings stg; mc::ExpPlanes planes;
-                bool sr = false; double design = 6000.0; RfRow rr; };
+                bool sr = false, isr = false; uint64_t isr_seed = 12345; double design = 6000.0; RfRow rr; };
 static bool readExpCfg(const std::string& ws, int exp, ExpCfg& c, std::string& err) {
     mc::Table ex = mc::readTable(ws + "tables/experiments.csv");
     int ce = ex.col("exp_id"), cl = ex.col("lattice_id"), cg = ex.col("group_id");
@@ -197,10 +199,14 @@ static bool readExpCfg(const std::string& ws, int exp, ExpCfg& c, std::string& e
     if (c.lattice < 0) { err = "Experiment " + std::to_string(exp) + " not found"; return false; }
     // радиация: строка в radiation_params.csv → СИ вкл (энергия/ВЧ оттуда); нет строки → выкл.
     mc::Table rp = mc::readTable(ws + "tables/radiation_params.csv");
-    int re = rp.col("exp_id"), rd = rp.col("design_energy_mev");
+    int re = rp.col("exp_id"), rd = rp.col("design_energy_mev"), ri = rp.col("isr"), rs = rp.col("isr_seed");
     for (auto& r : rp.rows) if (mc::cell(r, re) == std::to_string(exp)) {
         c.sr = true;
         if (!mc::cell(r, rd).empty()) c.design = std::stod(mc::cell(r, rd));
+        std::string iv = mc::cell(r, ri);                            // как matrix_tracker.load_radiation
+        for (auto& ch : iv) ch = (char)std::tolower((unsigned char)ch);
+        c.isr = (iv == "1" || iv == "true" || iv == "yes");
+        if (!mc::cell(r, rs).empty()) c.isr_seed = (uint64_t)std::stoull(mc::cell(r, rs));
         if (!readRfRow(rp, r, c.rr, err)) { err = "radiation_params: " + err; return false; }
         break;
     }
@@ -240,16 +246,18 @@ static int runTrack(const std::string& ws, int exp, int turns, double x0_mm, dou
     if (!readExpCfg(ws, exp, c, err)) { std::cerr << err << "\n"; return 1; }
     mc::Injection inj; mc::RfSpec rf;
     try {
-        inj = mc::inject(ws, c.lattice, c.group, c.planes, c.design, c.sr, c.stg, c.rr.type != "none", exp);
+        inj = mc::inject(ws, c.lattice, c.group, c.planes, c.design, c.sr, c.stg, c.rr.type != "none", exp, c.isr);
         rf = makeRf(c.rr, inj, c.design);
     } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
     if (x0_mm != 0.0 || y0_mm != 0.0) {                        // ОДНА частица со смещением (скан апертуры/затухания)
         inj.states.clear();
         inj.states.push_back({ x0_mm * 1e-3, 0.0, y0_mm * 1e-3, 0.0, 0.0, 0.0 });
     }
-    std::printf("# exp %d lattice %d group %d: %zu particles, %s, %zu elements, sr=%d rf=%s design=%.0f turns=%d\n",
+    std::printf("# exp %d lattice %d group %d: %zu particles, %s, %zu elements, sr=%d isr=%d rf=%s design=%.0f turns=%d\n",
                 exp, c.lattice, c.group, inj.states.size(), inj.closed ? "closed" : "open",
-                inj.ordered.size() - inj.n_cav - inj.n_kick, (int)c.sr, rf.name(), c.design, turns);
+                inj.ordered.size() - inj.n_cav - inj.n_kick, (int)c.sr, (int)c.isr, rf.name(), c.design, turns);
+    if (c.isr) std::printf("# isr: quantum excitation, seed %llu (particle p: isrSeed(seed, 1, p))\n",
+                           (unsigned long long)c.isr_seed);
     printPath(inj);
     if (rf.type == mc::RfSpec::IDEAL)
         std::printf("# rf ideal: delta after cavity = %.17g (E = %.9g MeV)\n", rf.ideal_delta,
@@ -262,15 +270,21 @@ static int runTrack(const std::string& ws, int exp, int turns, double x0_mm, dou
     std::vector<int64_t> tt_counts, surv;
     std::vector<mc::LongResult> results(inj.states.size());
 #pragma omp parallel for schedule(dynamic)
-    for (int i = 0; i < (int)inj.states.size(); ++i)
-        results[i] = mc::trackLong(inj, inj.states[i], turns, rf);
+    for (int i = 0; i < (int)inj.states.size(); ++i) {
+        mc::IsrRng rng(mc::isrSeed(c.isr_seed, 1, (size_t)i));      // у каждой частицы свой поток шума
+        results[i] = mc::trackLong(inj, inj.states[i], turns, rf, c.isr ? &rng : nullptr);
+    }
     for (size_t i = 0; i < results.size(); ++i) {              // сбор В ПОРЯДКЕ + вывод (серийно, детерминизм)
         mc::LongResult& lr = results[i];
         tt_counts.push_back((int64_t)lr.tt.size());
         surv.push_back(lr.surv_turns);
         for (auto& a : lr.tt) { tx.push_back(a[0]); txp.push_back(a[1]); ty.push_back(a[2]); typ.push_back(a[3]); }
         const mc::State& s = lr.final_state;
-        if (lr.lost) std::printf("%zu LOST %d\n", i, lr.surv_turns);
+        if (lr.lost) {                                     // LOST оборотов узел(путь) где имя: 1 вход, 2 выход, 3 численно
+            long g = lr.loss.elem;
+            std::printf("%zu LOST %d %ld %d %s\n", i, lr.surv_turns, g, lr.loss.where,
+                        (g >= 0 && g < (long)inj.ordered.size()) ? inj.ordered[g].dev.c_str() : "FINISH_PLANE");
+        }
         else std::printf("%zu %.17g %.17g %.17g %.17g %.17g %.17g %d\n",
                          i, s.x, s.px, s.y, s.py, s.t, s.delta, lr.surv_turns);
     }
@@ -284,7 +298,7 @@ static int runTrack(const std::string& ws, int exp, int turns, double x0_mm, dou
     npz.addScalarBool("closed", inj.closed);
     npz.addScalarF8("ring_len", inj.ring_len);
     npz.addScalarI8("lattice", c.lattice); npz.addScalarI8("group", c.group);
-    npz.addScalarI8("sr", c.sr ? 1 : 0); npz.addScalarI8("isr", 0);
+    npz.addScalarI8("sr", c.sr ? 1 : 0); npz.addScalarI8("isr", c.isr ? 1 : 0);
     npz.addScalarStr("rf", rf.name());
     npz.addScalarF8("design_mev", c.design);
     std::error_code ec; std::filesystem::create_directories(ws + "results", ec);
@@ -301,7 +315,7 @@ static int runFull(const std::string& ws, int exp, int turns, double x0_mm, doub
     if (!readExpCfg(ws, exp, c, err)) { std::cerr << err << "\n"; return 1; }
     const int TARGET = 30000;
     mc::Injection inj;
-    try { inj = mc::inject(ws, c.lattice, c.group, c.planes, c.design, c.sr, c.stg, false, exp); }
+    try { inj = mc::inject(ws, c.lattice, c.group, c.planes, c.design, c.sr, c.stg, false, exp, c.isr); }
     catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
     if (x0_mm != 0.0 || y0_mm != 0.0) {
         inj.states.clear(); inj.states.push_back({ x0_mm * 1e-3, 0.0, y0_mm * 1e-3, 0.0, 0.0, 0.0 });
@@ -309,14 +323,15 @@ static int runFull(const std::string& ws, int exp, int turns, double x0_mm, doub
     std::vector<std::string> elem_names; elem_names.push_back("INJ_PLANE");
     for (auto& nd : inj.ordered) elem_names.push_back(nd.dev.empty() ? "?" : nd.dev);
     if (!inj.closed) elem_names.push_back("FINISH_PLANE");
-    std::printf("# exp %d lattice %d group %d: %zu particles, %s, %zu elements, sr=%d design=%.0f turns=%d (mode=full)\n",
+    std::printf("# exp %d lattice %d group %d: %zu particles, %s, %zu elements, sr=%d isr=%d design=%.0f turns=%d (mode=full)\n",
                 exp, c.lattice, c.group, inj.states.size(), inj.closed ? "closed" : "open",
-                inj.ordered.size(), (int)c.sr, c.design, turns);
+                inj.ordered.size(), (int)c.sr, (int)c.isr, c.design, turns);
     printPath(inj);
     std::vector<double> S, x, px, y, py, ct, delta, X, Y, Z;
     std::vector<int64_t> elem, counts, surv;
     for (size_t i = 0; i < inj.states.size(); ++i) {
-        mc::FullResult fr = mc::trackFull(inj, inj.states[i], turns, TARGET);
+        mc::IsrRng rng(mc::isrSeed(c.isr_seed, 1, i));
+        mc::FullResult fr = mc::trackFull(inj, inj.states[i], turns, TARGET, c.isr ? &rng : nullptr);
         counts.push_back((int64_t)fr.size()); surv.push_back(fr.surv_turns);
         S.insert(S.end(), fr.S.begin(), fr.S.end());       px.insert(px.end(), fr.px.begin(), fr.px.end());
         x.insert(x.end(), fr.x.begin(), fr.x.end());       y.insert(y.end(), fr.y.begin(), fr.y.end());
@@ -338,7 +353,7 @@ static int runFull(const std::string& ws, int exp, int turns, double x0_mm, doub
     npz.addScalarBool("closed", inj.closed);
     npz.addScalarF8("ring_len", inj.ring_len);
     npz.addScalarI8("lattice", c.lattice); npz.addScalarI8("group", c.group);
-    npz.addScalarI8("sr", c.sr ? 1 : 0); npz.addScalarI8("isr", 0);
+    npz.addScalarI8("sr", c.sr ? 1 : 0); npz.addScalarI8("isr", c.isr ? 1 : 0);
     npz.addScalarStr("rf", "none"); npz.addScalarF8("design_mev", c.design);
     std::error_code ec; std::filesystem::create_directories(ws + "results", ec);
     std::string npzPath = ws + "results/trajectories_local_exp" + std::to_string(exp) + ".npz";

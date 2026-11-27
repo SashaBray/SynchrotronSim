@@ -5098,6 +5098,195 @@ class TestEngineExtension(unittest.TestCase):
         self.assertEqual(len(x.mags), len(p.mags))                                       # Python-описание
         self.assertEqual([m.k1 for m in x.mags[:50]], [m.k1 for m in p.mags[:50]])
 
+    def _kickers(self, ring, theta=2e-5):
+        """Два импульсных кикера на кольце: «постоянный» (трапеция без фронта на 1 с — бьёт на каждом обороте)
+        в середине кольца и короткий полусинус у четверти, бьющий только на обороте 2 (по абсолютному времени)."""
+        import exp_planes as ep
+        C = ring.circumference
+        mags = ep._mags(self.LAT)
+
+        def gap(frac):                                    # середина первого промежутка > 0,3 м после доли frac кольца
+            j = next(k for k in range(len(ring.s_out) - 1)
+                     if ring.s_out[k] >= frac * C and ring.s_in[k + 1] - ring.s_out[k] > 0.3)
+            return 0.5 * (ring.s_out[j] + ring.s_in[j + 1])
+        sq = gap(0.25)
+        quarter = ep.plane_at_s(self.LAT, sq, mags); half = ep.plane_at_s(self.LAT, gap(0.5), mags)
+        T2 = (2.0 * ring.rf_circumference() + sq) / 299792458.0                 # ≈ приход на обороте 2, с
+        return [dict(kicker_id="K1", center=half[0], normal=half[1], shape="trapezoid", duration=1.0, rise=0.0,
+                     theta_x=theta, theta_y=-0.5 * theta, delay=0.0, period=None),
+                dict(kicker_id="K2", center=quarter[0], normal=quarter[1], shape="half_sine", duration=4e-9,
+                     rise=0.0, theta_x=3 * theta, theta_y=0.0, delay=T2 - 2e-9, period=None)]
+
+    def test_kickers_ext_pipe_bitwise(self):
+        """Импульсные кикеры в сервере кольца (2026-11-27, инструмент 1 обзора): ext ≡ pipe бит-в-бит в трекинге,
+        пооборотном трекинге с turn0 и выходах элементов; переживают RESET; короткий импульс бьёт только на своём
+        обороте (turn0 сдвигает часы); удар виден."""
+        s0, e0 = self._pair(sr=True, rf=dict(self.RF))
+        K = self._kickers(e0)
+        s, e = self._pair(sr=True, rf=dict(self.RF), kickers=K)
+        self.assertEqual(e._r.n_kickers, 2)
+        st = self._states(6)
+        for kw in (dict(), dict(turn0=7)):
+            self.assertTrue(self._bits_equal(s.track(st, 3, **kw), e.track(st, 3, **kw)))
+        self.assertTrue(self._bits_equal(s.track_tbt(st, 4, turn0=1), e.track_tbt(st, 4, turn0=1)))
+        self.assertTrue(self._bits_equal(s.track_elements(st[:3], turn0=2), e.track_elements(st[:3], turn0=2)))
+        ref = e.track_tbt(st, 4)
+        self.assertGreater(float(np.max(np.abs(ref[:, 1:, 1] - e0.track_tbt(st, 4)[:, 1:, 1]))), 1e-6)   # удар есть
+        # K2 бьёт только на обороте 2: против кольца с K2 нулевого удара (та же остановка на его плоскости — она
+        # сама сдвигает x на ~1e-11 м за 2 оборота округлением в глобальных координатах, как у резонатора)
+        # обороты 0–1 бит-в-бит, после оборота 2 — другой
+        from synchrotronsim.engine import ExtRing
+        k1 = ExtRing(lattice=self.LAT, design_mev=self.MEV, nsl=5, sr=True, rf=dict(self.RF),
+                     kickers=[K[0], dict(K[1], theta_x=0.0)])
+        r1 = k1.track_tbt(st, 4)
+        self.assertTrue(self._bits_equal(r1[:, :3], ref[:, :3]))
+        self.assertGreater(float(np.max(np.abs(r1[:, 3, 1] - ref[:, 3, 1]))), 1e-6)
+        # turn0 = 2: короткий импульс приходит на ПЕРВОМ обороте запроса
+        a = e.track_tbt(st, 1, turn0=2); b = k1.track_tbt(st, 1, turn0=2)
+        self.assertGreater(float(np.max(np.abs(a[:, 1, 1] - b[:, 1, 1]))), 1e-6)
+        # переживают RESET и откат к свежему кольцу
+        q = [j for j, k in enumerate(e.kinds) if k == "quad"]
+        for r in (s, e):
+            r.apply_perturb(kicks=[(q[0], 1e-6)]); r.apply_perturb()
+        self.assertTrue(self._bits_equal(e.track_tbt(st, 4), ref))
+        self.assertTrue(self._bits_equal(s.track_tbt(st, 4), ref))
+        # снять кикеры — прежнее кольцо бит-в-бит
+        e.set_kickers([])
+        self.assertTrue(self._bits_equal(e.track_tbt(st, 4), e0.track_tbt(st, 4)))
+
+    def test_apertures_and_losses(self):
+        """Камеры и учёт потерь (инструмент 2 обзора, 2026-11-27): правила выбора apertures.csv одинаковы у C++
+        (сервер/ExtRing source=csv) и Python (synchrotronsim.apertures); частица, задевающая камеру элемента j,
+        теряется ровно в j (вход), track_elements после j — NaN (датчик без сигнала), track_loss даёт оборот/место;
+        ext ≡ pipe бит-в-бит; камеры переживают RESET; без таблицы — бит-в-бит как раньше; порог limit — место 4."""
+        import shutil
+        import ring_cpp as rc
+        from synchrotronsim.engine import ExtRing
+        from synchrotronsim import apertures as apm
+        path = os.path.join(mt.TB, "apertures.csv")
+        had = os.path.exists(path)
+        if had:
+            shutil.copy2(path, path + ".testbak")
+        self.addCleanup(lambda: shutil.move(path + ".testbak", path) if had else (os.path.exists(path) and os.remove(path)))
+        if had:
+            os.remove(path)
+        kw = dict(design_mev=self.MEV, nsl=5, sr=True, rf=dict(self.RF))
+        plain = ExtRing(lattice=self.LAT, **kw)
+        st = self._states(6)
+        ref = plain.track_tbt(st, 3)
+        self.assertFalse(np.any(plain.apertures()[:, 0]))                 # нет таблицы — нет камер
+        # частица с x0 = 1 мм: камера элемента j чуть уже её |x| на входе j
+        p0 = np.array([[1e-3, 0, 2e-4, 0, 0, 0]])
+        rows = plain.track_elements(p0)[0]
+        quads = [j for j, k in enumerate(plain.kinds) if k == "quad"]
+        j = max(quads[len(quads) // 3:], key=lambda q: abs(rows[q - 1][0]))   # квадруполь, где |x| частицы велик
+        xin = float(rows[j - 1][0])                                       # выход j−1 ≈ вход j (дрейф мал)
+        jn = next(k for k, kd in enumerate(plain.kinds) if kd != "quad")
+        inst = str(plain.machine.elements.instance_id[j])
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write("lattice_id;match;shape;ax_mm;ay_mm;dx_mm;dy_mm;note\n")
+            f.write(f"{self.LAT};*;ellipse;40;30;;;тест\n")
+            f.write(f"{self.LAT};kind:quad;rect;35;25;0.1;;тест\n")
+            f.write(f"{self.LAT};inst:{inst};ellipse;{abs(xin) * 1e3 * 0.5!r};20;;;тест: уже частицы\n")
+        e = ExtRing(lattice=self.LAT, **kw)                               # Python-правила
+        c = ExtRing(lattice=self.LAT, source="csv", **kw)                 # C++-правила
+        a_py, a_cpp = e.apertures(), c.apertures()
+        self.assertTrue(np.array_equal(a_py, a_cpp))
+        # камеры — часть машины: переживают документ (отпечаток с камерами другой, без камер — прежний)
+        from synchrotronsim.documents import machine_document, machine_from_document
+        env, arr = machine_document(e.machine)
+        m2 = machine_from_document(env, arr)
+        self.assertEqual(m2.fingerprint, e.machine.fingerprint)
+        self.assertTrue(np.array_equal(apm.for_machine(m2), a_py))
+        self.assertNotEqual(e.machine.fingerprint, plain.machine.fingerprint)
+        self.assertEqual(plain.machine.apertures, ())
+        self.assertEqual(int(a_py[j, 0]), 1)                               # inst: — сильнее всего
+        self.assertEqual(list(a_py[quads[0]]), [2, 0.035, 0.025, 1e-4, 0.0])  # kind:quad
+        self.assertEqual(list(a_py[jn]), [1, 0.04, 0.03, 0.0, 0.0])           # *
+        L = e.track_loss(p0, 3)
+        self.assertFalse(L["alive"][0])
+        self.assertEqual((int(L["turn"][0]), int(L["elem"][0]), int(L["where"][0])), (0, j, 1))
+        self.assertAlmostEqual(float(L["s"][0]), float(e.s_in[j]))
+        tr = e.track_elements(p0)[0]
+        self.assertTrue(np.all(np.isfinite(tr[:j])) and np.all(np.isnan(tr[j:])))
+        self.assertTrue(np.all(np.isnan(e.track(p0, 1))))
+        # ext ≡ pipe бит-в-бит (pipe читает таблицу сам)
+        s = rc.CppRing(backend="pipe", lattice=self.LAT, **kw)
+        self.addCleanup(s.close)
+        big = np.vstack([st, p0, st * 40])
+        for a, b in ((s.track_loss(big, 4), e.track_loss(big, 4)),):
+            for k in ("final", "turn", "elem", "where", "x", "y"):
+                self.assertTrue(self._bits_equal(np.asarray(a[k], float), np.asarray(b[k], float)), k)
+        self.assertTrue(self._bits_equal(s.track_tbt(st, 3), e.track_tbt(st, 3)))
+        # переживают RESET
+        q = [jj for jj, k in enumerate(e.kinds) if k == "quad"]
+        for r in (s, e):
+            r.apply_perturb(kicks=[(q[0], 1e-6)]); r.apply_perturb()
+        self.assertEqual(int(e.track_loss(p0, 2)["elem"][0]), j)
+        self.assertEqual(int(s.track_loss(p0, 2)["elem"][0]), j)
+        # явное «без камер» — как раньше, бит-в-бит
+        n = ExtRing(lattice=self.LAT, apertures=None, **kw)
+        self.assertTrue(self._bits_equal(n.track_tbt(st, 3), ref))
+        sn = rc.CppRing(backend="pipe", lattice=self.LAT, apertures=None, **kw)
+        self.addCleanup(sn.close)
+        self.assertTrue(self._bits_equal(sn.track_tbt(st, 3), ref))
+        # порог у плоскости
+        lim = n.track_loss(p0 * 3, 3, limit=1e-3)
+        self.assertEqual((int(lim["where"][0]), int(lim["elem"][0]), int(lim["turn"][0])), (4, n.n_mag, 0))
+
+    def test_matched_beam(self):
+        """Согласованный пучок по собственным модам матрицы оборота: эмиттансы мод выборки ≈ заданным, матрица
+        вторых моментов инвариантна за оборот (σ' = M·σ·Mᵀ) в пределах статистики; Твисс-пучок — заданные σ."""
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import beam
+        r = rc.CppRing(lattice=self.LAT, design_mev=self.MEV, nsl=5, rf=dict(self.RF))
+        self.addCleanup(r.close)
+        co = ra.closed_orbit(r, dims=6)
+        _, M = ra.one_turn_matrix(r, orbit=co)
+        eps = (4e-11, 4e-12, 1.1e-3 * 2.7e-3)
+        b = beam.matched_gaussian(M, 40000, eps, orbit=co, seed=3)
+        S = np.cov((b - co).T)
+        S1 = M @ S @ M.T
+        rel = np.abs(np.diag(S1) - np.diag(S)) / np.diag(S)
+        self.assertLess(float(np.max(rel)), 0.03)
+        Jm = beam.symplectic_form(M)
+        for (lam, v), e_ in zip(beam.eigenmodes(M), eps):           # эмиттанс моды: ⟨J_k⟩ = 2·⟨|v̄ᵀ J z|²⟩ = ε
+            a = (b - co) @ (Jm.T @ np.conj(v))
+            self.assertAlmostEqual(float(2.0 * np.mean(np.abs(a) ** 2)) / e_, 1.0, delta=0.03)
+        t = beam.twiss_gaussian(40000, dict(betax=8.0, alphax=-1.0, betay=4.0, alphay=0.5, etax=0.02), 1e-9, 2e-10,
+                                sigma_delta=1e-3, seed=1)
+        self.assertAlmostEqual(float(np.std(t[:, 2])) / np.sqrt(4.0 * 2e-10), 1.0, delta=0.02)
+        self.assertAlmostEqual(float(np.std(t[:, 0])) / np.sqrt(8.0 * 1e-9 + (0.02 * 1e-3) ** 2), 1.0, delta=0.02)
+
+    def test_radiation_modes(self):
+        """Режим излучения off | mean | quantum (вместо флагов sr/isr): флаги ядра, противоречия, отказ анализа
+        (замкнутая орбита, матрица оборота) в квантовом режиме — трек стохастичен."""
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim.modes import radiation_flags, radiation_mode, kicker_tuples
+        self.assertEqual([radiation_flags(m) for m in ("off", "mean", "quantum")],
+                         [(False, False), (True, False), (True, True)])
+        self.assertEqual(radiation_flags(None, sr=True), (True, False))
+        self.assertEqual([radiation_mode(*radiation_flags(m)) for m in ("off", "mean", "quantum")],
+                         ["off", "mean", "quantum"])
+        with self.assertRaises(ValueError):
+            radiation_flags("classical")
+        with self.assertRaises(ValueError):
+            radiation_flags("off", sr=True)
+        with self.assertRaises(ValueError):
+            kicker_tuples([dict(kicker_id="k", center=(0, 0, 0), normal=(1, 0, 0), shape="square", duration=1e-9)])
+        q = rc.CppRing(lattice=self.LAT, design_mev=self.MEV, nsl=5, radiation="quantum", rf=dict(self.RF))
+        m = rc.CppRing(lattice=self.LAT, design_mev=self.MEV, nsl=5, radiation="mean", rf=dict(self.RF))
+        self.addCleanup(q.close); self.addCleanup(m.close)
+        self.assertEqual((q.sr, q.isr, q.radiation, m.radiation), (True, True, "quantum", "mean"))
+        with self.assertRaises(ValueError):
+            ra.closed_orbit(q, dims=6)
+        with self.assertRaises(ValueError):
+            ra.one_turn_matrix(q, orbit=np.zeros(6))
+        co = ra.closed_orbit(m, dims=6)                  # на «mean» — как прежде
+        self.assertTrue(np.all(np.isfinite(co)))
+        st = np.tile(co, (3, 1))
+        self.assertGreater(float(np.max(np.abs(q.track(st, 2)[:, 5] - m.track(st, 2)[:, 5]))), 1e-7)   # шум есть
+
     def test_description_from_engine(self):
         """Шаг 3: CppRing.mags/plane — из ядра (DESCRIBE): раскладка C++ = Python; ext и pipe дают одно описание;
         оно совпадает с Python-эталоном (геометрия ≤1e-15, силы и флаги точно, тюны ring_matrix одинаковы) и

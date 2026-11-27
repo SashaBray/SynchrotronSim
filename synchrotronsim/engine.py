@@ -14,10 +14,14 @@
 `source="csv"` — C++ читает таблицы сам (как сервер; для сверок). Обычный вход в проект — `ring_cpp.CppRing`
 (бэкенд "ext" поверх этого класса, с описаниями `mags`/`plane` и копиями `with_*`/`perturbed`).
 
-  ExtRing(lattice, start_before_first_m, sr, isr, rf, design_mev, nsl, order, seed, ws, nsl_dev, machine, source)
-    track(states, n_turns)            → (n, 6), NaN у потерянных
-    track_tbt(states, n_turns, limit) → (n, n_turns+1, 6)
-    track_elements(states)            → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
+  ExtRing(lattice, start_before_first_m, sr, isr, rf, design_mev, nsl, order, seed, ws, nsl_dev, machine, source,
+          radiation, kickers)
+    track(states, n_turns, turn0)     → (n, 6), NaN у потерянных
+    track_tbt(states, n_turns, limit, turn0) → (n, n_turns+1, 6)
+    track_elements(states, turn0)     → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
+    set_kickers(kickers)              — импульсные кикеры опыта (по абсолютному времени; turn0 — номер оборота)
+    track_loss(states, n_turns, limit, turn0) → dict: финал, живые, оборот/элемент/место/координаты потери
+    set_apertures(a)                  — камеры элементов (n, 5); apertures="db" — из apertures.csv
     track_pieces(states)              → (n, n_pieces+1, 6)
     piece_meta(), junction(states, A, B)
     apply_perturb(...), add_perturb(...), set_kicks(...), set_bend_scale(...), set_rf(...), reset()
@@ -30,6 +34,8 @@ import os
 import numpy as np
 
 from . import _engine as _eng_mod
+from .modes import (RADIATION, PULSE_SHAPES, radiation_flags, radiation_mode,  # noqa: F401
+                    kicker_tuples)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE = os.path.join(ROOT, "workspace")
@@ -83,14 +89,19 @@ class ExtRing:
 
     def __init__(self, lattice=1, start_before_first_m=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, nsl_dev=None,
-                 machine=None, source="db", _ring=None):
+                 machine=None, source="db", _ring=None, radiation=None, kickers=None, apertures="db"):
         """source="db" (по умолчанию) — решётка из модели `Machine` (`synchrotronsim.db`, ws ⇒ overlay):
         C++ получает массивы и не читает диск ни при сборке, ни при RESET; machine= — готовая Machine.
-        source="csv" — C++ сам читает таблицы ws (как сервер; для сверок)."""
+        source="csv" — C++ сам читает таблицы ws (как сервер; для сверок).
+        radiation — off | mean | quantum (вместо флагов sr/isr); kickers — импульсные кикеры опыта
+        (beam_injection.load_kickers), переживают RESET. apertures — камеры: "db" (по умолчанию) — apertures.csv
+        (source="csv" — читает C++, иначе synchrotronsim.apertures по модели); None — без камер; массив (n, 5)."""
         dn, do = _default_slices()
         self.lattice = int(machine.lattice_id if machine is not None else lattice)
         self.lead = start_before_first_m
+        sr, isr = radiation_flags(radiation, sr, isr)
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
+        self.kickers = list(kickers or [])
         self.nsl = int(nsl or dn); self.order = int(order or do); self.seed = int(seed)
         self.nsl_dev = _nsl_dev_from(nsl_dev)
         self.ws = ws
@@ -121,7 +132,47 @@ class ExtRing:
         self._fresh = self._r.snapshot()                             # свежее кольцо: RESET = откат к нему (мс)
         if self.rf and float(self.rf.get("freq_hz") or 0.0) > 0:     # как CppRing: частота — командой после сборки
             self._send_rf()
+        if self.kickers:                                             # кикеры опыта переживают RESET (reset_to)
+            self._r.set_kickers(kicker_tuples(self.kickers))
         self._read_info()
+        if isinstance(apertures, str) and apertures == "db":
+            if self.source != "csv":                                 # csv — C++ прочёл apertures.csv сам
+                from .apertures import for_machine
+                a = for_machine(self.machine)                    # правила машины (таблица или документ)
+                if np.any(a[:, 0]):
+                    self._r.set_apertures(np.ascontiguousarray(a))
+        else:
+            self.set_apertures(apertures)
+
+    @property
+    def radiation(self):
+        """Режим излучения кольца: off | mean | quantum."""
+        return radiation_mode(self.sr, self.isr)
+
+    def set_apertures(self, apertures):
+        """Камеры элементов: (n_mag, 5) — shape (0 нет, 1 эллипс, 2 прямоугольник), ax, ay, dx, dy в м; None —
+        снять. Заменяют apertures.csv, переживают RESET. Возврат self."""
+        from .apertures import as_array
+        self._r.set_apertures(as_array(apertures, self.n_mag))
+        return self
+
+    def apertures(self):
+        """Текущие камеры элементов (n_mag, 5)."""
+        return self._r.apertures()
+
+    def track_loss(self, states, n_turns, limit=None, turn0=0):
+        """Трек с учётом потерь: dict (synchrotronsim.apertures.losses) — final, alive, turn, elem, where, x, y, s."""
+        from .apertures import losses
+        raw = self._r.track_loss(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
+        return losses(raw, self.s_in, self.s_out, self.circumference)
+
+    def set_kickers(self, kickers):
+        """Импульсные кикеры опыта (список dict, как beam_injection.load_kickers; [] — убрать). Удар — по
+        абсолютному времени T = turn0·L + t (L — C_RF или периметр); переживают RESET. Возврат self."""
+        tup = kicker_tuples(kickers)
+        self._r.set_kickers(tup)
+        self.kickers = list(kickers or [])
+        return self
 
     # ---- копии и откат ----------------------------------------------------------------------------
     def clone(self):
@@ -133,14 +184,16 @@ class ExtRing:
         return c
 
     def snapshot(self):
-        """Снимок живого состояния (магниты с возмущениями, срезы, ВЧ); вернуть — restore(snap)."""
-        return (self._r.snapshot(), dict(self.rf) if self.rf else self.rf)
+        """Снимок живого состояния (магниты с возмущениями, срезы, ВЧ, кикеры); вернуть — restore(snap)."""
+        return (self._r.snapshot(), dict(self.rf) if self.rf else self.rf, list(self.kickers))
 
     def restore(self, snap):
         """Откат к снимку без пересборки. Номер запроса (зерно ISR) не откатывается."""
-        s, rf = snap
+        s, rf = snap[0], snap[1]
         self._r.restore(s)
         self.rf = dict(rf) if rf else rf
+        if len(snap) > 2:
+            self.kickers = list(snap[2])
         return self
 
     def _read_info(self):
@@ -177,21 +230,22 @@ class ExtRing:
     def _states(states):
         return np.ascontiguousarray(np.asarray(states, float).reshape(-1, 6))
 
-    def track(self, states, n_turns=1):
-        return self._r.track(self._states(states), int(n_turns))
+    # turn0 — номер первого оборота от начала отсчёта часов импульсных кикеров (без кикеров не влияет)
+    def track(self, states, n_turns=1, turn0=0):
+        return self._r.track(self._states(states), int(n_turns), int(turn0))
 
-    def track_tbt(self, states, n_turns, limit=None):
-        return self._r.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0)
+    def track_tbt(self, states, n_turns, limit=None, turn0=0):
+        return self._r.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
 
-    def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0):
+    def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0, turn0=0):
         """Пооборотный трек со стартом с ВЫХОДА элемента k (строка k track_elements): строка 0 — старт, 1 —
         плоскость после остатка оборота, далее полные обороты; t0 — время начала оборота (у состояний из
         track_elements частицы с t = 0 на плоскости — 0)."""
         return self._r.track_tbt_from(self._states(states), int(k), float(t0), int(n_turns),
-                                      float(limit) if limit else 0.0)
+                                      float(limit) if limit else 0.0, int(turn0))
 
-    def track_elements(self, states):
-        return self._r.track_elements(self._states(states))
+    def track_elements(self, states, turn0=0):
+        return self._r.track_elements(self._states(states), int(turn0))
 
     def track_pieces(self, states):
         return self._r.track_pieces(self._states(states))

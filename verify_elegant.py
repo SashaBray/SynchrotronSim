@@ -67,9 +67,11 @@ def _stem(name):
 
 
 def _ring_kwargs(**kw):
-    """Аргументы кольца SynchrotronSim для текущей установки."""
+    """Аргументы кольца SynchrotronSim для текущей установки. Камер нет (apertures=None): у модели elegant их нет,
+    сверяется динамика одного и того же кольца (с 2026-11-27 CppRing по умолчанию берёт камеры из apertures.csv)."""
     kw.setdefault("start_before_first_m", ed.lead_drift(*ed.machine_lattice(M)))
     kw.setdefault("design_mev", M["e_mev"])
+    kw.setdefault("apertures", None)
     return kw
 
 

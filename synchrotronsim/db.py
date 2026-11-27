@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from .model import (BpmSpec, Cavity, DeviceType, ElementGroup, ElementTable, ErrorSigma, FieldMapRef,
+from .model import (ApertureRule, BpmSpec, Cavity, DeviceType, ElementGroup, ElementTable, ErrorSigma, FieldMapRef,
                     InstanceTable, Machine, MachineMeta, PulsedKicker, Screen)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -205,7 +205,8 @@ class Repository:
 
     # ------------------------------------------------------------------------------------------ установка
     _MACHINE_TABLES = ("lattice_configs", "element_connectivity", "hardware_library", "element_transforms",
-                       "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens")
+                       "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens",
+                       "apertures")
     _machines: Dict[tuple, tuple] = {}                 # (папки, решётка) → (подпись таблиц, Machine) — на процесс
     _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
     OV_MACHINES_MAX = 2
@@ -263,6 +264,7 @@ class Repository:
             lattice_id=int(lat), instances=inst, elements=elements, devices=used,
             groups=self._groups(lat), cavities=self._cavities(lat), kickers=self._kickers(lat),
             bpms=self._bpms(lat), screens=self._screens(lat), meta=self._meta(int(lat)),
+            apertures=self._apertures(lat),
             source=self.overlay_dir or self.tables_dir)
 
     @staticmethod
@@ -331,6 +333,17 @@ class Repository:
                             normal=_vec(t, r, ("nx", "ny", "nz")),
                             volt_share=_f(t.cell(r, "volt_share"), 1.0 / len(rows)),
                             note=t.cell(r, "note")) for r in rows)
+
+    def _apertures(self, lat: str):
+        """Камеры (`apertures`): мм → м; проверки — synchrotronsim.apertures.check_rules (как C++ readApertures)."""
+        from .apertures import check_rules
+        t = self.table("apertures", required=False)
+        return check_rules(tuple(ApertureRule(match=t.cell(r, "match").strip(),
+                                              shape=(t.cell(r, "shape") or "").strip().lower(),
+                                              ax=_f(t.cell(r, "ax_mm"), 0.0) * 1e-3, ay=_f(t.cell(r, "ay_mm"), 0.0) * 1e-3,
+                                              dx=_f(t.cell(r, "dx_mm"), 0.0) * 1e-3, dy=_f(t.cell(r, "dy_mm"), 0.0) * 1e-3,
+                                              note=t.cell(r, "note"))
+                                 for r in t.where("lattice_id", lat)), lat)
 
     def _kickers(self, lat: str):
         t = self.table("pulsed_kickers", required=False)

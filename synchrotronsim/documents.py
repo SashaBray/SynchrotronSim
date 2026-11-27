@@ -26,7 +26,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-from .model import (Machine, InstanceTable, ElementTable, DeviceType, FieldMapRef, ElementGroup, Cavity,
+from .model import (Machine, InstanceTable, ElementTable, DeviceType, FieldMapRef, ElementGroup, Cavity, ApertureRule,
                     PulsedKicker, BpmSpec, Screen, MachineMeta)
 
 MACHINE_FORMAT = "synchrotronsim.machine/1"
@@ -175,6 +175,8 @@ def machine_document(m: Machine, machine_id: Optional[str] = None, parent: Optio
         "bpms": _enc(m.bpms), "screens": _enc(m.screens), "meta": _enc(m.meta),
         "dtypes": dtypes,
     }
+    if m.apertures:                                   # камеры (с 2026-11-27); нет — ключа нет, документ прежний
+        content["apertures"] = _enc(m.apertures)
     env = {"format": MACHINE_FORMAT, "kind": "machine", "id": str(machine_id or m.lattice_id),
            "rev": m.fingerprint, "parent": parent, "fingerprint": m.fingerprint, "created": now_iso(),
            "author": author, "note": note, "source": m.source, "content": content}
@@ -198,6 +200,7 @@ def machine_from_document(env: Dict[str, Any], arrays: Dict[str, np.ndarray], so
         bpms=tuple(from_json_dc(BpmSpec, g) for g in c.get("bpms") or ()),
         screens=tuple(from_json_dc(Screen, g) for g in c.get("screens") or ()),
         meta=from_json_dc(MachineMeta, c["meta"]) if c.get("meta") else None,
+        apertures=tuple(from_json_dc(ApertureRule, g) for g in c.get("apertures") or ()),
         source=source or f"document:{env.get('id')}@{str(env.get('rev', ''))[:12]}")
     want = env.get("fingerprint")
     if verify and want and m.fingerprint != want:

@@ -32,6 +32,7 @@ namespace {
 using StatesIn = nb::ndarray<const double, nb::shape<-1, 6>, nb::c_contig, nb::device::cpu>;
 using FramesIn = nb::ndarray<const double, nb::shape<12>, nb::c_contig, nb::device::cpu>;
 using NpD = nb::ndarray<nb::numpy, double>;
+using ApIn = nb::ndarray<const double, nb::shape<-1, 5>, nb::c_contig, nb::device::cpu>;
 
 // std::vector → numpy без копии: буфер живёт, пока жив массив (владелец — капсула).
 NpD to_numpy(std::vector<double>&& v, std::initializer_list<size_t> shape) {
@@ -97,6 +98,23 @@ std::shared_ptr<const std::vector<mc::CavitySpec>> cavs_of(const std::vector<Cav
     return out;
 }
 
+// Импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny nz)] — как строка PULSES
+// сервера; shape 0 — полусинус, 1 — трапеция; period ≤ 0 — один импульс.
+using KickTuple = std::tuple<std::string, int, double, double, double, double, double, double,
+                             double, double, double, double, double, double>;
+std::vector<mc::KickerPulse> kicks_of(const std::vector<KickTuple>& ks) {
+    std::vector<mc::KickerPulse> out;
+    for (const auto& t : ks) {
+        mc::KickerPulse k; k.id = std::get<0>(t); k.shape = std::get<1>(t); k.D = std::get<2>(t);
+        k.rise = std::get<3>(t); k.thx = std::get<4>(t); k.thy = std::get<5>(t); k.delay = std::get<6>(t);
+        k.period = std::get<7>(t) > 0 ? std::get<7>(t) : -1.0;
+        k.pl.c = { std::get<8>(t), std::get<9>(t), std::get<10>(t) };
+        k.pl.n = { std::get<11>(t), std::get<12>(t), std::get<13>(t) };
+        out.push_back(k);
+    }
+    return out;
+}
+
 // Снимок живого состояния кольца (магниты с возмущениями, срезы, ВЧ) — копия модели; номер запроса не входит.
 struct Snapshot { mc::RingModel R; };
 
@@ -155,37 +173,73 @@ struct Ring {
         R = s.R;
         R.requests = rq; R.threads = th;
     }
-    // RESET без пересборки: магниты и срезы — из снимка свежего кольца, а ВЧ (cfg) — текущий, как у
-    // команды RESET сервера (параметры ВЧ живут в конфиге и переживают RESET).
+    // RESET без пересборки: магниты и срезы — из снимка свежего кольца, а ВЧ (cfg) и импульсные кикеры — текущие,
+    // как у команды RESET сервера (параметры ВЧ и кикеры опыта переживают RESET).
     void reset_to(const Snapshot& s) {
         std::lock_guard<std::mutex> g(mu);
         uint64_t rq = R.requests; int th = R.threads;
         mc::RingConfig cfg = R.cfg;
+        auto ks = R.kick_spec; auto ap = R.ap_spec; bool ap_set = R.ap_set;
         R = s.R;
         R.requests = rq; R.cfg = cfg; R.threads = th;
         R.updateRf();
+        if (R.kick_spec != ks) { R.kick_spec = ks; R.setupEvents(); }
+        if (R.ap_spec != ap || R.ap_set != ap_set) {                // камеры, заданные после снимка, переживают RESET
+            R.ap_spec = ap; R.ap_set = ap_set;
+            if (ap_set) mc::applyApertures(R.mags, ap ? *ap : std::vector<mc::Aperture>());
+        }
+    }
+    // Камеры магнитов: (n_mag, 5) — shape (0 нет, 1 эллипс, 2 прямоугольник), ax, ay, dx, dy в м; (0, 5) — снять.
+    void set_apertures(const ApIn& a) {
+        std::vector<mc::Aperture> v(a.shape(0));
+        const double* d = a.data();
+        for (size_t i = 0; i < v.size(); ++i) {
+            v[i].shape = (int)d[i * 5]; v[i].ax = d[i * 5 + 1]; v[i].ay = d[i * 5 + 2];
+            v[i].dx = d[i * 5 + 3]; v[i].dy = d[i * 5 + 4];
+        }
+        std::lock_guard<std::mutex> g(mu); R.setApertures(std::move(v));
+    }
+    NpD apertures() {                                              // текущие камеры (n_mag, 5)
+        std::lock_guard<std::mutex> g(mu);
+        size_t n = R.mags.size(); std::vector<double> out(n * 5);
+        for (size_t j = 0; j < n; ++j) {
+            const mc::Aperture& q = R.mags[j].ap;
+            out[j * 5] = q.shape; out[j * 5 + 1] = q.ax; out[j * 5 + 2] = q.ay; out[j * 5 + 3] = q.dx; out[j * 5 + 4] = q.dy;
+        }
+        return to_numpy(std::move(out), { n, 5 });
+    }
+    void set_kickers(const std::vector<KickTuple>& ks) {
+        auto k = kicks_of(ks);
+        std::lock_guard<std::mutex> g(mu); R.setKickers(std::move(k));
     }
 
     // ---- пакетный трекинг (GIL отпущен на время счёта) -------------------------------------------
-    NpD track(const StatesIn& a, int turns) {
+    // turn0 — номер первого оборота от начала отсчёта часов импульсных кикеров (без кикеров не влияет)
+    NpD track(const StatesIn& a, int turns, long turn0) {
         auto st = to_states(a); std::vector<double> out;
-        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.track(st, turns); }
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.track(st, turns, turn0); }
         return to_numpy(std::move(out), { st.size(), 6 });
     }
-    NpD tbt(const StatesIn& a, int turns, double limit) {
+    NpD tbt(const StatesIn& a, int turns, double limit, long turn0) {
         auto st = to_states(a); std::vector<double> out;
-        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.tbt(st, turns, limit); }
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.tbt(st, turns, limit, turn0); }
         return to_numpy(std::move(out), { st.size(), (size_t)turns + 1, 6 });
     }
-    NpD tbt_from(const StatesIn& a, long k, double t0, int turns, double limit) {   // старт с выхода элемента k
+    NpD tbt_from(const StatesIn& a, long k, double t0, int turns, double limit, long turn0) {   // старт с выхода k
         if (k < 0 || (size_t)k >= R.mags.size()) throw nb::index_error("tbt_from: номер элемента вне кольца");
         auto st = to_states(a); std::vector<double> out;
-        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.tbtFrom(st, (size_t)k, t0, turns, limit); }
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu);
+          out = R.tbtFrom(st, (size_t)k, t0, turns, limit, turn0); }
         return to_numpy(std::move(out), { st.size(), (size_t)turns + 2, 6 });
     }
-    NpD elements(const StatesIn& a) {
+    NpD track_loss(const StatesIn& a, int turns, double limit, long turn0) {   // финал + место потери, (n, 11)
+        auto st = to_states(a); std::vector<double> out;
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.trackLoss(st, turns, limit, turn0); }
+        return to_numpy(std::move(out), { st.size(), 11 });
+    }
+    NpD elements(const StatesIn& a, long turn0) {
         auto st = to_states(a); std::vector<double> out; size_t n = 0;
-        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.elements(st); n = R.mags.size(); }
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.elements(st, turn0); n = R.mags.size(); }
         return to_numpy(std::move(out), { st.size(), n + 1, 6 });
     }
     NpD pieces(const StatesIn& a) {
@@ -308,11 +362,19 @@ NB_MODULE(_engine, m) {
         .def("restore", &Ring::restore, "snapshot"_a)
         .def("reset_to", &Ring::reset_to, "snapshot"_a)
         .def_prop_ro("from_spec", [](Ring& r) { return (bool)r.R.spec; })
-        .def("track", &Ring::track, "states"_a, "turns"_a)
-        .def("track_tbt", &Ring::tbt, "states"_a, "turns"_a, "limit"_a)
-        .def("track_tbt_from", &Ring::tbt_from, "states"_a, "k"_a, "t0"_a, "turns"_a, "limit"_a,
+        .def("track", &Ring::track, "states"_a, "turns"_a, "turn0"_a = 0)
+        .def("track_tbt", &Ring::tbt, "states"_a, "turns"_a, "limit"_a, "turn0"_a = 0)
+        .def("track_tbt_from", &Ring::tbt_from, "states"_a, "k"_a, "t0"_a, "turns"_a, "limit"_a, "turn0"_a = 0,
              "Пооборотный трек со стартом с выхода элемента k (локальный импульсный аксептанс)")
-        .def("track_elements", &Ring::elements, "states"_a)
+        .def("track_elements", &Ring::elements, "states"_a, "turn0"_a = 0)
+        .def("set_kickers", &Ring::set_kickers, "kickers"_a,
+             "импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny, nz)]; [] — убрать")
+        .def_prop_ro("n_kickers", [](Ring& r) { return r.R.kickers.size(); })
+        .def("track_loss", &Ring::track_loss, "states"_a, "turns"_a, "limit"_a, "turn0"_a = 0,
+             "трек с местом потери: (n, 11) — финал 6, оборот, магнит, где (1 вход, 2 выход, 3 численно, 4 порог), x, y")
+        .def("set_apertures", &Ring::set_apertures, "apertures"_a,
+             "камеры магнитов (n_mag, 5): shape 0/1/2 (нет/эллипс/прямоугольник), ax, ay, dx, dy в м; (0, 5) — снять")
+        .def("apertures", &Ring::apertures)
         .def("track_pieces", &Ring::pieces, "states"_a)
         .def("junction", &Ring::junction, "states"_a, "A"_a, "B"_a)
         .def("info", &Ring::info)

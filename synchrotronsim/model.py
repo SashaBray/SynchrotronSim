@@ -308,6 +308,20 @@ class PulsedKicker:
 
 
 @dataclass(frozen=True)
+class ApertureRule:
+    """Камера элементов (`apertures`): правило match — inst:<instance_id> | <device_type_id> | kind:<kind> | *;
+    форма ellipse | rect | none, полуоси и смещение центра (м; в таблице — мм). Разрешение по элементам —
+    `synchrotronsim.apertures.resolve` (те же правила, что C++ readApertures)."""
+    match: str
+    shape: str
+    ax: float                               # м
+    ay: float
+    dx: float = 0.0
+    dy: float = 0.0
+    note: str = ""
+
+
+@dataclass(frozen=True)
 class BpmSpec:
     """Несовершенства датчика положения (`bpm_config`)."""
     sensor_id: str
@@ -379,6 +393,7 @@ class Machine:
     bpms: Tuple[BpmSpec, ...] = ()
     screens: Tuple[Screen, ...] = ()
     meta: Optional[MachineMeta] = None
+    apertures: Tuple[ApertureRule, ...] = ()
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
 
@@ -388,9 +403,11 @@ class Machine:
             object.__setattr__(self, "fingerprint", self.compute_fingerprint())
 
     def compute_fingerprint(self) -> str:
-        return fingerprint_of("Machine/1", self.lattice_id, self.instances,
-                              {k: self.devices[k] for k in sorted(self.devices)}, self.groups, self.cavities,
-                              self.kickers, self.bpms, self.screens, self.meta)
+        parts = [self.lattice_id, self.instances, {k: self.devices[k] for k in sorted(self.devices)}, self.groups,
+                 self.cavities, self.kickers, self.bpms, self.screens, self.meta]
+        if self.apertures:                          # без камер — прежний отпечаток (ревизии хранилища те же)
+            parts.append(self.apertures)
+        return fingerprint_of("Machine/1", *parts)
 
     @property
     def n_elements(self) -> int:

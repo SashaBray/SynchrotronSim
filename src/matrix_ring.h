@@ -56,6 +56,24 @@ struct Settings {
     int    n_slices          = 40;      // фолбэк box-модели (сектор/кик всегда 5)
 };
 
+// АПЕРТУРА (вакуумная камера) узла. Форма 0 — нет, 1 — эллипс (x−dx)²/ax² + (y−dy)²/ay² ≤ 1, 2 — прямоугольник
+// |x−dx| ≤ ax и |y−dy| ≤ ay; x, y — отклонение от опорной орбиты в рамке узла (у сектора — от опорной дуги), м.
+// Проверка — на входе и выходе тела (как MAXAMP elegant — на концах элемента): между концами длинного магнита
+// траектория не проверяется. Нечисло — снаружи.
+struct Aperture {
+    int shape = 0; double ax = 0, ay = 0, dx = 0, dy = 0;
+    bool inside(double x, double y) const {
+        if (shape == 0) return true;
+        double u = (x - dx) / ax, v = (y - dy) / ay;
+        return shape == 1 ? (u * u + v * v <= 1.0) : (std::fabs(u) <= 1.0 && std::fabs(v) <= 1.0);
+    }
+};
+
+// Где потеряна частица: where 0 — жива, 1 — апертура на входе элемента elem, 2 — на его выходе, 3 — численно
+// (p⊥ > p, нечисло; elem — где это случилось, n_mag — у плоскости), 4 — порог limit у плоскости наблюдения.
+// turn — оборот потери, x, y — координаты в рамке узла в момент потери.
+struct Loss { long turn = -1; long elem = -1; int where = 0; double x = 0, y = 0; };
+
 // Узел кольца: физэлемент (тело) + глобальная геометрия. Плоскость инжекции — тоже узел (is_plane, тело=id).
 struct Node {
     std::string dev, kind;
@@ -67,9 +85,17 @@ struct Node {
     bool   cavity = false;                           // узел-резонатор пути (плоскость, кик делает трекер ВЧ)
     double cav_share = 0, s_c = 0;                   // доля напряжения, опорная дуга от старт-плоскости
     bool   kicker = false; int kick_idx = -1;        // узел-импульсный кикер (индекс в Injection::kickers)
+    Aperture ap;                                     // камера узла (форма 0 — нет)
     // Плоскость инжекции — тело=тождество; иначе физдвижок (Element::body сам даёт дрейф для не-sector/не-kick).
     State  body(const State& s, IsrRng* rng = nullptr) const { return is_plane ? s : phys.body(s, rng); }
 };
+
+// Проверка апертуры узла j: снаружи ⇒ запись в L и потеря (ParticleLost).
+inline void checkAperture(const Node& nd, const State& s, int where, Loss* L, long j) {
+    if (nd.ap.shape == 0 || nd.ap.inside(s.x, s.y)) return;
+    if (L) { L->elem = j; L->where = where; L->x = s.x; L->y = s.y; }
+    throw ParticleLost("aperture");
+}
 
 // ---- CSV (';' разделитель, EU-запятая→точка, срез кавычек/пробелов) — как src/main.cpp ---------
 struct Table {
@@ -165,6 +191,7 @@ struct LineSpec {
     std::vector<std::string> dev, kind;
     std::vector<double> x, y, z, yaw, pitch, roll, leff, B, G, Gv, S, O, e1, e2, lf1, lf2;
     std::vector<int> nsl_box;                       // n_slices box-тела из БД (≤ 0 ⇒ 40)
+    std::vector<std::string> inst;                  // instance_id первой обмотки (апертуры inst:…); может быть пуст
     size_t size() const { return dev.size(); }
     void check() const {                            // все столбцы одной длины
         const size_t n = dev.size();
@@ -203,6 +230,7 @@ inline LineSpec readLineSpec(const std::string& ws, int lattice) {
     while (i < order.size()) {
         const auto* r0 = conf[order[i]];
         if (!r0) { ++i; continue; }
+        L.inst.push_back(order[i]);
         // сумма обмоток с НУЛЯ, как matrix_tracker.Magnet (0.0 + x): ячейка «-0» даёт +0, а не −0 — тогда знак
         // нуля у сил совпадает с Python-моделью (на трекинг не влияет, но описание срезов — бит-в-бит)
         double B = 0.0 + cellD(*r0, cB), G = 0.0 + cellD(*r0, cG);
@@ -275,6 +303,58 @@ inline std::vector<Node> buildLine(const std::string& ws, int lattice, double de
                                    bool isr = false, const std::map<std::string, int>* nsl_dev_in = nullptr) {
     const std::map<std::string, int> nsl_dev = nsl_dev_in ? *nsl_dev_in : nslByDev();
     return buildLineFrom(readLineSpec(ws, lattice), design_mev, sr, stg, nsl_sector, yoshida_order, isr, nsl_dev);
+}
+
+// ---- АПЕРТУРЫ ИЗ БД ----------------------------------------------------------------------------------
+// apertures.csv: lattice_id;match;shape;ax_mm;ay_mm;dx_mm;dy_mm;note. match — inst:<instance_id> | <device_type_id> |
+// kind:<kind> | * (приоритет в этом порядке); shape — ellipse | rect | none (none — снять камеру у этих элементов).
+// Нет файла или строк решётки ⇒ апертур нет (как прежде). Python — synchrotronsim/apertures.py, те же правила.
+inline int apertureShape(std::string sh) {
+    for (auto& ch : sh) ch = (char)std::tolower((unsigned char)ch);
+    if (sh == "none" || sh.empty()) return 0;
+    if (sh == "ellipse") return 1;
+    if (sh == "rect") return 2;
+    throw std::runtime_error("apertures: форма " + sh + " (допустимо ellipse, rect, none)");
+}
+
+inline std::vector<Aperture> readApertures(const std::string& ws, int lattice, const LineSpec& L) {
+    std::vector<Aperture> out(L.size());
+    std::string path = ws + "tables/apertures.csv";
+    { std::ifstream f(path); if (!f) return out; }
+    Table t = readTable(path);
+    int cl = t.col("lattice_id"), cm = t.col("match"), cs = t.col("shape"), cx = t.col("ax_mm"), cy = t.col("ay_mm"),
+        cdx = t.col("dx_mm"), cdy = t.col("dy_mm");
+    if (cl < 0 || cm < 0 || cs < 0) throw std::runtime_error("apertures.csv: нужны столбцы lattice_id, match, shape");
+    std::map<std::string, Aperture> by;                      // ключ match → апертура
+    for (auto& r : t.rows) {
+        if (cell(r, cl) != std::to_string(lattice)) continue;
+        std::string m = cell(r, cm);
+        if (m.empty()) throw std::runtime_error("apertures.csv: пустой match");
+        if (by.count(m)) throw std::runtime_error("apertures.csv: решётка " + std::to_string(lattice) + ", match " + m + " дважды");
+        Aperture a; a.shape = apertureShape(cell(r, cs));
+        if (a.shape) {
+            a.ax = cellD(r, cx) * 1e-3; a.ay = cellD(r, cy) * 1e-3;
+            if (!(a.ax > 0) || !(a.ay > 0)) throw std::runtime_error("apertures.csv: match " + m + " — полуоси ax_mm, ay_mm > 0");
+            a.dx = cellD(r, cdx) * 1e-3; a.dy = cellD(r, cdy) * 1e-3;
+        }
+        by[m] = a;
+    }
+    if (by.empty()) return out;
+    for (size_t k = 0; k < L.size(); ++k) {
+        const std::string keys[] = { L.inst.empty() ? std::string() : "inst:" + L.inst[k], L.dev[k], "kind:" + L.kind[k], "*" };
+        for (const auto& key : keys) {
+            if (key.empty()) continue;
+            auto it = by.find(key);
+            if (it != by.end()) { out[k] = it->second; break; }
+        }
+    }
+    return out;
+}
+
+inline void applyApertures(std::vector<Node>& mags, const std::vector<Aperture>& ap) {
+    if (ap.empty()) { for (auto& m : mags) m.ap = Aperture(); return; }
+    if (ap.size() != mags.size()) throw std::runtime_error("апертуры: их число не равно числу магнитов");
+    for (size_t j = 0; j < mags.size(); ++j) mags[j].ap = ap[j];
 }
 
 // ---- СТЫКОВОЧНЫЙ ДРЕЙФ (modified_drift) --------------------------------------------------------
@@ -463,6 +543,16 @@ inline std::vector<KickerPulse> readKickers(const std::string& ws, int lattice, 
     return out;
 }
 
+// Зерно квантового возбуждения частицы p в запросе request: splitmix64 от (seed, request, p). Одно правило у сервера
+// кольца (RingModel::particleSeed, request — номер пакетного запроса с 1) и у трекера опытов (--track/--full —
+// один запрос, request = 1): при равных зерне, частице и порядке тел на пути шум ISR бит-в-бит одинаков.
+inline uint64_t isrSeed(uint64_t seed, uint64_t request, size_t p) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ULL * (request * 1000003ULL + p + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
 // Часы импульсных кикеров — matrix_traj_export.KickClock: T = T0 + Σ Δt_raw/β(δ) по отрезкам между узлами-событиями
 // (кикеры и резонаторы, до кика резонатора); конец пролёта — плюс остаток. β по проектной энергии опыта.
 struct KickClock {
@@ -632,10 +722,12 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
 }
 
 // Опыт → путь + канонические состояния пучка (rf ⇒ резонаторы установки встают в путь; exp ≥ 0 ⇒ импульсные
-// кикеры опыта из kicker_timing.csv).
+// кикеры опыта из kicker_timing.csv; isr ⇒ изгибы с квантовым возбуждением — шум даёт IsrRng трекера).
 inline Injection inject(const std::string& ws, int lattice, int group, const ExpPlanes& ep, double design_mev,
-                        bool sr, const Settings& stg, bool rf = false, int exp = -1) {
-    std::vector<Node> mags = buildLine(ws, lattice, design_mev, sr, stg);
+                        bool sr, const Settings& stg, bool rf = false, int exp = -1, bool isr = false) {
+    LineSpec L = readLineSpec(ws, lattice);
+    std::vector<Node> mags = buildLineFrom(L, design_mev, sr || isr, stg, SECTOR_NSLICES, 4, isr, nslByDev());
+    applyApertures(mags, readApertures(ws, lattice, L));           // камеры (apertures.csv; нет — нет)
     std::vector<LocalPart> parts = loadGroup(ws, group);
     if (parts.empty()) throw std::runtime_error("beam group not found");
     Injection inj = buildPath(mags, ep, rf ? readCavities(ws, lattice) : std::vector<CavitySpec>(), stg, rf,
@@ -686,13 +778,19 @@ struct RfSpec {
 };
 
 // Один пролёт старт → путь → финиш; rf != nullptr ⇒ кики резонаторов на пути (конец пролёта — RfSpec::endPass);
-// kc != nullptr ⇒ часы и удары импульсных кикеров на пути (начало/конец пролёта — kickPassBegin/kickPassEnd).
+// kc != nullptr ⇒ часы и удары импульсных кикеров на пути (начало/конец пролёта — kickPassBegin/kickPassEnd);
+// rng != nullptr ⇒ квантовое возбуждение в изгибах (у которых isr_coef ≠ 0).
 inline State lineTurn(const Injection& inj, State s, const RfSpec* rf = nullptr, RfClock* k = nullptr,
-                      KickClock* kc = nullptr) {
+                      KickClock* kc = nullptr, IsrRng* rng = nullptr, Loss* L = nullptr) {
     const Frame* prev = &inj.plane.fr_out;
+    long g = 0;
     for (const Node& nd : inj.ordered) {
+        if (L) L->elem = g;                                    // где считаем сейчас (для численной потери)
         s = modified_drift(s, *prev, nd.fr_in, nd.same_plane_as_prev);
-        s = nd.body(s);
+        checkAperture(nd, s, 1, L, g);
+        s = nd.body(s, rng);
+        checkAperture(nd, s, 2, L, g);
+        ++g;
         if (kc && (nd.kicker || nd.cavity)) {                  // часы кикеров — до кика резонатора
             double T = kc->advance(s);
             if (nd.kicker) inj.kickers[nd.kick_idx].apply(s, T);
@@ -700,6 +798,7 @@ inline State lineTurn(const Injection& inj, State s, const RfSpec* rf = nullptr,
         if (nd.cavity && rf) rf->atCavity(s, nd, *k);
         prev = &nd.fr_out;
     }
+    if (L) L->elem = g;
     return modified_drift(s, *prev, inj.finish.fr_in, inj.finish.same_plane_as_prev);
 }
 
@@ -736,14 +835,15 @@ inline void RfSpec::prepare(const Injection& inj, double freq_hz, bool phase_aut
 // ---- ТРЕК: N пролётов (старт → путь → финиш; у разомкнутой линии — ПОРТАЛ: финиш → старт) + ВЧ -------
 struct TrackResult { State final_state; int surv_turns; bool lost; };
 
-inline TrackResult trackParticle(const Injection& inj, const State& st0, int n_turns, const RfSpec& rf) {
+inline TrackResult trackParticle(const Injection& inj, const State& st0, int n_turns, const RfSpec& rf,
+                                 IsrRng* rng = nullptr) {
     State s = st0; int done = 0; RfClock k;
     bool kick = !inj.kickers.empty(); KickClock kc; kc.design = inj.design; double T = s.t;   // T — абсолютное время
     try {
         for (int turn = 0; turn < n_turns; ++turn) {
             k.start(s.t);
             if (kick) kickPassBegin(inj, s, kc, T);
-            s = lineTurn(inj, s, &rf, &k, kick ? &kc : nullptr);
+            s = lineTurn(inj, s, &rf, &k, kick ? &kc : nullptr, rng);
             if (kick) T = kickPassEnd(inj, s, kc);
             rf.endPass(s, k);
             done = turn + 1;
@@ -756,23 +856,30 @@ inline TrackResult trackParticle(const Injection& inj, const State& st0, int n_t
 
 // ДЛИННЫЙ трек: состояние (x,px,y,py) у плоскости старта РАЗ ЗА ОБОРОТ (как long_trajectories: tt[0]=старт,
 // tt[k]=после k-го оборота, ≤n_turns+1 точек). Для вывода в .npz анализатору.
-struct LongResult { std::vector<std::array<double, 4>> tt; int surv_turns = 0; State final_state; bool lost = false; };
+struct LongResult { std::vector<std::array<double, 4>> tt; int surv_turns = 0; State final_state; bool lost = false;
+                    Loss loss; };
 
-inline LongResult trackLong(const Injection& inj, const State& st0, int n_turns, const RfSpec& rf) {
-    LongResult r; State s = st0; RfClock k;
+inline LongResult trackLong(const Injection& inj, const State& st0, int n_turns, const RfSpec& rf,
+                            IsrRng* rng = nullptr) {
+    LongResult r; State s = st0; RfClock k; Loss* L = &r.loss;
     bool kick = !inj.kickers.empty(); KickClock kc; kc.design = inj.design; double T = s.t;   // T — абсолютное время
     r.tt.push_back({ s.x, s.px, s.y, s.py });
     try {
         for (int turn = 0; turn < n_turns; ++turn) {
             k.start(s.t);
             if (kick) kickPassBegin(inj, s, kc, T);
-            s = lineTurn(inj, s, &rf, &k, kick ? &kc : nullptr);
+            L->turn = turn;
+            s = lineTurn(inj, s, &rf, &k, kick ? &kc : nullptr, rng, L);
             if (kick) T = kickPassEnd(inj, s, kc);
             rf.endPass(s, k);
             r.tt.push_back({ s.x, s.px, s.y, s.py });
             r.surv_turns = turn + 1;
         }
-    } catch (const ParticleLost&) { r.lost = true; }
+        L->turn = -1; L->elem = -1;
+    } catch (const ParticleLost&) {
+        r.lost = true;
+        if (L->where == 0) { L->where = 3; L->x = s.x; L->y = s.y; }
+    }
     r.final_state = s;
     return r;
 }
@@ -791,7 +898,8 @@ struct FullResult {
     size_t size() const { return S.size(); }
 };
 
-inline FullResult trackFull(const Injection& inj, const State& st0, int n_turns, int target) {
+inline FullResult trackFull(const Injection& inj, const State& st0, int n_turns, int target,
+                            IsrRng* rng = nullptr) {
     FullResult r; State st = st0;
     const auto& O = inj.ordered; const auto& ea = inj.entry_arc;
     auto rec = [&](double s, const State& p, int64_t el, const Frame& fr) {
@@ -812,12 +920,16 @@ inline FullResult trackFull(const Injection& inj, const State& st0, int n_turns,
             if (kick) kickPassBegin(inj, st, kc, T);
             st = modified_drift(st, inj.plane.fr_out, O[0].fr_in, O[0].same_plane_as_prev);
             rec(base + ea[0], st, 1, O[0].fr_in);                        // вход эл.0
-            st = O[0].body(st); event(O[0]);
+            checkAperture(O[0], st, 1, nullptr, 0);
+            st = O[0].body(st, rng); event(O[0]);
+            checkAperture(O[0], st, 2, nullptr, 0);
             rec(base + ea[0] + O[0].phys.Leff, st, 1, O[0].fr_out);      // выход эл.0
             for (size_t j = 1; j < O.size(); ++j) {
                 st = modified_drift(st, O[j - 1].fr_out, O[j].fr_in, O[j].same_plane_as_prev);
                 rec(base + ea[j], st, (int64_t)(j + 1), O[j].fr_in);
-                st = O[j].body(st); event(O[j]);
+                checkAperture(O[j], st, 1, nullptr, (long)j);
+                st = O[j].body(st, rng); event(O[j]);
+                checkAperture(O[j], st, 2, nullptr, (long)j);
                 rec(base + ea[j] + O[j].phys.Leff, st, (int64_t)(j + 1), O[j].fr_out);
             }
             // финиш — явная плоскость опыта (кольцо: = старт, элемент 0; линия: элемент N+1, дальше портал)

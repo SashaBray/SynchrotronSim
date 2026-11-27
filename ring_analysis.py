@@ -256,6 +256,14 @@ def yaw_element(m, alpha):
 CO_FLOOR = 1e-11   # м: шум округления орбиты за оборот (~1e-12 м на тысячах элементов, см. FD_EPS ниже)
 
 
+def _require_deterministic(ring, what):
+    """Квантовый режим излучения (isr): трек стохастичен — замкнутая орбита и матрицы по разностям теряют смысл
+    (как у Xsuite: анализ в режиме quantum запрещён). Их считают на кольце с radiation="mean" (то же СИ без шума)."""
+    if getattr(ring, "isr", False):
+        raise ValueError(f"{what}: кольцо в квантовом режиме излучения (isr) — трек стохастичен; считайте на "
+                         f"кольце с radiation='mean' (то же СИ без квантового шума)")
+
+
 def closed_orbit(ring, delta=0.0, tol=1e-13, eps=1e-8, max_iter=10, dims=4, floor=CO_FLOOR, z0=None):
     """Замкнутая орбита: Ньютон по T(z)−z, якобиан — разностями.
     dims=4 — поперечная (x,px,y,py) при заданном δ (без ВЧ); dims=6 — неподвижная точка 6D (с ВЧ и излучением:
@@ -268,6 +276,7 @@ def closed_orbit(ring, delta=0.0, tol=1e-13, eps=1e-8, max_iter=10, dims=4, floo
 
     z0 — тёплый старт (прежняя орбита близкой машины, первые dims компонент): Ньютон сходится за 1–2 итерации.
     None — старт с нуля, как прежде."""
+    _require_deterministic(ring, "closed_orbit")
     if z0 is None:
         z = np.zeros(dims)
         if dims == 6:
@@ -371,6 +380,7 @@ def twiss(ring, delta=0.0, orbit=None, eps=FD_EPS):
 
 def one_turn_matrix(ring, delta=0.0, orbit=None, eps=FD_EPS):
     """Матрица оборота 6×6 вокруг орбиты (4-точечная схема)."""
+    _require_deterministic(ring, "one_turn_matrix")
     if orbit is None:
         orbit = closed_orbit(ring, delta)
     cols = [0, 1, 2, 3, 4, 5]

@@ -8,9 +8,12 @@
 // независимы и считаются параллельно (OpenMP); у каждой свой генератор квантового возбуждения.
 //
 // Протокол (stdin/stdout, двоичный): строка-команда, затем полезная нагрузка — float64 little-endian.
-//   TRACK n turns        + n·6 чисел     → OK m + m чисел (NaN у потерянных)
-//   TBT n turns limit    + n·6           → OK m + n·(turns+1)·6 (NaN после потери; limit ≤ 0 — без порога)
-//   ELEM n               + n·6           → OK m + n·(n_mag+1)·6 (выход каждого магнита + плоскость)
+//   TRACK n turns [turn0]        + n·6 чисел → OK m + m чисел (NaN у потерянных)
+//   TBT n turns limit [turn0]    + n·6       → OK m + n·(turns+1)·6 (NaN после потери; limit ≤ 0 — без порога)
+//   ELEM n [turn0]               + n·6       → OK m + n·(n_mag+1)·6 (выход каждого магнита + плоскость)
+//   PULSES n + n строк «id shape D rise θx θy delay period cx cy cz nx ny nz» → OK 0 (импульсные кикеры)
+//   APERTURES n + n·5 чисел (shape ax ay dx dy на магнит; n = 0 — снять)  → OK 0 (камеры, см. ниже)
+//   LOSS n turns limit [turn0] + n·6 → OK m + n·11 (финал 6 — NaN у потерянных; оборот, магнит, где, x, y потери)
 //   PIECES n             + n·6           → OK m + n·(n_pieces+1)·6 (старт + после каждого куска)
 //   JUNCTION n           + 24 + n·6      → OK m + n·6 (стык плоскостей A→B: p, axis, u, v каждой)
 //   PIECEMETA / INFO                     → OK k + k текстовых строк
@@ -27,6 +30,20 @@
 // промежутке (часы: запаздывание τ = t0 + Σ Δt_raw/β − (s_c/C)·C_RF) и в конце оборота — только резонатор
 // в плоскости наблюдения. Одиночные пролёты ELEM/PIECES применяют резонаторы внутри пути (иначе 6D-орбита
 // после резонатора неверна), конец оборота — только turn().
+//
+// ИМПУЛЬСНЫЕ КИКЕРЫ (опыт: pulsed_kickers.csv + kicker_timing.csv, как трекер опытов --track; задаёт клиент —
+// команда PULSES / Ring.set_kickers). Удар px += θx·f(τ), py += θy·f(τ) по АБСОЛЮТНОМУ времени T (c·t, м) —
+// часы KickClock, как у трекера опытов. turn0 запроса — номер оборота от начала отсчёта: T в начале оборота
+// = turn0·L + t (L = C_RF при ВЧ, иначе периметр; у трекера опытов T = n·C_RF + t — то же правило), дальше
+// T копится по пролётам. Кикер в плоскости наблюдения бьёт в конце оборота. shape 0 — полусинус, 1 — трапеция;
+// period ≤ 0 — один импульс. PIECES кикеров не видит (срезы — для диффузии квантового излучения).
+// Кикеры и резонаторы — одна лента «событий» промежутка в порядке хода (часы кикеров — до кика резонатора).
+//
+// АПЕРТУРЫ (камеры): у каждого магнита эллипс/прямоугольник в его рамке, проверка на входе и выходе тела
+// (matrix_ring.h: Aperture, checkAperture). Источник: заданы клиентом (APERTURES / Ring.set_apertures) — они;
+// иначе при чтении таблиц ws — apertures.csv (readApertures; нет файла — камер нет). Переживают RESET. Учёт
+// потерь — запрос LOSS: оборот, магнит (n_mag — плоскость) и место (1 — вход, 2 — выход, 3 — численно,
+// 4 — порог limit у плоскости), координаты в момент потери. ELEM после потери даёт NaN (датчик без сигнала).
 //
 // ИСТОЧНИК РЕШЁТКИ. Сервер читает таблицы ws (readLineSpec/readCavities). Модуль расширения (src/py_engine.cpp)
 // может задать RingModel::spec/cav_spec — описание линии из Python-модели Machine: тогда build() (и RESET)
@@ -87,10 +104,15 @@ struct RingModel {
     double c_rf = 0.0;                               // длина ВЧ-оборота: периметр или h·c/f_RF (setRf)
     std::vector<Piece> pieces;                       // читать через currentPieces(): после возмущения устаревают
     bool pieces_stale = false;
-    std::vector<std::vector<Node>> cav_before;       // резонаторы в промежутке ПЕРЕД mags[j]
-    std::vector<Node> cav_tail;                      // после последнего магнита, до плоскости
+    std::vector<std::vector<Node>> ev_before;        // события (резонаторы, кикеры) в промежутке ПЕРЕД mags[j]
+    std::vector<Node> ev_tail;                       // после последнего магнита, до плоскости
     double end_share = -1.0;                         // доля резонаторов в плоскости наблюдения (< 0 ⇒ нет)
     bool has_cav = false;
+    std::shared_ptr<const std::vector<KickerPulse>> kick_spec;   // импульсные кикеры опыта; переживают RESET
+    std::vector<KickerPulse> kickers;                // на кольце (узлы ev_* ссылаются по kick_idx)
+    std::vector<int> kick_end;                       // кикеры в плоскости наблюдения — удар в конце оборота
+    std::shared_ptr<const std::vector<Aperture>> ap_spec;   // камеры от клиента (ap_set; пусто — без камер)
+    bool ap_set = false;                             // false ⇒ из apertures.csv при чтении таблиц ws
     uint64_t requests = 0;
     // Потоков OpenMP на пакетный запрос: 0 — все доступные (как всегда). Копии машины, работающие параллельно
     // (столбцы отклика по клонам), ставят себе долю потоков, чтобы не забивать ядра процессора друг другу.
@@ -105,13 +127,18 @@ struct RingModel {
 
     void build() {
         Settings stg;
-        if (spec)
+        std::vector<Aperture> csv_ap;
+        if (spec) {
             mags = buildLineFrom(*spec, cfg.design_mev, cfg.sr || cfg.isr, stg, cfg.nsl, cfg.order, cfg.isr,
                                  nsl_dev_explicit ? nsl_dev : nslByDev());
-        else
-            mags = buildLine(ws, cfg.lattice, cfg.design_mev, cfg.sr || cfg.isr, stg, cfg.nsl, cfg.order, cfg.isr,
-                             nsl_dev_explicit ? &nsl_dev : nullptr);
+        } else {                                      // = buildLine, плюс камеры из apertures.csv
+            LineSpec L = readLineSpec(ws, cfg.lattice);
+            mags = buildLineFrom(L, cfg.design_mev, cfg.sr || cfg.isr, stg, cfg.nsl, cfg.order, cfg.isr,
+                                 nsl_dev_explicit ? nsl_dev : nslByDev());
+            if (!ap_set) csv_ap = readApertures(ws, cfg.lattice, L);
+        }
         if (mags.empty()) throw std::runtime_error("решётка пуста");
+        applyApertures(mags, ap_set ? (ap_spec ? *ap_spec : std::vector<Aperture>()) : csv_ap);
         const Node& m0 = mags.front(); const Node& m1 = mags.back();
         double gap = dot(m0.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
         double d0 = std::isnan(cfg.lead) ? gap / 2.0 : cfg.lead;
@@ -124,24 +151,61 @@ struct RingModel {
         }
         circumference = s + dot(plane.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
         updateRf();
-        setupCavities();
+        setupEvents();
         buildPieces();
     }
 
-    // Резонаторы установки на кольце — те же правила, что beam_injection.build_path (старт = плоскость наблюдения).
-    void setupCavities() {
-        cav_before.assign(mags.size(), {}); cav_tail.clear(); end_share = -1.0; has_cav = false;
+    // Резонаторы установки и импульсные кикеры на кольце — те же правила, что beam_injection.build_path
+    // (старт = плоскость наблюдения, финиш = старт): события в своих промежутках в порядке хода.
+    void setupEvents() {
+        ev_before.assign(mags.size(), {}); ev_tail.clear(); end_share = -1.0; has_cav = false;
+        kickers.clear(); kick_end.clear();
         std::vector<CavitySpec> cav = cav_spec ? *cav_spec : (spec ? std::vector<CavitySpec>() : readCavities(ws, cfg.lattice));
-        if (cav.empty()) return;
+        std::vector<KickerPulse> kk = kick_spec ? *kick_spec : std::vector<KickerPulse>();
+        if (cav.empty() && kk.empty()) return;
         ExpPlanes ep; ep.start.c = plane.center; ep.start.n = plane.axis; ep.has_finish = false;
-        Injection path = buildPath(mags, ep, cav, Settings(), true);
+        Injection path = buildPath(mags, ep, cav, Settings(), true, kk);
+        if (!path.kick_skipped.empty() || !path.kick_begin.empty())
+            throw std::runtime_error("кикер " + (path.kick_skipped.empty() ? std::string("?") : path.kick_skipped[0])
+                                     + ": плоскость не на кольце");
         size_t j = 0;
         for (const Node& nd : path.ordered) {
-            if (nd.cavity) { if (j < mags.size()) cav_before[j].push_back(nd); else cav_tail.push_back(nd); }
+            if (nd.cavity || nd.kicker) { if (j < mags.size()) ev_before[j].push_back(nd); else ev_tail.push_back(nd); }
             else ++j;
         }
-        end_share = path.end_share; has_cav = true;
+        if (!cav.empty()) { end_share = path.end_share; has_cav = true; }
+        kickers = path.kickers; kick_end = path.kick_end;
     }
+
+    // Импульсные кикеры опыта (замена набора; пусто — убрать). Магниты и их возмущения не трогаются.
+    void setKickers(std::vector<KickerPulse> k) {
+        for (const KickerPulse& p : k) {
+            if (p.shape != 0 && p.shape != 1) throw std::runtime_error("кикер " + p.id + ": форма 0 (half_sine) или 1 (trapezoid)");
+            if (!(p.D > 0)) throw std::runtime_error("кикер " + p.id + ": длительность должна быть > 0");
+            if (p.shape == 1 && (p.rise < 0 || 2.0 * p.rise > p.D)) throw std::runtime_error("кикер " + p.id + ": фронт вне [0; D/2]");
+            if (p.period > 0 && !(p.period >= p.D)) throw std::runtime_error("кикер " + p.id + ": период короче импульса");
+            if (!(norm(p.pl.n) > 0)) throw std::runtime_error("кикер " + p.id + ": нулевая нормаль");
+        }
+        kick_spec = k.empty() ? nullptr : std::make_shared<const std::vector<KickerPulse>>(std::move(k));
+        setupEvents();
+    }
+    bool kickOn() const { return !kickers.empty(); }
+    // Камеры магнитов (по одной на магнит; пусто — снять). Заменяют apertures.csv; переживают RESET.
+    void setApertures(std::vector<Aperture> a) {
+        if (!a.empty() && a.size() != mags.size()) throw std::runtime_error("APERTURES: нужна одна камера на магнит");
+        for (const Aperture& x : a)
+            if (x.shape != 0 && (x.shape < 0 || x.shape > 2 || !(x.ax > 0) || !(x.ay > 0)))
+                throw std::runtime_error("APERTURES: форма 0/1/2 и полуоси > 0");
+        ap_spec = std::make_shared<const std::vector<Aperture>>(std::move(a)); ap_set = true;
+        applyApertures(mags, *ap_spec);
+    }
+    // Численная потеря (исключение тела/стыка или нечисло): место — последний начатый магнит.
+    static bool lostNumeric(Loss* L, const State& s) {
+        if (L && L->where == 0) { L->where = 3; L->x = s.x; L->y = s.y; }
+        return false;
+    }
+    // Длина «часового» оборота: на неё сдвигается t за оборот (ВЧ — C_RF, без ВЧ — периметр); T = turn0·L + t.
+    double clockLen() const { return cfg.rf ? c_rf : circumference; }
 
     // Длина ВЧ-оборота из конфига: без частоты — ровно периметр (бит-в-бит прежнее поведение).
     void updateRf() {
@@ -236,52 +300,92 @@ struct RingModel {
         double tau = k.t0 + k.acc - (c.s_c / circumference) * c_rf;
         s.delta = rfKick(tau, s.delta, c.cav_share);
     }
-    // Дрейф prev → резонаторы промежутка перед mags[j] (j = n — хвост до плоскости) с киками.
-    void passCavities(State& s, const Frame*& prev, size_t j, RfClock& k) const {
-        const std::vector<Node>& cs = (j < mags.size()) ? cav_before[j] : cav_tail;
-        for (const Node& c : cs) { s = modified_drift(s, *prev, c.fr_in, false); cavKick(s, c, k); prev = &c.fr_out; }
+    // Дрейф prev → события промежутка перед mags[j] (j = n — хвост до плоскости): резонаторы (при включённом ВЧ)
+    // с киками и импульсные кикеры (kc ≠ nullptr) с ударами — порядок и часы как lineTurn трекера опытов.
+    // Выключенный ВЧ / трек без часов кикеров — узел не останавливает (дрейф идёт мимо, как без него).
+    void passEvents(State& s, const Frame*& prev, size_t j, RfClock& k, KickClock* kc) const {
+        const std::vector<Node>& es = (j < mags.size()) ? ev_before[j] : ev_tail;
+        for (const Node& e : es) {
+            if (e.cavity ? !cavOn() : !kc) continue;
+            s = modified_drift(s, *prev, e.fr_in, false); prev = &e.fr_out;
+            if (kc) { double T = kc->advance(s); if (e.kicker) kickers[e.kick_idx].apply(s, T); }
+            if (e.cavity) cavKick(s, e, k);
+        }
     }
     bool cavOn() const { return has_cav && cfg.rf; }
-
-    // Один оборот — Ring.turn. false ⇒ частица потеряна.
-    bool turn(State& st, IsrRng* rng) const {
-        double t0 = st.t;
+    // Конец оборота у плоскости: запаздывание от часов ВЧ (или периметра) и ВЧ в плоскости — как прежде.
+    void endTurn(State& s, double t0, const RfClock& k) const {
         if (cavOn()) {
+            s.t = k.fired ? t0 + (k.acc + (s.t - k.raw) / beta(s.delta)) - c_rf
+                          : t0 + (s.t - t0) / beta(s.delta) - c_rf;
+            if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share);
+        } else {
+            s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
+            if (cfg.rf) s.delta = rfKick(s.t, s.delta);
+        }
+    }
+    // Удары кикеров в плоскости наблюдения (конец оборота, до ВЧ); T ← время начала следующего оборота.
+    void kickEnd(State& s, const KickClock& kc, double* T) const {
+        double Te = kc.end(s);
+        for (int i : kick_end) kickers[i].apply(s, Te);
+        *T = Te;
+    }
+
+    // Один оборот — Ring.turn. false ⇒ частица потеряна. T ≠ nullptr при кикерах — абсолютное время начала оборота
+    // (на выходе — начала следующего).
+    // L ≠ nullptr — записать место потери (магнит, вход/выход/численно, координаты).
+    bool turn(State& st, IsrRng* rng, double* T = nullptr, Loss* L = nullptr) const {
+        double t0 = st.t;
+        KickClock kc; KickClock* kp = nullptr;
+        if (T && kickOn()) { kc.design = cfg.design_mev; kc.start(st, *T); kp = &kc; }
+        State s = st;
+        const long n = (long)mags.size();
+        if (cavOn() || kp) {
             RfClock k; k.start(t0);
             try {
-                State s = st; const Frame* prev = &plane.fr_out;
-                for (size_t j = 0; j < mags.size(); ++j) {
-                    passCavities(s, prev, j, k);
+                const Frame* prev = &plane.fr_out;
+                for (long j = 0; j < n; ++j) {
+                    if (L) L->elem = j;
+                    passEvents(s, prev, (size_t)j, k, kp);
                     s = modified_drift(s, *prev, mags[j].fr_in, mags[j].same_plane_as_prev);
+                    checkAperture(mags[j], s, 1, L, j);
                     s = mags[j].body(s, rng); prev = &mags[j].fr_out;
+                    checkAperture(mags[j], s, 2, L, j);
                 }
-                passCavities(s, prev, mags.size(), k);
+                if (L) L->elem = n;
+                passEvents(s, prev, mags.size(), k, kp);
                 s = modified_drift(s, *prev, plane.fr_in, false);
-                s.t = k.fired ? t0 + (k.acc + (s.t - k.raw) / beta(s.delta)) - c_rf
-                              : t0 + (s.t - t0) / beta(s.delta) - c_rf;
-                if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share);
-                if (!finite(s)) return false;
+                if (kp) kickEnd(s, kc, T);
+                endTurn(s, t0, k);
+                if (!finite(s)) return lostNumeric(L, s);
                 st = s;
                 return true;
             } catch (const ParticleLost&) {
-                return false;
+                return lostNumeric(L, s);
             }
         }
         try {
-            State s = modified_drift(st, plane.fr_out, mags[0].fr_in, mags[0].same_plane_as_prev);
+            if (L) L->elem = 0;
+            s = modified_drift(st, plane.fr_out, mags[0].fr_in, mags[0].same_plane_as_prev);
+            checkAperture(mags[0], s, 1, L, 0);
             s = mags[0].body(s, rng);
-            for (size_t j = 1; j < mags.size(); ++j) {
+            checkAperture(mags[0], s, 2, L, 0);
+            for (long j = 1; j < n; ++j) {
+                if (L) L->elem = j;
                 s = modified_drift(s, mags[j - 1].fr_out, mags[j].fr_in, mags[j].same_plane_as_prev);
+                checkAperture(mags[j], s, 1, L, j);
                 s = mags[j].body(s, rng);
+                checkAperture(mags[j], s, 2, L, j);
             }
+            if (L) L->elem = n;
             s = modified_drift(s, mags.back().fr_out, plane.fr_in, false);
             s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
             if (cfg.rf) s.delta = rfKick(s.t, s.delta);
-            if (!finite(s)) return false;
+            if (!finite(s)) return lostNumeric(L, s);
             st = s;
             return true;
         } catch (const ParticleLost&) {
-            return false;
+            return lostNumeric(L, s);
         }
     }
 
@@ -290,48 +394,62 @@ struct RingModel {
     // пишет track_elements; t0 — время начала этого оборота (у частицы, стартовавшей с плоскости, — её t).
     // Нужен локальному импульсному аксептансу: частица «рождается» в точке k со скачком δ и дальше обходит
     // кольцо как обычно. false ⇒ потеряна.
-    bool turnFrom(State& st, size_t k, double t0, IsrRng* rng) const {
+    // T ≠ nullptr при кикерах — абсолютное время начала ЭТОГО оборота (на выходе — следующего); кикеры до k в этом
+    // обороте не бьют (частица «рождается» в k).
+    bool turnFrom(State& st, size_t k, double t0, IsrRng* rng, double* T = nullptr, Loss* L = nullptr) const {
         if (k >= mags.size()) return false;
+        State s = st;
         try {
-            State s = st; const Frame* prev = &mags[k].fr_out;
-            if (cavOn()) {
+            const Frame* prev = &mags[k].fr_out;
+            KickClock kk; KickClock* kp = nullptr;
+            if (T && kickOn()) {                                  // путь до k часы кикеров считают пройденным
+                kk.design = cfg.design_mev; kk.T0 = *T; kk.acc = (s.t - t0) / beta(s.delta); kk.raw = s.t; kp = &kk;
+            }
+            if (cavOn() || kp) {
                 RfClock kc; kc.start(t0);
                 kc.acc = (s.t - t0) / beta(s.delta); kc.raw = s.t;     // путь до k часы ВЧ считают пройденным
+                kc.fired = true;                                       // конец оборота — по накопленным часам
                 for (size_t j = k + 1; j < mags.size(); ++j) {
-                    passCavities(s, prev, j, kc);
+                    if (L) L->elem = (long)j;
+                    passEvents(s, prev, j, kc, kp);
                     s = modified_drift(s, *prev, mags[j].fr_in, mags[j].same_plane_as_prev);
+                    checkAperture(mags[j], s, 1, L, (long)j);
                     s = mags[j].body(s, rng); prev = &mags[j].fr_out;
+                    checkAperture(mags[j], s, 2, L, (long)j);
                 }
-                passCavities(s, prev, mags.size(), kc);
+                if (L) L->elem = (long)mags.size();
+                passEvents(s, prev, mags.size(), kc, kp);
                 s = modified_drift(s, *prev, plane.fr_in, false);
-                s.t = t0 + (kc.acc + (s.t - kc.raw) / beta(s.delta)) - c_rf;
-                if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share);
+                if (kp) kickEnd(s, kk, T);
+                endTurn(s, t0, kc);
             } else {
                 for (size_t j = k + 1; j < mags.size(); ++j) {
+                    if (L) L->elem = (long)j;
                     s = modified_drift(s, *prev, mags[j].fr_in, mags[j].same_plane_as_prev);
+                    checkAperture(mags[j], s, 1, L, (long)j);
                     s = mags[j].body(s, rng); prev = &mags[j].fr_out;
+                    checkAperture(mags[j], s, 2, L, (long)j);
                 }
+                if (L) L->elem = (long)mags.size();
                 s = modified_drift(s, *prev, plane.fr_in, false);
                 s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);
                 if (cfg.rf) s.delta = rfKick(s.t, s.delta);
             }
-            if (!finite(s)) return false;
+            if (!finite(s)) return lostNumeric(L, s);
             st = s;
             return true;
         } catch (const ParticleLost&) {
-            return false;
+            return lostNumeric(L, s);
         }
     }
 
-    uint64_t particleSeed(size_t p) const {        // splitmix64 от (seed, номер запроса, номер частицы)
-        uint64_t z = cfg.seed + 0x9E3779B97F4A7C15ULL * (requests * 1000003ULL + p + 1);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31);
+    uint64_t particleSeed(size_t p) const {        // splitmix64 от (seed, номер запроса, номер частицы) — isrSeed
+        return isrSeed(cfg.seed, requests, p);
     }
 
     // ---- пакетные запросы ------------------------------------------------------------------------
-    std::vector<double> track(const std::vector<State>& in, int turns) {
+    // turn0 — номер первого оборота от начала отсчёта часов кикеров (T = turn0·clockLen() + t); без кикеров не влияет.
+    std::vector<double> track(const std::vector<State>& in, int turns, long turn0 = 0) {
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         std::vector<double> out(in.size() * 6, NaN);
@@ -339,13 +457,14 @@ struct RingModel {
         for (long p = 0; p < (long)in.size(); ++p) {
             IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
             State s = in[p]; bool ok = true;
-            for (int k = 0; k < turns && ok; ++k) ok = turn(s, r);
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            for (int k = 0; k < turns && ok; ++k) ok = turn(s, r, Tp);
             if (ok) { double* o = &out[p * 6]; o[0] = s.x; o[1] = s.px; o[2] = s.y; o[3] = s.py; o[4] = s.t; o[5] = s.delta; }
         }
         return out;
     }
 
-    std::vector<double> tbt(const std::vector<State>& in, int turns, double limit) {
+    std::vector<double> tbt(const std::vector<State>& in, int turns, double limit, long turn0 = 0) {
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         size_t row = (size_t)(turns + 1) * 6;
@@ -359,8 +478,9 @@ struct RingModel {
                 o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
             };
             put(0, s);
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
             for (int k = 0; k < turns; ++k) {
-                if (!turn(s, r)) break;
+                if (!turn(s, r, Tp)) break;
                 if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) break;
                 put(k + 1, s);
             }
@@ -370,7 +490,8 @@ struct RingModel {
 
     // Пооборотный трек со стартом с ВЫХОДА элемента k: строка 0 — начальное состояние (рамка выхода k), строка 1 —
     // плоскость после остатка оборота (turnFrom), далее — полные обороты. Как tbt: NaN после потери/выхода за limit.
-    std::vector<double> tbtFrom(const std::vector<State>& in, size_t k, double t0, int turns, double limit) {
+    std::vector<double> tbtFrom(const std::vector<State>& in, size_t k, double t0, int turns, double limit,
+                                long turn0 = 0) {
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         size_t row = (size_t)(turns + 2) * 6;
@@ -384,11 +505,12 @@ struct RingModel {
                 o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
             };
             put(0, s);
-            if (!turnFrom(s, k, t0, r)) continue;
+            double T = (double)turn0 * clockLen() + t0; double* Tp = kickOn() ? &T : nullptr;
+            if (!turnFrom(s, k, t0, r, Tp)) continue;
             if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) continue;
             put(1, s);
             for (int i = 0; i < turns; ++i) {
-                if (!turn(s, r)) break;
+                if (!turn(s, r, Tp)) break;
                 if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) break;
                 put(i + 2, s);
             }
@@ -396,7 +518,37 @@ struct RingModel {
         return out;
     }
 
-    std::vector<double> elements(const std::vector<State>& in) {
+    // Трек с учётом потерь: на частицу 11 чисел — финал (6; NaN у потерянных), оборот потери (turn0 + номер; −1 —
+    // жива), магнит (n_mag — плоскость; −1), где (Loss::where), x, y в момент потери. limit > 0 — порог у плоскости.
+    std::vector<double> trackLoss(const std::vector<State>& in, int turns, double limit, long turn0 = 0) {
+        ++requests;
+        const double NaN = std::numeric_limits<double>::quiet_NaN();
+        const size_t W = 11;
+        std::vector<double> out(in.size() * W, NaN);
+        #pragma omp parallel for schedule(dynamic) num_threads(nthreads())
+        for (long p = 0; p < (long)in.size(); ++p) {
+            IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
+            State s = in[p]; Loss L;
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            int k = 0;
+            for (; k < turns; ++k) {
+                if (!turn(s, r, Tp, &L)) break;
+                if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) {
+                    L.elem = (long)mags.size(); L.where = 4; L.x = s.x; L.y = s.y; break;
+                }
+            }
+            double* o = &out[p * W];
+            if (k == turns) {
+                o[0] = s.x; o[1] = s.px; o[2] = s.y; o[3] = s.py; o[4] = s.t; o[5] = s.delta;
+                o[6] = -1.0; o[7] = -1.0; o[8] = 0.0;
+            } else {
+                o[6] = (double)(turn0 + k); o[7] = (double)L.elem; o[8] = (double)L.where; o[9] = L.x; o[10] = L.y;
+            }
+        }
+        return out;
+    }
+
+    std::vector<double> elements(const std::vector<State>& in, long turn0 = 0) {
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         size_t n = mags.size(), row = (n + 1) * 6;
@@ -407,20 +559,25 @@ struct RingModel {
                 double* o = &out[p * row + k * 6];
                 o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
             };
-            if (cavOn()) {                            // с резонаторами внутри: кики по пути (конец оборота — turn)
+            if (cavOn() || kickOn()) {                // события внутри: кики по пути (конец оборота — turn)
                 try {
                     RfClock k; k.start(in[p].t);
+                    KickClock kc; KickClock* kp = nullptr; double T = 0.0;
+                    if (kickOn()) { kc.design = cfg.design_mev; kc.start(in[p], (double)turn0 * clockLen() + in[p].t); kp = &kc; }
                     State s = in[p]; const Frame* prev = &plane.fr_out; bool ok = true;
                     for (size_t j = 0; j < n && ok; ++j) {
-                        passCavities(s, prev, j, k);
+                        passEvents(s, prev, j, k, kp);
                         s = modified_drift(s, *prev, mags[j].fr_in, mags[j].same_plane_as_prev);
+                        checkAperture(mags[j], s, 1, nullptr, (long)j);
                         s = mags[j].body(s); prev = &mags[j].fr_out;
+                        checkAperture(mags[j], s, 2, nullptr, (long)j);
                         ok = finite(s);
                         if (ok) put(j, s);
                     }
                     if (ok) {
-                        passCavities(s, prev, n, k);
+                        passEvents(s, prev, n, k, kp);
                         State e = modified_drift(s, *prev, plane.fr_in, false);
+                        if (kp) kickEnd(e, kc, &T);                // кикер в плоскости — в строке плоскости
                         if (finite(e)) put(n, e);
                     }
                 } catch (const ParticleLost&) {}
@@ -428,13 +585,17 @@ struct RingModel {
             }
             try {                                     // Ring.track_elements: выход каждого магнита, затем плоскость
                 State s = modified_drift(in[p], plane.fr_out, mags[0].fr_in, mags[0].same_plane_as_prev);
+                checkAperture(mags[0], s, 1, nullptr, 0);
                 s = mags[0].body(s);
+                checkAperture(mags[0], s, 2, nullptr, 0);
                 if (!finite(s)) continue;
                 put(0, s);
                 bool ok = true;
                 for (size_t j = 1; j < n && ok; ++j) {
                     s = modified_drift(s, mags[j - 1].fr_out, mags[j].fr_in, mags[j].same_plane_as_prev);
+                    checkAperture(mags[j], s, 1, nullptr, (long)j);
                     s = mags[j].body(s);
+                    checkAperture(mags[j], s, 2, nullptr, (long)j);
                     ok = finite(s);
                     if (ok) put(j, s);
                 }
@@ -466,7 +627,7 @@ struct RingModel {
                 for (size_t q = 0; q < n; ++q) {
                     const Piece& pc = pcs[q];
                     if (pc.junction) {
-                        if (cav) passCavities(s, prev, (size_t)pc.mag, k);
+                        if (cav) passEvents(s, prev, (size_t)pc.mag, k, nullptr);
                         s = modified_drift(s, *prev, mags[pc.mag].fr_in, mags[pc.mag].same_plane_as_prev);
                         prev = &mags[pc.mag].fr_out;
                     }
@@ -585,17 +746,50 @@ inline int serveRing(RingModel& R) {
         try {
             if (cmd == "QUIT" || cmd.empty()) break;
             if (cmd == "TRACK") {
-                long n; int turns; is >> n >> turns;
+                long n; int turns; long turn0 = 0; is >> n >> turns;
+                if (!(is >> turn0)) turn0 = 0;                // необязательный номер оборота от начала отсчёта
                 if (!readStates(st, n)) break;
-                sendDoubles(R.track(st, turns));
+                sendDoubles(R.track(st, turns, turn0));
             } else if (cmd == "TBT") {
-                long n; int turns; double limit; is >> n >> turns >> limit;
+                long n; int turns; double limit; long turn0 = 0; is >> n >> turns >> limit;
+                if (!(is >> turn0)) turn0 = 0;
                 if (!readStates(st, n)) break;
-                sendDoubles(R.tbt(st, turns, limit));
+                sendDoubles(R.tbt(st, turns, limit, turn0));
             } else if (cmd == "ELEM") {
-                long n; is >> n;
+                long n; long turn0 = 0; is >> n;
+                if (!(is >> turn0)) turn0 = 0;
                 if (!readStates(st, n)) break;
-                sendDoubles(R.elements(st));
+                sendDoubles(R.elements(st, turn0));
+            } else if (cmd == "APERTURES") {                  // камеры: n·5 чисел (shape ax ay dx dy), n = 0 — снять
+                long n; is >> n;
+                std::vector<double> b((size_t)n * 5);
+                if (n > 0 && std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
+                std::vector<Aperture> a((size_t)n);
+                for (long i = 0; i < n; ++i) {
+                    a[i].shape = (int)b[i * 5]; a[i].ax = b[i * 5 + 1]; a[i].ay = b[i * 5 + 2];
+                    a[i].dx = b[i * 5 + 3]; a[i].dy = b[i * 5 + 4];
+                }
+                R.setApertures(std::move(a)); sendText({});
+            } else if (cmd == "LOSS") {
+                long n; int turns; double limit; long turn0 = 0; is >> n >> turns >> limit;
+                if (!(is >> turn0)) turn0 = 0;
+                if (!readStates(st, n)) break;
+                sendDoubles(R.trackLoss(st, turns, limit, turn0));
+            } else if (cmd == "PULSES") {                     // импульсные кикеры: n строк, см. шапку
+                long n; is >> n;
+                std::vector<KickerPulse> ks;
+                char pl[1024]; bool ok = true;
+                for (long i = 0; i < n; ++i) {
+                    if (!std::fgets(pl, sizeof(pl), stdin)) { ok = false; break; }
+                    std::istringstream ps(pl); KickerPulse k;
+                    ps >> k.id >> k.shape >> k.D >> k.rise >> k.thx >> k.thy >> k.delay >> k.period
+                       >> k.pl.c.x >> k.pl.c.y >> k.pl.c.z >> k.pl.n.x >> k.pl.n.y >> k.pl.n.z;
+                    if (ps.fail()) throw std::runtime_error("PULSES: строка кикера — id shape D rise θx θy delay period cx cy cz nx ny nz");
+                    if (!(k.period > 0)) k.period = -1.0;
+                    ks.push_back(k);
+                }
+                if (!ok) break;
+                R.setKickers(std::move(ks)); sendText({});
             } else if (cmd == "PIECES") {
                 long n; is >> n;
                 if (!readStates(st, n)) break;

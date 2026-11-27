@@ -8,10 +8,13 @@
 Ring.describe_flat: рамки, силы, флаги тела — текущее состояние со всеми возмущениями), без второй сборки
 решётки в Python и без сверки геометрии двух моделей.
 
-  CppRing(lattice, start_before_first_m, sr, isr, rf, design_mev, nsl, order, seed)
-    track(states, n_turns)            → (n, 6), NaN у потерянных
-    track_elements(states)            → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
-    track_tbt(states, n_turns, limit) → (n, n_turns+1, 6)
+  CppRing(lattice, start_before_first_m, sr, isr, rf, design_mev, nsl, order, seed, radiation, kickers)
+    track(states, n_turns, turn0)     → (n, 6), NaN у потерянных
+    track_elements(states, turn0)     → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
+    track_tbt(states, n_turns, limit, turn0) → (n, n_turns+1, 6)
+    set_kickers(kickers)              → импульсные кикеры опыта (beam_injection.load_kickers), переживают RESET
+    track_loss(states, n_turns, limit, turn0) → dict: финал, живые, оборот/элемент/место/координаты потери
+    set_apertures(a)                  → камеры элементов (n, 5); по умолчанию apertures="db" — из apertures.csv
     track_pieces(states)              → (n, n_pieces+1, 6) — после каждого среза изгиба
     with_kick(j, θ) / with_yaw(j, α)  → новое кольцо с возмущением (C++ и описание магнитов)
     perturbed(kicks, yaws)            → то же для нескольких возмущений
@@ -21,6 +24,17 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
 
 rf = dict(volt_mv, harmonic, phase_deg[, freq_hz]): без freq_hz f_RF = h·c/C (как всегда); с freq_hz —
 расстроенный резонатор, C_RF = h·c/f_RF (см. шапку src/matrix_ring_serve.h).
+
+radiation = off | mean | quantum — режим излучения вместо флагов sr/isr (mean — классическое СИ, quantum — плюс
+квантовое возбуждение). В квантовом режиме трек стохастичен: замкнутая орбита и матрицы оборота
+(ring_analysis.closed_orbit / one_turn_matrix) отказываются работать — их считают на кольце с radiation="mean".
+
+ИМПУЛЬСНЫЕ КИКЕРЫ (kickers= / set_kickers): удар по абсолютному времени, как у трекера опытов --track; turn0
+трек-запроса — номер оборота от начала отсчёта (T = turn0·L + t, L = C_RF при ВЧ, иначе периметр).
+
+АПЕРТУРЫ (apertures=): "db" (по умолчанию) — камеры из apertures.csv (synchrotronsim/apertures.py; сервер читает
+таблицу сам), None — без камер, массив (n_mag, 5) — свои. Проверка на входе и выходе каждого элемента; потерянная
+частица — NaN в track/track_tbt/track_elements, место потери — track_loss.
 
 Возмущения двух сортов: «базовые» (with_*/perturbed — часть кольца, переживают RESET, копии их наследуют) и
 транзитные (apply_perturb — заменяются его следующим вызовом). Описание магнитов mags/plane всегда по обоим.
@@ -193,14 +207,43 @@ class _PipeBackend:
     def rf(self, on, volt, harm, phase, freq):
         self._text(f"RF {1 if on else 0} {float(volt)!r} {float(harm)!r} {float(phase)!r} {float(freq)!r}")
 
-    def track(self, a, n_turns):
-        return self._doubles(f"TRACK {len(a)} {int(n_turns)}", a).reshape(len(a), 6)
+    def kickers(self, tup):
+        """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz»."""
+        lines = "".join(" ".join([str(t[0]).replace(" ", "_")] + [repr(int(t[1]))] + [repr(float(v)) for v in t[2:]])
+                        + "\n" for t in tup)
+        w = self._watch()
+        try:
+            self._proc.stdin.write(f"PULSES {len(tup)}\n{lines}".encode()); self._proc.stdin.flush()
+            head = self._proc.stdout.readline().decode("utf-8", "replace").split()
+            if not head or head[0] != "OK":
+                raise RuntimeError(f"сервер кольца: {' '.join(head)}")
+        finally:
+            if w:
+                w.cancel()
 
-    def track_tbt(self, a, n_turns, lim):
-        return self._doubles(f"TBT {len(a)} {int(n_turns)} {lim!r}", a).reshape(len(a), int(n_turns) + 1, 6)
+    def track(self, a, n_turns, turn0=0):
+        return self._doubles(f"TRACK {len(a)} {int(n_turns)} {int(turn0)}", a).reshape(len(a), 6)
 
-    def track_elements(self, a):
-        return self._doubles(f"ELEM {len(a)}", a).reshape(len(a), self.n_mag + 1, 6)
+    def track_tbt(self, a, n_turns, lim, turn0=0):
+        return self._doubles(f"TBT {len(a)} {int(n_turns)} {lim!r} {int(turn0)}", a).reshape(len(a), int(n_turns) + 1, 6)
+
+    def track_elements(self, a, turn0=0):
+        return self._doubles(f"ELEM {len(a)} {int(turn0)}", a).reshape(len(a), self.n_mag + 1, 6)
+
+    def track_loss(self, a, n_turns, lim, turn0=0):
+        return self._doubles(f"LOSS {len(a)} {int(n_turns)} {lim!r} {int(turn0)}", a).reshape(len(a), 11)
+
+    def apertures(self, arr):
+        a = np.ascontiguousarray(arr, dtype="<f8").reshape(-1, 5)
+        self._text_payload(f"APERTURES {len(a)}", a)
+
+    def _text_payload(self, line, payload):
+        w = self._watch()
+        try:
+            self._send(line, payload)
+        finally:
+            if w:
+                w.cancel()
 
     def track_pieces(self, a):
         return self._doubles(f"PIECES {len(a)}", a).reshape(len(a), self.n_pieces + 1, 6)
@@ -249,7 +292,9 @@ class _ExtBackend:
         self.x = _ext if _ext is not None else ExtRing(
             lattice=ring.lattice, start_before_first_m=ring.lead, sr=ring.sr, isr=ring.isr,
             rf=dict(ring.rf) if ring.rf else None, design_mev=ring.design_mev, nsl=ring.nsl, order=ring.order,
-            seed=ring.seed, ws=ring.ws, nsl_dev=dict(ring.nsl_dev), machine=ring.machine)
+            seed=ring.seed, ws=ring.ws, nsl_dev=dict(ring.nsl_dev), machine=ring.machine,
+            apertures="db" if _is_db(ring.apertures_spec) else None)     # явные камеры шлёт CppRing._start
+        # кикеры шлёт CppRing._start (общий путь обоих бэкендов и копий)
         x = self.x
         self.n_mag, self.circumference, self.n_pieces = x.n_mag, x.circumference, x.n_pieces
         self.s_in, self.s_out, self.kinds, self.names = x.s_in, x.s_out, list(x.kinds), list(x.names)
@@ -263,17 +308,26 @@ class _ExtBackend:
     def rf(self, on, volt, harm, phase, freq):
         self.x._r.set_rf(bool(on), float(volt), float(harm), float(phase), float(freq))
 
-    def track(self, a, n_turns):
-        return self.x.track(a, n_turns)
+    def kickers(self, tup):
+        self.x._r.set_kickers(tup)
 
-    def track_tbt(self, a, n_turns, lim):
-        return self.x.track_tbt(a, n_turns, lim)
+    def apertures(self, arr):
+        self.x._r.set_apertures(np.ascontiguousarray(arr, dtype=float).reshape(-1, 5))
 
-    def track_tbt_from(self, a, k, n_turns, lim, t0):
-        return self.x.track_tbt_from(a, k, n_turns, lim, t0)
+    def track_loss(self, a, n_turns, lim, turn0=0):
+        return self.x._r.track_loss(a, int(n_turns), float(lim), int(turn0))
 
-    def track_elements(self, a):
-        return self.x.track_elements(a)
+    def track(self, a, n_turns, turn0=0):
+        return self.x.track(a, n_turns, turn0)
+
+    def track_tbt(self, a, n_turns, lim, turn0=0):
+        return self.x.track_tbt(a, n_turns, lim, turn0)
+
+    def track_tbt_from(self, a, k, n_turns, lim, t0, turn0=0):
+        return self.x.track_tbt_from(a, k, n_turns, lim, t0, turn0)
+
+    def track_elements(self, a, turn0=0):
+        return self.x.track_elements(a, turn0)
 
     def track_pieces(self, a):
         return self.x.track_pieces(a)
@@ -296,12 +350,16 @@ class _ExtBackend:
         self.x = None
 
 
+def _is_db(spec):
+    return isinstance(spec, str) and spec == "db"
+
+
 class CppRing:
     label = "SynchrotronSim"
 
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, timeout=None, nsl_dev=None,
-                 backend=None, machine=None):
+                 backend=None, machine=None, radiation=None, kickers=None, apertures="db"):
         self.backend = choose_backend(backend, timeout)   # "ext" (в процессе) | "pipe" (сервер) — см. шапку
         dn, do = _default_slices()
         # машина (synchrotronsim.model.Machine): готовый документ — ядро ext строится из него, таблиц не читает;
@@ -311,7 +369,13 @@ class CppRing:
         self.lattice = int(machine.lattice_id) if machine is not None else int(lattice)
         self._machine = machine
         self.lead = start_before_first_m
+        from synchrotronsim.modes import radiation_flags
+        sr, isr = radiation_flags(radiation, sr, isr)                # radiation=off|mean|quantum — вместо флагов
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
+        self.kickers = list(kickers or [])                           # импульсные кикеры опыта (переживают RESET)
+        if not (_is_db(apertures) or apertures is None):             # камеры: "db" | None | массив (n, 5)
+            apertures = np.ascontiguousarray(np.asarray(apertures, float).reshape(-1, 5))
+        self.apertures_spec = apertures
         self.nsl = int(nsl or dn); self.order = int(order or do); self.seed = int(seed)
         # срезы сектор/кик-тела по типу устройства {device_type_id: n} (env SS_NSL_DEV у C++ и Python-описания);
         # не задано — как у Python-эталона: из окружения SS_NSL_DEV (по умолчанию пусто — всё как было)
@@ -361,8 +425,50 @@ class CppRing:
         self.s_in, self.s_out, self.kinds, self.names = be.s_in, be.s_out, list(be.kinds), list(be.names)
         if self.rf and float(self.rf.get("freq_hz") or 0.0) > 0:     # расстроенный ВЧ: частота — командой RF
             self._send_rf()
+        if self.kickers:
+            self._send_kickers()
+        if not _is_db(self.apertures_spec):                          # явные камеры или None («снять») — обоим бэкендам
+            from synchrotronsim.apertures import as_array
+            self._be.apertures(as_array(self.apertures_spec, self.n_mag))
         self._replay(self._perturb + self._transient)
         _LIVE.add(self)
+
+    def _send_kickers(self):
+        from synchrotronsim.modes import kicker_tuples
+        self._be.kickers(kicker_tuples(self.kickers))
+
+    @property
+    def radiation(self):
+        """Режим излучения кольца: off | mean | quantum."""
+        from synchrotronsim.modes import radiation_mode
+        return radiation_mode(self.sr, self.isr)
+
+    def set_apertures(self, apertures):
+        """Камеры элементов на ТОМ ЖЕ кольце: (n_mag, 5) — shape (0 нет, 1 эллипс, 2 прямоугольник), ax, ay, dx, dy
+        в м; None — снять. Заменяют apertures.csv, переживают RESET, копии наследуют. Возврат self."""
+        from synchrotronsim.apertures import as_array
+        a = as_array(apertures, self.n_mag)
+        self._be.apertures(a)
+        self.apertures_spec = a if len(a) else None
+        return self
+
+    def track_loss(self, states, n_turns, limit=None, turn0=0):
+        """Трек с учётом потерь: dict — final (n, 6; NaN у потерянных), alive, turn (оборот потери, −1 у живых),
+        elem (элемент; n_mag — плоскость), where (1 вход, 2 выход, 3 численно, 4 порог limit у плоскости), x, y в
+        момент потери и s — место по опорной орбите."""
+        from synchrotronsim.apertures import losses
+        raw = self._be.track_loss(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
+        return losses(raw, self.s_in, self.s_out, self.circumference)
+
+    def set_kickers(self, kickers):
+        """Импульсные кикеры опыта (список dict, как beam_injection.load_kickers; [] — убрать) на ТОМ ЖЕ кольце:
+        удар по абсолютному времени T = turn0·L + t (L — C_RF при ВЧ, иначе периметр), как у трекера опытов.
+        Переживают RESET/apply_perturb, копии их наследуют. Возврат self."""
+        from synchrotronsim.modes import kicker_tuples
+        tup = kicker_tuples(kickers)                                   # проверка формы до отправки
+        self._be.kickers(tup)
+        self.kickers = list(kickers or [])
+        return self
 
     def _send_rf(self):
         rf = self.rf or {}
@@ -411,23 +517,24 @@ class CppRing:
         a = np.asarray(states, float)
         return np.ascontiguousarray(a.reshape(-1, 6))
 
-    def track(self, states, n_turns=1):
-        return self._be.track(self._states(states), int(n_turns))
+    # turn0 — номер первого оборота от начала отсчёта часов импульсных кикеров (без кикеров не влияет)
+    def track(self, states, n_turns=1, turn0=0):
+        return self._be.track(self._states(states), int(n_turns), int(turn0))
 
-    def track_tbt(self, states, n_turns, limit=None):
-        return self._be.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0)
+    def track_tbt(self, states, n_turns, limit=None, turn0=0):
+        return self._be.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
 
-    def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0):
+    def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0, turn0=0):
         """Пооборотный трек со стартом с ВЫХОДА элемента k: (n, n_turns+2, 6) — строка 0 — старт, 1 — плоскость
         после остатка оборота, далее полные обороты (NaN после потери). Только бэкенд ext (у сервера команды нет).
         Для локального импульсного аксептанса: состояние из track_elements([co])[0][k] + скачок δ."""
         if not hasattr(self._be, "track_tbt_from"):
             raise NotImplementedError("track_tbt_from — только бэкенд ext (собранное расширение _engine)")
         return self._be.track_tbt_from(self._states(states), int(k), int(n_turns),
-                                       float(limit) if limit else 0.0, float(t0))
+                                       float(limit) if limit else 0.0, float(t0), int(turn0))
 
-    def track_elements(self, states):
-        return self._be.track_elements(self._states(states))
+    def track_elements(self, states, turn0=0):
+        return self._be.track_elements(self._states(states), int(turn0))
 
     def track_pieces(self, states):
         return self._be.track_pieces(self._states(states))
@@ -648,6 +755,7 @@ class CppRing:
         r = copy.copy(self)
         r._perturb, r._transient = list(self._perturb), list(self._transient)
         r.rf = dict(self.rf) if self.rf else self.rf
+        r.kickers = list(self.kickers)
         r._py = None
         if self.backend == "ext":
             r._be = _ExtBackend(_ext=self._be.x.clone())
