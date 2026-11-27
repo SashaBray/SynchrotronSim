@@ -116,7 +116,8 @@ def jacobians(ideal, sel, lattice, dk=1e-4, dks=1e-4, rebuild=False, cache_dir=N
     return out
 
 
-def correct(ring, resp, jd, thx, thy, co, iters=3, rcond_q=1e-2, rcond_s=1e-2, skew=True, tune=None):
+def correct(ring, resp, jd, thx, thy, co, iters=3, rcond_q=1e-2, rcond_s=1e-2, skew=True, tune=None, orbit_sel=None,
+            orbit_rcond=1e-2):
     """LOCO на машине (кольцо в состоянии после коррекции орбиты: базовые возмущения + кики thx/thy).
     Итерация: ORM около орбиты → Δk₁ = −Jq⁺·(m − m₀), k_s = −Js⁺·(c − c₀) → базовые DK/DSK → SVD-доводка орбиты
     (→ коррекция тюнов семействами tune, если дана). Возврат dict(co, thx, thy, dk, ks, rel_m, rel_c, nu) —
@@ -147,7 +148,7 @@ def correct(ring, resp, jd, thx, thy, co, iters=3, rcond_q=1e-2, rcond_s=1e-2, s
         if skew:
             ks = ks - Ps @ (c - jd["c0"])
         ring.set_base(base())
-        co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=3)
+        co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=3, rcond=orbit_rcond, sel=orbit_sel)
         if co is None:
             return dict(co=None, thx=thx, thy=thy, dk=dk, ks=ks, rel_m=rel_m, rel_c=rel_c, nu=nu)
         if tune is not None:
@@ -156,7 +157,7 @@ def correct(ring, resp, jd, thx, thy, co, iters=3, rcond_q=1e-2, rcond_s=1e-2, s
                 d = np.linalg.solve(tune["J"], tune["target"] - nu)
                 kf += float(d[0]); kd += float(d[1])
                 ring.set_base(base())
-                co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=2)
+                co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=2, rcond=orbit_rcond, sel=orbit_sel)
                 if co is None:
                     return dict(co=None, thx=thx, thy=thy, dk=dk, ks=ks, rel_m=rel_m, rel_c=rel_c, nu=nu)
     nu = oc.frac_tunes(ring, co)

@@ -6847,6 +6847,129 @@ class TestGirdersAndBootstrap(unittest.TestCase):
             self.assertAlmostEqual(got[j] / v, -1.0, delta=0.05)
         self.assertLess(lr["rel_m"][-1], 0.02 * lr["rel_m"][0])
 
+    def test_track_from_element_bitwise(self):
+        """Старт с выхода элемента k (CppRing.track_tbt_from: остаток оборота + обороты) продолжает обычный трек
+        бит-в-бит — без ВЧ и с ВЧ и излучением (ВЧ в конце пролёта остаётся у плоскости)."""
+        import ring_cpp
+        from synchrotronsim.convergence import cockpit_slices
+        z = np.array([[3e-4, 1e-5, -2e-4, 2e-6, 0.0, 2e-3], [-1e-4, 0.0, 1e-4, 0.0, 0.0, -1e-3]])
+        for extra in ({}, dict(rf=dict(volt_mv=8.0, harmonic=1296, phase_deg=165.0), sr=True)):
+            r = ring_cpp.CppRing(lattice=26, design_mev=6000.0, nsl=8, order=4,
+                                 nsl_dev=dict(cockpit_slices(26)[0]), **extra)
+            self.addCleanup(r.close)
+            r.set_threads(0)
+            full = r.track_tbt(z, 3)
+            el = r.track_elements(z)
+            for k in (0, 627, r.n_mag - 1):
+                tr = r.track_tbt_from(el[:, k, :], k, 2, t0=0.0)
+                self.assertTrue(np.array_equal(tr[:, 1:4].view(np.uint64), full[:, 1:4].view(np.uint64)), (k, extra))
+
+    @unittest.skipUnless(os.path.exists(r"C:\Program Files\APS\Elegant x64\touschekLifetime.exe"), "нет elegant")
+    def test_touschek_matches_elegant(self):
+        """touschek.py (Пивински) = elegant touschekLifetime на оптике реш. 26 и переменном аксептансе (≤ 1e-5)."""
+        import subprocess, tempfile, shutil, re, struct
+        import ring_analysis as ra, touschek as T
+        r = self._ideal_tight()
+        tw = ra.twiss(r)
+        s = np.asarray(tw["s"]); n = s.size
+        opt = {k: np.asarray(tw[k]) for k in ("betax", "alphax", "etax", "etaxp", "betay", "alphay", "etay", "etayp")}
+        b = T.beam(6000.0, 42e-12, 4.2e-12, 1.0e-3, 2.77e-3, 2.311e10)
+        w = np.abs(opt["etax"]) / np.abs(opt["etax"]).max()
+        dp, dn = 0.03 - 0.01 * w, -(0.025 - 0.008 * w)
+        mine = T.lifetime(s, *T.local_rates(opt, b, dp, dn)) / 3600
+        d = tempfile.mkdtemp(prefix="ss_tl_"); self.addCleanup(shutil.rmtree, d, True)
+        d = d.replace("\\", "/")                                   # SDDS-парсер аргументов ест «\»
+
+        def sdds(path, params, cols, data):
+            with open(path, "w", encoding="ascii") as f:
+                f.write("SDDS1\n")
+                for nm in params:
+                    f.write(f"&parameter name={nm}, type=double, &end\n")
+                for nm, ty in cols:
+                    f.write(f"&column name={nm}, type={ty}, &end\n")
+                f.write("&data mode=ascii, &end\n")
+                for nm in params:
+                    f.write(f"{float(params[nm]):.17g}\n")         # не repr: у numpy 2 он «np.float64(…)»
+                f.write(f"{n}\n")
+                for i in range(n):
+                    f.write(" ".join(f"{float(data[nm][i]):.17g}" if ty == "double" else str(data[nm][i])
+                                     for nm, ty in cols) + "\n")
+        names = [f"E{i}" for i in range(n)]
+        sdds(d + "/r.twi", dict(pCentral=float(np.sqrt(b["bg2"])), taux=1.0, tauy=1.0, ex0=b["ex"], Sdelta0=b["sp"]),
+             [("s", "double")] + [(k, "double") for k in opt] + [("ElementName", "string"), ("ElementType", "string"),
+                                                                 ("ElementOccurence", "long")],
+             dict(s=s, **opt, ElementName=names, ElementType=["MARK"] * n, ElementOccurence=[1] * n))
+        sdds(d + "/r.mmap", {}, [("s", "double"), ("deltaPositive", "double"), ("deltaNegative", "double"),
+                                 ("ElementName", "string")], dict(s=s, deltaPositive=dp, deltaNegative=dn, ElementName=names))
+        exe = r"C:\Program Files\APS\Elegant x64\touschekLifetime.exe"
+        g = lambda v: f"{float(v):.17g}"
+        p = subprocess.run([exe, d + "/r.tl", f"-twiss={d}/r.twi", f"-aperture={d}/r.mmap", f"-particles={g(b['N'])}",
+                            f"-emityInput={g(b['ey'])}", f"-emitInput={g(b['ex'])}", f"-deltaInput={g(b['sp'])}",
+                            f"-length={g(b['ss'] * 1e3)}", "-ignoreMismatch=silently"], capture_output=True, text=True,
+                           timeout=600)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        raw = open(d + "/r.tl", "rb").read()
+        end = raw.index(b"\n", raw.index(b"&data")) + 1
+        pos = end + 4; ref = None
+        for m in re.finditer(r"&parameter\s+(.*?)&end", raw[:end].decode("latin-1"), re.S):
+            body = m.group(1)
+            if "fixed_value" in body:
+                continue
+            nm = re.search(r"name=([^,\s]+)", body).group(1); ty = re.search(r"type=([^,\s]+)", body).group(1)
+            if ty == "double":
+                v = struct.unpack_from("<d", raw, pos)[0]; pos += 8
+            elif ty == "string":
+                ln = struct.unpack_from("<i", raw, pos)[0]; pos += 4 + ln; v = None
+            else:
+                pos += 4; v = None
+            if nm == "tLifetime":
+                ref = v
+        self.assertIsNotNone(ref)
+        self.assertAlmostEqual(mine / ref, 1.0, delta=1e-5)
+
+    def test_lma_track_boundary(self):
+        """Аксептанс трекингом (touschek.lma_track): δ+ > 0 > δ−, в пределах сетки; на найденной границе частица
+        выживает, на шаг мелкой сетки дальше — нет (граница — последний выживший до первой потери)."""
+        import ring_cpp, ring_analysis as ra, touschek as T
+        from synchrotronsim.convergence import cockpit_slices
+        r = ring_cpp.CppRing(lattice=26, design_mev=6000.0, nsl=8, order=4, nsl_dev=dict(cockpit_slices(26)[0]),
+                             rf=dict(volt_mv=8.0, harmonic=1296, phase_deg=165.0), sr=True)
+        self.addCleanup(r.close)
+        r.set_threads(0)
+        co6 = ra.closed_orbit(r, dims=6)
+        rows = np.array([10, 30])
+        turns, dmax, coarse, fine = 64, 0.09, 6, 3
+        dp, dn = T.lma_track(r, rows, co6, turns=turns, dmax=dmax, coarse=coarse, fine=fine)
+        self.assertTrue(np.all(dp > 0) and np.all(dn < 0) and np.all(dp <= dmax) and np.all(-dn <= dmax))
+        el = r.track_elements([co6])[0]
+        grid = np.linspace(dmax / coarse, dmax, coarse)
+
+        def alive(k, d):
+            st = np.tile(el[k], (1, 1)); st[0, 5] += d
+            return bool(np.all(np.isfinite(r.track_tbt_from(st, int(k), turns, t0=float(co6[4]))[0, -1, :])))
+        for i, k in enumerate(rows):
+            for d, sgn in ((dp[i], 1), (dn[i], -1)):
+                if abs(d) >= dmax:
+                    continue
+                # та же сетка, что в lma_track (бит-в-бит — у границы выживание хаотично)
+                hi = grid[np.searchsorted(grid, abs(d), side="right")]
+                lo = grid[np.searchsorted(grid, abs(d), side="right") - 1] if abs(d) >= grid[0] else 0.0
+                cand = np.r_[np.linspace(lo, hi, fine + 2)[1:-1], hi]
+                nxt = cand[cand > abs(d)][0]
+                self.assertTrue(alive(k, d), (k, d))
+                self.assertFalse(alive(k, sgn * nxt), (k, d, nxt))
+
+    def test_lma_linear_limits(self):
+        """Линейный аксептанс: где H = 0 (нет дисперсии) — предел ВЧ; иначе a·√(γ_ref/H) и не больше δ_RF."""
+        import touschek as T
+        opt = dict(betax=np.array([5.0, 5.0, 2.0]), alphax=np.array([0.0, 0.0, 1.0]),
+                   etax=np.array([0.0, 0.1, 0.02]), etaxp=np.array([0.0, 0.0, 0.01]))
+        dp, dn = T.lma_linear(opt, (3e-3, 2e-3), ref_row=0, delta_rf=0.08)
+        self.assertEqual(dp[0], 0.08)
+        H1 = (1 / 5.0) * 0.1 ** 2                                            # → 2e-3·√(0,2/H) = 2 %
+        self.assertAlmostEqual(dp[1], 2e-3 * np.sqrt((1 / 5.0) / H1), places=12)
+        self.assertTrue(np.all(dp <= 0.08) and np.array_equal(dp, dn))
+
     def test_set_base_and_sext_ramp(self):
         """Базовые DK2 переживают apply_perturb (кики коррекции); подъём секступолей с нуля возвращает орбиту
         машины с ошибками APS-U ×0,2 и снимает базовые возмущения на полной силе."""

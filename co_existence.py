@@ -55,6 +55,7 @@ import orbit_correct as oc
 import ring_analysis as ra
 import ring_cpp
 import loco
+import touschek
 
 RES = os.path.join("workspace", "results")
 G = {}                                                        # глобальные рабочего процесса (initializer)
@@ -251,6 +252,25 @@ def machine(task):
                     if lr["co"] is not None:
                         row.update(_kick_stats("loco", lr["thx"], lr["thy"]))
                         row.update(assess(r, lr["co"], "loco", da=do_da))
+                        if "sextorb" not in boot:             # время жизни — на последнем этапе
+                            row.update(_life(r, lr["co"], row, "loco", lr["thx"], lr["thy"]))
+                    if lr["co"] is not None and "sextorb" in boot:   # орбита по секступолям + LOCO с той же целью
+                        rows_s, rc = G["sext_rows"], G["sextorb_rcond"]
+                        try:
+                            c2, tx, ty = oc.refine(r, resp, lr["thx"], lr["thy"], lr["co"][:4], iters=4, rcond=rc,
+                                                   sel=rows_s)
+                            l2 = (loco.correct(r, resp, _loco_jd(), tx, ty, c2, iters=G["loco_iters"],
+                                               rcond_q=G["loco_rcond"], tune=G.get("tune"), orbit_sel=rows_s,
+                                               orbit_rcond=rc) if c2 is not None else dict(co=None))
+                        except Exception as e:
+                            l2 = dict(co=None); row["sorb_error"] = f"{type(e).__name__}: {e}"[:200]
+                        row["sorb_ok"] = int(l2["co"] is not None)
+                        if l2["co"] is not None:
+                            o = r.track_elements([l2["co"]])[0]
+                            row.update(sorb_sx=oc.rms(o[G["sext_idx"], 0]), sorb_sy=oc.rms(o[G["sext_idx"], 2]))
+                            row.update(_kick_stats("sorb", l2["thx"], l2["thy"]))
+                            row.update(assess(r, l2["co"], "sorb", da=do_da))
+                            row.update(_life(r, l2["co"], row, "sorb", l2["thx"], l2["thy"]))
         finally:
             r.close()
         if "homotopy" in boot:
@@ -271,6 +291,58 @@ def machine(task):
     row["sec"] = round(time.time() - t0, 2)
     row["mem_mb"] = round(private_mb())
     return row
+
+
+def _tile(s, sc, y, period):
+    """Значения y в точках sc одной ячейки → на все строки кольца s по периодичности (линейная интерполяция)."""
+    s0 = sc[0]
+    ph = (np.asarray(sc) - s0) % period
+    o = np.argsort(ph); ph, y = ph[o], np.asarray(y)[o]
+    x = (np.asarray(s) - s0) % period
+    return np.interp(x, np.r_[ph - period, ph, ph + period], np.r_[y, y, y])
+
+
+def _life(ring, co, row, tag, thx=None, thy=None):
+    """Время жизни Тушека [ч] у машины с ДА (env «touschek»): оптика около орбиты + локальный импульсный
+    аксептанс. Режим track — трекингом (touschek.lma_track) в точках одной ячейки на копии машины с ВЧ и
+    излучением (те же базовые возмущения и кики thx/thy), по ячейкам — периодически; linear — грубая линейная
+    оценка (на идеале завышает время жизни ×20 — только для сравнения). Пучок — с идеала."""
+    tb = G.get("touschek")
+    if tb is None or f"{tag}_da_xp" not in row:
+        return {}
+    try:
+        tw = ra.twiss(ring, orbit=co)
+    except Exception:
+        return {f"{tag}_life_err": "оптика неустойчива"}
+    opt = {k: np.asarray(tw[k]) for k in ("betax", "alphax", "etax", "etaxp", "betay", "alphay", "etay", "etayp")}
+    s = np.asarray(tw["s"]); C = ring.circumference
+    if tb["mode"] == "track":
+        inf = G["inf"]
+        rr = ring_cpp.CppRing(lattice=inf["_id"], design_mev=inf["energy_mev"], nsl=G["nsl"], order=4,
+                              nsl_dev=dict(G["nsl_dev"] or {}), ws=ring.ws, sr=True,
+                              rf=dict(volt_mv=inf["rf"][0], harmonic=inf["rf"][1], phase_deg=tb["phase"]))
+        try:
+            rr.set_threads(1)
+            rr.set_base(list(ring._perturb))
+            corr = G["resp"]["corr"]
+            rr.apply_perturb(kicks=list(zip(corr, np.asarray(thx).tolist())),
+                             vkicks=list(zip(corr, np.asarray(thy).tolist())))
+            co6 = ra.closed_orbit(rr, dims=6)
+            if not np.all(np.isfinite(co6)):
+                return {f"{tag}_life_err": "нет 6D-орбиты"}
+            dpc, dnc = touschek.lma_track(rr, tb["rows"], co6, turns=tb["turns"], coarse=tb["coarse"], fine=tb["fine"])
+        finally:
+            rr.close()
+        per = C / tb["cells"]
+        dp, dn = _tile(s, s[tb["rows"]], dpc, per), _tile(s, s[tb["rows"]], dnc, per)
+        extra = {f"{tag}_lma_p_med": float(np.median(dpc)), f"{tag}_lma_n_med": float(np.median(dnc)),
+                 f"{tag}_lma_p_min": float(np.min(dpc)), f"{tag}_lma_n_max": float(np.max(dnc))}
+    else:
+        da = (row[f"{tag}_da_xp"], row[f"{tag}_da_xm"])
+        dp, dn = touschek.lma_linear(opt, da, 0, tb["delta_rf"])
+        extra = {f"{tag}_lma_p_min": float(np.min(dp))}
+    Rp, Rm = touschek.local_rates(opt, tb["beam"], dp, dn)
+    return {f"{tag}_life_h": touschek.lifetime(s, Rp, Rm, C) / 3600.0, **extra}
 
 
 def _loco_jd():
@@ -342,6 +414,33 @@ def environment(args):
                nonlin=nonlin, ideal_nu=(float(tw["nux"]), float(tw["nuy"])))
     if args.boot:
         env["resp"] = oc.cached_response_matrix(ideal, lat)
+    if "sextorb" in args.boot:
+        env["sext_rows"] = oc.target_rows(env.get("resp") or oc.cached_response_matrix(ideal, lat), ("sext",),
+                                          list(ideal.kinds))
+        env["sext_idx"] = np.array([j for j, k in enumerate(ideal.kinds) if k == "sext"], int)
+        env["sextorb_rcond"] = args.sextorb_rcond
+    if args.touschek and args.da_seeds > 0:                   # пучок для быстрой оценки Тушека — с идеала
+        ideal.rf = dict(volt_mv=inf["rf"][0], harmonic=inf["rf"][1])
+        try:
+            rad = fr.radiation(ideal, inf)
+        finally:
+            ideal.rf = None
+        E, V, h = inf["energy_mev"], inf["rf"][0], inf["rf"][1]
+        sz = ideal.circumference * rad["Sdelta0"] * np.sqrt(abs(rad["alphac"]) * E
+                                                             / (2 * np.pi * h * np.sqrt(V ** 2 - rad["U0"] ** 2)))
+        N = args.bunch_ma * 1e-3 * ideal.circumference / touschek.C_LIGHT / touschek.E_CHARGE
+        ex = rad["ex0"]
+        kinds = list(ideal.kinds); devs = [str(m.dev) for m in ideal.mags]
+        per_cell = ideal.n_mag // inf["superperiods"] + 1
+        cell = [i for i in range(min(per_cell, ideal.n_mag)) if not (devs[i].endswith(("UPM", "UPP")) and i % 6)]
+        env["touschek"] = dict(beam=touschek.beam(E, ex, args.coupling * ex, rad["Sdelta0"], sz, N),
+                               delta_rf=touschek.rf_acceptance(V, rad["U0"], rad["alphac"], h, E),
+                               mode=args.touschek, phase=args.rf_phase, turns=args.lma_turns,
+                               rows=np.array(cell[::args.lma_stride], int), cells=inf["superperiods"],
+                               coarse=args.lma_coarse, fine=args.lma_fine)
+        env["touschek_note"] = (f"Тушек ({args.touschek}, точек аксептанса {len(env['touschek']['rows'])}): {args.bunch_ma} мА/сгусток (N = {N:.3g}), εx {ex * 1e12:.1f} пм, "
+                                f"κ {args.coupling}, σδ {rad['Sdelta0']:.2e}, σs {sz * 1e3:.2f} мм, "
+                                f"δ_RF {env['touschek']['delta_rf'] * 100:.2f} %")
     if "loco" in args.boot:
         sel = loco.setup(ideal, corr_step=args.loco_corr_step, skew_step=args.loco_skew_step)
         ideal.set_threads(0)
@@ -410,11 +509,21 @@ def main():
                     help="tight — набор срезов по типам кокпита (workspace/configs/slices_<N>.json)")
     ap.add_argument("--turns", type=int, default=512, help="оборотов для ДА")
     ap.add_argument("--da-seeds", type=int, default=30, help="ДА считать у первых N машин каждой доли (0 — нигде)")
-    ap.add_argument("--boot", default="", help="бутстрап: thread,homotopy,sext[,loco — после sext]")
+    ap.add_argument("--boot", default="", help="бутстрап: thread,homotopy,sext[,loco — после sext][,sextorb — после loco]")
     ap.add_argument("--loco-iters", type=int, default=3)
     ap.add_argument("--loco-rcond", type=float, default=1e-2)
     ap.add_argument("--loco-corr-step", type=int, default=5, help="LOCO: каждый N-й корректор")
     ap.add_argument("--loco-skew-step", type=int, default=4, help="LOCO: скью-обмотка на каждом N-м квадруполе")
+    ap.add_argument("--sextorb-rcond", type=float, default=3e-3, help="орбита по секступолям: обрезка SVD")
+    ap.add_argument("--touschek", choices=("track", "linear"), default=None,
+                    help="время жизни Тушека у машин с ДА: track — импульсный аксептанс трекингом в ячейке (как "
+                         "elegant momentum_aperture), linear — грубая линейная оценка (завышает в разы)")
+    ap.add_argument("--lma-turns", type=int, default=512, help="оборотов для импульсного аксептанса")
+    ap.add_argument("--lma-stride", type=int, default=2, help="каждая N-я точка ячейки")
+    ap.add_argument("--lma-coarse", type=int, default=12); ap.add_argument("--lma-fine", type=int, default=6)
+    ap.add_argument("--rf-phase", type=float, default=165.0, help="фаза ВЧ для трекинга аксептанса, °")
+    ap.add_argument("--bunch-ma", type=float, default=1.0, help="ток сгустка для Тушека, мА")
+    ap.add_argument("--coupling", type=float, default=0.1, help="εy/εx для Тушека")
     ap.add_argument("--boot-fracs", default="", help="доли для бутстрапа (пусто — все)")
     ap.add_argument("--tune-fam", default="QF1A,QF1E:QD2A,QD2E",
                     help="семейства квадруполей для коррекции тюнов при подъёме секступолей «F:D» (по окончанию "
@@ -427,11 +536,13 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     fracs = [float(v) for v in args.fracs.split(",") if v.strip()]
     boot = tuple(m.strip() for m in args.boot.split(",") if m.strip())
-    bad = [m for m in boot if m not in ("thread", "homotopy", "sext", "loco")]
+    bad = [m for m in boot if m not in ("thread", "homotopy", "sext", "loco", "sextorb")]
+    if "sextorb" in boot and "loco" not in boot:
+        raise SystemExit("--boot sextorb идёт после LOCO: добавьте sext,loco")
     if "loco" in boot and "sext" not in boot:
         raise SystemExit("--boot loco идёт после подъёма секступолей: добавьте sext")
     if bad:
-        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext, loco)")
+        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext, loco, sextorb)")
     bfr = {float(v) for v in args.boot_fracs.split(",") if v.strip()} or set(fracs)
     t0 = time.time()
     env = environment(args)
@@ -442,6 +553,7 @@ def main():
           + (f"; β в серединах ИД {env['b_id'][0]:.2f}/{env['b_id'][1]:.2f} м ({env['idc'].size} шт.)" if env["b_id"] else "")
           + (f"; {env['tune_note']}" if env.get("tune_note") else "")
           + (f"; {env['loco_note']}" if env.get("loco_note") else "")
+          + (f"; {env['touschek_note']}" if env.get("touschek_note") else "")
           + f"; подготовка {time.time() - t0:.0f} с", flush=True)
     tasks = [(f, args.seed0 + s, boot if f in bfr else (), s < args.da_seeds) for f in fracs for s in range(args.seeds)]
     out = args.out or os.path.join(RES, f"co_existence_exp{args.lattice}{('_' + args.tag) if args.tag else ''}.csv")
@@ -482,7 +594,7 @@ def main():
                 cutoff=args.cutoff, girder_gap=args.girder_gap, n_girders=len(g) if g else 0,
                 n_bodies=len(env["bodies"] or []), n_skip=len(env["skip"]), nsl=args.nsl,
                 slices=env["slices_note"], ideal_nu=env["ideal_nu"], b_id=env["b_id"], n_id=int(env["idc"].size),
-                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"), loco=env.get("loco_note"),
+                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"), loco=env.get("loco_note"), touschek=env.get("touschek_note"),
                 thread_ap_mm=args.thread_ap, minutes=round((time.time() - t0) / 60, 1))
     with open(os.path.splitext(out)[0] + "_meta.json", "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)

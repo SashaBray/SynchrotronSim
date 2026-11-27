@@ -258,11 +258,23 @@ def _set_kicks(ring, corr, thx, thy):
                        vkicks=list(zip(corr, np.asarray(thy).tolist())))
 
 
-def refine(ring, resp, thx, thy, seed_co, iters=4, rcond=1e-2):
+def target_rows(resp, kinds, ring_kinds):
+    """Позиции в resp["bpm"] строк-выходов элементов вида kinds (строка j = выход элемента j) — цель для
+    refine(sel=…): например, орбита в секступолях вместо всех точек наблюдения."""
+    want = {j for j, k in enumerate(ring_kinds) if k in kinds}
+    return np.array([p for p, row in enumerate(resp["bpm"]) if int(row) in want], int)
+
+
+def refine(ring, resp, thx, thy, seed_co, iters=4, rcond=1e-2, sel=None):
     """SVD-доводка орбиты от АБСОЛЮТНЫХ уставок (thx, thy) с посевом Ньютона seed_co (4-вектор). Ring остаётся
-    с итоговыми киками. Возврат (co, thx, thy); co = None, если орбита потерялась."""
-    corr, bpm = resp["corr"], resp["bpm"]
-    Px = np.linalg.pinv(resp["Rx"], rcond=rcond); Py = np.linalg.pinv(resp["Ry"], rcond=rcond)
+    с итоговыми киками. Возврат (co, thx, thy); co = None, если орбита потерялась.
+    sel — позиции строк resp["bpm"], по которым гасится орбита (None — все; target_rows — например, только
+    секступоли: штатная коррекция по всем точкам оставляет в секступолях орбиту, которая и режет ДА)."""
+    corr, bpm = resp["corr"], np.asarray(resp["bpm"])
+    Rx, Ry = resp["Rx"], resp["Ry"]
+    if sel is not None:
+        Rx, Ry, bpm = Rx[sel], Ry[sel], bpm[sel]
+    Px = np.linalg.pinv(Rx, rcond=rcond); Py = np.linalg.pinv(Ry, rcond=rcond)
     thx, thy = np.array(thx, float), np.array(thy, float)
     for _ in range(iters):
         _set_kicks(ring, corr, thx, thy)

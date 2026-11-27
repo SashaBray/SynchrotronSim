@@ -319,14 +319,15 @@ def fig_loco_table(lc):
                          "до → после, медианы", widths=[0.5, 0.6, 1, 1.2, 1.1, 1.1, 1, 1, 1, 1, 1.1, 1])
 
 
-def fig_stages(raw, boot, lc, ideal_da=None):
+def fig_stages(raw, boot, lc, ideal_da=None, lf=None):
     """Медианная ДА по этапам наладки от f: без коррекции (машины с орбитой), после орбиты (подъём секступолей
     + тюн), после LOCO; пунктир — идеальная машина."""
     fig = go.Figure()
     for rows, key, name, c, dash in ((raw, "raw", "без коррекции (машины с орбитой)", C[5], "dot"),
                                      (boot or lc, "sext", "после орбиты + тюна", C[2], "dash"),
-                                     (lc, "loco", "после LOCO", C[3], "solid")):
-        if not rows:
+                                     (lc, "loco", "после LOCO", C[3], "solid"),
+                                     (lf or lc, "sorb", "после орбиты по секступолям + LOCO", C[4], "solid")):
+        if not rows or not any(f"{key}_da_xp" in r for r in rows):
             continue
         fr_, g = by_frac(rows)
         for pl, sym in (("x", "circle"), ("y", "diamond")):
@@ -349,7 +350,70 @@ def fig_stages(raw, boot, lc, ideal_da=None):
     return fig
 
 
-def build(raw, boot, meta, lc=None):
+APSU_LIFE = {"после подъёма секступолей (рис. 16)": (0.08, 0.26), "после коррекции орбиты (рис. 18)": (0.28, 0.5)}
+
+
+def fig_sorb_table(lc):
+    """Орбита, нацеленная на секступоли (+ LOCO с той же целью) против штатной: орбита в секступолях, биения, ДА,
+    время жизни Тушека — медианы по машинам."""
+    bf, bg = by_frac(lc)
+
+    def med(rr, k, s_, fmt="{:.2f}"):
+        v = col(rr, k)
+        return fmt.format(np.median(v) * s_) if v.size else "—"
+
+    def ar(rr, a, b, s_, fmt="{:.2f}"):
+        return f"{med(rr, a, s_, fmt)} → {med(rr, b, s_, fmt)}"
+    cells = [[f"{f:.2f}" for f in bf],
+             [f"{sum(r.get('sorb_ok', 0) for r in bg[f]):.0f}/{sum(1 for r in bg[f] if 'sorb_ok' in r)}" for f in bf],
+             [f"{med(bg[f], 'sorb_sx', 1e6, '{:.0f}')}/{med(bg[f], 'sorb_sy', 1e6, '{:.0f}')}" for f in bf],
+             [ar(bg[f], "loco_orb_x", "sorb_orb_x", 1e6, "{:.0f}") for f in bf],
+             [ar(bg[f], "loco_bb_x", "sorb_bb_x", 100, "{:.1f}") + " / " + ar(bg[f], "loco_bb_y", "sorb_bb_y", 100, "{:.1f}")
+              for f in bf],
+             [ar(bg[f], "loco_da_xp", "sorb_da_xp", 1e3) for f in bf],
+             [ar(bg[f], "loco_da_yp", "sorb_da_yp", 1e3) for f in bf],
+             [ar(bg[f], "loco_life_h", "sorb_life_h", 1) for f in bf],
+             [f"{med(bg[f], 'sorb_kx_max', 1e6, '{:.0f}')}/{med(bg[f], 'sorb_ky_max', 1e6, '{:.0f}')}" for f in bf]]
+    return _table(["f", "прошло", "орбита в секст. после, мкм x/y", "орбита в BPM x: LOCO → секст., мкм",
+                   "биения x / y, %", "ДА +x, мм", "ДА +y, мм", "время жизни, ч", "корр. макс, мкрад x/y"], cells,
+                  "Орбита по секступолям + LOCO с той же целью (после штатного LOCO) — медианы, штатный → нацеленный",
+                  widths=[0.4, 0.5, 1.1, 1.2, 1.6, 1, 1, 1, 1])
+
+
+def fig_life(lc, meta):
+    """Время жизни Тушека по машинам (функция распределения) против APS-U (рис. 16, 18: 10-й процентиль и медиана)."""
+    fig = go.Figure()
+    bf, bg = by_frac(lc)
+    k = 0
+    for f in bf:
+        for key, name, dash in (("loco_life_h", "LOCO", "solid"), ("sorb_life_h", "секст. орбита + LOCO", "dot")):
+            v = np.sort(col(bg[f], key))
+            if not v.size:
+                continue
+            y = np.arange(1, v.size + 1) / v.size
+            fig.add_trace(go.Scatter(x=v, y=y, mode="lines+markers", name=f"f = {f:.2f}: {name} ({v.size} машин)",
+                                     line=dict(color=C[k % len(C)], width=2, dash=dash, shape="hv"),
+                                     marker=dict(size=6),
+                                     hovertemplate="время жизни %{x:.3f} ч<br>доля машин ≤ %{y:.2f}<extra></extra>"))
+        k += 1
+    for i, (name, (p10, med)) in enumerate(APSU_LIFE.items()):
+        fig.add_trace(go.Scatter(x=[p10, med], y=[0.1, 0.5], mode="markers", name=f"APS-U {name}",
+                                 marker=dict(size=12, symbol="x" if i == 0 else "star", color=C[1]),
+                                 hovertemplate="APS-U: %{x} ч при доле %{y}<extra></extra>"))
+    il = meta.get("ideal_life_h")
+    if il:
+        fig.add_trace(go.Scatter(x=[il, il], y=[0, 1], mode="lines", name=f"идеальная машина {il:.2f} ч",
+                                 line=dict(color="#777", width=1, dash="dash"),
+                                 hovertemplate="идеал: %{x:.2f} ч<extra></extra>"))
+    note = meta.get("touschek_note") or ""
+    fig.update_layout(title="Время жизни Тушека по машинам (≈ рис. 16, 18 APS-U)" + (f"<br><sup>{note}</sup>" if note else ""),
+                      xaxis_title="время жизни, ч", yaxis_title="доля машин", xaxis_type="log",
+                      legend=dict(orientation="h", y=-0.22, x=0))
+    ta._grid(fig)
+    return fig
+
+
+def build(raw, boot, meta, lc=None, lf=None):
     figs = [(fig_conditions(raw, boot, meta), 580), (fig_existence(raw, boot), 640)]
     if boot:
         figs.append((fig_boot_table(boot), 170 + 52 * len({r["frac"] for r in boot})))
@@ -357,7 +421,13 @@ def build(raw, boot, meta, lc=None):
             figs.append((fig_linear_orbit(boot, meta.get("boot_meta", {})), 560))
     if lc:
         figs.append((fig_loco_table(lc), 170 + 52 * len({r["frac"] for r in lc})))
-        figs.append((fig_stages(raw, boot, lc, meta.get("ideal_da")), 560))
+        figs.append((fig_stages(raw, boot, lc, meta.get("ideal_da"), lf), 560))
+    lf = lf or []
+    if any("sorb_ok" in r for r in lf):
+        figs.append((fig_sorb_table(lf), 170 + 52 * len({r["frac"] for r in lf})))
+    if any("loco_life_h" in r or "sorb_life_h" in r for r in lf):
+        figs.append((fig_life(lf, dict(meta.get("life_meta", {}), **{k: meta[k] for k in ("ideal_life_h",) if k in meta})),
+                     560))
     figs += [(fig_orbit_vs_f(raw), 420),
              (fig_vs_orbit(raw, "raw_bb_x", "raw_bb_y", "Бета-биения от искажения орбиты (≈ рис. 3 слева)",
                            "СКО Δβ/β, %", 100, ylog=True), 440),
@@ -368,6 +438,7 @@ def build(raw, boot, meta, lc=None):
     title = "SynchrotronSim — опыт APS-U: существование замкнутой орбиты при ошибках установки"
     sub = (f"решётка {meta.get('lattice', 26)} · {n} машин без коррекции (орбита у {fo:.0f})"
            + (f" · бутстрап {len(boot)} машин" if boot else "") + (f" · LOCO {len(lc)} машин" if lc else "")
+           + (f" · Тушек {sum(1 for r in lf if 'sorb_life_h' in r or 'loco_life_h' in r)} машин" if lf else "")
            + " · эталон: V. Sajaev, PRAB 22, 040102 (2019)")
     html = ta._assemble(meta.get("lattice", 26), "co", title, sub, figs)
     return html.replace(f"Анализ траектории {meta.get('lattice', 26)}·co", "Опыт APS-U: существование орбиты")
@@ -380,6 +451,8 @@ def main():
     ap.add_argument("--boot", default=None, help="CSV бутстрапа (несколько — через запятую; по умолч. все "
                                                    "co_existence_exp{N}_boot*.csv)")
     ap.add_argument("--loco", default=None, help="CSV серии с LOCO (по умолч. co_existence_exp{N}_loco.csv)")
+    ap.add_argument("--life", default=None, help="CSV серии с орбитой по секступолям и временем жизни Тушека "
+                                                   "(по умолч. co_existence_exp{N}_life.csv)")
     ap.add_argument("--turns", type=int, default=512)
     ap.add_argument("--da-seeds", type=int, default=30)
     ap.add_argument("--out", default=None)
@@ -395,6 +468,9 @@ def main():
     raw, boot = load(rp), [r for p in bps for r in load(p)]
     lp = a.loco or os.path.join(RES, f"co_existence_exp{a.lattice}_loco.csv")
     lc = load(lp)
+    lfp = a.life or os.path.join(RES, f"co_existence_exp{a.lattice}_life.csv")
+    lf = load(lfp)
+    lfm = os.path.splitext(lfp)[0] + "_meta.json"
 
     def meta_of(p):
         m = os.path.splitext(p)[0] + "_meta.json"
@@ -409,7 +485,13 @@ def main():
         ideal = os.path.join(RES, f"co_existence_exp{a.lattice}_ideal.json")
         if os.path.exists(ideal):
             meta["ideal_da"] = json.load(open(ideal, encoding="utf-8")).get("da")
-        f.write(build(raw, boot, meta, lc))
+        if os.path.exists(lfm):
+            meta["life_meta"] = json.load(open(lfm, encoding="utf-8"))
+            meta["life_meta"]["touschek_note"] = meta["life_meta"].get("touschek")
+        il = os.path.join(RES, f"co_existence_exp{a.lattice}_ideal_life.json")
+        if os.path.exists(il):
+            meta["ideal_life_h"] = json.load(open(il, encoding="utf-8")).get("life_h")
+        f.write(build(raw, boot, meta, lc, lf))
     print("→", out)
 
 
