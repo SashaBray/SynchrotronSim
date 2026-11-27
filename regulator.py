@@ -221,56 +221,81 @@ if __name__ == "__main__":
     def rpinv(m):
         return Vc.T @ ((Uc.T @ m) / Sc)                       # помодовая псевдообратная R⁺·m
 
+    def plane(pl):
+        """Модель плоскости pl ∈ {x, y}: отклики BPM/источника на корректоры (H, h) и квадруполи (Hq_, hq_), знак
+        feed-down (сдвиг dx → θx=+K1L·dx, dy → θy=−K1L·dy) и помодовая псевдообратная rp (моды S ≥ 1e-2·S_max
+        своей матрицы). Плоскости в модели развязаны (скью нет)."""
+        if pl == "x":
+            return dict(H=Hc, h=hc, Hq_=Hq, hq_=hq, fd=K1L, rp=rpinv)
+        Hy_, hy_ = R["Hcy"], R["hcy"]
+        Uy, Sy, Vty = np.linalg.svd(Hy_, full_matrices=False)
+        my = Sy >= 1e-2 * Sy[0]
+        Uyc, Syc, Vyc = Uy[:, my], Sy[my], Vty[my, :]
+        return dict(H=Hy_, h=hy_, Hq_=R["Hqy"], hq_=R["hqy"], fd=-K1L, rp=lambda m: Vyc.T @ ((Uyc.T @ m) / Syc))
+
     if "golden" in sys.argv:
         # ПУНКТ 1: фидбэк на ИСТОЧНИК — добавляем рентгеновский BPM источника в цель регулятора,
         # чтобы пробить пол утечки RF-BPM→источник. Сравнение «только RF-BPM» vs «источник-таргет»,
-        # развёртка по шуму X-ray BPM. Помеха — типовая (дрейф+вибрация), быстрый контур.
+        # развёртка по шуму X-ray BPM. Помеха — типовая (дрейф+вибрация), быстрый контур. Обе плоскости.
         # X-ray BPM — по одному на КАЖДЫЙ источник (n_src строк веса WSRC), шум у каждого свой.
         FREV = 2.99792458e8 / 1110.0; TACT_F = 135 / FREV
         SIG_S, RHO_S = 0.5e-6, 0.99999
         FVIB = 50.0; SIG_F = 30e-9; RHO_F = float(np.cos(2 * np.pi * FVIB * TACT_F))
         NOISE, GF, T, WSRC = 0.1e-6, 0.5, 40000, 200.0
-        Raug = np.vstack([Hc, WSRC * hc])                           # RF-BPM + взвешенные источники
-        Pbpm = np.linalg.pinv(Hc, rcond=1e-2)
-        Paug = np.linalg.pinv(Raug, rcond=1e-2)
 
-        def run_g(targeted, sig_x, seed=1):
+        def setup(pl):
+            P = plane(pl)
+            P["Pbpm"] = np.linalg.pinv(P["H"], rcond=1e-2)
+            P["Paug"] = np.linalg.pinv(np.vstack([P["H"], WSRC * P["h"]]), rcond=1e-2)   # RF-BPM + источники
+            return P
+
+        def run_g(P, targeted, sig_x, seed=1):
+            H, h, Hq_, hq_, fd = P["H"], P["h"], P["Hq_"], P["hq_"], P["fd"]
             rng = np.random.default_rng(seed); ds = np.zeros(nquad); dv = np.zeros(nquad)
             th = np.zeros(ncorr); src = np.empty((T, nsrc))
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
                 dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
-                kq = K1L * (ds + dv); st = hc @ th + hq @ kq; src[k] = st
-                m_bpm = Hc @ th + Hq @ kq + NOISE * rng.standard_normal(nmon)
+                kq = fd * (ds + dv); st = h @ th + hq_ @ kq; src[k] = st
+                m_bpm = H @ th + Hq_ @ kq + NOISE * rng.standard_normal(nmon)
                 if targeted:
                     m_aug = np.concatenate([m_bpm, WSRC * (st + sig_x * rng.standard_normal(nsrc))])
-                    th = th - GF * (Paug @ m_aug)
+                    th = th - GF * (P["Paug"] @ m_aug)
                 else:
-                    th = th - GF * (Pbpm @ m_bpm)
-            return src_rms(src[T // 4:]) * 1e6
+                    th = th - GF * (P["Pbpm"] @ m_bpm)
+            return src_bands(src)                                   # (итог, дрейф, вибр), мкм
 
-        print(f"активных мод {na}/{len(S)}; пол утечки (только RF-BPM) = опорный", flush=True)
-        floor = run_g(False, 0.0)
-        print(f"\n  только RF-BPM (пол утечки): {floor:.3f} мкм", flush=True)
-        print(f"\n  источник-таргет, развёртка по шуму X-ray BPM:")
-        print(f"  {'шум X-ray BPM, мкм':>18} | {'источник σ, мкм':>15}")
+        PL = {pl: setup(pl) for pl in ("x", "y")}
+        print(f"активных мод {na}/{len(S)} (x); пол утечки (только RF-BPM) = опорный", flush=True)
+        bstr = lambda b: f"{b[0]:.3f} (дрейф {b[1]:.3f}, вибр {b[2]:.3f})"
+        floors = {pl: run_g(PL[pl], False, 0.0) for pl in PL}
+        print(f"\n  только RF-BPM (пол утечки), мкм: x {bstr(floors['x'])}; y {bstr(floors['y'])}", flush=True)
+        print(f"\n  источник-таргет, развёртка по шуму X-ray BPM (СКО по {nsrc} источникам):")
+        print(f"  {'шум X-ray BPM, мкм':>18} | {'x σ, мкм':>9} | {'y σ, мкм':>9}")
+        zero = None
         for sx in [0.0, 0.02e-6, 0.05e-6, 0.1e-6, 0.2e-6]:
-            print(f"  {sx*1e6:18.2f} | {run_g(True, sx):15.3f}", flush=True)
+            bx, by = run_g(PL["x"], True, sx), run_g(PL["y"], True, sx)
+            print(f"  {sx*1e6:18.2f} | {bx[0]:9.3f} | {by[0]:9.3f}", flush=True)
+            zero = zero or (bx, by)                                 # строка «X-ray BPM без шума»
+        print(f"\n  X-ray BPM без шума, мкм: x {bstr(zero[0])}; y {bstr(zero[1])}", flush=True)
         print("\n[готово golden]", flush=True); sys.exit(0)
 
     if "realistic" in sys.argv:
         # РЕАЛИЗМ: типовые значения 4-го поколения (6 ГэВ, класс СИЛА-26) — ПРЕДПОЛОЖЕНИЯ.
         # Дрейф (тепло) + вибрация (грунт/гирдеры ~50 Гц) + шум BPM; FOFB с лагом привода и ходом, SOFB offload.
+        # Обе плоскости, у каждой своя цель (до 2026-11-27 считалась только x, а сравнивалась с целью y).
         FREV = 2.99792458e8 / 1110.0; TACT_F = 135 / FREV           # FOFB такт ≈ 0.5 мс (2 кГц)
         SIG_S, RHO_S = 0.5e-6, 0.99999                              # дрейф квадруполей ~0.5 мкм, минуты
         FVIB = 50.0; SIG_F = 30e-9; RHO_F = float(np.cos(2 * np.pi * FVIB * TACT_F))  # вибрация ~30 нм, 50 Гц
         NOISE = 0.1e-6; MSOFB = 200; GF = 0.5; ALPHA = 0.1; LD = 1  # BPM шум; SOFB 10 Гц; лаг БП+вихр.токи
-        TGT_Y = 0.1e-6; T = 40000                                   # цель верт. ~10% σ_y(1мкм)
-        print(f"активных мод {na}/{len(S)}; вибрация 50 Гц → ρ_f={RHO_F:.4f}; цель {TGT_Y*1e6:.2f} мкм", flush=True)
+        TGT = {"x": 1.5e-6, "y": 0.1e-6}; T = 40000                 # цели ~10% σ: σ_x≈15 мкм, σ_y≈1 мкм (предполож.)
+        print(f"активных мод {na}/{len(S)} (x); вибрация 50 Гц → ρ_f={RHO_F:.4f}; "
+              f"цели: x {TGT['x']*1e6:.2f}, y {TGT['y']*1e6:.2f} мкм", flush=True)
 
         GS = 0.5                                                    # усиление SOFB (медленный интеграл)
 
-        def run_full(sofb, fofb, stroke=np.inf, seed=1):
+        def run_full(P, sofb, fofb, stroke=np.inf, seed=1):
+            H, h, Hq_, hq_, fd, rp = P["H"], P["h"], P["Hq_"], P["hq_"], P["fd"], P["rp"]
             rng = np.random.default_rng(seed)
             ds = np.zeros(nquad); dv = np.zeros(nquad)
             th_s = np.zeros(ncorr); thf = np.zeros(ncorr); thf_act = np.zeros(ncorr)
@@ -279,11 +304,11 @@ if __name__ == "__main__":
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
                 dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
-                kq = K1L * (ds + dv); th = thf_act + th_s
-                src[k] = hc @ th + hq @ kq
-                m = Hc @ th + Hq @ kq + NOISE * rng.standard_normal(nmon)
+                kq = fd * (ds + dv); th = thf_act + th_s
+                src[k] = h @ th + hq_ @ kq
+                m = H @ th + Hq_ @ kq + NOISE * rng.standard_normal(nmon)
                 if fofb:                                            # быстрый интеграл + лаг привода + ход
-                    thf = thf - GF * rpinv(m); ud = thf
+                    thf = thf - GF * rp(m); ud = thf
                     if LD:
                         qbuf.append(thf.copy()); ud = qbuf.pop(0)
                     thf_act = ALPHA * thf_act + (1 - ALPHA) * ud
@@ -292,30 +317,38 @@ if __name__ == "__main__":
                 if sofb:                                            # медленный интеграл по усреднённой орбите
                     acc += m; nacc += 1
                     if (k + 1) % MSOFB == 0:
-                        th_s = th_s - GS * rpinv(acc / nacc); acc[:] = 0; nacc = 0
+                        th_s = th_s - GS * rp(acc / nacc); acc[:] = 0; nacc = 0
             return src, sat / max(T, 1)
 
-        rms = src_bands                                             # (итог, дрейф, вибр), мкм — СКО по источникам
+        def demand_of(P):
+            """Спрос хода быстрого корректора: медиана max|θ| FOFB-only (ход ∞) по второй половине опыта."""
+            H, Hq_, fd, rp = P["H"], P["Hq_"], P["fd"], P["rp"]
+            rng = np.random.default_rng(1); thf = np.zeros(ncorr); ds = np.zeros(nquad); dv = np.zeros(nquad)
+            dem = []
+            for k in range(T):
+                ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
+                dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
+                thf = thf - GF * rp(H @ thf + Hq_ @ (fd * (ds + dv)) + NOISE * rng.standard_normal(nmon))
+                if k > T // 2:
+                    dem.append(np.max(np.abs(thf)))
+            return float(np.median(dem))
 
-        # ход быстрого корректора: 35% от спроса (замер по FOFB-only ход∞)
-        _, _ = run_full(False, True)
-        demand = []
-        rng = np.random.default_rng(1); thf = np.zeros(ncorr); ds = np.zeros(nquad); dv = np.zeros(nquad)
-        for k in range(T):
-            ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
-            dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
-            thf = thf - GF * rpinv(Hc @ thf + Hq @ (K1L * (ds + dv)) + NOISE * rng.standard_normal(nmon))
-            if k > T // 2:
-                demand.append(np.max(np.abs(thf)))
-        stroke = 0.35 * float(np.median(demand))
-        print(f"ход быстрого корректора: лимит {stroke:.2e} рад (35% спроса)", flush=True)
-        print(f"\n{'режим':>22} | {'источник σ':>10} | {'дрейф':>6} | {'вибр':>6} | насыщ | цель 0.1")
-        for name, so, fo in [("выкл", False, False), ("только SOFB", True, False),
-                             ("только FOFB", False, True), ("SOFB+FOFB", True, True)]:
-            s, sat = run_full(so, fo, stroke=stroke if fo else np.inf)
-            tot, dr, vb = rms(s)
-            ok = "✓" if tot < TGT_Y * 1e6 else "✗"
-            print(f"{name:>22} | {tot:10.3f} | {dr:6.3f} | {vb:6.3f} | {sat*100:4.1f}% | {ok}", flush=True)
+        PL = {pl: plane(pl) for pl in ("x", "y")}
+        dem = {pl: demand_of(PL[pl]) for pl in PL}
+        # ход — свойство железа (одни корректоры на обе плоскости): 35% от спроса по x, как раньше
+        stroke = 0.35 * dem["x"]
+        print(f"ход быстрого корректора: лимит {stroke:.2e} рад (35% спроса x); спрос x {dem['x']:.2e}, "
+              f"y {dem['y']:.2e} рад", flush=True)
+        for pl in ("x", "y"):
+            tg = TGT[pl] * 1e6
+            print(f"\n  плоскость {pl} (СКО по {nsrc} источникам, мкм)")
+            print(f"{'режим':>22} | {'источник σ':>10} | {'дрейф':>6} | {'вибр':>6} | насыщ | цель {tg:g}")
+            for name, so, fo in [("выкл", False, False), ("только SOFB", True, False),
+                                 ("только FOFB", False, True), ("SOFB+FOFB", True, True)]:
+                s, sat = run_full(PL[pl], so, fo, stroke=stroke if fo else np.inf)
+                tot, dr, vb = src_bands(s)
+                ok = "✓" if tot < tg else "✗"
+                print(f"{name:>22} | {tot:10.3f} | {dr:6.3f} | {vb:6.3f} | {sat*100:4.1f}% | {ok}", flush=True)
         print("\n[готово realistic]", flush=True); sys.exit(0)
 
     if "twoloop" in sys.argv:
