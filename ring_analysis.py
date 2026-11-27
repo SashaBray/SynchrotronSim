@@ -414,6 +414,35 @@ def tunes_from_matrix(M, strict=True):
     return tuple(out)
 
 
+def eigen_tunes(M):
+    """Дробные частоты СОБСТВЕННЫХ мод поперечного блока M[:4, :4] — то, что видит измеритель тюна (пики спектра
+    пооборотных показаний); при связанных плоскостях следы блоков 2×2 (tunes_from_matrix) — не частоты.
+    Мода → плоскость по симплектическому весу собственного вектора w_p = |Im(v_pᴴ·J·v_p)| (действие моды в
+    плоскости); у собственного числа с Im λ > 0 частота arg λ/2π ∈ (0, ½), а сторона ν / 1 − ν — по знаку Крейна
+    Im(vᴴ·J₄·v) (в пределе без связи совпадает с выбором по знаку R12 в tunes_from_matrix). Неустойчивая мода —
+    вещественное λ или |λ| ≠ 1 сверх численной несимплектичности матрицы (‖MᵀJM − J‖, разности) — даёт NaN.
+    Возврат (νx, νy, доля_x моды x, доля_y моды y)."""
+    m = np.asarray(M, float)[:4, :4]
+    J2 = np.array([[0.0, 1.0], [-1.0, 0.0]])
+    J4 = np.zeros((4, 4)); J4[:2, :2] = J2; J4[2:, 2:] = J2
+    tol = max(1e-9, 10.0 * float(np.max(np.abs(m.T @ J4 @ m - J4))))
+    lam, vec = np.linalg.eig(m)
+    up = [k for k in range(4) if lam[k].imag > 0]
+    if len(up) != 2:                                         # вещественная пара: полуцелый/целый резонанс
+        return float("nan"), float("nan"), float("nan"), float("nan")
+    modes = []
+    for k in up:
+        v = vec[:, k]
+        wx = abs((np.conj(v[:2]) @ J2 @ v[:2]).imag); wy = abs((np.conj(v[2:]) @ J2 @ v[2:]).imag)
+        f = float(np.angle(lam[k])) / (2 * np.pi)
+        if (np.conj(v) @ J4 @ v).imag < 0:
+            f = 1.0 - f
+        ok = abs(abs(lam[k]) - 1.0) <= tol
+        modes.append((wx / (wx + wy), f if ok else float("nan")))
+    mx, my = (modes[0], modes[1]) if modes[0][0] >= modes[1][0] else (modes[1], modes[0])
+    return mx[1], my[1], mx[0], 1.0 - my[0]
+
+
 def chromaticity(ring, deltas=None, order=3):
     """Дробные ν(δ) по замкнутым орбитам вне импульса и ряд Тейлора (ν0, ξ1, ξ2, ξ3)."""
     deltas = np.array(deltas if deltas is not None else np.linspace(-0.01, 0.01, 9))

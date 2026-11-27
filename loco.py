@@ -17,7 +17,10 @@
 Коррекция (как LOCO в режиме «оптика под модель»): вектор m = [Rxx, Ryy] (диагональ) и c = [Rxy, Ryx]
 (связь); якобианы ∂m/∂Δk₁ квадруполей и ∂c/∂k_s скью-обмоток — разностями на идеальной машине (кэш);
 Δk = −J⁺·(m − m₀) с обрезкой сингулярных чисел, несколько итераций с доводкой орбиты между ними.
-Идеализация: ORM без шума и ошибок калибровки BPM/корректоров (у APS-U — 5 % калибровки, шум BPM).
+Без diag — идеализация: ORM без шума и ошибок калибровки BPM/корректоров. С diag (diagnostics.Diag) ORM —
+ИЗМЕРЕННАЯ: G·O·E + шум, и подгонка совместная, как в LOCO: Δk₁ квадруполей + калибровки BPM g (x, y) и
+корректоров e (x, y); оценки ĝ, ê передаются приборам (оператор пересчитывает показания и уставки).
+Совместная система строится по структуре (столбцы калибровок — строки/столбцы m₀), без плотной матрицы.
 """
 import hashlib
 import os
@@ -116,14 +119,69 @@ def jacobians(ideal, sel, lattice, dk=1e-4, dks=1e-4, rebuild=False, cache_dir=N
     return out
 
 
+def _gain_solver(jd, rcond):
+    """Решатель совместной подгонки p = [Δk₁ (nq), g_x (nb), g_y (nb), e_x (nc), e_y (nc)] по невязке r = m − m₀
+    диагональных блоков ORM: m ≈ m₀ + Jq·Δk + (∂m/∂g)·g + (∂m/∂e)·e, где ∂m_xx[i,j]/∂g_x,i = ∂m_xx[i,j]/∂e_x,j =
+    m₀xx[i,j] (так же y). Столбцы калибровок нормированы к медианной норме столбца Jq (иначе обрезка сингулярных
+    чисел зависит от единиц). Обрезка как у pinv(J, rcond): собственные числа JᵀJ ниже rcond²·λmax отброшены.
+    Вырождение «все g +δ, все e −δ» (не видно в ORM) уходит в обрезку. Кэш в jd (на процесс)."""
+    key = ("_gain", float(rcond))
+    if key in jd:
+        return jd[key]
+    sel, Jq = jd["sel"], jd["Jq"]
+    nb, nc, nq = len(sel["rows"]), len(sel["corr"]), Jq.shape[1]
+    X = jd["m0"][:nb * nc].reshape(nb, nc); Y = jd["m0"][nb * nc:].reshape(nb, nc)
+    Jx = Jq[:nb * nc].reshape(nb, nc, nq); Jy = Jq[nb * nc:].reshape(nb, nc, nq)
+    wq = float(np.median(np.linalg.norm(Jq, axis=0)))
+    sgx, sgy = wq / np.linalg.norm(X, axis=1), wq / np.linalg.norm(Y, axis=1)
+    sex, sey = wq / np.linalg.norm(X, axis=0), wq / np.linalg.norm(Y, axis=0)
+    n = nq + 2 * nb + 2 * nc
+    o_gx, o_gy, o_ex, o_ey = nq, nq + nb, nq + 2 * nb, nq + 2 * nb + nc
+    N = np.zeros((n, n))
+    N[:nq, :nq] = Jq.T @ Jq
+    N[:nq, o_gx:o_gy] = np.einsum("ijc,ij->ci", Jx, X) * sgx
+    N[:nq, o_gy:o_ex] = np.einsum("ijc,ij->ci", Jy, Y) * sgy
+    N[:nq, o_ex:o_ey] = np.einsum("ijc,ij->cj", Jx, X) * sex
+    N[:nq, o_ey:] = np.einsum("ijc,ij->cj", Jy, Y) * sey
+    N[o_gx:o_gy, o_gx:o_gy] = np.diag(np.sum(X * X, axis=1) * sgx ** 2)
+    N[o_gy:o_ex, o_gy:o_ex] = np.diag(np.sum(Y * Y, axis=1) * sgy ** 2)
+    N[o_ex:o_ey, o_ex:o_ey] = np.diag(np.sum(X * X, axis=0) * sex ** 2)
+    N[o_ey:, o_ey:] = np.diag(np.sum(Y * Y, axis=0) * sey ** 2)
+    N[o_gx:o_gy, o_ex:o_ey] = X * X * sgx[:, None] * sex[None, :]
+    N[o_gy:o_ex, o_ey:] = Y * Y * sgy[:, None] * sey[None, :]
+    N = np.triu(N) + np.triu(N, 1).T
+    lam, V = np.linalg.eigh(N)
+    keep = lam > (rcond ** 2) * lam.max()
+    Vk, lk = V[:, keep], lam[keep]
+
+    def solve(r):
+        rx = r[:nb * nc].reshape(nb, nc); ry = r[nb * nc:].reshape(nb, nc)
+        b = np.concatenate([Jq.T @ r, np.sum(X * rx, axis=1) * sgx, np.sum(Y * ry, axis=1) * sgy,
+                            np.sum(X * rx, axis=0) * sex, np.sum(Y * ry, axis=0) * sey])
+        q = Vk @ ((Vk.T @ b) / lk)
+        return (q[:nq], q[o_gx:o_gy] * sgx, q[o_gy:o_ex] * sgy, q[o_ex:o_ey] * sex, q[o_ey:] * sey)
+    jd[key] = solve
+    return solve
+
+
 def correct(ring, resp, jd, thx, thy, co, iters=3, rcond_q=1e-2, rcond_s=1e-2, skew=True, tune=None, orbit_sel=None,
-            orbit_rcond=1e-2):
+            orbit_rcond=1e-2, diag=None):
     """LOCO на машине (кольцо в состоянии после коррекции орбиты: базовые возмущения + кики thx/thy).
     Итерация: ORM около орбиты → Δk₁ = −Jq⁺·(m − m₀), k_s = −Js⁺·(c − c₀) → базовые DK/DSK → SVD-доводка орбиты
     (→ коррекция тюнов семействами tune, если дана). Возврат dict(co, thx, thy, dk, ks, rel_m, rel_c, nu) —
-    rel_m/rel_c: относительная невязка диагонали/связи |m−m₀|/|m₀| до и после; co=None — орбита потерялась."""
+    rel_m/rel_c: относительная невязка диагонали/связи |m−m₀|/|m₀| до и после; co=None — орбита потерялась.
+    diag — реальные приборы: ORM измеряется (калибровки, шум), подгонка совместная с калибровками (_gain_solver),
+    оценки уходят в diag.calibrate; орбита — по показаниям BPM (resp = sub_resp в мониторах, orbit_sel — позиции
+    мониторов), тюн — с шумом. rel_m/rel_c — по ИСТИННОЙ ORM (оценка оптики, не то, что видит подгонка)."""
     sel = jd["sel"]
-    Pq = np.linalg.pinv(jd["Jq"], rcond=rcond_q)
+    if diag is not None:
+        if not np.array_equal(np.asarray(sel["rows"]), diag.rows):
+            raise ValueError("loco.correct(diag=…): строки LOCO (sel['rows']) должны совпадать с мониторами diag.rows")
+        cpos = [diag.corr.index(c) for c in sel["corr"]]
+        gsolve = _gain_solver(jd, rcond_q)
+        Pq = None
+    else:
+        Pq = np.linalg.pinv(jd["Jq"], rcond=rcond_q)
     Ps = np.linalg.pinv(jd["Js"], rcond=rcond_s) if skew else None
     base0 = list(ring._perturb)
     dk = np.zeros(len(sel["quads"])); ks = np.zeros(len(sel["skews"]))
@@ -139,25 +197,35 @@ def correct(ring, resp, jd, thx, thy, co, iters=3, rcond_q=1e-2, rcond_s=1e-2, s
             b += [("DK", j, kf) for j in tune["F"]] + [("DK", j, kd) for j in tune["D"]]
         return b
     for it in range(iters + 1):
-        m, c = vec(orm(ring, co, sel["corr"], sel["rows"], sel["lengths"]))
+        o = orm(ring, co, sel["corr"], sel["rows"], sel["lengths"])
+        m, c = vec(o)
         rel_m.append(float(np.linalg.norm(m - jd["m0"]) / np.linalg.norm(jd["m0"])))
         rel_c.append(float(np.linalg.norm(c) / np.linalg.norm(jd["m0"])))
         if it == iters:
             break
-        dk = dk - Pq @ (m - jd["m0"])
+        if diag is None:
+            dk = dk - Pq @ (m - jd["m0"])
+        else:                                                  # измеренная ORM → Δk₁ + калибровки
+            m, c = vec(diag.orm_meas(o, cpos))
+            xk, gx, gy, ex, ey = gsolve(m - jd["m0"])
+            dk = dk - xk
+            diag.calibrate(gx, gy, ex, ey, cpos)
         if skew:
             ks = ks - Ps @ (c - jd["c0"])
         ring.set_base(base())
-        co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=3, rcond=orbit_rcond, sel=orbit_sel)
+        co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=3, rcond=orbit_rcond, sel=orbit_sel, diag=diag)
         if co is None:
             return dict(co=None, thx=thx, thy=thy, dk=dk, ks=ks, rel_m=rel_m, rel_c=rel_c, nu=nu)
         if tune is not None:
             nu = oc.frac_tunes(ring, co)
             if np.all(np.isfinite(nu)):
+                if diag is not None:
+                    nu = diag.tune(nu)
                 d = np.linalg.solve(tune["J"], tune["target"] - nu)
                 kf += float(d[0]); kd += float(d[1])
                 ring.set_base(base())
-                co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=2, rcond=orbit_rcond, sel=orbit_sel)
+                co, thx, thy = oc.refine(ring, resp, thx, thy, co[:4], iters=2, rcond=orbit_rcond, sel=orbit_sel,
+                                         diag=diag)
                 if co is None:
                     return dict(co=None, thx=thx, thy=thy, dk=dk, ks=ks, rel_m=rel_m, rel_c=rel_c, nu=nu)
     nu = oc.frac_tunes(ring, co)

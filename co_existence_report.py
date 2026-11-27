@@ -58,12 +58,14 @@ def pct(rr, k):
     return 100.0 * sum(v) / len(v) if v else float("nan")
 
 
-def _table(header, cells, title, widths=None):
+def _table(header, cells, title, widths=None, fill=None):
+    """fill — цвет фона по строкам (список), иначе белый."""
     fig = go.Figure(go.Table(
         columnwidth=widths,
         header=dict(values=[f"<b>{h}</b>" for h in header], fill_color="#eef3f8", align="left",
                     font=dict(size=12)),
-        cells=dict(values=cells, align="left", fill_color="white", font=dict(size=12), height=24)))
+        cells=dict(values=cells, align="left", fill_color=[fill] * len(cells) if fill else "white",
+                   font=dict(size=12), height=24)))
     fig.update_layout(title=title, margin=dict(l=10, r=10, t=40, b=10))
     return fig
 
@@ -380,14 +382,73 @@ def fig_sorb_table(lc):
                   widths=[0.4, 0.5, 1.1, 1.2, 1.6, 1, 1, 1, 1])
 
 
-def fig_life(lc, meta):
-    """Время жизни Тушека по машинам (функция распределения) против APS-U (рис. 16, 18: 10-й процентиль и медиана)."""
+def fig_diag_table(lf, variants):
+    """Оракул (орбита на выходе каждого элемента, кик = уставка) против реальных приборов (--diag: 400 BPM со
+    смещением 500 → 30 мкм после BBA, калибровки 5 %, шум, предел корректоров) на тех же машинах — медианы по
+    прошедшим машинам. variants — [(подпись, строки серии --diag)], например BBA после подъёма секступолей и до
+    него (--bba-at 0). Строка на вариант; этап BBA — только у варианта, где он отдельный (BBA после подъёма).
+    «Прошло» — орбита есть И машина устойчива по собственным модам (на неустойчивой пучок не живёт)."""
+    sets = [("оракул", lf)] + list(variants)
+    fs = sorted(set().union(*({r["frac"] for r in rr} for _, rr in sets)))
+    stages = (("sext", "подъём секступолей"), ("bba", "BBA + доводка"), ("loco", "LOCO"),
+              ("sorb", "орбита по секст. + LOCO"))
+
+    def med(rr, k, s_, fmt):
+        v = col(rr, k)
+        return fmt.format(np.median(v) * s_) if v.size else "—"
+
+    def pair(rr, kx, ky, s_, fmt):
+        return f"{med(rr, kx, s_, fmt)}/{med(rr, ky, s_, fmt)}"
+
+    rows, fill, grp = [], [], 0
+    for f in fs:
+        for st, name in stages:
+            first = True
+            for lab, rr in sets:
+                g = [r for r in rr if r["frac"] == f]
+                if not g or (st == "bba" and not any("bba_ok" in r for r in g)):
+                    continue                                   # оракул без BBA; --bba-at < 1 — BBA внутри подъёма
+                ok = [r for r in g if r.get(f"{st}_found", 0) and r.get(f"{st}_stable", 0)]
+                sx = ("sorb_sx", "sorb_sy") if st == "sorb" else (f"{st}_sext_x", f"{st}_sext_y")
+                diag = any(f"{st}_sat" in r for r in g)
+                cal = any(f"{st}_cal_gx" in r for r in g)
+                rows.append([f"{f:.2f}" if first else "", name if first else "", lab,
+                             f"{len(ok)}/{len(g)}",
+                             pair(ok, f"{st}_orb_x", f"{st}_orb_y", 1e6, "{:.0f}"),
+                             pair(ok, *sx, 1e6, "{:.0f}"),
+                             pair(ok, f"{st}_bb_x", f"{st}_bb_y", 100, "{:.1f}"),
+                             pair(ok, f"{st}_da_xp", f"{st}_da_yp", 1e3, "{:.2f}"),
+                             med(ok, f"{st}_life_h", 1, "{:.3f}") if st == "sorb" else "",
+                             (f"{med(ok, f'{st}_cal_gx', 100, '{:.1f}')}/{med(ok, f'{st}_cal_ex', 100, '{:.1f}')}"
+                              if cal else "—"),
+                             med(ok, f"{st}_sat", 100, "{:.1f}") if diag else "—"])
+                fill.append("#f6f8fb" if grp % 2 else "white")
+                first = False
+            grp += 1
+    cells = [list(c) for c in zip(*rows)] if rows else [[] for _ in range(11)]
+    return _table(["f", "этап", "приборы", "прошло", "орбита в BPM x/y, мкм", "орбита в секст. x/y, мкм",
+                   "биения x/y, %", "ДА +x/+y, мм", "время жизни, ч", "калибровка после: BPM/корр., %",
+                   "корр. на пределе, %"], cells,
+                  "Оракул против реальных приборов — те же машины, медианы по прошедшим (орбита и ДА — истинные; "
+                  "калибровка — остаток |ĝ−g|, |ê−e| из 5 %;<br>«прошло» — орбита есть и машина устойчива по "
+                  "собственным модам; BBA до подъёма — BBA при выключенных секступолях, отдельного этапа нет)",
+                  widths=[0.35, 1.2, 1.15, 0.55, 1.0, 1.0, 0.9, 0.9, 0.7, 1.0, 0.65], fill=fill)
+
+
+def fig_life(lc, meta, variants=()):
+    """Время жизни Тушека по машинам (функция распределения) против APS-U (рис. 16, 18: 10-й процентиль и медиана).
+    variants — [(подпись, строки серии --diag)]: их линии штрихом."""
     fig = go.Figure()
     bf, bg = by_frac(lc)
+    extra = [(by_frac(v)[1], "sorb_life_h", f"приборы, {lab}", dash)
+             for (lab, v), dash in zip(variants, ("dash", "dashdot", "longdash")) if v]
     k = 0
     for f in bf:
-        for key, name, dash in (("loco_life_h", "LOCO", "solid"), ("sorb_life_h", "секст. орбита + LOCO", "dot")):
-            v = np.sort(col(bg[f], key))
+        for src, key, name, dash in ((bg, "loco_life_h", "LOCO", "solid"), (bg, "sorb_life_h", "секст. орбита + LOCO", "dot"),
+                                     *extra):
+            if f not in src:
+                continue
+            v = np.sort(col(src[f], key))
             if not v.size:
                 continue
             y = np.arange(1, v.size + 1) / v.size
@@ -413,7 +474,7 @@ def fig_life(lc, meta):
     return fig
 
 
-def build(raw, boot, meta, lc=None, lf=None):
+def build(raw, boot, meta, lc=None, lf=None, variants=()):
     figs = [(fig_conditions(raw, boot, meta), 580), (fig_existence(raw, boot), 640)]
     if boot:
         figs.append((fig_boot_table(boot), 170 + 52 * len({r["frac"] for r in boot})))
@@ -425,9 +486,13 @@ def build(raw, boot, meta, lc=None, lf=None):
     lf = lf or []
     if any("sorb_ok" in r for r in lf):
         figs.append((fig_sorb_table(lf), 170 + 52 * len({r["frac"] for r in lf})))
+    variants = [(lab, v) for lab, v in variants if v]
+    if variants:
+        fd = fig_diag_table(lf, variants)
+        figs.append((fd, 150 + 27 * (len(fd.data[0].cells.values[0]) + 2)))
     if any("loco_life_h" in r or "sorb_life_h" in r for r in lf):
-        figs.append((fig_life(lf, dict(meta.get("life_meta", {}), **{k: meta[k] for k in ("ideal_life_h",) if k in meta})),
-                     560))
+        figs.append((fig_life(lf, dict(meta.get("life_meta", {}), **{k: meta[k] for k in ("ideal_life_h",) if k in meta}),
+                              variants), 560))
     figs += [(fig_orbit_vs_f(raw), 420),
              (fig_vs_orbit(raw, "raw_bb_x", "raw_bb_y", "Бета-биения от искажения орбиты (≈ рис. 3 слева)",
                            "СКО Δβ/β, %", 100, ylog=True), 440),
@@ -439,6 +504,7 @@ def build(raw, boot, meta, lc=None, lf=None):
     sub = (f"решётка {meta.get('lattice', 26)} · {n} машин без коррекции (орбита у {fo:.0f})"
            + (f" · бутстрап {len(boot)} машин" if boot else "") + (f" · LOCO {len(lc)} машин" if lc else "")
            + (f" · Тушек {sum(1 for r in lf if 'sorb_life_h' in r or 'loco_life_h' in r)} машин" if lf else "")
+           + "".join(f" · приборы ({lab}) {len(v)} машин" for lab, v in variants)
            + " · эталон: V. Sajaev, PRAB 22, 040102 (2019)")
     html = ta._assemble(meta.get("lattice", 26), "co", title, sub, figs)
     return html.replace(f"Анализ траектории {meta.get('lattice', 26)}·co", "Опыт APS-U: существование орбиты")
@@ -453,6 +519,10 @@ def main():
     ap.add_argument("--loco", default=None, help="CSV серии с LOCO (по умолч. co_existence_exp{N}_loco.csv)")
     ap.add_argument("--life", default=None, help="CSV серии с орбитой по секступолям и временем жизни Тушека "
                                                    "(по умолч. co_existence_exp{N}_life.csv)")
+    ap.add_argument("--diag-life", default=None, help="CSV той же цепочки с реальными приборами, BBA после подъёма "
+                                                       "секступолей (--diag; по умолч. co_existence_exp{N}_life_diag.csv)")
+    ap.add_argument("--diag-life0", default=None, help="то же с BBA до подъёма (--diag --bba-at 0; по умолч. "
+                                                        "co_existence_exp{N}_life_diag_bba0.csv)")
     ap.add_argument("--turns", type=int, default=512)
     ap.add_argument("--da-seeds", type=int, default=30)
     ap.add_argument("--out", default=None)
@@ -471,6 +541,8 @@ def main():
     lfp = a.life or os.path.join(RES, f"co_existence_exp{a.lattice}_life.csv")
     lf = load(lfp)
     lfm = os.path.splitext(lfp)[0] + "_meta.json"
+    variants = [("BBA после подъёма", load(a.diag_life or os.path.join(RES, f"co_existence_exp{a.lattice}_life_diag.csv"))),
+                ("BBA до подъёма", load(a.diag_life0 or os.path.join(RES, f"co_existence_exp{a.lattice}_life_diag_bba0.csv")))]
 
     def meta_of(p):
         m = os.path.splitext(p)[0] + "_meta.json"
@@ -491,7 +563,7 @@ def main():
         il = os.path.join(RES, f"co_existence_exp{a.lattice}_ideal_life.json")
         if os.path.exists(il):
             meta["ideal_life_h"] = json.load(open(il, encoding="utf-8")).get("life_h")
-        f.write(build(raw, boot, meta, lc, lf))
+        f.write(build(raw, boot, meta, lc, lf, variants))
     print("→", out)
 
 

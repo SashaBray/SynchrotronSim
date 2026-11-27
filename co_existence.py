@@ -22,8 +22,13 @@ Phys. Rev. Accel. Beams 22, 040102 (2019).
     На первом шаге подъёма (секступоли и октуполи выключены, коррекции ещё нет) записывается орбита линейной
     машины в BPM и в серединах ондуляторов — прямая сверка с оценкой APS-U (7 мм / 4 мм при f = 1).
 
-Идеализации относительно APS-U (печатаются в отчёте): BPM — выходы всех магнитов, без смещений и шума;
-пределов корректоров нет (их нагрузка записывается); камеры нет — потеря по loss_m решётки; опоры — по
+Идеализации относительно APS-U (печатаются в отчёте): без --diag BPM — выходы всех магнитов, без смещений
+и шума, кики равны уставкам, пределов корректоров нет (их нагрузка записывается). С --diag — реальные приборы
+(diagnostics.Diag): только 400 BPM со смещениями (до BBA 500 мкм, после 30 мкм от ближайшего элемента с
+градиентом — BBA предполагается, как у APS-U), калибровкой 5 %, шумом; корректоры с калибровкой 5 % и пределом
+2,5 А; LOCO по измеренной ORM с подгонкой калибровок; орбита по секступолям — через BBA по секступолю у
+ближайших к ним BPM. Цепочка: подъём секступолей → BBA → LOCO → орбита по секступолям + LOCO → Тушек.
+Камеры нет — потеря по loss_m решётки; опоры — по
 промежуткам > --girder-gap (предположение до КД); полюса ондуляторов без собственных ошибок; инжекция и
 захват пучка (протяжка первого оборота живым пучком) не моделируются — протяжка идёт одной частицей из нуля.
 
@@ -54,6 +59,7 @@ import facility_report as fr
 import orbit_correct as oc
 import ring_analysis as ra
 import ring_cpp
+import diagnostics
 import loco
 import touschek
 
@@ -123,17 +129,27 @@ def assess(ring, co, tag, da=True):
     out.update({f"{tag}_orb_x": oc.rms(ox), f"{tag}_orb_y": oc.rms(oy),
                 f"{tag}_orbmax_x": float(np.nanmax(np.abs(orb[:, 0]))),
                 f"{tag}_orbmax_y": float(np.nanmax(np.abs(orb[:, 2])))})
+    if G.get("sext_idx") is not None and G["sext_idx"].size:  # истинная орбита в секступолях (выходы)
+        out.update({f"{tag}_sext_x": oc.rms(orb[G["sext_idx"], 0]), f"{tag}_sext_y": oc.rms(orb[G["sext_idx"], 2])})
+    # устойчивость и тюны — по собственным модам матрицы оборота (ra.eigen_tunes): до LOCO плоскости сильно
+    # связаны, и следы блоков 2×2 (ra.twiss) пропускают моду в полуцелом резонансе (до 2026-11-27 так и было)
     try:
-        tw = ra.twiss(ring, orbit=co)
-        stable = True
+        _, M = ra.one_turn_matrix(ring, orbit=co)
+        nux, nuy, wx, wy = ra.eigen_tunes(M)
     except (RuntimeError, np.linalg.LinAlgError, ValueError):
-        stable = False
+        nux = nuy = wx = wy = float("nan")
+    stable = bool(np.isfinite(nux) and np.isfinite(nuy))
     out[f"{tag}_stable"] = int(stable)
     if not stable:
         return out
-    bx = (tw["betax"] - G["bx0"]) / G["bx0"]; by = (tw["betay"] - G["by0"]) / G["by0"]
-    out.update({f"{tag}_nux": float(tw["nux"]), f"{tag}_nuy": float(tw["nuy"]),
-                f"{tag}_bb_x": oc.rms(bx), f"{tag}_bb_y": oc.rms(by)})
+    out.update({f"{tag}_nux": float(nux), f"{tag}_nuy": float(nuy), f"{tag}_mode_x": float(wx),
+                f"{tag}_mode_y": float(wy)})                  # доля плоскости в своей моде: 1 — без связи
+    try:                                                      # биения — по формулам без связи (до LOCO — оценка)
+        tw = ra.twiss(ring, orbit=co)
+        bx = (tw["betax"] - G["bx0"]) / G["bx0"]; by = (tw["betay"] - G["by0"]) / G["by0"]
+        out.update({f"{tag}_bb_x": oc.rms(bx), f"{tag}_bb_y": oc.rms(by)})
+    except (RuntimeError, np.linalg.LinAlgError, ValueError):
+        pass
     if da:
         d = da_lines(ring, co, G["turns"], G["limit"])
         out.update({f"{tag}_da_xp": d[0], f"{tag}_da_xm": d[1], f"{tag}_da_yp": d[2], f"{tag}_da_ym": d[3]})
@@ -215,6 +231,10 @@ def machine(task):
                 if ok:
                     row.update(_kick_stats("thread", res["thx"], res["thy"]))
                     row.update(assess(r, res["co"], "thread", da=False))
+            dg = None
+            if G.get("diag") is not None and "sext" in boot:  # реальные приборы машины (свои потоки RNG)
+                dg = diagnostics.from_machine(r, r.ws, G["lat"], G["mon"], resp["corr"], seed, **G["diag"])
+            rs = G["resp_d"] if dg is not None else resp          # отклик: в мониторах (diag) или во всех строках
             if "sext" in boot:
                 r.apply_perturb()
                 def lin(s_, ring, co_, how):                  # s = 0: линейная машина без коррекции
@@ -223,10 +243,21 @@ def machine(task):
                         row.update(lin_orb_x=oc.rms(o[G["mon"], 0]), lin_orb_y=oc.rms(o[G["mon"], 2]),
                                    lin_id_x=oc.rms(o[G["idc"], 0]) if G["idc"].size else float("nan"),
                                    lin_id_y=oc.rms(o[G["idc"], 2]) if G["idc"].size else float("nan"))
+                bba_at = G.get("bba_at", 1.0) if dg is not None else 1.0
+                bba_done = []
+
+                def bba_step(s_, ring, co_):                  # BBA на шаге подъёма s = --bba-at (< 1)
+                    if bba_done or s_ < bba_at - 1e-12:
+                        return False
+                    dg.bba("quad"); bba_done.append(s_)
+                    return True
                 try:
-                    res = oc.sext_ramp(r, resp, G["thread_ap"], G["nonlin"], on_step=lin, tune=G.get("tune"))
+                    res = oc.sext_ramp(r, rs, G["thread_ap"], G["nonlin"], on_step=lin, tune=G.get("tune"), diag=dg,
+                                       on_done=bba_step if bba_at < 1.0 else None)
                 except Exception:
                     res = dict(co=None, step=-2.0, path=[])
+                if bba_done:
+                    row["bba_at"] = bba_done[0]
                 ok = res["co"] is not None
                 row["sext_ok"] = int(ok); row["sext_step"] = res["step"]; row["sext_path"] = "/".join(res["path"])
                 if G.get("tune") is not None and "dkF" in res:
@@ -234,10 +265,28 @@ def machine(task):
                 if ok:
                     row.update(_kick_stats("sext", res["thx"], res["thy"]))
                     row.update(assess(r, res["co"], "sext", da=do_da))   # ДА — у полного рецепта
+                    if dg is not None:
+                        row.update(_diag_stats("sext", r, res["co"], dg, res["thx"], res["thy"]))
+                if ok and dg is not None and not bba_done:   # BBA: центры BPM → центры ближайших градиентных магнитов
+                    dg.bba("quad")
+                    try:
+                        cb, tx, ty = oc.refine(r, rs, res["thx"], res["thy"], res["co"][:4], iters=4, diag=dg)
+                        if cb is not None and G.get("tune") is not None:   # орбита сместилась на ~σ_off → тюн
+                            cb, tx, ty = oc.retune(r, rs, tx, ty, cb, G["tune"], diag=dg)
+                    except Exception as e:
+                        cb = None; row["bba_error"] = f"{type(e).__name__}: {e}"[:200]
+                    row["bba_ok"] = int(cb is not None)
+                    ok = cb is not None
+                    if ok:
+                        res = dict(res, co=cb, thx=tx, thy=ty)
+                        row.update(_kick_stats("bba", tx, ty))
+                        row.update(assess(r, cb, "bba", da=False))
+                        row.update(_diag_stats("bba", r, cb, dg, tx, ty))
+                        ok = bool(row.get("bba_stable"))      # неустойчиво — пучок не живёт, ORM не снять
                 if ok and "loco" in boot:                     # LOCO: оптика и связь по матрице отклика
                     try:
-                        lr = loco.correct(r, resp, _loco_jd(), res["thx"], res["thy"], res["co"],
-                                          iters=G["loco_iters"], rcond_q=G["loco_rcond"], tune=G.get("tune"))
+                        lr = loco.correct(r, rs, _loco_jd(), res["thx"], res["thy"], res["co"],
+                                          iters=G["loco_iters"], rcond_q=G["loco_rcond"], tune=G.get("tune"), diag=dg)
                     except Exception as e:
                         lr = dict(co=None, rel_m=[], rel_c=[], dk=np.zeros(0), ks=np.zeros(0))
                         row["loco_error"] = f"{type(e).__name__}: {e}"[:200]
@@ -252,16 +301,23 @@ def machine(task):
                     if lr["co"] is not None:
                         row.update(_kick_stats("loco", lr["thx"], lr["thy"]))
                         row.update(assess(r, lr["co"], "loco", da=do_da))
-                        if "sextorb" not in boot:             # время жизни — на последнем этапе
-                            row.update(_life(r, lr["co"], row, "loco", lr["thx"], lr["thy"]))
-                    if lr["co"] is not None and "sextorb" in boot:   # орбита по секступолям + LOCO с той же целью
-                        rows_s, rc = G["sext_rows"], G["sextorb_rcond"]
+                        if dg is not None:
+                            row.update(_diag_stats("loco", r, lr["co"], dg, lr["thx"], lr["thy"], calib=True))
+                        if "sextorb" not in boot and row.get("loco_stable"):   # время жизни — на последнем этапе
+                            row.update(_life(r, lr["co"], row, "loco", *_actual(dg, lr["thx"], lr["thy"])))
+                    if lr["co"] is not None and row.get("loco_stable") and "sextorb" in boot:   # орбита по секст. + LOCO
+                        if dg is not None:                    # реально: BBA по секступолю у ближайших к ним BPM
+                            rows_s = G["sext_bpm_pos"]
+                            dg.bba("sext", rows_s, G["sext_bpm_ref"])
+                        else:
+                            rows_s = G["sext_rows"]
+                        rc = G["sextorb_rcond"]
                         try:
-                            c2, tx, ty = oc.refine(r, resp, lr["thx"], lr["thy"], lr["co"][:4], iters=4, rcond=rc,
-                                                   sel=rows_s)
-                            l2 = (loco.correct(r, resp, _loco_jd(), tx, ty, c2, iters=G["loco_iters"],
+                            c2, tx, ty = oc.refine(r, rs, lr["thx"], lr["thy"], lr["co"][:4], iters=4, rcond=rc,
+                                                   sel=rows_s, diag=dg)
+                            l2 = (loco.correct(r, rs, _loco_jd(), tx, ty, c2, iters=G["loco_iters"],
                                                rcond_q=G["loco_rcond"], tune=G.get("tune"), orbit_sel=rows_s,
-                                               orbit_rcond=rc) if c2 is not None else dict(co=None))
+                                               orbit_rcond=rc, diag=dg) if c2 is not None else dict(co=None))
                         except Exception as e:
                             l2 = dict(co=None); row["sorb_error"] = f"{type(e).__name__}: {e}"[:200]
                         row["sorb_ok"] = int(l2["co"] is not None)
@@ -270,7 +326,10 @@ def machine(task):
                             row.update(sorb_sx=oc.rms(o[G["sext_idx"], 0]), sorb_sy=oc.rms(o[G["sext_idx"], 2]))
                             row.update(_kick_stats("sorb", l2["thx"], l2["thy"]))
                             row.update(assess(r, l2["co"], "sorb", da=do_da))
-                            row.update(_life(r, l2["co"], row, "sorb", l2["thx"], l2["thy"]))
+                            if dg is not None:
+                                row.update(_diag_stats("sorb", r, l2["co"], dg, l2["thx"], l2["thy"], calib=True))
+                            if row.get("sorb_stable"):
+                                row.update(_life(r, l2["co"], row, "sorb", *_actual(dg, l2["thx"], l2["thy"])))
         finally:
             r.close()
         if "homotopy" in boot:
@@ -293,6 +352,23 @@ def machine(task):
     return row
 
 
+def _actual(dg, thx, thy):
+    """Фактические кики корректоров (diag: через калибровку и предел источника; иначе — уставки)."""
+    return (thx, thy) if dg is None else dg.actual(thx, thy)
+
+
+def _diag_stats(tag, ring, co, dg, thx, thy, calib=False):
+    """Что видит оператор (СКО показаний BPM), доля корректоров на пределе, остаток калибровки после LOCO."""
+    orb = ring.track_elements([co])[0]
+    mx, my = dg.read(orb)
+    out = {f"{tag}_read_x": oc.rms(mx), f"{tag}_read_y": oc.rms(my), f"{tag}_sat": dg.saturated(thx, thy)}
+    if calib:
+        ce = dg.calib_error([dg.corr.index(c) for c in _loco_jd()["sel"]["corr"]])
+        out.update({f"{tag}_cal_gx": ce["gx"], f"{tag}_cal_gy": ce["gy"], f"{tag}_cal_ex": ce["ex"],
+                    f"{tag}_cal_ey": ce["ey"]})
+    return out
+
+
 def _tile(s, sc, y, period):
     """Значения y в точках sc одной ячейки → на все строки кольца s по периодичности (линейная интерполяция)."""
     s0 = sc[0]
@@ -305,7 +381,7 @@ def _tile(s, sc, y, period):
 def _life(ring, co, row, tag, thx=None, thy=None):
     """Время жизни Тушека [ч] у машины с ДА (env «touschek»): оптика около орбиты + локальный импульсный
     аксептанс. Режим track — трекингом (touschek.lma_track) в точках одной ячейки на копии машины с ВЧ и
-    излучением (те же базовые возмущения и кики thx/thy), по ячейкам — периодически; linear — грубая линейная
+    излучением (те же базовые возмущения и ФАКТИЧЕСКИЕ кики thx/thy), по ячейкам — периодически; linear — грубая линейная
     оценка (на идеале завышает время жизни ×20 — только для сравнения). Пучок — с идеала."""
     tb = G.get("touschek")
     if tb is None or f"{tag}_da_xp" not in row:
@@ -414,11 +490,26 @@ def environment(args):
                nonlin=nonlin, ideal_nu=(float(tw["nux"]), float(tw["nuy"])))
     if args.boot:
         env["resp"] = oc.cached_response_matrix(ideal, lat)
+    env["sext_idx"] = np.array([j for j, k in enumerate(ideal.kinds) if k == "sext"], int)
     if "sextorb" in args.boot:
         env["sext_rows"] = oc.target_rows(env.get("resp") or oc.cached_response_matrix(ideal, lat), ("sext",),
                                           list(ideal.kinds))
-        env["sext_idx"] = np.array([j for j, k in enumerate(ideal.kinds) if k == "sext"], int)
         env["sextorb_rcond"] = args.sextorb_rcond
+    if args.diag:                                             # реальные приборы: отклик в мониторах, параметры Diag
+        km = [float(v) * 1e-6 for v in args.kick_max.split(",")] if args.kick_max.strip() not in ("", "0") else None
+        env["diag"] = dict(offset=args.bpm_offset * 1e-6, bba=args.bba * 1e-6, gain=args.bpm_gain / 100.0,
+                           noise=args.bpm_noise * 1e-6, kick_gain=args.kick_gain / 100.0, kick_max=km,
+                           tune_noise=args.tune_noise, orm_kick=args.orm_kick * 1e-6, cutoff=args.cutoff)
+        env["bba_at"] = args.bba_at
+        env["resp_d"] = oc.sub_resp(env["resp"], mon)
+        env["sext_bpm_pos"], env["sext_bpm_ref"] = diagnostics.sext_bpms(ideal, mon)
+        env["diag_note"] = (f"приборы: {mon.size} BPM, смещение {args.bpm_offset:g} → BBA {args.bba:g} мкм, калибровка "
+                            f"{args.bpm_gain:g} %, шум {args.bpm_noise:g} мкм; корректоры: калибровка {args.kick_gain:g} %, "
+                            f"предел {('/'.join(f'{v * 1e6:.0f}' for v in km) + ' мкрад') if km else 'нет'}; "
+                            f"шум тюна {args.tune_noise:g}; ORM ±{args.orm_kick:g} мкрад; орбита по секступолям — "
+                            f"{len(env['sext_bpm_pos'])} BPM; BBA "
+                            + ("после подъёма секступолей" if args.bba_at >= 1.0 else
+                               f"на шаге подъёма {args.bba_at:g}"))
     if args.touschek and args.da_seeds > 0:                   # пучок для быстрой оценки Тушека — с идеала
         ideal.rf = dict(volt_mv=inf["rf"][0], harmonic=inf["rf"][1])
         try:
@@ -525,6 +616,21 @@ def main():
     ap.add_argument("--bunch-ma", type=float, default=1.0, help="ток сгустка для Тушека, мА")
     ap.add_argument("--coupling", type=float, default=0.1, help="εy/εx для Тушека")
     ap.add_argument("--boot-fracs", default="", help="доли для бутстрапа (пусто — все)")
+    ap.add_argument("--diag", action="store_true",
+                    help="реальные приборы (diagnostics.Diag): BPM со смещением/калибровкой/шумом, BBA, корректоры с "
+                         "калибровкой и пределом, LOCO с подгонкой калибровок; только цепочка sext[,loco[,sextorb]]")
+    ap.add_argument("--bpm-offset", type=float, default=500.0, help="смещение BPM до BBA, мкм (APS-U 500)")
+    ap.add_argument("--bba", type=float, default=30.0, help="остаток BBA, мкм (APS-U 30; BBA предполагается)")
+    ap.add_argument("--bpm-gain", type=float, default=5.0, help="ошибка калибровки BPM, %%")
+    ap.add_argument("--bpm-noise", type=float, default=1.0, help="шум BPM на чтение орбиты, мкм")
+    ap.add_argument("--kick-gain", type=float, default=5.0, help="ошибка калибровки корректоров, %%")
+    ap.add_argument("--kick-max", default="1385,801",
+                    help="предел корректоров x,y, мкрад (2,5 А обмоток; 0 — без предела)")
+    ap.add_argument("--tune-noise", type=float, default=0.0, help="шум измерения тюна")
+    ap.add_argument("--orm-kick", type=float, default=20.0, help="пробный кик ORM ±, мкрад (шум ORM = σ_BPM/(√2·θ))")
+    ap.add_argument("--bba-at", type=float, default=1.0,
+                    help="шаг подъёма секступолей (доля силы 0, 0.25, …), после которого делается BBA; 1 — после "
+                         "полного подъёма (по умолч.), 0 — при выключенных секступолях")
     ap.add_argument("--tune-fam", default="QF1A,QF1E:QD2A,QD2E",
                     help="семейства квадруполей для коррекции тюнов при подъёме секступолей «F:D» (по окончанию "
                          "типа устройства); пусто — без коррекции тюнов")
@@ -543,6 +649,10 @@ def main():
         raise SystemExit("--boot loco идёт после подъёма секступолей: добавьте sext")
     if bad:
         raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext, loco, sextorb)")
+    if args.diag and ("sext" not in boot or {"thread", "homotopy"} & set(boot)):
+        raise SystemExit("--diag: только цепочка sext[,loco[,sextorb]] (протяжка и гомотопия — оракулом)")
+    if args.bba_at < 1.0 and (not args.diag or args.bba_at not in (0.0, 0.25, 0.5, 0.75)):
+        raise SystemExit("--bba-at: только с --diag и на шаге подъёма 0, 0.25, 0.5 или 0.75 (1 — после подъёма)")
     bfr = {float(v) for v in args.boot_fracs.split(",") if v.strip()} or set(fracs)
     t0 = time.time()
     env = environment(args)
@@ -554,6 +664,7 @@ def main():
           + (f"; {env['tune_note']}" if env.get("tune_note") else "")
           + (f"; {env['loco_note']}" if env.get("loco_note") else "")
           + (f"; {env['touschek_note']}" if env.get("touschek_note") else "")
+          + (f"; {env['diag_note']}" if env.get("diag_note") else "")
           + f"; подготовка {time.time() - t0:.0f} с", flush=True)
     tasks = [(f, args.seed0 + s, boot if f in bfr else (), s < args.da_seeds) for f in fracs for s in range(args.seeds)]
     out = args.out or os.path.join(RES, f"co_existence_exp{args.lattice}{('_' + args.tag) if args.tag else ''}.csv")
@@ -594,7 +705,7 @@ def main():
                 cutoff=args.cutoff, girder_gap=args.girder_gap, n_girders=len(g) if g else 0,
                 n_bodies=len(env["bodies"] or []), n_skip=len(env["skip"]), nsl=args.nsl,
                 slices=env["slices_note"], ideal_nu=env["ideal_nu"], b_id=env["b_id"], n_id=int(env["idc"].size),
-                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"), loco=env.get("loco_note"), touschek=env.get("touschek_note"),
+                turns=args.turns, da_seeds=args.da_seeds, boot=list(boot), tune=env.get("tune_note"), loco=env.get("loco_note"), touschek=env.get("touschek_note"), diag=env.get("diag_note"),
                 thread_ap_mm=args.thread_ap, minutes=round((time.time() - t0) / 60, 1))
     with open(os.path.splitext(out)[0] + "_meta.json", "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)

@@ -149,6 +149,27 @@ def girders_by_gap(lattice, min_gap=0.3, skip=(), path=None):
     return [[iid[j] for j in run] for run in _runs(brk, n) if iid[run[0]] not in skip]
 
 
+def element_shifts(lattice, ws, path0=None):
+    """ИСТИННЫЙ поперечный сдвиг центра каждого магнита решётки (опора + собственный) в НОМИНАЛЬНОЙ рамке
+    элемента: (dx, dy) [м] в порядке кольца — разность центров ws/tables/lattice_configs.csv и исходной таблицы,
+    спроецированная на uhat/vhat. Для валидации и для предполагаемого BBA (diagnostics), не для инференса."""
+    r0 = _read_rows(path0)
+    r1 = _read_rows(os.path.join(ws, "tables", "lattice_configs.csv"))
+    c0 = {c: i for i, c in enumerate(r0[0])}; c1 = {c: i for i, c in enumerate(r1[0])}
+    k0, k1 = _ring_rows(r0, c0, lattice), _ring_rows(r1, c1, lattice)
+    if len(k0) != len(k1):
+        raise ValueError(f"element_shifts: решётка {lattice} — {len(k0)} строк в исходной таблице, {len(k1)} в {ws}")
+    dx = np.zeros(len(k0)); dy = np.zeros(len(k0))
+    for n, (a, b) in enumerate(zip(k0, k1)):
+        p0 = np.array([float(r0[a][c0[q]] or 0) for q in ("x", "y", "z")])
+        p1 = np.array([float(r1[b][c1[q]] or 0) for q in ("x", "y", "z")])
+        _, uhat, vhat = (np.asarray(v, float) for v in mt.frame(*(float(r0[a][c0[q]] or 0)
+                                                                  for q in ("yaw", "pitch", "roll"))))
+        d = p1 - p0
+        dx[n], dy[n] = float(d @ uhat), float(d @ vhat)
+    return dx, dy
+
+
 def _apply_girders(rows, ci, lattice, girders, tg, rng, cutoff):
     """Сдвиги опор: оба КОНЦА каждой опоры смещены случайно (σ = tg['dx'], tg['dy']), магниты на опоре — по прямой
     между концами (как Sajaev, PRAB 22, 040102), плюс согласованный наклон оси (рыскание/тангаж опоры).

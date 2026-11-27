@@ -928,6 +928,43 @@ class TestRingAnalysis(unittest.TestCase):
                 out.append(z)
             return np.array(out)
 
+    def _coupled(self, nx, ny, th):
+        """Блочная матрица оборота (βx 9, αx 0.7; βy 3, αy −0.4), повёрнутая симплектическим поворотом x–y на θ:
+        собственные частоты = nx, ny при любом θ, а следы блоков 2×2 — нет."""
+        M = np.zeros((4, 4))
+        M[:2, :2] = self._rot(9.0, 0.7, nx); M[2:, 2:] = self._rot(3.0, -0.4, ny)
+        c, s = math.cos(th), math.sin(th)
+        R = np.array([[c, 0, s, 0], [0, c, 0, s], [-s, 0, c, 0], [0, -s, 0, c]])
+        return R @ M @ R.T
+
+    def test_eigen_tunes_uncoupled_match_blocks(self):
+        """Без связи собственные частоты = частоты блоков, с выбором ν / 1 − ν (знак Крейна ≡ знак R12)."""
+        for nx, ny in ((0.23, 0.3975), (0.77, 0.61), (0.12, 0.88)):
+            M = self._coupled(nx, ny, 0.0)
+            ex, ey, wx, wy = self.ra.eigen_tunes(M)
+            bx, by = self.ra.tunes_from_matrix(M)
+            self.assertAlmostEqual(ex, bx, delta=1e-12); self.assertAlmostEqual(ey, by, delta=1e-12)
+            self.assertAlmostEqual(ex, nx, delta=1e-12); self.assertAlmostEqual(ey, ny, delta=1e-12)
+            self.assertAlmostEqual(wx, 1.0, delta=1e-12); self.assertAlmostEqual(wy, 1.0, delta=1e-12)
+
+    def test_eigen_tunes_coupled(self):
+        """Сильная связь (поворот 0.35 рад): собственные частоты остаются 0.23/0.3975, следы блоков уходят
+        (именно так подстройка тюна по блокам уводила машины --diag от проекта)."""
+        M = self._coupled(0.23, 0.3975, 0.35)
+        ex, ey, wx, wy = self.ra.eigen_tunes(M)
+        bx, by = self.ra.tunes_from_matrix(M, strict=False)
+        self.assertAlmostEqual(ex, 0.23, delta=1e-12); self.assertAlmostEqual(ey, 0.3975, delta=1e-12)
+        self.assertGreater(max(abs(bx - 0.23), abs(by - 0.3975)), 1e-2)
+        self.assertLess(wx, 1.0); self.assertGreater(wx, 0.5)
+
+    def test_eigen_tunes_half_integer_unstable(self):
+        """Мода в полуцелом резонансе (вещественные λ = −1.66, −1/1.66) — NaN, даже если следы блоков «устойчивы»."""
+        M = self._coupled(0.23, 0.3975, 0.0)
+        r = 1.66
+        M[2:, 2:] = np.array([[-r, 0.0], [0.0, -1.0 / r]])
+        ex, ey, _, _ = self.ra.eigen_tunes(M)
+        self.assertTrue(math.isnan(ex) and math.isnan(ey))
+
     def test_naff_precision(self):
         k = np.arange(512)
         z = np.exp(2j * np.pi * 0.2201813 * k) + 0.05 * np.exp(2j * np.pi * 0.4403 * k)
@@ -7000,6 +7037,93 @@ class TestGirdersAndBootstrap(unittest.TestCase):
         self.assertLess(np.max(np.abs(fin - res["co"][:4])), 1e-9)
         orb = r.track_elements([res["co"]])[0]
         self.assertLess(oc.rms(orb[resp["bpm"], 0]), 2e-4)                  # орбита выправлена до ~0,1 мм
+
+    def test_element_shifts_match_truth(self):
+        """errors.element_shifts — полный сдвиг центра магнита в номинальной рамке: без опор = собственный сдвиг
+        (errors_truth.csv), с опорами — собственный + точка прямой между концами опоры."""
+        import csv as _csv
+        tol = {"quad": {"dx": 30e-6, "dy": 30e-6}, "sext": {"dx": 30e-6, "dy": 30e-6}}
+        d = self._ws(tol)
+        dx, dy = self.E.element_shifts(26, d)
+        with open(os.path.join(d, "tables", "errors_truth.csv"), encoding="utf-8-sig") as fh:
+            tr = list(_csv.DictReader(fh, delimiter=";"))
+        self.assertEqual(len(tr), len(dx))
+        for rec in tr:
+            i = int(rec["idx"])
+            self.assertAlmostEqual(dx[i], float(rec["dx"]), delta=1e-12)
+            self.assertAlmostEqual(dy[i], float(rec["dy"]), delta=1e-12)
+        d2 = self._ws(dict(tol, girder={"dx": 100e-6, "dy": 100e-6}), girders=self.G)
+        gx, gy = self.E.element_shifts(26, d2)
+        with open(os.path.join(d2, "tables", "errors_truth.csv"), encoding="utf-8-sig") as fh:
+            own = {int(r["idx"]): float(r["dx"]) for r in _csv.DictReader(fh, delimiter=";")}
+        q = [i for i, r in own.items() if r]
+        self.assertGreater(float(np.std([gx[i] - own[i] for i in q])), 30e-6)  # опора добавила свою часть
+
+    def test_diag_reading_kicks_bba(self):
+        """diagnostics.Diag: показание (1+g)(x−c)/(1+ĝ) (без шума), кик (1+e)·clip(θ/(1+ê)), упор в предел;
+        BBA при σ_bba = 0 ставит центр датчика в центр ближайшего градиентного магнита / секступоля;
+        одна и та же машина seed — те же приборы."""
+        import diagnostics as D, orbit_correct as oc
+        r = self._ideal_tight()
+        mon = np.array([i for i, k in enumerate(r.kinds) if k == "monitor"], int)
+        corr = oc.corrector_indices(r)
+        sh = (np.linspace(-1e-4, 1e-4, r.n_mag), np.linspace(2e-4, -2e-4, r.n_mag))
+        dg = D.Diag(r, mon, corr, 5, shifts=sh, noise=0.0, bba=0.0, kick_max=(1e-4, 5e-5))
+        dg2 = D.Diag(r, mon, corr, 5, shifts=sh, noise=0.0, bba=0.0, kick_max=(1e-4, 5e-5))
+        self.assertTrue(np.array_equal(dg.cx, dg2.cx) and np.array_equal(dg.ex, dg2.ex))
+        self.assertAlmostEqual(float(np.std(dg.cx)), 500e-6, delta=80e-6)
+        orb = np.zeros((r.n_mag + 1, 6)); orb[:, 0] = 1e-3; orb[:, 2] = -5e-4
+        dg.ghx[:] = 0.02
+        mx, my = dg.read(orb)
+        self.assertTrue(np.allclose(mx, (1 + dg.gx) * (1e-3 - dg.cx) / 1.02, rtol=0, atol=1e-15))
+        self.assertTrue(np.allclose(my, (1 + dg.gy) * (-5e-4 - dg.cy), rtol=0, atol=1e-15))
+        th = np.full(len(corr), 2e-4); th[0] = 1e-5
+        ax, ay = dg.actual(th, -th)
+        self.assertAlmostEqual(ax[0], (1 + dg.ex[0]) * 1e-5, delta=1e-18)
+        self.assertAlmostEqual(ax[1], (1 + dg.ex[1]) * 1e-4, delta=1e-18)        # упор x: 100 мкрад уставки
+        self.assertAlmostEqual(ay[1], -(1 + dg.ey[1]) * 5e-5, delta=1e-18)
+        cx_, _ = dg.clip(th, th)
+        self.assertEqual(cx_[1], 1e-4); self.assertGreater(dg.n_clip, 0)
+        dg.bba("quad")
+        idx, dist = D.nearest(r, mon, ("quad", "dq"))
+        self.assertTrue(np.array_equal(dg.cx, sh[0][idx]) and np.array_equal(dg.cy, sh[1][idx]))
+        self.assertLess(float(np.median(dist)), 0.3)
+        pos, ref = D.sext_bpms(r, mon)
+        dg.bba("sext", pos, ref)
+        self.assertTrue(np.array_equal(dg.cx[pos], sh[0][ref]))
+        self.assertEqual(set(r.kinds[j] for j in ref), {"sext"})
+        self.assertGreaterEqual(len(pos), 100)
+
+    def test_loco_fits_calibration(self):
+        """LOCO по ИЗМЕРЕННОЙ ORM (калибровки BPM и корректоров 5 %, без шума): совместная подгонка находит
+        внесённые ошибки градиента и калибровки (с точностью до необнаружимой общей моды g ↔ e)."""
+        import tempfile, shutil
+        import loco, diagnostics as D, orbit_correct as oc, ring_analysis as ra
+        r = self._ideal_tight()
+        resp = oc.cached_response_matrix(r, 26)
+        sel = loco.setup(r, corr_step=10)
+        sel["quads"] = sel["quads"][:30]; sel["k1"] = sel["k1"][:30]; sel["skews"] = []
+        d = tempfile.mkdtemp(prefix="ss_locog_"); self.addCleanup(shutil.rmtree, d, True)
+        jd = loco.jacobians(r, sel, 26, cache_dir=d)
+        inj = {sel["quads"][4]: 0.01 * sel["k1"][4], sel["quads"][11]: -0.008 * sel["k1"][11],
+               sel["quads"][23]: 0.012 * sel["k1"][23]}
+        r.set_base([("DK", j, v) for j, v in inj.items()])
+        co = ra.closed_orbit(r, dims=4)
+        dg = D.Diag(r, sel["rows"], resp["corr"], 11, offset=0.0, noise=0.0, kick_max=None)
+        rs = oc.sub_resp(resp, sel["rows"])
+        z = np.zeros(len(resp["corr"]))
+        lr = loco.correct(r, rs, jd, z, z, co, iters=2, rcond_q=1e-4, skew=False, diag=dg)
+        self.assertIsNotNone(lr["co"])
+        got = dict(zip(sel["quads"], lr["dk"]))
+        for j, v in inj.items():
+            self.assertAlmostEqual(got[j] / v, -1.0, delta=0.1)
+        self.assertLess(lr["rel_m"][-1], 0.05 * lr["rel_m"][0])
+        cpos = [dg.corr.index(c) for c in sel["corr"]]
+        ce = dg.calib_error(cpos)
+        gx, ex = dg.ghx - dg.gx, dg.ehx[cpos] - dg.ex[cpos]
+        self.assertLess(float(np.std(gx)), 1e-3)                           # BPM: остаток — только общая мода
+        self.assertLess(float(np.std(ex)), 1e-3)
+        self.assertLess(max(ce["gx"], ce["gy"]), 0.02)                    # общая мода g ↔ e ≲ 5 %/√N
 
 
 class TestTrackRowConvention(unittest.TestCase):
