@@ -9,7 +9,10 @@
 
 Горизонтальная плоскость (математика регулятора по плоскостям одинакова). Помеха: независимый случайный
 дрейф позиций квадруполей (random walk) + широкополосная (white). Регуляторы: наивный pinv(rcond) против
-помодового Тихонова (мягкий спад слабых мод, шумо-зависимая регуляризация λ). Метрика — СКО источника.
+помодового Тихонова (мягкий спад слабых мод, шумо-зависимая регуляризация λ). Метрика — СКО источника:
+СКО во времени в КАЖДОМ источнике (центры ондуляторов), затем СКО по источникам (src_rms). Отклик
+«кик → источник» — матрица [n_src × n_актуаторов] (hc/hq/hcy/hqy). До 2026-11-27 источник был знаковым
+СРЕДНИМ по источникам (вектор hc): от независимых помех оно сокращается почти в ноль и занижает эффект петли.
 Запуск: py -3.14 regulator.py   |   пересобрать отклик: py -3.14 regulator.py rebuild
 """
 import os, sys
@@ -22,6 +25,24 @@ CACHE = os.path.join("workspace", "results", "regulator_resp_exp26.npz")
 EPS = 1e-6                                              # пробный кик, рад
 
 
+def src_rms(src):
+    """СКО источника по ряду src [T × n_src] (или [T]): СКО во времени в каждом источнике, затем СКО по источникам."""
+    s = np.asarray(src, float)
+    s = s[:, None] if s.ndim == 1 else s
+    return float(np.sqrt(np.mean(np.var(s, axis=0))))
+
+
+def src_bands(src, tau=30.0):
+    """(итог, медленная, быстрая) СКО источника, мкм, по хвосту ряда [len/4:]: медленная — EMA с постоянной tau
+    тактов, быстрая — остаток; в каждом источнике, затем СКО по источникам (src_rms)."""
+    s = np.asarray(src, float)
+    e = s[0].copy(); b = np.exp(-1.0 / tau); ema = np.empty_like(s)
+    for k, v in enumerate(s):
+        e = b * e + (1 - b) * v; ema[k] = e
+    sl = slice(len(s) // 4, None)
+    return src_rms(s[sl]) * 1e6, src_rms(ema[sl]) * 1e6, src_rms((s - ema)[sl]) * 1e6
+
+
 def build_response():
     inf = dict(fr.info_of(26)); inf["_id"] = 26
     r = fr._ring(inf, nsl=8)
@@ -31,26 +52,27 @@ def build_response():
     SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
 
     def sx_of(o):
-        return float(np.mean(oi.source_xy(o, SIDX, DVEC)[0]))       # источник X — центры ИД
+        return oi.source_xy(o, SIDX, DVEC)[0]                       # x в каждом источнике [n_src]
 
     def sy_of(o):
-        return float(np.mean(oi.source_xy(o, SIDX, DVEC)[1]))       # источник Y — центры ИД
+        return oi.source_xy(o, SIDX, DVEC)[1]                       # y в каждом источнике [n_src]
 
     r.apply_perturb()                                               # базовая (невозмущённая) орбита
     o0 = r.track_elements([ra.closed_orbit(r, dims=4)])[0]
     bmx = o0[mon, 0].copy(); bmy = o0[mon, 2].copy(); bsx = sx_of(o0); bsy = sy_of(o0)
+    nsrc = len(SIDX)
     print(f"базовая орбита: |x| {np.linalg.norm(bmx):.2e}, |y| {np.linalg.norm(bmy):.2e} м — вычитаем", flush=True)
 
     def resp_of(indices):                                           # kick→X, vkick→Y с того же элемента
-        Hx = np.zeros((len(mon), len(indices))); hx = np.zeros(len(indices))
-        Hy = np.zeros((len(mon), len(indices))); hy = np.zeros(len(indices))
+        Hx = np.zeros((len(mon), len(indices))); hx = np.zeros((nsrc, len(indices)))
+        Hy = np.zeros((len(mon), len(indices))); hy = np.zeros((nsrc, len(indices)))
         for j, idx in enumerate(indices):
             r.apply_perturb(kicks=[(int(idx), EPS)])
             o = r.track_elements([ra.closed_orbit(r, dims=4)])[0]
-            Hx[:, j] = (o[mon, 0] - bmx) / EPS; hx[j] = (sx_of(o) - bsx) / EPS
+            Hx[:, j] = (o[mon, 0] - bmx) / EPS; hx[:, j] = (sx_of(o) - bsx) / EPS
             r.apply_perturb(vkicks=[(int(idx), EPS)])
             o = r.track_elements([ra.closed_orbit(r, dims=4)])[0]
-            Hy[:, j] = (o[mon, 2] - bmy) / EPS; hy[j] = (sy_of(o) - bsy) / EPS
+            Hy[:, j] = (o[mon, 2] - bmy) / EPS; hy[:, j] = (sy_of(o) - bsy) / EPS
             if j % 50 == 0:
                 print(f"   отклик {j}/{len(indices)}", flush=True)
         return Hx, hx, Hy, hy
@@ -75,9 +97,12 @@ if __name__ == "__main__":
             print("кэш отклика снят на прежних строках мониторов — пересобираю ...", flush=True); R = build_response()
         elif str(R.get("src_tag", "")) != oi.SOURCE_TAG:   # источник — прежние «промежутки > 5 м» (на реш.26 пусто → NaN)
             print("кэш отклика снят на прежнем отборе ИД-источников — пересобираю ...", flush=True); R = build_response()
+        elif np.ndim(R.get("hc")) != 2:                     # источник — скалярное среднее (до 2026-11-27)
+            print("кэш отклика: источник — среднее по ИД, нужен отклик по каждому — пересобираю ...", flush=True)
+            R = build_response()
     Hc, hc, Hq, hq, K1L = R["Hc"], R["hc"], R["Hq"], R["hq"], R["K1L"]
-    nmon, ncorr = Hc.shape; nquad = Hq.shape[1]
-    print(f"отклик: {nmon} мониторов, {ncorr} корректоров, {nquad} квадруполей; "
+    nmon, ncorr = Hc.shape; nquad = Hq.shape[1]; nsrc = hc.shape[0]
+    print(f"отклик: {nmon} мониторов, {ncorr} корректоров, {nquad} квадруполей, {nsrc} источников; "
           f"усиление орбиты в BPM на кик квадруполя ~×{np.linalg.norm(Hq)/np.linalg.norm(Hc)*np.median(np.abs(K1L)):.0f}", flush=True)
     if "report" in sys.argv:
         # #3: ОС в ДВУХ плоскостях + отчёт с переходными процессами (петля ВЫКЛ→ВКЛ→ступень).
@@ -99,7 +124,7 @@ if __name__ == "__main__":
             dsx = np.zeros(nquad); dvx = np.zeros(nquad); dsy = np.zeros(nquad); dvy = np.zeros(nquad)
             thx = np.zeros(ncorr); thy = np.zeros(ncorr); tax = np.zeros(ncorr); tay = np.zeros(ncorr)
             bx = [np.zeros(ncorr) for _ in range(LD)]; by = [np.zeros(ncorr) for _ in range(LD)]
-            sx = np.empty(T); sy = np.empty(T)
+            sx = np.empty((T, nsrc)); sy = np.empty((T, nsrc))
             for k in range(T):
                 dsx = RS * dsx + np.sqrt(1 - RS ** 2) * SS * rng.standard_normal(nquad)
                 dvx = RF * dvx + np.sqrt(1 - RF ** 2) * SF * rng.standard_normal(nquad)
@@ -120,14 +145,16 @@ if __name__ == "__main__":
             return sx * 1e6, sy * 1e6
 
         sx, sy = sim(); tms = np.arange(T) * DT * 1e3
-        rms = lambda a, i, j: float(np.std(a[i:j]))
+        rms = lambda a, i, j: src_rms(a[i:j])                     # СКО во времени, СКО по источникам
         offx, onx = rms(sx, 0, T1), rms(sx, T2 - 500, T2); offy, ony = rms(sy, 0, T1), rms(sy, T2 - 500, T2)
         print(f"X: ВЫКЛ {offx:.3f} → ВКЛ {onx:.3f} мкм (×{offx/max(onx,1e-9):.1f});  "
               f"Y: ВЫКЛ {offy:.3f} → ВКЛ {ony:.3f} мкм (×{offy/max(ony,1e-9):.1f})", flush=True)
         fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
             subplot_titles=(f"Источник X:  ВЫКЛ {offx:.3f} → ВКЛ {onx:.3f} мкм",
                             f"Источник Y:  ВЫКЛ {offy:.3f} → ВКЛ {ony:.3f} мкм"))
-        for row, s, col in ((1, sx, "#2a78d6"), (2, sy, "#eb6834")):
+        inst = lambda a: np.sqrt(np.mean(a ** 2, axis=1))          # мгновенное СКО по источникам (кривая графика)
+        sxi, syi = inst(sx), inst(sy)
+        for row, s, col in ((1, sxi, "#2a78d6"), (2, syi, "#eb6834")):
             fig.add_trace(go.Scatter(x=tms, y=s, line=dict(color=col, width=1), name=("X" if row == 1 else "Y")), row=row, col=1)
             for xt, lab in ((tms[T1], "петля ВКЛ"), (tms[T2], "ступень")):
                 fig.add_vline(x=xt, line=dict(color="#888", dash="dash", width=1), row=row, col=1)
@@ -135,14 +162,14 @@ if __name__ == "__main__":
         fig.update_layout(title="Переходные процессы ОС орбиты (2 плоскости): ВЫКЛ → ВКЛ → ступень возмущения",
             height=640, showlegend=False, template="plotly_white", margin=dict(t=90))
         fig.update_xaxes(title_text="модельное время, мс", row=2, col=1)
-        fig.update_yaxes(title_text="положение источника, мкм")
+        fig.update_yaxes(title_text="СКО по источникам, мкм")
         out = os.path.join("workspace", "results", "fb_transient_report.html")
         fig.write_html(out, include_plotlyjs=True)
         import csv as _csv
         with open(os.path.join("workspace", "results", "fb_transient.csv"), "w", newline="", encoding="utf-8") as fh:
-            w = _csv.writer(fh, delimiter=";"); w.writerow(["t_ms", "src_x_um", "src_y_um"])
+            w = _csv.writer(fh, delimiter=";"); w.writerow(["t_ms", "src_x_rms_um", "src_y_rms_um"])
             for i in range(T):
-                w.writerow([f"{tms[i]:.4f}", f"{sx[i]:.4f}", f"{sy[i]:.4f}"])
+                w.writerow([f"{tms[i]:.4f}", f"{sxi[i]:.4f}", f"{syi[i]:.4f}"])
         print(f"отчёт: {out}\n[готово report]", flush=True); sys.exit(0)
 
     # SVD отклика корректор→монитор (пространственные моды)
@@ -160,7 +187,7 @@ if __name__ == "__main__":
         ФАКТИЧЕСКОЕ поле th_act. slew=inf, tau=0, Ld=0 — идеальный мгновенный привод."""
         rng = np.random.default_rng(seed)
         drift = np.zeros(nquad); a = np.sqrt(1 - rho ** 2)
-        integ = np.zeros(na); eprev = np.zeros(na); src = np.empty(T)
+        integ = np.zeros(na); eprev = np.zeros(na); src = np.empty((T, nsrc))
         th_slew = np.zeros(ncorr); th_act = np.zeros(ncorr)
         buf = [np.zeros(ncorr) for _ in range(Ld)]
         alpha = np.exp(-1.0 / tau) if tau > 0 else 0.0
@@ -179,7 +206,7 @@ if __name__ == "__main__":
             th_act = alpha * th_act + (1 - alpha) * th_slew   # лаг 1-го порядка (полоса БП/вихр.токи)
             if not np.all(np.isfinite(th_act)) or np.max(np.abs(th_act)) > 1e-2:
                 return float("inf")
-        return float(np.std(src[T // 4:]))
+        return src_rms(src[T // 4:])
 
     KI = [0.2, 0.4, 0.6, 0.8, 1.0, 1.2]; KP = [0.0, 0.2, 0.4, 0.6, 0.8]; KD = [0.0, 0.1, 0.2, 0.4]
 
@@ -198,28 +225,29 @@ if __name__ == "__main__":
         # ПУНКТ 1: фидбэк на ИСТОЧНИК — добавляем рентгеновский BPM источника в цель регулятора,
         # чтобы пробить пол утечки RF-BPM→источник. Сравнение «только RF-BPM» vs «источник-таргет»,
         # развёртка по шуму X-ray BPM. Помеха — типовая (дрейф+вибрация), быстрый контур.
+        # X-ray BPM — по одному на КАЖДЫЙ источник (n_src строк веса WSRC), шум у каждого свой.
         FREV = 2.99792458e8 / 1110.0; TACT_F = 135 / FREV
         SIG_S, RHO_S = 0.5e-6, 0.99999
         FVIB = 50.0; SIG_F = 30e-9; RHO_F = float(np.cos(2 * np.pi * FVIB * TACT_F))
         NOISE, GF, T, WSRC = 0.1e-6, 0.5, 40000, 200.0
-        Raug = np.vstack([Hc, WSRC * hc[None, :]])                  # RF-BPM + взвешенный источник
+        Raug = np.vstack([Hc, WSRC * hc])                           # RF-BPM + взвешенные источники
         Pbpm = np.linalg.pinv(Hc, rcond=1e-2)
         Paug = np.linalg.pinv(Raug, rcond=1e-2)
 
         def run_g(targeted, sig_x, seed=1):
             rng = np.random.default_rng(seed); ds = np.zeros(nquad); dv = np.zeros(nquad)
-            th = np.zeros(ncorr); src = np.empty(T)
+            th = np.zeros(ncorr); src = np.empty((T, nsrc))
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
                 dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
                 kq = K1L * (ds + dv); st = hc @ th + hq @ kq; src[k] = st
                 m_bpm = Hc @ th + Hq @ kq + NOISE * rng.standard_normal(nmon)
                 if targeted:
-                    m_aug = np.concatenate([m_bpm, [WSRC * (st + sig_x * rng.standard_normal())]])
+                    m_aug = np.concatenate([m_bpm, WSRC * (st + sig_x * rng.standard_normal(nsrc))])
                     th = th - GF * (Paug @ m_aug)
                 else:
                     th = th - GF * (Pbpm @ m_bpm)
-            return float(np.std(src[T // 4:])) * 1e6
+            return src_rms(src[T // 4:]) * 1e6
 
         print(f"активных мод {na}/{len(S)}; пол утечки (только RF-BPM) = опорный", flush=True)
         floor = run_g(False, 0.0)
@@ -247,7 +275,7 @@ if __name__ == "__main__":
             ds = np.zeros(nquad); dv = np.zeros(nquad)
             th_s = np.zeros(ncorr); thf = np.zeros(ncorr); thf_act = np.zeros(ncorr)
             qbuf = [np.zeros(ncorr) for _ in range(LD)]; acc = np.zeros(nmon); nacc = 0; sat = 0.0
-            src = np.empty(T)
+            src = np.empty((T, nsrc))
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
                 dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
@@ -267,12 +295,7 @@ if __name__ == "__main__":
                         th_s = th_s - GS * rpinv(acc / nacc); acc[:] = 0; nacc = 0
             return src, sat / max(T, 1)
 
-        def rms(s, tau=30.0):
-            e = s[0]; b = np.exp(-1.0 / tau); ema = np.empty_like(s)
-            for k, v in enumerate(s):
-                e = b * e + (1 - b) * v; ema[k] = e
-            sl = slice(T // 4, None)
-            return np.std(s[sl]) * 1e6, np.std(ema[sl]) * 1e6, np.std((s - ema)[sl]) * 1e6
+        rms = src_bands                                             # (итог, дрейф, вибр), мкм — СКО по источникам
 
         # ход быстрого корректора: 35% от спроса (замер по FOFB-only ход∞)
         _, _ = run_full(False, True)
@@ -305,7 +328,7 @@ if __name__ == "__main__":
         def run_loop(M, g, seed=1):
             rng = np.random.default_rng(seed)
             th = np.zeros(ncorr); ds = np.zeros(nquad); df = np.zeros(nquad)
-            acc = np.zeros(nmon); cnt = 0; src = np.empty(T)
+            acc = np.zeros(nmon); cnt = 0; src = np.empty((T, nsrc))
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
                 df = RHO_F * df + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
@@ -317,12 +340,7 @@ if __name__ == "__main__":
                     th = th - g * rpinv(acc / cnt); acc[:] = 0; cnt = 0
             return src
 
-        def bands(src, tau=30.0):
-            e = src[0]; b = np.exp(-1.0 / tau); ema = np.empty_like(src)
-            for k, v in enumerate(src):
-                e = b * e + (1 - b) * v; ema[k] = e
-            sl = slice(len(src) // 4, None)
-            return np.std(src[sl]) * 1e6, np.std(ema[sl]) * 1e6, np.std((src - ema)[sl]) * 1e6
+        bands = src_bands                                           # СКО по источникам
 
         print(f"активных мод SVD: {na}/{len(S)};  помеха: дрейф(ρ={RHO_S}) + вибрация(ρ={RHO_F})", flush=True)
         print(f"\n{'режим':>18} | {'итог σ':>7} | {'дрейф-полоса':>12} | {'вибр-полоса':>11}  (мкм)")
@@ -341,7 +359,7 @@ if __name__ == "__main__":
         def run_two(stroke=np.inf, offload=False, seed=1):
             rng = np.random.default_rng(seed)
             th_f = np.zeros(ncorr); th_s = np.zeros(ncorr); ds = np.zeros(nquad); df = np.zeros(nquad)
-            src = np.empty(T); thf_sum = np.zeros(ncorr); sat = 0.0
+            src = np.empty((T, nsrc)); thf_sum = np.zeros(ncorr); sat = 0.0
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
                 df = RHO_F * df + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
@@ -358,12 +376,7 @@ if __name__ == "__main__":
                     thf_sum[:] = 0.0
             return src, sat / T
 
-        def bands(src, tau=30.0):
-            e = src[0]; b = np.exp(-1.0 / tau); ema = np.empty_like(src)
-            for k, v in enumerate(src):
-                e = b * e + (1 - b) * v; ema[k] = e
-            sl = slice(len(src) // 4, None)
-            return np.std(src[sl]) * 1e6, np.std(ema[sl]) * 1e6, np.std((src - ema)[sl]) * 1e6
+        bands = src_bands                                           # СКО по источникам
 
         su, _ = run_two(stroke=np.inf)                            # ход неограничен — замер спроса
         rms_f = 0.0
@@ -392,7 +405,7 @@ if __name__ == "__main__":
         # (орбитные ед.): помеха d — AR(1,ρ); привод a_{k+1}=α·a+(1−α)·u_{k−L}; y=d+a; z=d+a+ν.
         from scipy.linalg import solve_discrete_are as dare
         RHO, SIG, NOISE, T = 0.99, 2e-8, 0.1e-6, 10000
-        hcm = hc @ Vc.T
+        hcm = hc @ Vc.T                                             # [n_src × na]
         HqU = Hq.T @ Uc
         s2d_unit = ((K1L[:, None] * HqU) ** 2).sum(axis=0)        # дисперсия δ_i на единичную SIG
 
@@ -420,7 +433,7 @@ if __name__ == "__main__":
         def sim(mode, alpha=0.0, L=0, gi=1.0, kp=0.0, Rctrl=1e-6, seed=1):
             rng = np.random.default_rng(seed)
             drift = np.zeros(nquad); a = np.zeros(na); qbuf = [np.zeros(na) for _ in range(L)]
-            integ = np.zeros(na); src = np.empty(T)
+            integ = np.zeros(na); src = np.empty((T, nsrc))
             if mode == "LQG":
                 A, Bf, Kl, Lf = lqg_gains(alpha, L, Rctrl); xhat = np.zeros((na, 2 + L))
             for k in range(T):
@@ -439,7 +452,7 @@ if __name__ == "__main__":
                 a = alpha * a + (1 - alpha) * ud
                 if not np.all(np.isfinite(a)) or np.max(np.abs(a)) > 1.0:
                     return float("inf")
-            return float(np.std(src[T // 4:])) * 1e6
+            return src_rms(src[T // 4:]) * 1e6
 
         def bestc(mode, **kw):
             if mode == "I":
@@ -488,7 +501,7 @@ if __name__ == "__main__":
         (ρ: 1=дрейф, 0=белый). sigd — стац. СКО позиции квадруполя (м); sign — шум BPM (м). inf при расходимости."""
         rng = np.random.default_rng(seed)
         theta = np.zeros(ncorr); drift = np.zeros(nquad); a = np.sqrt(1 - rho ** 2)
-        src = np.empty(T)
+        src = np.empty((T, nsrc))
         for k in range(T):
             drift = rho * drift + a * sigd * rng.standard_normal(nquad)
             kq = K1L * drift                             # feed-down кики квадруполей (помеха этого такта)
@@ -497,7 +510,7 @@ if __name__ == "__main__":
             theta = theta + reg(m)                       # коррекция — со следующего такта
             if not np.all(np.isfinite(theta)) or np.max(np.abs(theta)) > 1e-2:
                 return float("inf")                      # разошлось
-        return float(np.std(src[T // 4:]))
+        return src_rms(src[T // 4:])                     # СКО по источникам
 
     reg_p2 = lambda g: (lambda m: -g * (Pinv2 @ m))
     reg_p3 = lambda g: (lambda m: -g * (Pinv3 @ m))

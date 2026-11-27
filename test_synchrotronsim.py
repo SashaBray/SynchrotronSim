@@ -6995,6 +6995,20 @@ class TestTrackRowConvention(unittest.TestCase):
         x0, _ = oi.source_xy(o, rows)                                           # d = 0 — само положение
         np.testing.assert_array_equal(x0, o[rows, 0])
 
+    def test_source_rms_metric_not_mean(self):
+        """regulator.src_rms — СКО во времени в каждом источнике, затем СКО по источникам: противофазные
+        источники (знаковое среднее ≡ 0) дают полную амплитуду; один столбец — обычное np.std."""
+        import regulator as rg
+        t = np.arange(400)
+        a = 1e-6 * np.sin(2 * np.pi * t / 40.0)
+        src = np.stack([a, -a, 2 * a, -2 * a], axis=1)
+        self.assertAlmostEqual(float(np.std(src.mean(axis=1))), 0.0, delta=1e-20)    # среднее сокращается
+        self.assertAlmostEqual(rg.src_rms(src), float(np.std(a)) * np.sqrt(2.5), delta=1e-15)
+        self.assertAlmostEqual(rg.src_rms(a), float(np.std(a)), delta=1e-18)
+        tot, slow, fast = rg.src_bands(np.stack([a, -a], axis=1), tau=30.0)
+        self.assertAlmostEqual(tot, rg.src_rms(np.stack([a, -a], axis=1)[100:]) * 1e6, delta=1e-12)
+        self.assertGreater(fast, slow)                                       # период 40 тактов ≪ tau·2π
+
     def test_element_centers_on_straight_line(self):
         """Центр элемента — среднее входа (выход предыдущего + дрейф) и выхода; на прямой x(s)=a+b·s — точно."""
         import types
