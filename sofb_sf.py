@@ -3,7 +3,9 @@
 
 Усложнение v1: (а) ПЕРИОДИЧЕСКОЕ возмущение (фикс. пространственный паттерн × sin 2πft); (б) ЗАДЕРЖКА
 регулятора L тактов (замер на такте n применяется на n+L — главный драйвер устойчивости); (в) замер
-амплитуды колебаний источника на частоте f при петле ВКЛ/ВЫКЛ → S(f)=A_вкл/A_выкл.
+амплитуды колебаний источника на частоте f при петле ВКЛ/ВЫКЛ → S(f)=A_вкл/A_выкл. A — СКО по источникам
+(центры ондуляторов) амплитуд в каждом источнике: знаковое СРЕДНЕЕ по источникам от случайного паттерна
+сокращается почти в ноль (реш.26: 0,06 мкм при СКО ~60 мкм), и S(f) на нём плохо обусловлен.
 
 Квазистатика (такт ≫ время затухания) → замкнутая орбита на такт; вся динамика в дискретной петле.
 Разрешимо до частоты Найквиста 1/(2·dt)=5 Гц (медленная петля; выше — забота FOFB). Пишет CSV.
@@ -35,7 +37,7 @@ DXP = rng.normal(0, AMP, len(quads)); DYP = rng.normal(0, AMP, len(quads))
 print(f"S(f) медленной ОС: {len(FREQS)} частот, задержки {LATENCIES} тактов, усиление {GAIN}, dt={DT*1e3:.0f} мс (Найквист {1/(2*DT):.0f} Гц)", flush=True)
 
 
-def source_mean_x(dxq, dyq, thx, thy):
+def source_x(dxq, dyq, thx, thy):
     kk = [(corr[j], thx[j]) for j in range(len(corr))] + [(quads[j], K1L[j] * dxq[j]) for j in range(len(quads))]
     vv = [(corr[j], thy[j]) for j in range(len(corr))] + [(quads[j], -K1L[j] * dyq[j]) for j in range(len(quads))]
     r.apply_perturb(kicks=kk, vkicks=vv)
@@ -43,7 +45,7 @@ def source_mean_x(dxq, dyq, thx, thy):
     if not np.all(np.isfinite(co)):
         return None, None
     o = r.track_elements([co])[0]
-    return float(np.mean(oi.source_xy(o, SIDX, DVEC)[0])), o   # знаковый скаляр источника
+    return oi.source_xy(o, SIDX, DVEC)[0], o                  # x в каждом источнике [n_src]
 
 
 def run_tone(f, latency, feedback):
@@ -57,8 +59,8 @@ def run_tone(f, latency, feedback):
         dxq = DXP * ph; dyq = DYP * ph
         tgtx, tgty = buf.pop(0)                            # цель, посчитанная latency тактов назад
         thx, thy = tgtx.copy(), tgty.copy()                # slew не связываем (чистый S(f) от gain/задержки)
-        s, o = source_mean_x(dxq, dyq, thx, thy)
-        s_hist.append(s if s is not None else 0.0)
+        s, o = source_x(dxq, dyq, thx, thy)
+        s_hist.append(s if s is not None else np.zeros(len(SIDX)))
         if feedback and o is not None:
             ox = o[mon, 0]; oy = o[mon, 2]
             if BPM_NOISE:
@@ -66,12 +68,13 @@ def run_tone(f, latency, feedback):
             buf.append((thx - GAIN * (Pmx @ ox), thy - GAIN * (Pmy @ oy)))
         else:
             buf.append((thx, thy))
-    tail = s_hist[-int(max(per, 10)):]                     # последний период
-    return (max(tail) - min(tail)) / 2.0                   # амплитуда колебаний источника
+    tail = np.array(s_hist[-int(max(per, 10)):])           # последний период × источники
+    amp = (tail.max(axis=0) - tail.min(axis=0)) / 2.0      # амплитуда колебаний в каждом источнике
+    return float(np.sqrt(np.mean(amp ** 2)))               # СКО по источникам
 
 
 A_off = run_tone(0.1, 0, False)                            # разомкнутая амплитуда (квазистатика ⇒ от f не зависит)
-print(f"разомкнутая амплитуда источника A_выкл = {A_off*1e6:.2f} мкм\n", flush=True)
+print(f"разомкнутая амплитуда источника A_выкл = {A_off*1e6:.2f} мкм (СКО по {len(SIDX)} источникам)\n", flush=True)
 print(f"{'f, Гц':>7} |" + "".join(f" S(L={L})" for L in LATENCIES), flush=True)
 rows = []
 for f in FREQS:

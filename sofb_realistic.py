@@ -5,6 +5,8 @@
 SOFB реже (такт N_sim шагов = 10 Гц). Возмущение — модель disturbance.Disturbance (тон/ломаная ×
 independent/girder/ground). Позиции квадруполей → орбита feed-down киком. Смотрим СКО источника и
 СПЕКТР остатка (off vs on): медленный дрейф петля давит, вибрации выше полосы — проходят (нужен FOFB).
+Метрика — по КАЖДОМУ источнику (центры ондуляторов) во времени, затем СКО по источникам; знаковое среднее
+по источникам от независимых помех сокращается и петлю не характеризует.
 Запуск: py -3.14 sofb_realistic.py
 """
 import os, sys, csv
@@ -40,7 +42,7 @@ def src_x(thx, thy, dqx, dqy):
     if not np.all(np.isfinite(co)):
         return None, None
     o = r.track_elements([co])[0]
-    return float(np.mean(oi.source_xy(o, SIDX, DVEC)[0])), o
+    return oi.source_xy(o, SIDX, DVEC)[0], o                  # x в каждом источнике [n_src]
 
 
 def run(feedback):
@@ -52,7 +54,7 @@ def run(feedback):
         dx, dy = D.offsets(t, DT_SIM)                       # смещения всех магнитов
         thx, thy = tgtx, tgty                               # привод (slew не связываем здесь)
         sx, o = src_x(thx, thy, dx[quads], dy[quads])
-        sig.append(sx if sx is not None else 0.0)
+        sig.append(sx if sx is not None else np.zeros(len(SIDX)))
         if o is not None:
             accx += o[mon, 0]; accy += o[mon, 2]; nacc += 1
         if feedback and (n + 1) % LOOP_EVERY == 0 and nacc:
@@ -60,7 +62,7 @@ def run(feedback):
             oy = accy / nacc + np.random.default_rng(n + 1).normal(0, BPM_NOISE, len(mon))
             tgtx = thx - GAIN * (Pmx @ ox); tgty = thy - GAIN * (Pmy @ oy)
             accx[:] = 0; accy[:] = 0; nacc = 0
-    return np.array(sig)
+    return np.array(sig)                                    # [n_step × n_src]
 
 
 print("прогон: петля ВЫКЛ ...", flush=True); off = run(False)
@@ -68,16 +70,20 @@ print("прогон: петля ВКЛ ...", flush=True); on = run(True)
 r.apply_perturb(); r.close()
 fs = 1.0 / DT_SIM
 def band(sig, f0, f1):
-    F = np.fft.rfft(sig - np.mean(sig)); fr_ = np.fft.rfftfreq(len(sig), DT_SIM)
+    """~Амплитуда в полосе [f0, f1) по каждому источнику, СКО по источникам, мкм."""
+    F = np.fft.rfft(sig - np.mean(sig, axis=0), axis=0); fr_ = np.fft.rfftfreq(len(sig), DT_SIM)
     m = (fr_ >= f0) & (fr_ < f1)
-    return float(np.sqrt(np.sum(np.abs(F[m]) ** 2)) / len(sig)) * 1e6 * 2   # ~амплитуда в полосе, мкм
-rms = lambda s: float(np.std(s)) * 1e6
+    return float(np.sqrt(np.mean(np.sum(np.abs(F[m]) ** 2, axis=0))) / len(sig)) * 1e6 * 2
+rms = lambda s: float(np.sqrt(np.mean(np.var(s, axis=0)))) * 1e6        # СКО во времени, СКО по источникам
+dev = lambda s: np.sqrt(np.mean((s - np.mean(s, axis=0)) ** 2, axis=1))  # мгновенное СКО отклонения по источникам
 out = os.path.join("workspace", "results", "sensitivity_study", "sofb_realistic_exp26.csv")
+d_off, d_on = dev(off), dev(on)
 with open(out, "w", newline="", encoding="utf-8") as f:
-    w = csv.writer(f, delimiter=";"); w.writerow(["t_s", "off_um", "on_um"])
+    w = csv.writer(f, delimiter=";"); w.writerow(["t_s", "off_rms_um", "on_rms_um"])
     for i in range(len(off)):
-        w.writerow([f"{i*DT_SIM:.4f}", f"{off[i]*1e6:.4f}", f"{on[i]*1e6:.4f}"])
-print(f"\nСКО источника x: ВЫКЛ {rms(off):.2f} → ВКЛ {rms(on):.2f} мкм  (×{rms(off)/max(rms(on),1e-9):.1f})")
+        w.writerow([f"{i*DT_SIM:.4f}", f"{d_off[i]*1e6:.4f}", f"{d_on[i]*1e6:.4f}"])
+print(f"\nСКО источника x (по {off.shape[1]} источникам): ВЫКЛ {rms(off):.2f} → ВКЛ {rms(on):.2f} мкм  "
+      f"(×{rms(off)/max(rms(on),1e-9):.1f})")
 print(f"\nпо полосам (амплитуда, мкм):   {'ВЫКЛ':>8} {'ВКЛ':>8}  трактовка")
 for f0, f1, nm in [(0, 0.5, "дрейф <0.5 Гц"), (10, 14, "вибрация ~12 Гц"), (38, 42, "тон ~40 Гц")]:
     print(f"  {nm:16} {band(off,f0,f1):8.3f} {band(on,f0,f1):8.3f}", flush=True)

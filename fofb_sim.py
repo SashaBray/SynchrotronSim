@@ -11,7 +11,9 @@
     накопленный путь, +периметр/об, перенос раздувал ВЧ-фазу и ронял пучок).
   * такт FOFB 135 об ≈ 2 кГц (= декогеренция ~140 об, предел квазистатики): BPM = орбита мониторов,
     усреднённая по всему такту (betatron усреднён); корректоры интегрально, с задержкой LAT тактов.
-  * амплитуду тона на f меряем ЛОК-ИНОМ (корреляция с sin/cos на f) по устоявшемуся окну (~1 период).
+  * амплитуду тона на f меряем ЛОК-ИНОМ (корреляция с sin/cos на f) по устоявшемуся окну (~1 период) —
+    в КАЖДОМ источнике (центры ондуляторов) и мониторе, затем СКО по ним (знаковое среднее по источникам
+    от случайного паттерна сокращается и петлю не характеризует).
 
 Смысл: честная S(f) петли из ПОЛНОГО трекинга. 50 Гц (5400 об/период ≫ задержки петли) — давится;
 гармоники 150/250 Гц попадают в горб водяного матраса (S>1, усиление) — их медленной петлёй не взять.
@@ -89,7 +91,7 @@ def run(freq, feedback):
     thx = np.zeros(len(corr)); thy = np.zeros(len(corr))
     tgtx, tgty = thx.copy(), thy.copy()
     buf = [(thx.copy(), thy.copy()) for _ in range(LAT + 1)]
-    sig = np.full(nch, np.nan); monx = np.full((nch, len(mon)), np.nan)   # источник; орбита по мониторам (гор.)
+    sig = np.full((nch, len(SIDX)), np.nan); monx = np.full((nch, len(mon)), np.nan)   # x источников; мониторов
     accx = np.zeros(len(mon)); accy = np.zeros(len(mon)); nacc = 0
     tpc = TACT // STRIDE                                             # чанков в такте (135/15=9)
     for c in range(nch):
@@ -100,7 +102,7 @@ def run(freq, feedback):
         vv = [(corr[j], thy[j]) for j in range(len(corr))] + [(quads[j], dky[j]) for j in range(len(quads))]
         ring.apply_perturb(kicks=kk, vkicks=vv)
         snap = np.mean(np.array(ring.track_elements(bunch.tolist())), axis=0)   # центроид по линии (read-only)
-        sig[c] = float(np.mean(oi.source_xy(snap, SIDX, DVEC)[0]))
+        sig[c] = oi.source_xy(snap, SIDX, DVEC)[0]                   # x в каждом источнике
         monx[c] = snap[mon, 0]                                       # орбита в каждом мониторе (для по-помониторного лок-ина)
         adv = ring.track_tbt(bunch.tolist(), STRIDE)                 # (NP, STRIDE+1, 6) — ведём пучок
         bunch = adv[:, STRIDE, :]
@@ -116,9 +118,9 @@ def run(freq, feedback):
     return sig, monx, settle // STRIDE, True
 
 
-def bpm_tone_rms(monx, f, i0):
-    """СКО (по мониторам) тоновой амплитуды орбиты на частоте f — лок-ин каждого монитора."""
-    amps = np.array([lockin(monx[:, j], f, i0) for j in range(monx.shape[1])])
+def tone_rms(series, f, i0):
+    """СКО (по точкам — источникам или мониторам) тоновой амплитуды орбиты на частоте f — лок-ин каждой точки."""
+    amps = np.array([lockin(series[:, j], f, i0) for j in range(series.shape[1])])
     amps = amps[np.isfinite(amps)]
     return float(np.sqrt(np.mean(amps ** 2))) if len(amps) else float("nan")
 
@@ -126,17 +128,17 @@ def bpm_tone_rms(monx, f, i0):
 if SMOKE:
     t0 = time.time(); off, ob, st, _ = run(150.0, False); on, nb, st2, ok = run(150.0, True); dt = time.time() - t0
     print(f"[smoke] 150 Гц, 2×1620 об (STRIDE={STRIDE}): {dt:.0f} с ({dt/3240*1e3:.0f} мс/об), устойчив={ok}; "
-          f"источник выкл={lockin(off,150.0,st)*1e6:.3f} вкл={lockin(on,150.0,st)*1e6:.3f} мкм; "
-          f"BPM-тон(СКО) выкл={bpm_tone_rms(ob,150.0,st)*1e6:.3f} вкл={bpm_tone_rms(nb,150.0,st2)*1e6:.3f} мкм", flush=True)
+          f"источник-тон(СКО) выкл={tone_rms(off,150.0,st)*1e6:.3f} вкл={tone_rms(on,150.0,st)*1e6:.3f} мкм; "
+          f"BPM-тон(СКО) выкл={tone_rms(ob,150.0,st)*1e6:.3f} вкл={tone_rms(nb,150.0,st2)*1e6:.3f} мкм", flush=True)
     ring.apply_perturb(); ring.close(); sys.exit(0)
 
 rows = []
-print(f"\n{'f,Гц':>6} | {'период':>6} | источник A, мкм (выкл→вкл)  подавл | BPM-тон СКО, мкм (выкл→вкл)  подавл | уст")
+print(f"\n{'f,Гц':>6} | {'период':>6} | источник СКО, мкм (выкл→вкл)  подавл | BPM-тон СКО, мкм (выкл→вкл)  подавл | уст")
 for f in FREQS:
     t0 = time.time()
     off, ob, st, ok0 = run(f, False); on, nb, _, ok1 = run(f, True)
-    ao = lockin(off, f, st); an = lockin(on, f, st); supp = ao / an if (an and an > 0) else float("nan")
-    bo = bpm_tone_rms(ob, f, st); bn = bpm_tone_rms(nb, f, st); bsupp = bo / bn if (bn and bn > 0) else float("nan")
+    ao = tone_rms(off, f, st); an = tone_rms(on, f, st); supp = ao / an if (an and an > 0) else float("nan")
+    bo = tone_rms(ob, f, st); bn = tone_rms(nb, f, st); bsupp = bo / bn if (bn and bn > 0) else float("nan")
     rows.append((f, FREV / f, ao, an, supp, bo, bn, bsupp, ok0 and ok1))
     print(f"{f:6.0f} | {FREV/f:6.0f} | {ao*1e6:7.3f} → {an*1e6:6.3f}   ×{supp:4.1f} | "
           f"{bo*1e6:7.3f} → {bn*1e6:6.3f}   ×{bsupp:4.1f} | {'да' if ok0 and ok1 else 'НЕТ'}"
