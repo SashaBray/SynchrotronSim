@@ -177,6 +177,12 @@ struct Ring {
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.tbt(st, turns, limit); }
         return to_numpy(std::move(out), { st.size(), (size_t)turns + 1, 6 });
     }
+    NpD tbt_from(const StatesIn& a, long k, double t0, int turns, double limit) {   // старт с выхода элемента k
+        if (k < 0 || (size_t)k >= R.mags.size()) throw nb::index_error("tbt_from: номер элемента вне кольца");
+        auto st = to_states(a); std::vector<double> out;
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.tbtFrom(st, (size_t)k, t0, turns, limit); }
+        return to_numpy(std::move(out), { st.size(), (size_t)turns + 2, 6 });
+    }
     NpD elements(const StatesIn& a) {
         auto st = to_states(a); std::vector<double> out; size_t n = 0;
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.elements(st); n = R.mags.size(); }
@@ -304,6 +310,8 @@ NB_MODULE(_engine, m) {
         .def_prop_ro("from_spec", [](Ring& r) { return (bool)r.R.spec; })
         .def("track", &Ring::track, "states"_a, "turns"_a)
         .def("track_tbt", &Ring::tbt, "states"_a, "turns"_a, "limit"_a)
+        .def("track_tbt_from", &Ring::tbt_from, "states"_a, "k"_a, "t0"_a, "turns"_a, "limit"_a,
+             "Пооборотный трек со стартом с выхода элемента k (локальный импульсный аксептанс)")
         .def("track_elements", &Ring::elements, "states"_a)
         .def("track_pieces", &Ring::pieces, "states"_a)
         .def("junction", &Ring::junction, "states"_a, "A"_a, "B"_a)

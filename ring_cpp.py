@@ -269,6 +269,9 @@ class _ExtBackend:
     def track_tbt(self, a, n_turns, lim):
         return self.x.track_tbt(a, n_turns, lim)
 
+    def track_tbt_from(self, a, k, n_turns, lim, t0):
+        return self.x.track_tbt_from(a, k, n_turns, lim, t0)
+
     def track_elements(self, a):
         return self.x.track_elements(a)
 
@@ -413,6 +416,15 @@ class CppRing:
 
     def track_tbt(self, states, n_turns, limit=None):
         return self._be.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0)
+
+    def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0):
+        """Пооборотный трек со стартом с ВЫХОДА элемента k: (n, n_turns+2, 6) — строка 0 — старт, 1 — плоскость
+        после остатка оборота, далее полные обороты (NaN после потери). Только бэкенд ext (у сервера команды нет).
+        Для локального импульсного аксептанса: состояние из track_elements([co])[0][k] + скачок δ."""
+        if not hasattr(self._be, "track_tbt_from"):
+            raise NotImplementedError("track_tbt_from — только бэкенд ext (собранное расширение _engine)")
+        return self._be.track_tbt_from(self._states(states), int(k), int(n_turns),
+                                       float(limit) if limit else 0.0, float(t0))
 
     def track_elements(self, states):
         return self._be.track_elements(self._states(states))

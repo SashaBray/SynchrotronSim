@@ -285,6 +285,44 @@ struct RingModel {
         }
     }
 
+    // ОСТАТОК оборота с выхода элемента k (строка k track_elements) до плоскости + конец оборота как в turn():
+    // ВЧ в конце пролёта, резонаторы только ПОСЛЕ k. st — в рамке выхода mags[k]; st.t — сырой путь, как его
+    // пишет track_elements; t0 — время начала этого оборота (у частицы, стартовавшей с плоскости, — её t).
+    // Нужен локальному импульсному аксептансу: частица «рождается» в точке k со скачком δ и дальше обходит
+    // кольцо как обычно. false ⇒ потеряна.
+    bool turnFrom(State& st, size_t k, double t0, IsrRng* rng) const {
+        if (k >= mags.size()) return false;
+        try {
+            State s = st; const Frame* prev = &mags[k].fr_out;
+            if (cavOn()) {
+                RfClock kc; kc.start(t0);
+                kc.acc = (s.t - t0) / beta(s.delta); kc.raw = s.t;     // путь до k часы ВЧ считают пройденным
+                for (size_t j = k + 1; j < mags.size(); ++j) {
+                    passCavities(s, prev, j, kc);
+                    s = modified_drift(s, *prev, mags[j].fr_in, mags[j].same_plane_as_prev);
+                    s = mags[j].body(s, rng); prev = &mags[j].fr_out;
+                }
+                passCavities(s, prev, mags.size(), kc);
+                s = modified_drift(s, *prev, plane.fr_in, false);
+                s.t = t0 + (kc.acc + (s.t - kc.raw) / beta(s.delta)) - c_rf;
+                if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share);
+            } else {
+                for (size_t j = k + 1; j < mags.size(); ++j) {
+                    s = modified_drift(s, *prev, mags[j].fr_in, mags[j].same_plane_as_prev);
+                    s = mags[j].body(s, rng); prev = &mags[j].fr_out;
+                }
+                s = modified_drift(s, *prev, plane.fr_in, false);
+                s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);
+                if (cfg.rf) s.delta = rfKick(s.t, s.delta);
+            }
+            if (!finite(s)) return false;
+            st = s;
+            return true;
+        } catch (const ParticleLost&) {
+            return false;
+        }
+    }
+
     uint64_t particleSeed(size_t p) const {        // splitmix64 от (seed, номер запроса, номер частицы)
         uint64_t z = cfg.seed + 0x9E3779B97F4A7C15ULL * (requests * 1000003ULL + p + 1);
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -325,6 +363,34 @@ struct RingModel {
                 if (!turn(s, r)) break;
                 if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) break;
                 put(k + 1, s);
+            }
+        }
+        return out;
+    }
+
+    // Пооборотный трек со стартом с ВЫХОДА элемента k: строка 0 — начальное состояние (рамка выхода k), строка 1 —
+    // плоскость после остатка оборота (turnFrom), далее — полные обороты. Как tbt: NaN после потери/выхода за limit.
+    std::vector<double> tbtFrom(const std::vector<State>& in, size_t k, double t0, int turns, double limit) {
+        ++requests;
+        const double NaN = std::numeric_limits<double>::quiet_NaN();
+        size_t row = (size_t)(turns + 2) * 6;
+        std::vector<double> out(in.size() * row, NaN);
+        #pragma omp parallel for schedule(dynamic) num_threads(nthreads())
+        for (long p = 0; p < (long)in.size(); ++p) {
+            IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
+            State s = in[p];
+            auto put = [&](int i, const State& q) {
+                double* o = &out[p * row + (size_t)i * 6];
+                o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
+            };
+            put(0, s);
+            if (!turnFrom(s, k, t0, r)) continue;
+            if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) continue;
+            put(1, s);
+            for (int i = 0; i < turns; ++i) {
+                if (!turn(s, r)) break;
+                if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) break;
+                put(i + 2, s);
             }
         }
         return out;

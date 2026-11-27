@@ -183,6 +183,13 @@ class ExtRing:
     def track_tbt(self, states, n_turns, limit=None):
         return self._r.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0)
 
+    def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0):
+        """Пооборотный трек со стартом с ВЫХОДА элемента k (строка k track_elements): строка 0 — старт, 1 —
+        плоскость после остатка оборота, далее полные обороты; t0 — время начала оборота (у состояний из
+        track_elements частицы с t = 0 на плоскости — 0)."""
+        return self._r.track_tbt_from(self._states(states), int(k), float(t0), int(n_turns),
+                                      float(limit) if limit else 0.0)
+
     def track_elements(self, states):
         return self._r.track_elements(self._states(states))
 
