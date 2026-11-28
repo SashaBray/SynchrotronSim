@@ -7672,6 +7672,38 @@ class TestTrackRowConvention(unittest.TestCase):
         b = oi.element_centers(types.SimpleNamespace(s_in=r.s_in, s_out=r.s_out), oid, q)
         np.testing.assert_allclose(a, b, rtol=0, atol=1e-11)
 
+    def test_rows_in_frames_nominal_rows_of_shifted_magnets(self):
+        """Строки track_elements в номинальных рамках (row_frames + rows_in_frames; режим ideal align_combo,
+        2026-11-29): перенос нулевого состояния из рамок машины в рамки идеала = истинный сдвиг элемента
+        (errors.element_shifts), у несдвинутых строк (мониторы, плоскость) — ноль; measure_orbit(frames=) ≡ переводу
+        строк снимка track_elements, а без frames — строки как пишет ядро (своя рамка = номинальная − сдвиг)."""
+        import tempfile, shutil
+        import errors as E, ring_cpp as rc, ring_analysis as ra, orbit_infer as oi
+        tol = {k: {"dx": 5e-6, "dy": 5e-6} for k in ("quad", "dq", "dipole", "sext")}
+        d = tempfile.mkdtemp(prefix="ss_rows_"); self.addCleanup(shutil.rmtree, d, True)
+        E.perturbed_workspace(26, 5, tol, d, 2.0)
+        p = rc.CppRing(lattice=26, design_mev=6000.0, nsl=5, ws=d); self.addCleanup(p.close)
+        n = p.n_mag
+        own, nom = oi.row_frames(p), oi.row_frames(self.r)
+        self.assertEqual(own.shape, (n + 1, 4, 3))
+        rows = np.arange(n + 1)
+        z = oi.rows_in_frames(np.zeros((n + 1, 6)), rows, own, nom)
+        dx, dy = E.element_shifts(26, d)
+        self.assertGreater(float(np.std(dx)), 2e-6)
+        np.testing.assert_allclose(z[:n, 0], dx, rtol=0, atol=1e-8)       # секторные: 2-й порядок, нм
+        np.testing.assert_allclose(z[:n, 2], dy, rtol=0, atol=1e-8)
+        mon = oi.monitor_rows(p)
+        np.testing.assert_allclose(z[np.r_[mon, n]][:, [0, 2]], 0.0, rtol=0, atol=1e-15)
+        co = ra.closed_orbit(p, dims=4)
+        self.assertTrue(np.all(np.isfinite(co)))
+        o = p.track_elements([co])[0]
+        on = oi.rows_in_frames(o, rows, own, nom)
+        mx, my = oi.measure_orbit(p, rows, frames=(own, nom))
+        np.testing.assert_array_equal(mx, on[:, 0]); np.testing.assert_array_equal(my, on[:, 2])
+        rx, ry = oi.measure_orbit(p, rows)
+        np.testing.assert_array_equal(rx, o[:, 0]); np.testing.assert_array_equal(ry, o[:, 2])
+        np.testing.assert_allclose(on[:n, 0] - o[:n, 0], dx, rtol=0, atol=1e-8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

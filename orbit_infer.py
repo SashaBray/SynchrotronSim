@@ -151,6 +151,21 @@ def _has_frames(ring):
     return bool(mags) and hasattr(mags[0], "fr_in") and getattr(ring, "plane", None) is not None
 
 
+def row_frames(ring):
+    """Рамки строк track_elements [(n_mag + 1) × 4 × 3]: строка j — fr_out[j] (выход элемента j; у сдвинутого — его
+    сдвинутая рамка), строка n_mag — plane.fr_in (плоскость после оборота). Кики и DK (apply_perturb) рамок не
+    меняют — снимать раз на машину (mags после apply_perturb заново описываются ядром)."""
+    return np.array([np.asarray(m.fr_out, float) for m in ring.mags] + [np.asarray(ring.plane.fr_in, float)])
+
+
+def rows_in_frames(o, rows, own, target):
+    """Строки rows снимка o = track_elements(...)[0] — из рамок машины (own = row_frames(машина)) в рамки target
+    (row_frames(идеал) — номинальные: орбита относительно проектной оси, её и моделирует shift_basis). Перенос —
+    carry_frames (порт стыковочного дрейфа ядра); у чисто поперечного сдвига d это x_ном = x_свой + d. [len(rows)×6]."""
+    rows = np.asarray(rows, int)
+    return carry_frames(np.asarray(o, float)[rows], np.asarray(own)[rows], np.asarray(target)[rows])
+
+
 def element_centers(ring, o, elems, nominal=None):
     """Орбита (x, y) в центрах элементов elems по снимку o = track_elements(...)[0]: среднее входа и выхода
     В СОБСТВЕННОЙ РАМКЕ элемента q — положение пучка относительно оси (сдвинутого) магнита.
@@ -255,15 +270,22 @@ def draw_bpm_offsets(n_bpm, seed, sigma, cutoff=2.5):
     return col(), col()
 
 
-def measure_orbit(ring, bpm, bpm_noise=0.0, offset=None, rng=None):
+def measure_orbit(ring, bpm, bpm_noise=0.0, offset=None, rng=None, frames=None):
     """Показания BPM возмущённой машины: (орбита в точке) − (смещение датчика) + гауссов шум датчика [м].
     offset=(ox_off,oy_off) — статичные смещения BPM на машину (см. draw_bpm_offsets). None, если орбиты нет
-    (на больших ошибках — тогда инференс по орбите неприменим без протяжки/траектории)."""
+    (на больших ошибках — тогда инференс по орбите неприменим без протяжки/траектории).
+    Строка — в рамке своего элемента (у сдвинутого — в сдвинутой): так читает реальный датчик. frames=(own, target)
+    (row_frames машины и идеала) — перевести строки в номинальные рамки, как у shift_basis (диагностика-«идеал»
+    по всем строкам: строки сдвинутых магнитов иначе несут −сдвиг, которого базис не моделирует)."""
     co = ra.closed_orbit(ring, dims=4)
     if not np.all(np.isfinite(co)):
         return None
     orb = ring.track_elements([co])[0]
-    ox, oy = orb[bpm, 0].copy(), orb[bpm, 2].copy()
+    if frames is not None:
+        sn = rows_in_frames(orb, bpm, frames[0], frames[1])
+        ox, oy = sn[:, 0].copy(), sn[:, 2].copy()
+    else:
+        ox, oy = orb[bpm, 0].copy(), orb[bpm, 2].copy()
     if offset is not None:                                      # датчик меряет относительно своего центра
         ox = ox - np.asarray(offset[0]); oy = oy - np.asarray(offset[1])
     if bpm_noise:

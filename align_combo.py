@@ -18,6 +18,17 @@ BASELINE vs COMBO. Где у COMBO граница (где доля падает)
 
 Запуск: py -3.14 align_combo.py           (полный свип, фон)
         py -3.14 align_combo.py smoke      (1 машина: проверка знака кика + тайминг)
+        ключи: ideal (диагностика на всех строках), own (с ideal — строки в своих рамках, как до 2026-11-29),
+               lev=20,40 (только эти уровни trans, мкм), seeds=6:12 (машины 6..11 — дозаправка ансамбля),
+               nobase (без руки BASELINE — она от диагностики не зависит)
+
+РАМКИ (2026-11-29). Ядро пишет строку j в рамке выхода самого элемента j — у сдвинутого магнита в сдвинутой.
+Базис shift_basis построен на идеале — это орбита в НОМИНАЛЬНЫХ рамках. Реальные датчики (kind=monitor) здесь не
+сдвигаются — их строки номинальны и так. Режим ideal читает все строки: в строках сдвинутых магнитов своя рамка
+отличается от номинальной на −сдвиг (18 мкм СКО при σ = 20, 36 при σ = 40), которого базис не моделирует. Теперь
+ideal переводит строки в номинальные рамки (orbit_infer.row_frames + measure_orbit(frames=)); ключ own — прежнее
+поведение для сравнения. Коррекция-оракул correct_orbit по всем строкам — по-прежнему в своих рамках (ведёт пучок
+через центры магнитов) и одинакова во всех руках.
 """
 import os, sys, tempfile, shutil
 os.environ.setdefault("SS_SECTOR", "1")
@@ -47,6 +58,12 @@ else:
     LEVELS = {
         "trans": [20e-6, 40e-6, 60e-6, 80e-6],
     }
+    _lev = [a[4:] for a in sys.argv if a.startswith("lev=")]
+    if _lev:
+        LEVELS["trans"] = [float(t) * 1e-6 for t in _lev[0].split(",")]
+NOBASE = "nobase" in sys.argv
+_sd = [a[6:] for a in sys.argv if a.startswith("seeds=")]                 # seeds=6:12 — машины 6..11 (дозаправка)
+SEEDS = range(*map(int, _sd[0].split(":"))) if _sd else range(NSEED)
 COL = {"trans": ("dx", "dy"), "field": ("field_pct",), "yaw": ("dyaw",), "roll": ("droll",)}
 KINDS = ("dipole", "dq", "quad", "sext", "oct")   # допуск вешаем на все магниты (как в tol_sweep3)
 
@@ -56,15 +73,29 @@ resp = oc.cached_response_matrix(ideal, LAT)
 corr = resp["corr"]; bpm_all = np.asarray(resp["bpm"])
 Px = np.linalg.pinv(resp["Rx"], rcond=1e-2); Py = np.linalg.pinv(resp["Ry"], rcond=1e-2)
 IDEAL_DIAG = "ideal" in sys.argv                                  # ideal → орбита известна на КАЖДОМ элементе
+OWN = IDEAL_DIAG and "own" in sys.argv                            # own → строки ideal в своих рамках (как до 2026-11-29)
 HOMO = "homo" in sys.argv                                         # homo → гомотопия-рамп на стене (60-100 мкм)
 bpm_mon = oi.monitor_rows(ideal)                                  # реальные датчики (kind=monitor)
 abpm = bpm_all if IDEAL_DIAG else bpm_mon                         # где юстировка «видит» орбиту
 aelems_idx = oi.quad_indices(ideal, kinds=("quad", "dq"))         # сильные градиенты: их двигаем
-abasis = oi.shift_basis(ideal, elems=aelems_idx, bpm=abpm, lattice=LAT, nsl=NSL)
+# базис — по ВСЕМ строкам (один кэш на оба режима), режиму датчиков — его строки (те же числа, без пересборки кэша)
+_fb = oi.shift_basis(ideal, elems=aelems_idx, bpm=bpm_all, lattice=LAT, nsl=NSL)
+_sel = np.searchsorted(np.asarray(_fb["bpm"]), abpm)
+assert np.array_equal(np.asarray(_fb["bpm"])[_sel], abpm)
+abasis = dict(_fb, bpm=abpm, Bx=_fb["Bx"][_sel], By=_fb["By"][_sel])
 aelems = abasis["elems"]; k1l = abasis["k1l"]
-print(f"юстируем {len(aelems)} магнитов (quad+dq); диагностика {'ИДЕАЛ (все элементы)' if IDEAL_DIAG else f'{len(bpm_mon)} датчиков'}; "
+NOM_FR = oi.row_frames(ideal) if IDEAL_DIAG and not OWN else None  # номинальные рамки строк (идеал)
+print(f"юстируем {len(aelems)} магнитов (quad+dq); диагностика "
+      f"{('ИДЕАЛ (все элементы), рамки ' + ('СВОИ (как до 2026-11-29)' if OWN else 'НОМИНАЛЬНЫЕ')) if IDEAL_DIAG else f'{len(bpm_mon)} датчиков'}; "
       f"корректоров {len(corr)}", flush=True)
-SCR = os.path.join("workspace", "results", "_ws_combo")
+
+
+def meas_frames(r):
+    """(своё, номинальное) — рамки строк для measure_orbit в режиме ideal; None — читать строки как пишет ядро."""
+    return (oi.row_frames(r), NOM_FR) if NOM_FR is not None else None
+
+
+SCR = os.path.join("workspace", "results", "_ws_combo", str(os.getpid()))   # своя папка процесса (параллельные прогоны)
 
 
 def tol_for(etype, v):
@@ -102,7 +133,7 @@ def _res_mon(r, co):
     return float(1e6 * np.sqrt(np.mean(o[bpm_mon, 0] ** 2 + o[bpm_mon, 2] ** 2)))
 
 
-def bring_up(r, align, rng, trace=False):
+def bring_up(r, align, rng, trace=False, frames=None):
     """Поднять машину. align=False → combo_explorer (протяжка+SVD-коррекция, магниты заморожены).
     align=True → +ЮСТИРОВКА: после коррекции слепо оценить сдвиги по ОСТАТОЧНОЙ орбите (корректоры сняли свой
     достижимый подпространство → остаток лежит в недостижимом 120-корректорами и несёт сигнал сдвига, не
@@ -125,7 +156,7 @@ def bring_up(r, align, rng, trace=False):
         if trace:
             print(f"  [после коррекции] остаток орбиты {_res_mon(r, co):.2f} мкм", flush=True)
         for it in range(NALIGN):
-            meas = oi.measure_orbit(r, abpm, BPM_NOISE, None, rng)      # ОСТАТОЧНАЯ орбита (корректоры включены)
+            meas = oi.measure_orbit(r, abpm, BPM_NOISE, None, rng, frames=frames)   # ОСТАТОЧНАЯ орбита (корректоры вкл.)
             if meas is None:
                 break
             ex, ey = oi.infer_shifts(abasis, meas[0], meas[1])
@@ -171,7 +202,7 @@ def run_machine(etype, v, seed, align):
     r = fr._ring(inf, ws=ws, nsl=NSL)
     rng = np.random.default_rng(100 + seed)
     try:
-        co, KK, VV = bring_up(r, align, rng)
+        co, KK, VV = bring_up(r, align, rng, frames=meas_frames(r) if align else None)
         if co is None:
             return None
         return dict(da=da_x(r, co), orb=orbit_rms(r, co),
@@ -223,6 +254,7 @@ def bring_up_homotopy(etype, v, seed, align, rng):
         if r is not None:
             r.close()
         r = fr._ring(inf, ws=ws, nsl=NSL)
+        mfr = meas_frames(r) if align else None
         apply_all(r, KK, VV, DKS)
         co = oc._closed_orbit_seeded(r, seed_co)
         if co is None:                                       # тёплый старт не дал орбиты → протяжка (с базой юстировки)
@@ -234,7 +266,7 @@ def bring_up_homotopy(etype, v, seed, align, rng):
             shutil.rmtree(ws, ignore_errors=True); return r, None, KK, VV
         if align:
             for _ in range(NALIGN):
-                meas = oi.measure_orbit(r, abpm, BPM_NOISE, None, rng)
+                meas = oi.measure_orbit(r, abpm, BPM_NOISE, None, rng, frames=mfr)
                 if meas is None:
                     break
                 ex, ey = oi.infer_shifts(abasis, meas[0], meas[1])
@@ -269,7 +301,7 @@ if SMOKE:
     ws = os.path.join(SCR, "smoke")
     errmod.perturbed_workspace(LAT, 8000, tol_for("trans", 20e-6), ws, CUTOFF)
     r = fr._ring(inf, ws=ws, nsl=NSL); rng = np.random.default_rng(100)
-    co, KK, VV = bring_up(r, True, rng, trace=True)
+    co, KK, VV = bring_up(r, True, rng, trace=True, frames=meas_frames(r))
     db = da_x(r, co) if co is not None else 0.0; ob = orbit_rms(r, co) if co is not None else float("nan")
     r.close()
     r = fr._ring(inf, ws=ws, nsl=NSL)
@@ -314,8 +346,12 @@ if HOMO:                                                         # СТЕНА: �
 print(f"\n{'тип':>6} {'уровень':>9} | {'BASELINE поднято ДА+x мед':>26} | {'COMBO поднято ДА+x мед':>24} | {'орбита B→C мкм':>14}", flush=True)
 for etype, levs in LEVELS.items():
     for v in levs:
-        bl = [run_machine(etype, v, s, False) for s in range(NSEED)]
-        cm = [run_machine(etype, v, s, True) for s in range(NSEED)]
+        bl = [None if NOBASE else run_machine(etype, v, s, False) for s in SEEDS]
+        cm = [run_machine(etype, v, s, True) for s in SEEDS]
+        for s_, b_, c_ in zip(SEEDS, bl, cm):                    # по машинам — для протокола
+            f_ = lambda x: "—" if x is None else f"ДА {x['da']*1e3:.2f} мм, орбита {x['orb']:.0f} мкм"
+            print(f"    [{etype} {v:g} s{s_}] BASELINE {'(пропущена)' if NOBASE else f_(b_)} | COMBO {f_(c_)}",
+                  flush=True)
         def agg(rr):
             up = [x for x in rr if x is not None and x["da"] > DA_MIN]
             da = np.median([x["da"] for x in up]) * 1e3 if up else 0.0
@@ -324,7 +360,7 @@ for etype, levs in LEVELS.items():
         ub, db, obm = agg(bl); uc, dc, ocm = agg(cm)
         unit = "мкм" if etype in ("trans",) else ("%" if etype == "field" else "мрад")
         val = v * 1e6 if etype == "trans" else (v if etype == "field" else v * 1e3)
-        print(f"{etype:>6} {val:7.1f}{unit:>2} | {f'{ub}/{NSEED}':>8} {db:17.2f} | {f'{uc}/{NSEED}':>8} {dc:15.2f} | "
+        print(f"{etype:>6} {val:7.1f}{unit:>2} | {f'{ub}/{len(SEEDS)}':>8} {db:17.2f} | {f'{uc}/{len(SEEDS)}':>8} {dc:15.2f} | "
               f"{obm:6.0f}→{ocm:<6.0f}", flush=True)
 ideal.close()
 print("\n[готово] где COMBO поднято>BASELINE поднято или ДА выше — там юстировка расширила допуск", flush=True)
