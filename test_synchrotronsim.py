@@ -7629,5 +7629,193 @@ class TestTrackRowConvention(unittest.TestCase):
         np.testing.assert_allclose(cx, a + b * 0.5 * (s_in + s_out), rtol=0, atol=1e-15)
 
 
+class TestDrivers(unittest.TestCase):
+    """synchrotronsim.drivers: постановка VOCS (формат Xopt), оценщик (пул, журнал, ошибки как данные) и встроенные
+    драйверы на эталонных задачах с известным ответом (ZDT1, Ишигами, Бранин)."""
+
+    def test_vocs_xopt_format_and_conventions(self):
+        from synchrotronsim.drivers import VOCS, parse_constraints, parse_objectives, parse_variables
+        v = VOCS(variables={"a": [0, 2], "b": [-1, 1]}, objectives={"f": "maximize"},
+                 constraints={"g": ["less_than", 1.0], "h": ["GREATER_THAN", 0.5]})
+        d = v.to_dict()
+        self.assertEqual(d["objectives"], {"f": "MAXIMIZE"})
+        self.assertEqual(d["constraints"], {"g": ["LESS_THAN", 1.0], "h": ["GREATER_THAN", 0.5]})
+        self.assertEqual(VOCS.from_dict(d).to_dict(), d)
+        rows = [dict(a=1, b=0, f=3.0, g=0.5, h=1.0), dict(a=1, b=0, f=float("nan"), g=2.0, h=0.0),
+                dict(a=0, b=0, _error=True)]
+        F = v.objective_matrix(rows)
+        self.assertEqual(F[0, 0], -3.0)                                    # максимум → минимизация −f
+        self.assertTrue(np.isinf(F[1, 0]) and np.isinf(F[2, 0]))           # нет значения — +∞, не ноль
+        cv = v.violation(rows)
+        self.assertEqual(cv[0], 0.0)
+        self.assertAlmostEqual(cv[1], 1.0 + 0.5)
+        self.assertTrue(np.isinf(cv[2]))
+        np.testing.assert_allclose(v.from_unit(v.to_unit([[1.5, 0.25]])), [[1.5, 0.25]])
+        self.assertEqual(v.salib_problem(), dict(num_vars=2, names=["a", "b"], bounds=[[0.0, 2.0], [-1.0, 1.0]]))
+        self.assertEqual(parse_objectives("x:max,y"), {"x": "MAXIMIZE", "y": "MINIMIZE"})
+        self.assertEqual(parse_constraints("s>0.5,e<0.1"), {"s": ["GREATER_THAN", 0.5], "e": ["LESS_THAN", 0.1]})
+        self.assertEqual(parse_variables("A=-0.2:0.3"), {"A": [-0.2, 0.3]})
+        with self.assertRaises(ValueError):
+            VOCS(variables={"a": [1, 0]})
+
+    def test_evaluator_pool_journal_resume_errors(self):
+        import shutil
+        import tempfile
+        from synchrotronsim.drivers import Evaluator, read_journal
+        from synchrotronsim.drivers import benchmarks as bm
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "j.jsonl")
+            with Evaluator(bm.failing, workers=2, journal=path) as ev:
+                out = ev.evaluate_many([{"x": 0.1}, {"x": 0.9}, {"x": 0.1}, {"x": 0.3}])
+            self.assertIs(out[0], out[2])                                  # одинаковые входы — одна оценка
+            self.assertTrue(out[1]["_error"])
+            self.assertIn("пучок потерян", out[1]["_error_str"])
+            self.assertAlmostEqual(out[3]["y"], 0.09)
+            self.assertEqual(len(read_journal(path)), 3)
+            ev2 = Evaluator(bm.failing, journal=path)                     # продолжение: готовое из журнала
+            out2 = ev2.evaluate_many([{"x": 0.1}, {"x": 0.3}, {"x": 0.9}])
+            self.assertEqual(ev2.n_cached, 2)                              # ошибочная оценка — пересчитана
+            self.assertEqual(out2[1]["_id"], out[3]["_id"])
+            self.assertEqual(len(read_journal(path)), 4)
+            with Evaluator(bm.with_ctx, setup=bm.make_ctx, setup_args=(3.0,), workers=2) as ev3:
+                o3 = ev3.evaluate_many([{"x": 1.0}, {"x": 2.0}, {"x": 4.0}])
+            self.assertEqual([r["y"] for r in o3], [3.0, 6.0, 12.0])
+            self.assertTrue(all(r["pid_ctx"] == r["_worker"] for r in o3))  # контекст — в том же процессе
+            f = Evaluator(bm.failing).as_function()
+            self.assertEqual(f({"x": 0.2}), {"y": 0.04000000000000001})
+            with self.assertRaises(RuntimeError):
+                f({"x": 0.9})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_domination_crowding_hypervolume(self):
+        from synchrotronsim.drivers import crowding_distance, hypervolume_2d, nondominated_fronts
+        from synchrotronsim.drivers.nsga2 import domination_matrix
+        F = np.array([[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [0.5, 0.5]])
+        D = domination_matrix(F, np.zeros(4))
+        self.assertTrue(D[0, 2] and D[3, 2] and not D[0, 1] and not D[2, 0])
+        CV = np.array([0.0, 0.3, 0.1, 0.0])                                # допустимая бьёт недопустимую
+        D = domination_matrix(F, CV)
+        self.assertTrue(D[0, 1] and D[2, 1] and not D[1, 2])               # из недопустимых — меньшее нарушение
+        fr = nondominated_fronts(F, np.zeros(4))
+        self.assertEqual(sorted(fr[0].tolist()), [0, 1, 3])
+        cd = crowding_distance(F[[0, 3, 1]])
+        self.assertTrue(np.isinf(cd[0]) and np.isinf(cd[2]) and np.isfinite(cd[1]))
+        self.assertAlmostEqual(hypervolume_2d([[0, 1], [1, 0]], [2, 2]), 3.0)
+        from synchrotronsim.drivers import NSGA2Result, VOCS     # ступенчатые цели: равные векторы — одна точка
+        v = VOCS(variables={"a": [0, 1]}, objectives={"f": "MAXIMIZE", "g": "MAXIMIZE"})
+        rows = [dict(a=0.1, f=2.0, g=1.0, _id=5), dict(a=0.2, f=2.0, g=1.0, _id=3), dict(a=0.3, f=1.0, g=2.0, _id=4),
+                dict(a=0.4, f=0.5, g=0.5, _id=6)]
+        fr = NSGA2Result(vocs=v, records=rows, population=[]).front()
+        self.assertEqual([r["_id"] for r in fr], [3, 4])                  # представитель — самая ранняя оценка
+        self.assertEqual(len(NSGA2Result(vocs=v, records=rows, population=[]).front(unique=False)), 3)
+
+    def test_nsga2_zdt1_front_and_resume(self):
+        import shutil
+        import tempfile
+        from synchrotronsim.drivers import NSGA2, VOCS, Evaluator
+        from synchrotronsim.drivers import benchmarks as bm
+        v = VOCS(variables={f"x{i}": [0, 1] for i in range(5)}, objectives={"f1": "MINIMIZE", "f2": "MINIMIZE"})
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "z.jsonl")
+            ev1 = Evaluator(bm.zdt1, v, journal=path)
+            res = NSGA2(v, ev1, pop=32, seed=3).run(60)
+            F = np.array([[r["f1"], r["f2"]] for r in res.front()])
+            self.assertLess(np.max(np.abs(F[:, 1] - (1 - np.sqrt(F[:, 0])))), 0.05)   # на теоретическом фронте
+            self.assertGreater(F[:, 0].max() - F[:, 0].min(), 0.9)                       # и покрывает его
+            hv = [g["hv"] for g in res.generations]
+            self.assertTrue(all(b >= a - 1e-12 for a, b in zip(hv, hv[1:])))            # архив не теряет точки
+            ev2 = Evaluator(bm.zdt1, v, journal=path)                     # повтор с тем же зерном — из журнала
+            res2 = NSGA2(v, ev2, pop=32, seed=3).run(60)
+            self.assertEqual(len(ev2.history), len(ev1.history))          # ни одной новой оценки
+            self.assertEqual([r["_id"] for r in res2.front()], [r["_id"] for r in res.front()])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_sobol_ishigami_saltelli_and_pce(self):
+        import math
+        from synchrotronsim.drivers import VOCS, Evaluator, fit_pce_auto, saltelli_design, sobol_analysis, unit_sample
+        from synchrotronsim.drivers import benchmarks as bm
+        v = VOCS(variables={n: [-math.pi, math.pi] for n in ("x1", "x2", "x3")}, objectives={"y": "MINIMIZE"})
+        D = saltelli_design(v, 2048, seed=1)
+        si = sobol_analysis(v, Evaluator(bm.ishigami, v).evaluate_many(v.inputs(D["X"])), ["y"], D["n"],
+                            n_boot=50)["y"]
+        np.testing.assert_allclose(si["S1"], bm.ISHIGAMI_S1, atol=0.06)
+        np.testing.assert_allclose(si["ST"], bm.ISHIGAMI_ST, atol=0.06)
+        U = unit_sample(400, 3, "lhs", 2)
+        Y = np.array([bm.ishigami(dict(zip(v.names, x)))["y"] for x in v.from_unit(U)])
+        m = fit_pce_auto(U, Y, max_degree=10)
+        s = m.sobol()
+        self.assertLess(m.loo, 1e-2)
+        np.testing.assert_allclose(s["S1"], bm.ISHIGAMI_S1, atol=0.02)    # индексы из коэффициентов
+        np.testing.assert_allclose(s["ST"], bm.ISHIGAMI_ST, atol=0.02)
+        self.assertAlmostEqual(m.mean, 3.5, delta=0.05)
+        self.assertAlmostEqual(m.variance, 13.845, delta=0.3)
+
+    def test_morris_linear_function(self):
+        from synchrotronsim.drivers import VOCS, morris_design, morris_indices
+        v = VOCS(variables={"a": [0, 1], "b": [0, 1], "c": [0, 2]})
+        D = morris_design(v, r=12, levels=4, seed=0)
+        Y = [3 * x[0] + 0 * x[1] + x[2] ** 2 for x in D["X"]]
+        m = morris_indices(Y, D)
+        self.assertAlmostEqual(m["mu_star"][0], 3.0, places=12)            # линейный: EE = наклон × диапазон
+        self.assertAlmostEqual(m["sigma"][0], 0.0, places=12)
+        self.assertAlmostEqual(m["mu_star"][1], 0.0, places=12)
+        self.assertGreater(m["sigma"][2], 0.1)                             # нелинейная — разброс EE
+        self.assertEqual(m["n_ee"], [12, 12, 12])
+
+    def test_bo_branin_and_safe(self):
+        from synchrotronsim.drivers import VOCS, BayesOpt, Evaluator
+        from synchrotronsim.drivers import benchmarks as bm
+        v = VOCS(variables={"x": [-5, 10], "y": [0, 15]}, objectives={"f": "MINIMIZE"})
+        r = BayesOpt(v, Evaluator(bm.branin, v), n_init=6, seed=0).run(24)
+        self.assertLess(r.best()["f"], bm.BRANIN_MIN + 0.05)
+        vs = VOCS(variables={"x": [-5, 10], "y": [0, 15]}, objectives={"f": "MINIMIZE"},
+                  constraints={"g": ["LESS_THAN", 8.0]})
+        bo = BayesOpt(vs, Evaluator(bm.branin, vs), seed=0, safe=True, initial=[[0.0, 3.0]], batch=2)
+        bo.initial = np.vstack([bo.initial, bo.safe_cloud(4)])
+        r = bo.run(30)
+        self.assertEqual(r.n_unsafe, 0)                                    # ни одного шага за границу
+        self.assertLess(r.best()["f"], 0.6)                                # минимум (π, 2,275) — внутри x+y<8
+
+    def test_adapters_without_packages(self):
+        import importlib.util
+        from synchrotronsim.drivers import VOCS, Evaluator, adapters
+        from synchrotronsim.drivers import benchmarks as bm
+        v = VOCS(variables={"x": [0, 1]}, objectives={"y": "MINIMIZE"})
+        self.assertEqual(adapters.salib_problem(v)["names"], ["x"])
+        if importlib.util.find_spec("pymoo") is None:
+            with self.assertRaises(ImportError) as cm:
+                adapters.pymoo_problem(Evaluator(bm.failing, v))
+            self.assertIn("pip install pymoo", str(cm.exception))
+        if importlib.util.find_spec("xopt") is None:
+            with self.assertRaises(ImportError):
+                adapters.xopt_vocs(v)
+
+    @unittest.skipUnless(_engine_ext_available() and os.path.exists(os.path.join(mt.TB, "lattice_configs.csv")),
+                         "нужны _engine и БД")
+    def test_ring_problem_chromaticity_lock(self):
+        """Задача кольца (реш. 26, пресет sila26): проект — нулевая невязка ξ1 без шагов замков; после ручек замки
+        возвращают ξ1 к проекту (≤ xi_tol), тюны не меняются (нелинейные элементы на нулевой орбите)."""
+        from synchrotronsim.drivers import ring as dr
+        import drivers
+        pre = drivers.PRESETS["sila26"]
+        ctx = dr.setup(dr.RingSpec(lattice=26, knobs=pre["knobs"], lock=pre["lock"], metrics=[]))
+        try:
+            o0 = dr.evaluate({k: 0.0 for k in pre["knobs"]}, ctx)
+            self.assertEqual(o0["xi_err"], 0.0)
+            self.assertTrue(all(o0[k] == 0.0 for k in o0 if k.startswith("lock_")))
+            self.assertEqual(o0["stable"], 1)
+            o1 = dr.evaluate({"SD1A": 0.3, "SD1E": -0.2, "OD1B": 0.5, "OD1D": 0.0}, ctx)
+            self.assertLess(o1["xi_err"], ctx["spec"].xi_tol)
+            self.assertGreater(max(abs(o1[k]) for k in o1 if k.startswith("lock_")), 1e-3)
+            self.assertAlmostEqual(o1["nux"], o0["nux"], delta=1e-7)       # орбита ~1e-13 м: подмешивание ~1e-9
+            self.assertAlmostEqual(o1["nuy"], o0["nuy"], delta=1e-7)
+        finally:
+            ctx["ring"].close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
