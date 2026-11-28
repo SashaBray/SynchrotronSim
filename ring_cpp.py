@@ -233,6 +233,11 @@ class _PipeBackend:
     def track_loss(self, a, n_turns, lim, turn0=0):
         return self._doubles(f"LOSS {len(a)} {int(n_turns)} {lim!r} {int(turn0)}", a).reshape(len(a), 11)
 
+    def track_bpm(self, a, n_turns, rows, turn0=0):
+        k = len(rows)
+        pay = np.concatenate([np.asarray(rows, float), np.ascontiguousarray(a, float).ravel()])
+        return self._doubles(f"BPMTBT {len(a)} {int(n_turns)} {k} {int(turn0)}", pay).reshape(len(a), int(n_turns), k, 6)
+
     def apertures(self, arr):
         a = np.ascontiguousarray(arr, dtype="<f8").reshape(-1, 5)
         self._text_payload(f"APERTURES {len(a)}", a)
@@ -328,6 +333,9 @@ class _ExtBackend:
 
     def track_elements(self, a, turn0=0):
         return self.x.track_elements(a, turn0)
+
+    def track_bpm(self, a, n_turns, rows, turn0=0):
+        return self.x._r.track_bpm(a, int(n_turns), [int(v) for v in rows], int(turn0))
 
     def track_pieces(self, a):
         return self.x.track_pieces(a)
@@ -452,6 +460,19 @@ class CppRing:
         self.apertures_spec = a if len(a) else None
         return self
 
+    def apertures_key(self):
+        """Короткий отпечаток камер кольца — для ключей кэшей (ДА, потери): "none" | "db:<sha1>" (правила машины)
+        | "arr:<sha1>" (явный массив)."""
+        import hashlib
+        spec = self.apertures_spec
+        if spec is None:
+            return "none"
+        if _is_db(spec):
+            body = repr(sorted((r.match, r.shape, *(repr(float(v)) for v in (r.ax, r.ay, r.dx, r.dy)))
+                               for r in (self.machine.apertures or ())))
+            return "db:" + hashlib.sha1(body.encode()).hexdigest()[:12]
+        return "arr:" + hashlib.sha1(np.ascontiguousarray(spec, float).tobytes()).hexdigest()[:12]
+
     def track_loss(self, states, n_turns, limit=None, turn0=0):
         """Трек с учётом потерь: dict — final (n, 6; NaN у потерянных), alive, turn (оборот потери, −1 у живых),
         elem (элемент; n_mag — плоскость), where (1 вход, 2 выход, 3 численно, 4 порог limit у плоскости), x, y в
@@ -535,6 +556,14 @@ class CppRing:
 
     def track_elements(self, states, turn0=0):
         return self._be.track_elements(self._states(states), int(turn0))
+
+    def track_bpm(self, states, n_turns, rows, turn0=0):
+        """Пооборотные состояния в строках rows (как строки track_elements) за n_turns оборотов: (n, n_turns, |rows|, 6),
+        NaN после потери. Оборот — как track (ВЧ, часы, кикеры, камеры); оборот 0 ≡ track_elements. Оба бэкенда."""
+        from synchrotronsim.modes import bpm_rows
+        u, inv = bpm_rows(rows, self.n_mag)
+        out = self._be.track_bpm(self._states(states), int(n_turns), u, int(turn0))
+        return out[:, :, inv, :] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else out
 
     def track_pieces(self, states):
         return self._be.track_pieces(self._states(states))

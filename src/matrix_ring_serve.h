@@ -14,6 +14,8 @@
 //   PULSES n + n строк «id shape D rise θx θy delay period cx cy cz nx ny nz» → OK 0 (импульсные кикеры)
 //   APERTURES n + n·5 чисел (shape ax ay dx dy на магнит; n = 0 — снять)  → OK 0 (камеры, см. ниже)
 //   LOSS n turns limit [turn0] + n·6 → OK m + n·11 (финал 6 — NaN у потерянных; оборот, магнит, где, x, y потери)
+//   BPMTBT n turns k [turn0] + k номеров строк (возрастают; как строки ELEM) + n·6 → OK m + n·turns·k·6
+//     (пооборотные состояния в строках: оборот — как TRACK, с ВЧ и часами; NaN после потери)
 //   PIECES n             + n·6           → OK m + n·(n_pieces+1)·6 (старт + после каждого куска)
 //   JUNCTION n           + 24 + n·6      → OK m + n·6 (стык плоскостей A→B: p, axis, u, v каждой)
 //   PIECEMETA / INFO                     → OK k + k текстовых строк
@@ -331,10 +333,25 @@ struct RingModel {
         *T = Te;
     }
 
+    // Запись состояний в выбранных строках за оборот (BPMTBT): строка j < n_mag — выход магнита j, j = n_mag —
+    // плоскость до конца оборота (как строка плоскости ELEM: кикеры плоскости уже ударили, ВЧ плоскости и сдвига
+    // часов ещё нет). rows возрастают; нечисловое состояние не пишется (остаётся NaN).
+    struct Rec {
+        const long* rows; size_t n, i; double* out;
+        void at(long j, const State& s) {
+            while (i < n && rows[i] < j) ++i;
+            if (i < n && rows[i] == j) {
+                if (finite(s)) { double* o = out + i * 6; o[0] = s.x; o[1] = s.px; o[2] = s.y; o[3] = s.py; o[4] = s.t; o[5] = s.delta; }
+                ++i;
+            }
+        }
+    };
+
     // Один оборот — Ring.turn. false ⇒ частица потеряна. T ≠ nullptr при кикерах — абсолютное время начала оборота
     // (на выходе — начала следующего).
     // L ≠ nullptr — записать место потери (магнит, вход/выход/численно, координаты).
-    bool turn(State& st, IsrRng* rng, double* T = nullptr, Loss* L = nullptr) const {
+    // rec ≠ nullptr — записать состояния в строках rec->rows (BPMTBT).
+    bool turn(State& st, IsrRng* rng, double* T = nullptr, Loss* L = nullptr, Rec* rec = nullptr) const {
         double t0 = st.t;
         KickClock kc; KickClock* kp = nullptr;
         if (T && kickOn()) { kc.design = cfg.design_mev; kc.start(st, *T); kp = &kc; }
@@ -351,11 +368,13 @@ struct RingModel {
                     checkAperture(mags[j], s, 1, L, j);
                     s = mags[j].body(s, rng); prev = &mags[j].fr_out;
                     checkAperture(mags[j], s, 2, L, j);
+                    if (rec) rec->at(j, s);
                 }
                 if (L) L->elem = n;
                 passEvents(s, prev, mags.size(), k, kp);
                 s = modified_drift(s, *prev, plane.fr_in, false);
                 if (kp) kickEnd(s, kc, T);
+                if (rec) rec->at(n, s);
                 endTurn(s, t0, k);
                 if (!finite(s)) return lostNumeric(L, s);
                 st = s;
@@ -370,15 +389,18 @@ struct RingModel {
             checkAperture(mags[0], s, 1, L, 0);
             s = mags[0].body(s, rng);
             checkAperture(mags[0], s, 2, L, 0);
+            if (rec) rec->at(0, s);
             for (long j = 1; j < n; ++j) {
                 if (L) L->elem = j;
                 s = modified_drift(s, mags[j - 1].fr_out, mags[j].fr_in, mags[j].same_plane_as_prev);
                 checkAperture(mags[j], s, 1, L, j);
                 s = mags[j].body(s, rng);
                 checkAperture(mags[j], s, 2, L, j);
+                if (rec) rec->at(j, s);
             }
             if (L) L->elem = n;
             s = modified_drift(s, mags.back().fr_out, plane.fr_in, false);
+            if (rec) rec->at(n, s);
             s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
             if (cfg.rf) s.delta = rfKick(s.t, s.delta);
             if (!finite(s)) return lostNumeric(L, s);
@@ -543,6 +565,33 @@ struct RingModel {
                 o[6] = -1.0; o[7] = -1.0; o[8] = 0.0;
             } else {
                 o[6] = (double)(turn0 + k); o[7] = (double)L.elem; o[8] = (double)L.where; o[9] = L.x; o[10] = L.y;
+            }
+        }
+        return out;
+    }
+
+    // Пооборотные состояния в строках rows (возрастают; j < n_mag — выход магнита j, n_mag — плоскость, как
+    // строки elements) за turns оборотов: n·turns·|rows|·6, NaN после потери (в обороте потери строки до места
+    // потери записаны). Оборот — turn() (ВЧ, часы, кикеры, ISR), так что оборот 0 ≡ elements, а оборот k ≡
+    // elements от состояния после k оборотов TRACK. Это показания BPM по оборотам (turn-by-turn).
+    std::vector<double> bpmTbt(const std::vector<State>& in, int turns, const std::vector<long>& rows, long turn0 = 0) {
+        ++requests;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] < 0 || rows[i] > (long)mags.size()) throw std::runtime_error("BPMTBT: строка вне кольца");
+            if (i && rows[i] <= rows[i - 1]) throw std::runtime_error("BPMTBT: строки должны возрастать");
+        }
+        if (turns < 0) throw std::runtime_error("BPMTBT: turns < 0");
+        const double NaN = std::numeric_limits<double>::quiet_NaN();
+        const size_t nr = rows.size(), W = (size_t)turns * nr * 6;
+        std::vector<double> out(in.size() * W, NaN);
+        #pragma omp parallel for schedule(dynamic) num_threads(nthreads())
+        for (long p = 0; p < (long)in.size(); ++p) {
+            IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
+            State s = in[p];
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            for (int k = 0; k < turns; ++k) {
+                Rec rec{ rows.data(), nr, 0, &out[p * W + (size_t)k * nr * 6] };
+                if (!turn(s, r, Tp, nullptr, &rec)) break;
             }
         }
         return out;
@@ -775,6 +824,15 @@ inline int serveRing(RingModel& R) {
                 if (!(is >> turn0)) turn0 = 0;
                 if (!readStates(st, n)) break;
                 sendDoubles(R.trackLoss(st, turns, limit, turn0));
+            } else if (cmd == "BPMTBT") {                     // пооборотные состояния в строках (BPM)
+                long n; int turns; long k; long turn0 = 0; is >> n >> turns >> k;
+                if (!(is >> turn0)) turn0 = 0;
+                std::vector<double> rb((size_t)k);
+                if (k > 0 && std::fread(rb.data(), sizeof(double), rb.size(), stdin) != rb.size()) break;
+                std::vector<long> rows((size_t)k);
+                for (long i = 0; i < k; ++i) rows[i] = (long)rb[i];
+                if (!readStates(st, n)) break;
+                sendDoubles(R.bpmTbt(st, turns, rows, turn0));
             } else if (cmd == "PULSES") {                     // импульсные кикеры: n строк, см. шапку
                 long n; is >> n;
                 std::vector<KickerPulse> ks;

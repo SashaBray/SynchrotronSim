@@ -88,7 +88,9 @@ def fig_conditions(raw, boot, meta):
         ("Поиск орбиты", "замкнутая орбита elegant", "Ньютон с нуля (4D, δ = 0), невязка оборота < 10⁻⁹ м; "
          "устойчивость — |cos μ| < 1"),
         ("ДА", "медиана по машинам", f"по осям ±x, ±y от орбиты, {int(meta.get('turns', 512))} об., первые "
-         f"{int(meta.get('da_seeds', 30))} машин доли; потеря |x|,|y| > 50 мм (камеры нет)"),
+         f"{int(meta.get('da_seeds', 30))} машин доли; потеря: серии без коррекции, бутстрап и LOCO — |x|,|y| > 50 мм "
+         "(счёт до камер ядра), серии с временем жизни и приборами — камеры apertures.csv (Ø 22 мм, ИД ±9 × ±2,4 мм); "
+         "идеал — с камерами"),
         ("Наладка", "BPM со смещениями 0,5 мм и шумом; корректоры ≤ 160–300 мкрад; секступоли выключены, затем подъём; "
          "LOCO по измеренной ORM (шум, калибровка 5 %), все квадруполи + 4 скью на сектор",
          "BPM — выходы всех магнитов без ошибок; пределов корректоров нет (нагрузка в таблице); подъём секступолей "
@@ -343,7 +345,7 @@ def fig_stages(raw, boot, lc, ideal_da=None, lf=None):
                                                    "<extra>" + f"+{pl}, {name}" + "</extra>"))
     if ideal_da:
         for v, pl in ((ideal_da[0], "x"), (ideal_da[2], "y")):
-            fig.add_trace(go.Scatter(x=[0, 1], y=[v * 1e3, v * 1e3], mode="lines", name=f"идеал +{pl}",
+            fig.add_trace(go.Scatter(x=[0, 1], y=[v * 1e3, v * 1e3], mode="lines", name=f"идеал +{pl} (с камерами)",
                                      line=dict(color="#777", width=1, dash="dot" if pl == "x" else "dashdot"),
                                      hovertemplate=f"идеальная машина +{pl}: " + "%{y:.2f} мм<extra></extra>"))
     fig.update_layout(title="ДА по этапам наладки (медиана по машинам)", xaxis_title="доля допусков f",
@@ -435,6 +437,43 @@ def fig_diag_table(lf, variants):
                   widths=[0.35, 1.2, 1.15, 0.55, 1.0, 1.0, 0.9, 0.9, 0.7, 1.0, 0.65], fill=fill)
 
 
+FT_STEPS = (("first", "1-й оборот"), ("stitch", "сшивка"), ("balance", "баланс"), ("bba", "BBA"), ("ramp", "подъём"),
+            ("rf", "ВЧ"), ("store", "300 об."))
+
+
+def fig_ft_table(sets):
+    """Режим первого оборота (first_turn.py): по варианту и доле f — сколько машин прошло каждый шаг, остаток
+    траекторного BBA (истина, медиана СКО по 400 BPM), ошибка фазы ВЧ, энергия запасённого минус ввода, выстрелов.
+    sets — [(подпись, строки, префикс колонок: "" — first_turn.py, "ft_" — co_existence --boot beam)]."""
+    rows, fill, grp = [], [], 0
+    for lab, rr, p in sets:
+        for f in sorted({r["frac"] for r in rr}):
+            g = [r for r in rr if r["frac"] == f]
+            cells = []
+            for st, _ in FT_STEPS:
+                k = f"{p}{st}_ok"
+                cells.append(f"{sum(1 for r in g if r.get(k) == 1)}/{len(g)}" if any(k in r for r in g) else "—")
+            bx, by = col(g, f"{p}bba_rms_x" if not p else "ft_bba_x"), col(g, f"{p}bba_rms_y" if not p else "ft_bba_y")
+            pe = np.abs(col(g, "phase_err_deg" if not p else "ft_phase_err"))
+            dd = np.array([r["delta_s"] - r["delta_inj"] for r in g if "delta_s" in r and np.isfinite(r["delta_s"])
+                           and abs(r["delta_s"]) < 0.1])
+            sh = col(g, f"{p}shots")
+            rows.append([lab, f"{f:.2f}", *cells,
+                         f"{np.median(bx) * 1e6:.0f}/{np.median(by) * 1e6:.0f}" if bx.size else "—",
+                         f"{np.median(pe):.2f}" if pe.size else "—",
+                         f"{np.median(dd) * 1e4:.1f}" if dd.size else "—",
+                         f"{np.median(sh):.0f}" if sh.size else "—"])
+            fill.append("#f6f8fb" if grp % 2 else "white")
+        grp += 1
+    cells = [list(c) for c in zip(*rows)] if rows else [[] for _ in range(6 + len(FT_STEPS))]
+    return _table(["вариант", "f", *[n for _, n in FT_STEPS], "BBA x/y, мкм", "фаза ВЧ, °", "δs − δввод, 10⁻⁴",
+                   "выстрелов"], cells,
+                  "Режим первого оборота: живой пучок по показаниям BPM (шаги SC/pySC; прошло шаг / машин; BBA — "
+                  "остаток нуля датчика относительно центра опоры по истине;<br>фаза — ошибка найденной фазы ВЧ "
+                  "относительно синхронной; δs − δввод — энергия запасённого минус энергия ввода)",
+                  widths=[1.4, 0.4] + [0.55] * len(FT_STEPS) + [0.8, 0.6, 0.7, 0.6], fill=fill)
+
+
 def fig_life(lc, meta, variants=()):
     """Время жизни Тушека по машинам (функция распределения) против APS-U (рис. 16, 18: 10-й процентиль и медиана).
     variants — [(подпись, строки серии --diag)]: их линии штрихом."""
@@ -474,7 +513,7 @@ def fig_life(lc, meta, variants=()):
     return fig
 
 
-def build(raw, boot, meta, lc=None, lf=None, variants=()):
+def build(raw, boot, meta, lc=None, lf=None, variants=(), ft_sets=()):
     figs = [(fig_conditions(raw, boot, meta), 580), (fig_existence(raw, boot), 640)]
     if boot:
         figs.append((fig_boot_table(boot), 170 + 52 * len({r["frac"] for r in boot})))
@@ -487,6 +526,10 @@ def build(raw, boot, meta, lc=None, lf=None, variants=()):
     if any("sorb_ok" in r for r in lf):
         figs.append((fig_sorb_table(lf), 170 + 52 * len({r["frac"] for r in lf})))
     variants = [(lab, v) for lab, v in variants if v]
+    ft_sets = [t for t in ft_sets if t[1]]
+    if ft_sets:
+        ff = fig_ft_table(ft_sets)
+        figs.append((ff, 150 + 27 * (len(ff.data[0].cells.values[0]) + 2)))
     if variants:
         fd = fig_diag_table(lf, variants)
         figs.append((fd, 150 + 27 * (len(fd.data[0].cells.values[0]) + 2)))
@@ -523,6 +566,10 @@ def main():
                                                        "секступолей (--diag; по умолч. co_existence_exp{N}_life_diag.csv)")
     ap.add_argument("--diag-life0", default=None, help="то же с BBA до подъёма (--diag --bba-at 0; по умолч. "
                                                         "co_existence_exp{N}_life_diag_bba0.csv)")
+    ap.add_argument("--diag-beam", default=None, help="то же с наладкой живым пучком (--boot beam,…; по умолч. "
+                                                       "co_existence_exp{N}_life_diag_beam.csv)")
+    ap.add_argument("--first-turn", default=None, help="CSV опыта first_turn.py (через запятую «подпись=путь»; по умолч. "
+                                                        "first_turn_exp{N}_pysc.csv и _apsu.csv)")
     ap.add_argument("--turns", type=int, default=512)
     ap.add_argument("--da-seeds", type=int, default=30)
     ap.add_argument("--out", default=None)
@@ -542,7 +589,14 @@ def main():
     lf = load(lfp)
     lfm = os.path.splitext(lfp)[0] + "_meta.json"
     variants = [("BBA после подъёма", load(a.diag_life or os.path.join(RES, f"co_existence_exp{a.lattice}_life_diag.csv"))),
-                ("BBA до подъёма", load(a.diag_life0 or os.path.join(RES, f"co_existence_exp{a.lattice}_life_diag_bba0.csv")))]
+                ("BBA до подъёма", load(a.diag_life0 or os.path.join(RES, f"co_existence_exp{a.lattice}_life_diag_bba0.csv"))),
+                ("живой пучок", load(a.diag_beam or os.path.join(RES, f"co_existence_exp{a.lattice}_life_diag_beam.csv")))]
+    if a.first_turn:
+        fts = [tuple(t.split("=", 1)) for t in a.first_turn.split(",") if "=" in t]
+    else:
+        fts = [("pySC: подъём до ВЧ", os.path.join(RES, f"first_turn_exp{a.lattice}_pysc.csv")),
+               ("APS-U: ВЧ до подъёма", os.path.join(RES, f"first_turn_exp{a.lattice}_apsu.csv"))]
+    ft_sets = [(lab, load(p), "") for lab, p in fts] + [("цепочка APS-U, --boot beam", variants[-1][1], "ft_")]
 
     def meta_of(p):
         m = os.path.splitext(p)[0] + "_meta.json"
@@ -563,7 +617,7 @@ def main():
         il = os.path.join(RES, f"co_existence_exp{a.lattice}_ideal_life.json")
         if os.path.exists(il):
             meta["ideal_life_h"] = json.load(open(il, encoding="utf-8")).get("life_h")
-        f.write(build(raw, boot, meta, lc, lf, variants))
+        f.write(build(raw, boot, meta, lc, lf, variants, ft_sets))
     print("→", out)
 
 

@@ -5,10 +5,14 @@
 С ним (Diag) коррекция видит только показания kind=monitor, а кики идут через источники питания:
 
   Показание BPM i (так же по y):   m_i = (1 + g_i)·(x_i − c_i) + n,   n ~ N(0, σ_n) — новое на каждое чтение;
-    x_i — орбита в строке монитора (проектная рамка); c_i — электрический центр датчика в той же рамке:
-    до BBA c_i ~ N(0, σ_off) (APS-U: 500 мкм); после BBA c_i = q_i + N(0, σ_bba) — истинный центр опорного
-    магнита (опора + собственный сдвиг) с остатком σ_bba (APS-U: 500 → 30 мкм, BBA ПРЕДПОЛАГАЕТСЯ, не
-    моделируется). Опорный магнит — ближайший по s элемент с градиентом (quad, dq): у реш. 26 медиана 0,2 м;
+    x_i — орбита в строке монитора — в рамке САМОГО датчика (монитор сдвинут вместе с опорой: строка
+    track_elements сдвинутого элемента — в его рамке; проверено сдвигом одного BPM на 1 мм — показание −1 мм);
+    c_i — электрический центр датчика в той же рамке: до BBA c_i ~ N(0, σ_off) (APS-U: 500 мкм); после BBA
+    c_i = (q_i − b_i) + N(0, σ_bba) — истинный центр опорного магнита в рамке датчика (q_i — сдвиг магнита,
+    b_i — сдвиг самого монитора, оба «опора + собственный») с остатком σ_bba (APS-U: 500 → 30 мкм, BBA
+    ПРЕДПОЛАГАЕТСЯ, не моделируется). ДО 2026-11-27 было c_i = q_i (сдвиг монитора не вычитался): после «BBA»
+    у датчика оставалась ошибка b_i + N(0, σ_bba) — у СИЛА-26 при f = 1 ≈ 85 мкм вместо 30 (b_i ≈ 80 мкм,
+    q_i и b_i на одной опоре, корреляция 0,9) — результаты опыта APS-U с --diag до этой даты посчитаны так. Опорный магнит — ближайший по s элемент с градиентом (quad, dq): у реш. 26 медиана 0,2 м;
     для этапа «орбита по секступолям» — ближайший секступоль (BPM, ближайший к какому-либо секступолю).
     g_i — ошибка калибровки (СКО 5 %). Оператор делит показание на (1 + ĝ_i), ĝ — оценка LOCO (до неё 0).
   Корректор j:  фактический кик θ = (1 + e_j)·u,  u — уставка, |u| ≤ u_max. Оператор ставит u = θ_нужн/(1 + ê_j).
@@ -19,8 +23,14 @@
 
 Случайные числа — отдельные потоки на машину seed: строй приборов [seed, 0x6270], шум [seed, 0x6271],
 BBA [seed, 0x6272]; ошибки решётки (errors.py) не меняются. Обрезка гаусса — cutoff·σ, как у ошибок.
-Вне модели: крен BPM (ложная связь), нелинейность и зависимость показания от тока, потеря сигнала по доле
-потерянного пучка (протяжка одной частицей: показание есть, пока частица в апертуре).
+Вне модели: крен BPM (ложная связь), нелинейность и зависимость показания от тока.
+
+Пооборотные показания (режим первого оборота, first_turn.py) — read_tbt: центроид живого пучка в монитор
+по оборотам, свой шум σ_tbt (по примеру pySC 10 мкм против 1 мкм у орбиты); сигнала нет (NaN), если потеряно
+больше доли lost_at пучка (pySC beamLostAt = 0,6) — это порог суммарного сигнала датчика, а не физики.
+Измеренный BBA (траекторный, first_turn.trajectory_bba) не трогает центр датчика c_i: оператор вычитает
+найденное показание o_i «пучок в центре опорного магнита» — read = (raw − o)/(1 + ĝ); o = 0 до BBA, поэтому
+без измеренного BBA показания прежние бит-в-бит.
 """
 import numpy as np
 
@@ -77,7 +87,8 @@ class Diag:
     shifts — (dx, dy) полного сдвига каждого магнита (errors.element_shifts) — ИСТИНА, нужна только для BBA."""
 
     def __init__(self, ring, rows, corr, seed, shifts=None, offset=500e-6, bba=30e-6, gain=0.05, noise=1e-6,
-                 kick_gain=0.05, kick_max=KICK_MAX, tune_noise=0.0, cutoff=2.5, orm_kick=20e-6):
+                 kick_gain=0.05, kick_max=KICK_MAX, tune_noise=0.0, cutoff=2.5, orm_kick=20e-6,
+                 tbt_noise=10e-6, lost_at=0.6):
         self.rows = np.asarray(rows, int); self.corr = list(corr)
         nb, nc = len(self.rows), len(self.corr)
         rng = np.random.default_rng([int(seed), 0x6270])
@@ -87,6 +98,8 @@ class Diag:
         self.rn = np.random.default_rng([int(seed), 0x6271])
         self.rb = np.random.default_rng([int(seed), 0x6272])
         self.ghx = np.zeros(nb); self.ghy = np.zeros(nb)       # оценки калибровки (LOCO)
+        self.ox = np.zeros(nb); self.oy = np.zeros(nb)         # программные смещения измеренного BBA (сырые единицы)
+        self.tbt_noise, self.lost_at = float(tbt_noise), float(lost_at)
         self.ehx = np.zeros(nc); self.ehy = np.zeros(nc)
         self.noise, self.tune_noise, self.cutoff, self.bba_sigma = float(noise), float(tune_noise), cutoff, bba
         self.kmax = (float(kick_max[0]), float(kick_max[1])) if kick_max else (np.inf, np.inf)
@@ -106,9 +119,43 @@ class Diag:
         return (1.0 + self.gx) * (x - self.cx) + nx, (1.0 + self.gy) * (y - self.cy) + ny
 
     def read(self, orb):
-        """Показания, которые видит оператор: сырые / (1 + ĝ)."""
+        """Показания, которые видит оператор: (сырые − o) / (1 + ĝ); o — смещения измеренного BBA (0 до него)."""
         mx, my = self.raw(orb)
+        return (mx - self.ox) / (1.0 + self.ghx), (my - self.oy) / (1.0 + self.ghy)
+
+    def read_tbt(self, x, y):
+        """Пооборотные показания по центроидам x, y [..., nb] (NaN — нет сигнала): (1+g)(x − c) + N(0, σ_tbt) − o,
+        делённое на (1 + ĝ). Новый шум на каждое чтение (поток шума машины)."""
+        x = np.asarray(x, float); y = np.asarray(y, float)
+        nx = self.rn.normal(0.0, self.tbt_noise, x.shape) if self.tbt_noise else 0.0
+        ny = self.rn.normal(0.0, self.tbt_noise, y.shape) if self.tbt_noise else 0.0
+        mx = (1.0 + self.gx) * (x - self.cx) + nx - self.ox
+        my = (1.0 + self.gy) * (y - self.cy) + ny - self.oy
         return mx / (1.0 + self.ghx), my / (1.0 + self.ghy)
+
+    def bba_measured(self, pos, ux, uy):
+        """Принять измеренный BBA: у датчиков pos (позиции в rows) показание «пучок в центре опорного магнита» —
+        ux, uy (в единицах оператора, как их вернул read/read_tbt) — дальше вычитается. NaN — датчик не измерен."""
+        pos = np.asarray(pos, int)
+        ux = np.asarray(ux, float); uy = np.asarray(uy, float)
+        okx, oky = np.isfinite(ux), np.isfinite(uy)
+        self.ox[pos[okx]] += ux[okx] * (1.0 + self.ghx[pos[okx]])
+        self.oy[pos[oky]] += uy[oky] * (1.0 + self.ghy[pos[oky]])
+        self.ref = "measured"
+
+    def center_error(self, ref_idx, pos=None):
+        """ИСТИНА для отчёта: ошибка нуля показаний относительно центра опорного магнита ref_idx (индексы кольца)
+        у датчиков pos — (q − b − c) − o/(1 + g), м, по x и y: показание пучка, идущего через центр магнита (q — сдвиг
+        магнита, b — сдвиг монитора: показание в рамке датчика)."""
+        if self.shifts is None:
+            raise ValueError("Diag.center_error: нужны истинные сдвиги магнитов")
+        dx, dy = self.shifts
+        pos = np.arange(len(self.rows)) if pos is None else np.asarray(pos, int)
+        q = np.asarray(ref_idx, int)
+        bx, by = self._mon_shift(pos)
+        ex = (dx[q] - bx - self.cx[pos]) - self.ox[pos] / (1.0 + self.gx[pos])
+        ey = (dy[q] - by - self.cy[pos]) - self.oy[pos] / (1.0 + self.gy[pos])
+        return ex, ey
 
     def bba(self, ref="quad", pos=None, ref_idx=None):
         """BBA (ПРЕДПОЛАГАЕМЫЙ, как у APS-U): центр датчика ← истинный центр опорного магнита + N(0, σ_bba).
@@ -123,9 +170,20 @@ class Diag:
         else:
             idx = np.asarray(ref_idx, int); pos = np.asarray(pos, int)
         n = len(pos)
-        self.cx[pos] = dx[idx] + _trunc(self.rb, self.bba_sigma, n, self.cutoff)
-        self.cy[pos] = dy[idx] + _trunc(self.rb, self.bba_sigma, n, self.cutoff)
+        bx, by = self._mon_shift(pos)
+        self.cx[pos] = dx[idx] - bx + _trunc(self.rb, self.bba_sigma, n, self.cutoff)
+        self.cy[pos] = dy[idx] - by + _trunc(self.rb, self.bba_sigma, n, self.cutoff)
+        self.ox[pos] = 0.0; self.oy[pos] = 0.0                     # предполагаемый BBA задаёт нуль целиком
         self.ref = ref
+
+    def _mon_shift(self, pos):
+        """Сдвиг самих мониторов pos (строки rows — индексы элементов-мониторов; строка плоскости — 0)."""
+        dx, dy = self.shifts
+        rows = self.rows[np.asarray(pos, int)]
+        ok = rows < len(dx)
+        bx = np.where(ok, dx[np.minimum(rows, len(dx) - 1)], 0.0)
+        by = np.where(ok, dy[np.minimum(rows, len(dy) - 1)], 0.0)
+        return bx, by
 
     # ---------- корректоры ----------
     def clip(self, thx, thy):

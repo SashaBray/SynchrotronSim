@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Режим излучения и импульсные кикеры — общие правила кольца ядра (ext и сервер) без зависимости от модуля
 расширения: их берут и ring_cpp.CppRing (бэкенд pipe работает без собранного _engine), и engine.ExtRing."""
+import numpy as np
 
 
 # ---- режим излучения: off | mean | quantum -------------------------------------------------------------------
@@ -47,3 +48,14 @@ def kicker_tuples(kickers):
                     float(k.get("theta_x") or 0.0), float(k.get("theta_y") or 0.0), float(k.get("delay") or 0.0),
                     float(per) if per is not None else -1.0, *c, *n))
     return out
+
+# ---- строки пооборотных показаний (track_bpm) ----------------------------------------------------------------
+def bpm_rows(rows, n_mag):
+    """Строки для track_bpm: (уникальные возрастающие строки, обратный индекс) — ядро берёт возрастающие строки,
+    ответ раскладывается обратно в порядке запроса (повторы разрешены). Строка j < n_mag — выход магнита j,
+    n_mag — плоскость (как у track_elements)."""
+    r = np.asarray(rows, dtype=np.int64).ravel()
+    if r.size and (r.min() < 0 or r.max() > int(n_mag)):
+        raise IndexError(f"track_bpm: строка вне 0..{int(n_mag)}")
+    u, inv = np.unique(r, return_inverse=True)
+    return u, inv

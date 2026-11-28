@@ -398,7 +398,8 @@ def tune_knobs(ideal, fam_f, fam_d, dk=1e-4):
 
 
 def sext_ramp(ring, resp, aperture, nonlin, steps=(0.0, 0.25, 0.5, 0.75, 1.0), iters=4, rcond=1e-2,
-              on_step=None, tune=None, tune_iters=2, diag=None, on_done=None, need_stable=True):
+              on_step=None, tune=None, tune_iters=2, diag=None, on_done=None, need_stable=True, thx0=None, thy0=None,
+              co0=None):
     """Бутстрап ПОДЪЁМОМ НЕЛИНЕЙНЫХ МАГНИТОВ (рецепт APS-U, Sajaev 2019, разд. III A: наладку начинают с
     выключенными секступолями — ДА велика, орбита есть, — затем секступоли поднимают ступенями). Реализуем на
     реальной машине, в отличие от гомотопии. nonlin = [(cmd, j, v_проект)], cmd ∈ {DK2, DK3}: на шаге s сила
@@ -415,9 +416,14 @@ def sext_ramp(ring, resp, aperture, nonlin, steps=(0.0, 0.25, 0.5, 0.75, 1.0), i
     шаг доводится ещё раз (орбита к новой опоре показаний, тюн).
     need_stable — шаг засчитан, только если машина линейно устойчива по собственным модам (frac_tunes): на
     неустойчивой пучок не живёт, орбиту следующего шага не измерить (до 2026-11-27 проверки не было, а тюн
-    считался по блокам 2×2 — часть машин --diag кончала подъём с модой в полуцелом резонансе)."""
+    считался по блокам 2×2 — часть машин --diag кончала подъём с модой в полуцелом резонансе).
+    thx0, thy0 — стартовые уставки корректоров (режим первого оборота, first_turn.commission); None — нули.
+    co0 — посев Ньютона первого шага (4 числа; численный приём, не физика): после первого оборота замкнутая орбита
+    идёт через точку ввода, частица из нуля — в ~1 мм от неё и может задеть камеру ИД; None — из нуля."""
     corr = resp["corr"]
-    thx = np.zeros(len(corr)); thy = np.zeros(len(corr)); seed_co = np.zeros(4); path = []
+    thx = np.zeros(len(corr)) if thx0 is None else np.array(thx0, float)
+    thy = np.zeros(len(corr)) if thy0 is None else np.array(thy0, float)
+    seed_co = np.zeros(4) if co0 is None else np.asarray(co0, float)[:4].copy(); path = []
     base0 = [p for p in ring._perturb if p[0] not in ("DK2", "DK3")]
     last = -1.0
     kf = kd = 0.0

@@ -28,9 +28,13 @@ Phys. Rev. Accel. Beams 22, 040102 (2019).
 градиентом — BBA предполагается, как у APS-U), калибровкой 5 %, шумом; корректоры с калибровкой 5 % и пределом
 2,5 А; LOCO по измеренной ORM с подгонкой калибровок; орбита по секступолям — через BBA по секступолю у
 ближайших к ним BPM. Цепочка: подъём секступолей → BBA → LOCO → орбита по секступолям + LOCO → Тушек.
-Камеры нет — потеря по loss_m решётки; опоры — по
-промежуткам > --girder-gap (предположение до КД); полюса ондуляторов без собственных ошибок; инжекция и
-захват пучка (протяжка первого оборота живым пучком) не моделируются — протяжка идёт одной частицей из нуля.
+Камеры — apertures.csv (с 2026-11-27, допущения); опоры — по
+промежуткам > --girder-gap (предположение до КД); полюса ондуляторов без собственных ошибок.
+--boot beam (только с --diag и sext): перед подъёмом — НАЛАДКА ЖИВЫМ ПУЧКОМ (first_turn.commission, шаги SC/pySC) на
+ВЧ-кольце той же машины с теми же приборами, секступоли и октуполи выключены (порядок APS-U): протяжка первого
+оборота → сшивка → баланс → траекторный BBA (измеренный, не предполагаемый) → захват ВЧ (фаза, частота) →
+запасённый пучок. Дальше — подъём секступолей по замкнутой орбите с коррекцией тюна (sext_ramp) от уставок первого
+оборота, предполагаемый орбитный BBA (как fake_bba у pySC), LOCO и т. д. Без beam — протяжка одной частицей из нуля.
 
 Запуск:  py -3.14 co_existence.py --lattice 26 --seeds 100 --workers 12
          py -3.14 co_existence.py --boot thread,homotopy,sext --fracs 0.3,0.5,0.7,1 --seeds 40 --tag boot
@@ -243,6 +247,9 @@ def machine(task):
                         row.update(lin_orb_x=oc.rms(o[G["mon"], 0]), lin_orb_y=oc.rms(o[G["mon"], 2]),
                                    lin_id_x=oc.rms(o[G["idc"], 0]) if G["idc"].size else float("nan"),
                                    lin_id_y=oc.rms(o[G["idc"], 2]) if G["idc"].size else float("nan"))
+                ft0 = None
+                if "beam" in boot and dg is not None:     # наладка живым пучком (pySC) до замкнутой орбиты
+                    ft0 = _first_turn(seed, r.ws, dg, row)
                 bba_at = G.get("bba_at", 1.0) if dg is not None else 1.0
                 bba_done = []
 
@@ -252,8 +259,14 @@ def machine(task):
                     dg.bba("quad"); bba_done.append(s_)
                     return True
                 try:
-                    res = oc.sext_ramp(r, rs, G["thread_ap"], G["nonlin"], on_step=lin, tune=G.get("tune"), diag=dg,
-                                       on_done=bba_step if bba_at < 1.0 else None)
+                    if "beam" in boot and ft0 is None:          # первый оборот не взят — машина не налажена
+                        res = dict(co=None, step=-3.0, path=[])
+                    elif ft0 is not None:                       # подъём по замкнутой орбите от уставок первого оборота
+                        res = oc.sext_ramp(r, rs, G["thread_ap"], G["nonlin"], tune=G.get("tune"),   # lin_* — без
+                                           diag=dg, thx0=ft0[0], thy0=ft0[1], co0=ft0[2])           # коррекции: нет
+                    else:
+                        res = oc.sext_ramp(r, rs, G["thread_ap"], G["nonlin"], on_step=lin, tune=G.get("tune"), diag=dg,
+                                           on_done=bba_step if bba_at < 1.0 else None)
                 except Exception:
                     res = dict(co=None, step=-2.0, path=[])
                 if bba_done:
@@ -352,6 +365,48 @@ def machine(task):
     return row
 
 
+FT_STEPS = ("first", "stitch", "balance", "bba", "rf", "store")   # порядок APS-U: секступоли — потом, по орбите
+
+
+def _first_turn(seed, ws, dg, row):
+    """Наладка живым пучком (first_turn.commission) на ВЧ-кольце машины ws с приборами dg (их потоки RNG общие с
+    дальнейшей цепочкой; измеренный траекторный BBA остаётся в dg). Пишет ft_* в row. Возврат (thx, thy, посев
+    Ньютона — состояние ввода) или None."""
+    import first_turn as ft
+    t0 = time.time()
+    rr = ft.ring_rf(G["inf"], G["nsl"], G["nsl_dev"], ws)
+    try:
+        rr.set_threads(1)
+        ft.nonlinear_off(rr, G["nonlin"])
+        inj = ft.Injector(seed=seed)
+        rng = np.random.default_rng([int(seed), 0x7266])
+        knobs = ft.RfKnobs(rr, float(G["inf"]["rf"][0]), offset_deg=float(rng.uniform(-180.0, 180.0)))
+        res = ft.commission(rr, G["ft_R"], G["ft_eta"], G["ft_alphac"], inj, knobs, dg, steps=FT_STEPS,
+                            nonlin=G["nonlin"])
+        for st in res["steps"]:
+            row[f"ft_{st}_ok"] = int(bool(res[st]["ok"]))
+        row["ft_shots"] = int(inj.shots)
+        if "bba_result" in res:
+            b = res["bba_result"]
+            ex, ey = dg.center_error(b["ref"], b["pos"])
+            okb = np.isfinite(b["u0x"]) & np.isfinite(b["u0y"])
+            row.update(ft_bba_x=oc.rms(ex[okb]), ft_bba_y=oc.rms(ey[okb]), ft_bba_n=int(okb.sum()))
+        if "rf" in res:
+            U0, phis, phis_knob = ft.true_rf(rr, knobs, float(G["inf"]["rf"][0]), inj.static)
+            row.update(ft_phase_err=ft._wrap(knobs.phase - phis_knob), ft_df=res["rf"]["df"])
+        # дальше идут машины с найденными фазой и частотой ВЧ: орбиту меряют за десятки оборотов, а 300 оборотов
+        # при выключенных секступолях держит не всякая (хроматизм × синхротронные колебания) — это ft_store_ok
+        ok = all(res.get(st, {}).get("ok") for st in FT_STEPS if st != "store")
+        row["ft_ok"] = int(bool(ok))
+        return (res["thx"], res["thy"], inj.static[:4].copy()) if ok else None
+    except Exception as e:
+        row["ft_error"] = f"{type(e).__name__}: {e}"[:200]
+        return None
+    finally:
+        rr.close()
+        row["ft_sec"] = round(time.time() - t0, 1)
+
+
 def _actual(dg, thx, thy):
     """Фактические кики корректоров (diag: через калибровку и предел источника; иначе — уставки)."""
     return (thx, thy) if dg is None else dg.actual(thx, thy)
@@ -437,13 +492,15 @@ def _kick_stats(tag, thx, thy):
 
 
 def ideal_da(ideal, inf, lattice, turns):
-    """ДА идеальной машины по осям (+x, −x, +y, −y) той же конфигурации — опорная линия отчёта; кэш JSON."""
+    """ДА идеальной машины по осям (+x, −x, +y, −y) той же конфигурации — опорная линия отчёта; кэш JSON (ключ —
+    обороты, число элементов и отпечаток камер: до 2026-11-28 камер в ключе не было, кэш до камер ядра был устаревшим)."""
     import json
     path = os.path.join(RES, f"co_existence_exp{lattice}_ideal.json")
+    ap = ideal.apertures_key()
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             d = json.load(fh)
-        if d.get("turns") == turns and d.get("n_mag") == ideal.n_mag:
+        if d.get("turns") == turns and d.get("n_mag") == ideal.n_mag and d.get("apertures") == ap:
             return d["da"]
     ideal.set_threads(0)
     co = ra.closed_orbit(ideal, dims=4)
@@ -451,7 +508,7 @@ def ideal_da(ideal, inf, lattice, turns):
     ideal.set_threads(1)
     os.makedirs(RES, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(dict(da=da, turns=turns, n_mag=ideal.n_mag), fh)
+        json.dump(dict(da=da, turns=turns, n_mag=ideal.n_mag, apertures=ap), fh)
     return da
 
 
@@ -490,6 +547,14 @@ def environment(args):
                nonlin=nonlin, ideal_nu=(float(tw["nux"]), float(tw["nuy"])))
     if args.boot:
         env["resp"] = oc.cached_response_matrix(ideal, lat)
+    if "beam" in args.boot:                                   # отклик траектории ВЧ-кольца (секступоли выключены)
+        import first_turn as ft
+        rr = ft.ring_rf(inf, args.nsl, nsl_dev)
+        twr = ra.twiss(rr)
+        env["ft_eta"] = np.asarray(twr["etax"], float)[mon]; env["ft_alphac"] = float(twr["alphac"])
+        ft.nonlinear_off(rr, nonlin)
+        env["ft_R"] = ft.cached_ft_response(rr, lat, mon, tag="_rf")
+        rr.close()
     env["sext_idx"] = np.array([j for j, k in enumerate(ideal.kinds) if k == "sext"], int)
     if "sextorb" in args.boot:
         env["sext_rows"] = oc.target_rows(env.get("resp") or oc.cached_response_matrix(ideal, lat), ("sext",),
@@ -642,13 +707,15 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     fracs = [float(v) for v in args.fracs.split(",") if v.strip()]
     boot = tuple(m.strip() for m in args.boot.split(",") if m.strip())
-    bad = [m for m in boot if m not in ("thread", "homotopy", "sext", "loco", "sextorb")]
+    bad = [m for m in boot if m not in ("thread", "homotopy", "sext", "loco", "sextorb", "beam")]
+    if "beam" in boot and not (args.diag and "sext" in boot):
+        raise SystemExit("--boot beam (наладка живым пучком) — только с --diag и sext")
     if "sextorb" in boot and "loco" not in boot:
         raise SystemExit("--boot sextorb идёт после LOCO: добавьте sext,loco")
     if "loco" in boot and "sext" not in boot:
         raise SystemExit("--boot loco идёт после подъёма секступолей: добавьте sext")
     if bad:
-        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext, loco, sextorb)")
+        raise SystemExit(f"--boot: неизвестный метод {bad[0]} (thread, homotopy, sext, loco, sextorb, beam)")
     if args.diag and ("sext" not in boot or {"thread", "homotopy"} & set(boot)):
         raise SystemExit("--diag: только цепочка sext[,loco[,sextorb]] (протяжка и гомотопия — оракулом)")
     if args.bba_at < 1.0 and (not args.diag or args.bba_at not in (0.0, 0.25, 0.5, 0.75)):

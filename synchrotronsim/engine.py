@@ -19,6 +19,7 @@
     track(states, n_turns, turn0)     → (n, 6), NaN у потерянных
     track_tbt(states, n_turns, limit, turn0) → (n, n_turns+1, 6)
     track_elements(states, turn0)     → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
+    track_bpm(states, n_turns, rows, turn0) → (n, n_turns, |rows|, 6): пооборотные состояния в строках (BPM)
     set_kickers(kickers)              — импульсные кикеры опыта (по абсолютному времени; turn0 — номер оборота)
     track_loss(states, n_turns, limit, turn0) → dict: финал, живые, оборот/элемент/место/координаты потери
     set_apertures(a)                  — камеры элементов (n, 5); apertures="db" — из apertures.csv
@@ -35,7 +36,7 @@ import numpy as np
 
 from . import _engine as _eng_mod
 from .modes import (RADIATION, PULSE_SHAPES, radiation_flags, radiation_mode,  # noqa: F401
-                    kicker_tuples)
+                    kicker_tuples, bpm_rows)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE = os.path.join(ROOT, "workspace")
@@ -246,6 +247,15 @@ class ExtRing:
 
     def track_elements(self, states, turn0=0):
         return self._r.track_elements(self._states(states), int(turn0))
+
+    def track_bpm(self, states, n_turns, rows, turn0=0):
+        """Пооборотные состояния в строках rows (как строки track_elements: j — выход магнита j, n_mag — плоскость)
+        за n_turns оборотов: (n, n_turns, |rows|, 6), NaN после потери (в обороте потери — строки до места потери).
+        Оборот — как track (ВЧ, часы, кикеры, камеры): оборот 0 ≡ track_elements, оборот k ≡ track_elements от
+        состояния после k оборотов. Показания BPM по оборотам для режима первого оборота и захвата ВЧ."""
+        u, inv = bpm_rows(rows, self.n_mag)
+        out = self._r.track_bpm(self._states(states), int(n_turns), u.tolist(), int(turn0))
+        return out[:, :, inv, :] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else out
 
     def track_pieces(self, states):
         return self._r.track_pieces(self._states(states))

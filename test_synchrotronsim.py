@@ -5258,6 +5258,38 @@ class TestEngineExtension(unittest.TestCase):
         self.assertAlmostEqual(float(np.std(t[:, 2])) / np.sqrt(4.0 * 2e-10), 1.0, delta=0.02)
         self.assertAlmostEqual(float(np.std(t[:, 0])) / np.sqrt(8.0 * 1e-9 + (0.02 * 1e-3) ** 2), 1.0, delta=0.02)
 
+    def test_track_bpm_rows_turn_by_turn(self):
+        """track_bpm (режим первого оборота): пооборотные состояния в строках — оборот 0 ≡ track_elements, оборот k ≡
+        track_elements от состояния после k оборотов track (ВЧ, СИ, часы) бит-в-бит; строка плоскости x..py ≡ track_tbt;
+        ext ≡ pipe; произвольный порядок и повторы строк; после потери (камера элемента) — NaN, до неё — числа."""
+        import ring_cpp as rc
+        kw = dict(lattice=self.LAT, design_mev=self.MEV, nsl=5, radiation="mean", rf=dict(self.RF, phase_deg=163.0))
+        x, p = rc.CppRing(backend="ext", **kw), rc.CppRing(backend="pipe", **kw)
+        self.addCleanup(x.close); self.addCleanup(p.close)
+        mon = [i for i, k in enumerate(x.kinds) if k == "monitor"] + [x.n_mag]
+        st = self._states(3)
+        B = x.track_bpm(st, 4, mon)
+        self.assertEqual(B.shape, (3, 4, len(mon), 6))
+        self.assertTrue(self._bits_equal(B, p.track_bpm(st, 4, mon)))
+        self.assertTrue(self._bits_equal(B[:, 0], x.track_elements(st)[:, mon]))
+        for k in (1, 3):
+            self.assertTrue(self._bits_equal(B[:, k], x.track_elements(x.track(st, k), turn0=k)[:, mon]))
+        self.assertTrue(self._bits_equal(B[:, :, -1, :4], x.track_tbt(st, 4)[:, 1:, :4]))
+        rows = [mon[7], mon[2], mon[7]]
+        B2 = x.track_bpm(st, 2, rows)
+        self.assertTrue(self._bits_equal(B2[:, :, 0], B[:, :2, 7]) and self._bits_equal(B2[:, :, 1], B[:, :2, 2])
+                        and self._bits_equal(B2[:, :, 2], B[:, :2, 7]))
+        with self.assertRaises(IndexError):
+            x.track_bpm(st, 1, [x.n_mag + 1])
+        j = mon[40] + 1                                            # камера элемента после 41-го BPM: 1 мкм
+        ap = np.zeros((x.n_mag, 5)); ap[j] = (1, 1e-6, 1e-6, 0, 0)
+        k_db = x.apertures_key()                                   # отпечаток камер для ключей кэшей (ДА)
+        x.set_apertures(ap)
+        self.assertTrue(k_db.startswith("db:") and x.apertures_key().startswith("arr:"))
+        self.assertNotEqual(x.apertures_key(), k_db)
+        L = x.track_bpm(st, 2, mon)
+        self.assertTrue(np.all(np.isfinite(L[:, 0, :41, 0])) and np.all(np.isnan(L[:, 0, 41:, 0])) and np.all(np.isnan(L[:, 1])))
+
     def test_radiation_modes(self):
         """Режим излучения off | mean | quantum (вместо флагов sr/isr): флаги ядра, противоречия, отказ анализа
         (замкнутая орбита, матрица оборота) в квантовом режиме — трек стохастичен."""
@@ -7250,7 +7282,8 @@ class TestGirdersAndBootstrap(unittest.TestCase):
 
     def test_diag_reading_kicks_bba(self):
         """diagnostics.Diag: показание (1+g)(x−c)/(1+ĝ) (без шума), кик (1+e)·clip(θ/(1+ê)), упор в предел;
-        BBA при σ_bba = 0 ставит центр датчика в центр ближайшего градиентного магнита / секступоля;
+        BBA при σ_bba = 0 ставит центр датчика в центр ближайшего градиентного магнита / секступоля В РАМКЕ ДАТЧИКА
+        (сдвиг магнита минус сдвиг монитора — показание в рамке сдвинутого BPM); center_error после него — 0;
         одна и та же машина seed — те же приборы."""
         import diagnostics as D, orbit_correct as oc
         r = self._ideal_tight()
@@ -7275,11 +7308,13 @@ class TestGirdersAndBootstrap(unittest.TestCase):
         self.assertEqual(cx_[1], 1e-4); self.assertGreater(dg.n_clip, 0)
         dg.bba("quad")
         idx, dist = D.nearest(r, mon, ("quad", "dq"))
-        self.assertTrue(np.array_equal(dg.cx, sh[0][idx]) and np.array_equal(dg.cy, sh[1][idx]))
+        self.assertTrue(np.array_equal(dg.cx, sh[0][idx] - sh[0][mon]) and np.array_equal(dg.cy, sh[1][idx] - sh[1][mon]))
+        ex, ey = dg.center_error(idx)
+        self.assertLess(max(float(np.max(np.abs(ex))), float(np.max(np.abs(ey)))), 1e-18)
         self.assertLess(float(np.median(dist)), 0.3)
         pos, ref = D.sext_bpms(r, mon)
         dg.bba("sext", pos, ref)
-        self.assertTrue(np.array_equal(dg.cx[pos], sh[0][ref]))
+        self.assertTrue(np.array_equal(dg.cx[pos], sh[0][ref] - sh[0][mon[pos]]))
         self.assertEqual(set(r.kinds[j] for j in ref), {"sext"})
         self.assertGreaterEqual(len(pos), 100)
 
@@ -7313,6 +7348,141 @@ class TestGirdersAndBootstrap(unittest.TestCase):
         self.assertLess(float(np.std(gx)), 1e-3)                           # BPM: остаток — только общая мода
         self.assertLess(float(np.std(ex)), 1e-3)
         self.assertLess(max(ce["gx"], ce["gy"]), 0.02)                    # общая мода g ↔ e ≲ 5 %/√N
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(mt.TB, "lattice_configs.csv")), "нет БД")
+class TestFirstTurn(unittest.TestCase):
+    """Режим первого оборота (first_turn.py, инструмент 7 обзора): пучок инжектора, BPM по оборотам с порогом
+    сигнала, протяжка/сшивка/баланс по показаниям, траекторный BBA с вычитанием дрожания, захват ВЧ по фазе и
+    частоте — на СИЛА-26 (излучение mean, секступоли выключены)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not _engine_ext_available():
+            raise unittest.SkipTest("нет собранного расширения _engine")
+        import first_turn as ft, facility_report as frep, ring_analysis as ra
+        cls.ft = ft
+        inf = dict(frep.info_of(26)); inf["_id"] = 26
+        cls.inf = inf
+        r = ft.ring_rf(inf, 5, None)
+        cls.mon = np.array([i for i, k in enumerate(r.kinds) if k == "monitor"], int)
+        tw = ra.twiss(r)
+        cls.eta = np.asarray(tw["etax"], float)[cls.mon]; cls.alphac = float(tw["alphac"])
+        cls.nonlin = [("DK2", i, float(r.mags[i].k2)) for i, k in enumerate(r.kinds) if k == "sext"] + \
+                     [("DK3", i, float(r.mags[i].k3)) for i, k in enumerate(r.kinds) if k == "oct"]
+        ft.nonlinear_off(r, cls.nonlin)
+        cls.R = ft.cached_ft_response(r, 26, cls.mon, tag="_rf_test")
+        cls.ideal = r
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ideal.close()
+
+    def _machine(self, f=0.5, seed=20001):
+        import tempfile, shutil, errors as E, co_existence as cx
+        d = tempfile.mkdtemp(prefix="ss_ft_"); self.addCleanup(shutil.rmtree, d, True)
+        groups = E.load_groups(26)
+        skip = set().union(*[g["insts"] for g in groups]) if groups else set()
+        tol = E.load_tolerances(os.path.join(mt.TB, "element_errors_apsu.csv"))
+        E.perturbed_workspace(26, seed, cx.scale(tol, f), d, 2.0, girders=E.girders_by_gap(26, 0.3, skip),
+                              bodies=E.magnet_bodies(26, 1e-3, skip), skip=skip)
+        r = self.ft.ring_rf(self.inf, 5, None, d); self.addCleanup(r.close)
+        self.ft.nonlinear_off(r, self.nonlin)
+        return r, d
+
+    def test_injector_and_signal_threshold(self):
+        """Injector: статическая ошибка одна при любом n (поток RNG тянет её первой), выстрелы различаются только
+        дрожанием; observe: доля живых частиц, NaN при потере больше доли lost_at (порог суммарного сигнала);
+        отклик ft_response — причинный в первом обороте, кэш отказывается от машины с ошибками."""
+        ft = self.ft
+        a, b = ft.Injector(n=1, seed=7), ft.Injector(n=10, seed=7)
+        self.assertTrue(np.array_equal(a.static, b.static))
+        s1, s2 = b.shot(), b.shot()
+        d = s1 - s2
+        self.assertTrue(np.allclose(d, d[0], atol=1e-18))              # разность выстрелов — общее дрожание
+        self.assertTrue(np.array_equal(ft.Injector(n=1, seed=7, jitter=None).shot()[0], a.static))
+        st = np.zeros((10, 6)); st[:, 0] = np.linspace(-9e-4, 9e-4, 10)
+        j = int(self.mon[100]) + 1
+        rr = ft.ring_rf(self.inf, 5, None); self.addCleanup(rr.close)
+        ap = np.zeros((rr.n_mag, 5)); ap[j] = (2, 5.5e-4, 1e-2, 0, 0)   # пропускает |x| ≤ 0,55 мм на входе j
+        rr.set_apertures(ap)
+        x0 = rr.track_elements(st)[:, j - 1, 0]
+        keep = int(np.sum(np.abs(x0) <= 5.5e-4))
+        self.assertTrue(0 < keep < 10)
+        o = ft.observe(rr, st, 1, self.mon, lost_at=0.6)
+        self.assertAlmostEqual(float(o["tr"][0, 101]), keep / 10, delta=1e-12)
+        self.assertEqual(bool(np.isfinite(o["x"][0, 101])), (10 - keep) <= 6)
+        o2 = ft.observe(rr, st, 1, self.mon, lost_at=0.0)
+        self.assertTrue(np.all(np.isfinite(o2["x"][0, :101])) and np.all(np.isnan(o2["x"][0, 101:])))
+        T1 = self.R["T1x"]; c0 = self.R["corr"][10]
+        self.assertTrue(np.all(T1[self.mon < c0, 10] == 0.0) and np.any(T1[self.mon > c0, 10] != 0.0))
+        r, _ = self._machine(0.3, 5)
+        with self.assertRaises(ValueError):
+            ft.cached_ft_response(r, 26, self.mon, tag="_rf_test")
+
+    def test_energy_slope_and_rf_capture(self):
+        """energy_slope восстанавливает наклон энергии по показаниям x = η·δₙ; на идеальной машине скан фазы находит
+        синхронную фазу (180° − asin(U₀/V)) при неизвестной задержке кабеля, скан частоты — частоту, на которой
+        синхронная энергия равна энергии ввода. Ввод — без статической ошибки: при выключенных секступолях путь за
+        оборот у частицы с бетатронной амплитудой длиннее (∝ хроматизм), и скан честно подстраивает частоту под него
+        (ошибка ввода 1 мм — Δf ≈ −100 Гц, δ запасённого на ~10⁻³ выше ввода)."""
+        ft = self.ft
+        eta = np.linspace(-0.01, 0.07, 50)
+        n = np.arange(12)[:, None]
+        sl, nt = ft.energy_slope(eta[None, :] * (3e-4 * n) + 1e-4, eta)
+        self.assertAlmostEqual(sl, 3e-4, delta=1e-12); self.assertEqual(nt, 12)
+        r = self.ideal
+        r.apply_perturb()
+        inj = ft.Injector(seed=3, static=None, jitter=None)
+        V = float(self.inf["rf"][0])
+        knobs = ft.RfKnobs(r, V, offset_deg=123.0)
+        for it in range(2):                                        # как commission: фаза → частота, дважды
+            ph = ft.rf_phase(r, inj, self.R, knobs, self.eta, alphac=self.alphac)
+            U0, phis, phis_knob = ft.true_rf(r, knobs, V, inj.static)
+            self.assertTrue(ph["ok"])
+            self.assertLess(abs(ft._wrap(knobs.phase - phis_knob)), 1.5)
+            fq = ft.rf_frequency(r, inj, self.R, knobs, self.eta, self.alphac, n_steps=9, n_turns=150)
+            self.assertTrue(fq["ok"] and fq["inside"])
+        knobs.on = True; knobs.apply()
+        tb = r.track_tbt(inj.static[None, :], 600)[0]
+        self.assertTrue(np.all(np.isfinite(tb[:, 5])))
+        # энергия запасённого — у энергии ввода с точностью метода SC (на идеальной СИЛА-26 3–5·10⁻⁴; сепаратриса ±8 %)
+        self.assertLess(abs(float(np.mean(tb[:, 5])) - inj.static[5]), 6e-4)
+        knobs.on = False; knobs.apply()
+
+    def test_threading_and_trajectory_bba(self):
+        """Машина с ошибками APS-U ×0,5, реальные приборы: протяжка первого оборота, сшивка и баланс двух оборотов —
+        по показаниям; траекторный BBA (без шума и дрожания) находит нуль «пучок в центре квадруполя» с остатком
+        ≪ исходного смещения BPM 500 мкм; с дрожанием вычитание по BPM выше опоры не хуже, чем без него."""
+        import diagnostics as D
+        ft = self.ft
+        r, ws = self._machine(0.5, 20001)
+        kw = dict(offset=500e-6, gain=0.0, noise=0.0, tbt_noise=0.0, kick_gain=0.0, kick_max=(1.385e-3, 0.801e-3))
+        dg = D.from_machine(r, ws, 26, self.mon, self.R["corr"], 20001, **kw)
+        inj = ft.Injector(seed=20001, jitter=None)
+        a = ft.first_turn(r, inj, self.R, dg)
+        self.assertTrue(a["ok"], a)
+        b = ft.stitch(r, inj, self.R, a["thx"], a["thy"], dg)
+        self.assertTrue(b["ok"])
+        c = ft.balance(r, inj, self.R, b["thx"], b["thy"], dg)
+        self.assertTrue(c["ok"]); self.assertLess(min(c["rms"]), c["rms"][0])
+        self.assertGreater(ft.survival(r, inj, self.R, c["thx"], c["thy"], 10, dg), 5)
+        pos = np.arange(5, 400, 40)
+        res = ft.trajectory_bba(r, inj, self.R, c["thx"], c["thy"], dg, pos=pos)
+        ex, ey = dg.center_error(res["ref"], pos)
+        before = np.sqrt(np.mean(dg.cx[pos] ** 2))
+        self.assertTrue(np.all(np.isfinite(res["u0x"])) and np.all(np.isfinite(res["u0y"])))
+        self.assertLess(float(np.sqrt(np.mean(ex ** 2))), 0.15 * before)
+        self.assertLess(float(np.sqrt(np.mean(ey ** 2))), 0.15 * before)
+        # дрожание: с вычитанием — не хуже, чем без него
+        errs = {}
+        for jf in (True, False):
+            dj = D.from_machine(r, ws, 26, self.mon, self.R["corr"], 20001, **kw)
+            ij = ft.Injector(seed=20001)
+            rr = ft.trajectory_bba(r, ij, self.R, c["thx"], c["thy"], dj, pos=pos, jitter_fit=jf)
+            e1, e2 = dj.center_error(rr["ref"], pos)
+            errs[jf] = float(np.sqrt(np.nanmean(np.r_[e1, e2] ** 2)))
+        self.assertLess(errs[True], errs[False])
 
 
 class TestTrackRowConvention(unittest.TestCase):

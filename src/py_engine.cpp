@@ -237,6 +237,11 @@ struct Ring {
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.trackLoss(st, turns, limit, turn0); }
         return to_numpy(std::move(out), { st.size(), 11 });
     }
+    NpD bpm_tbt(const StatesIn& a, int turns, const std::vector<long>& rows, long turn0) {   // (n, turns, |rows|, 6)
+        auto st = to_states(a); std::vector<double> out;
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.bpmTbt(st, turns, rows, turn0); }
+        return to_numpy(std::move(out), { st.size(), (size_t)turns, rows.size(), 6 });
+    }
     NpD elements(const StatesIn& a, long turn0) {
         auto st = to_states(a); std::vector<double> out; size_t n = 0;
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.elements(st, turn0); n = R.mags.size(); }
@@ -370,6 +375,8 @@ NB_MODULE(_engine, m) {
         .def("set_kickers", &Ring::set_kickers, "kickers"_a,
              "импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny, nz)]; [] — убрать")
         .def_prop_ro("n_kickers", [](Ring& r) { return r.R.kickers.size(); })
+        .def("track_bpm", &Ring::bpm_tbt, "states"_a, "turns"_a, "rows"_a, "turn0"_a = 0,
+             "Пооборотные состояния в строках rows (возрастают; как строки track_elements): (n, turns, |rows|, 6), NaN после потери")
         .def("track_loss", &Ring::track_loss, "states"_a, "turns"_a, "limit"_a, "turn0"_a = 0,
              "трек с местом потери: (n, 11) — финал 6, оборот, магнит, где (1 вход, 2 выход, 3 численно, 4 порог), x, y")
         .def("set_apertures", &Ring::set_apertures, "apertures"_a,
