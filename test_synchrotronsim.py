@@ -7628,6 +7628,50 @@ class TestTrackRowConvention(unittest.TestCase):
         cx, _ = oi.element_centers(ring, o, [0, 1, 2])
         np.testing.assert_allclose(cx, a + b * 0.5 * (s_in + s_out), rtol=0, atol=1e-15)
 
+    def test_element_centers_own_frame_of_shifted_magnets(self):
+        """Строка track_elements сдвинутого элемента — в ЕГО рамке (2026-11-27), поэтому центр элемента берётся в
+        собственной рамке: вход — строка q−1, перенесённая стыковочным дрейфом ядра (carry_frames ≡ ядро на BPM,
+        сдвинутых опорами). Центр в номинальной рамке − истинный сдвиг (errors.element_shifts) = центр в своей;
+        beam_in_quads_true = центр в своей рамке (без второго вычитания сдвига). Прежний дрейф по s в рамке
+        соседа на такой машине ошибается на микроны; на идеальной машине рамки ≡ прежнему дрейфу по s."""
+        import tempfile, shutil, types
+        import errors as E, ring_cpp as rc, ring_analysis as ra, orbit_correct as oc, orbit_infer as oi
+        groups = E.load_groups(26)
+        skip = set().union(*[g["insts"] for g in groups]) if groups else set()
+        tol = {"girder": {"dx": 10e-6, "dy": 10e-6}, "quad": {"dx": 5e-6, "dy": 5e-6}, "dq": {"dx": 5e-6, "dy": 5e-6},
+               "dipole": {"dx": 5e-6, "dy": 5e-6}, "sext": {"dx": 5e-6, "dy": 5e-6}}
+        d = tempfile.mkdtemp(prefix="ss_frame_"); self.addCleanup(shutil.rmtree, d, True)
+        E.perturbed_workspace(26, 3, tol, d, 2.0, girders=E.girders_by_gap(26, 0.3, skip), skip=skip)
+        p = rc.CppRing(lattice=26, design_mev=6000.0, nsl=5, ws=d); self.addCleanup(p.close)
+        dx, dy = E.element_shifts(26, d)
+        mon = np.array([m for m, k in enumerate(p.kinds) if k == "monitor" and m > 0])
+        self.assertGreater(float(np.std(dx[mon])), 3e-6)                   # BPM сдвинуты опорами
+        o1 = p.track_elements([np.zeros(6)])[0]                            # 1 проход: монитор L=0 — его вход
+        c = oi.carry_frames(o1[mon - 1], [p.mags[m - 1].fr_out for m in mon], [p.mags[m].fr_in for m in mon],
+                            [p.mags[m].same_plane_as_prev for m in mon])
+        np.testing.assert_allclose(c[:, :4], o1[mon, :4], rtol=0, atol=1e-14)
+        co = ra.closed_orbit(p, dims=4)
+        self.assertTrue(np.all(np.isfinite(co)))
+        o = p.track_elements([co])[0]
+        q = np.array(oi.quad_indices(p, kinds=("quad", "dq")))
+        own = oi.element_centers(p, o, q)
+        nom = oi.element_centers(p, o, q, nominal=self.r)
+        old = oi.element_centers(types.SimpleNamespace(s_in=p.s_in, s_out=p.s_out), o, q)   # дрейф по s
+        for k, sh in enumerate((dx, dy)):
+            np.testing.assert_allclose(nom[k] - sh[q], own[k], rtol=0, atol=1e-8)   # секторные DQ: 2-й порядок, нм
+            self.assertGreater(float(np.sqrt(np.mean((old[k] - own[k]) ** 2))), 1e-6)   # смешанная рамка — микроны
+        bx, by = oi.beam_in_quads_true(p, dict(elems=list(q)))
+        self.assertTrue(np.array_equal(bx, own[0]) and np.array_equal(by, own[1]))
+        r = self.r                                                          # идеал: рамки ≡ дрейфу по s
+        kk = oc.corrector_indices(r)
+        r.apply_perturb(kicks=[(j, 2e-5 * (-1) ** n) for n, j in enumerate(kk)])
+        self.addCleanup(r.apply_perturb)
+        oid = r.track_elements([ra.closed_orbit(r, dims=4)])[0]
+        self.assertGreater(float(np.std(oid[:, 0])), 1e-5)
+        a = oi.element_centers(r, oid, q)
+        b = oi.element_centers(types.SimpleNamespace(s_in=r.s_in, s_out=r.s_out), oid, q)
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-11)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

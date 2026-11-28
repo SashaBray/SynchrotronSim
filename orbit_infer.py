@@ -23,6 +23,10 @@
 (L=0) читается строкой i. До 2026-11-26 monitor_rows/bpm_rows_at_quads ошибочно возвращали i+1 (выход
 СЛЕДУЮЩЕГО элемента, 0,15–2,7 м ниже по пучку — чаще всего за квадруполем/DQ). Кэши, зависящие от строк,
 несут метку ROWS_TAG и сверяют сами строки — кэш на прежних строках пересобирается.
+
+РАМКИ (2026-11-28): строка сдвинутого элемента — в ЕГО рамке (fr_out ядра), у соседних строк машины с ошибками
+рамки разные. Центр элемента — element_centers: в своей рамке (пучок относительно оси магнита) или nominal= (в
+проектной); переход между рамками — carry_frames (порт стыковочного дрейфа ядра).
 """
 import os
 import pickle
@@ -107,16 +111,81 @@ def monitor_rows(ring):
     return np.array([i for i, k in enumerate(ring.kinds) if k == "monitor"], int)
 
 
-def element_centers(ring, o, elems):
-    """Орбита (x, y) в центрах элементов elems по снимку o = track_elements(...)[0]: среднее входа и выхода.
-    Выход элемента q — строка q; вход — выход предыдущего (строка q−1; у q=0 — плоскость, строка n_mag:
-    для замкнутой орбиты это старт), пронесённый дрейфом промежутка s_in[q] − s_out[q−1]."""
+PARA_TOL = 1e-4             # |axis_A × axis_B| ниже ⇒ оси параллельны (как PARA_TOL ядра, src/matrix_ring.h)
+
+
+def carry_frames(st, A, B, same_plane=None):
+    """Состояния st [N×6] из рамок A в рамки B (каждая [N×4×3] = (p, axis, u, v)) — порт стыковочного дрейфа ядра
+    modified_drift (src/matrix_ring.h): точка и направление в лаборатории, пересечение с плоскостью B, проекция на
+    её (u, v). Возврат [N×6] (x, px, y, py, путь, δ); путь — пройденный дрейф (как прибавка ядра к st.t). NaN —
+    частица не доходит до плоскости (там ядро бросает ParticleLost). same_plane [N] — снап без пролёта."""
+    st = np.atleast_2d(np.asarray(st, float))
+    A = np.asarray(A, float).reshape(-1, 4, 3); B = np.asarray(B, float).reshape(-1, 4, 3)
+    aP, aAx, aU, aV = A[:, 0], A[:, 1], A[:, 2], A[:, 3]
+    bP, bAx, bU, bV = B[:, 0], B[:, 1], B[:, 2], B[:, 3]
+    x, px, y, py, d = st[:, 0], st[:, 1], st[:, 2], st[:, 3], st[:, 5]
+    P = aP + aU * x[:, None] + aV * y[:, None]
+    ps = np.sqrt((1.0 + d) ** 2 - px ** 2 - py ** 2)
+    dr = (aU * px[:, None] + aV * py[:, None] + aAx * ps[:, None]) / (1.0 + d)[:, None]
+    dot = lambda a, b: np.einsum("ij,ij->i", a, b)
+    par = np.linalg.norm(np.cross(aAx, bAx), axis=1) < PARA_TOL
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_par = dot(bP - P, aAx) / dot(dr, aAx)                  # оси параллельны ⇒ чистый дрейф
+        den = dot(bAx, dr)
+        t_wed = np.where(den > 1e-9, dot(bAx, bP - P) / den, np.nan)   # клин (изгиб → элемент под углом)
+    t_wed = np.where(t_wed < -1e-4, np.nan, t_wed)
+    t = np.where(par, t_par, t_wed)
+    if same_plane is not None:
+        t = np.where(np.asarray(same_plane, bool), 0.0, t)
+    Q = P + dr * t[:, None]
+    rel = Q - bP
+    out = np.empty((len(st), 6))
+    out[:, 0] = dot(rel, bU); out[:, 1] = (1.0 + d) * dot(dr, bU)
+    out[:, 2] = dot(rel, bV); out[:, 3] = (1.0 + d) * dot(dr, bV)
+    out[:, 4] = dot(Q - P, dr); out[:, 5] = d
+    return out
+
+
+def _has_frames(ring):
+    mags = getattr(ring, "mags", None)
+    return bool(mags) and hasattr(mags[0], "fr_in") and getattr(ring, "plane", None) is not None
+
+
+def element_centers(ring, o, elems, nominal=None):
+    """Орбита (x, y) в центрах элементов elems по снимку o = track_elements(...)[0]: среднее входа и выхода
+    В СОБСТВЕННОЙ РАМКЕ элемента q — положение пучка относительно оси (сдвинутого) магнита.
+
+    Ядро пишет строку j в рамке выхода самого элемента j (fr_out[j]; у сдвинутого — в сдвинутой). Выход q — строка q;
+    вход — строка q−1 (у q=0 — плоскость, строка n_mag: для замкнутой орбиты это старт), перенесённая из рамки
+    выхода предыдущего элемента в рамку входа q тем же стыковочным дрейфом, что и в ядре (carry_frames).
+    ДО 2026-11-28 вход брался дрейфом по s в рамке ПРЕДЫДУЩЕГО элемента: у машины с ошибками центр смешивал рамки
+    (перенос ½(d_q − d_q−1) плюс поворот осей соседей × плечо; реш. 26, APS-U f = 0,5: 26/10 мкм СКО, до 0,44 мм).
+    nominal — кольцо с НОМИНАЛЬНЫМИ рамками (идеальная машина той же решётки): тогда центр в номинальной рамке
+    элемента (оба конца переведены в её рамки) — орбита относительно проектной оси; своя = номинальная − сдвиг.
+    Кольцо без рамок (нет mags/fr_in/plane) — прежнее приближение дрейфом по s (у идеальной машины совпадает)."""
     q = np.asarray(elems, int)
+    o = np.asarray(o, float)
     prev = np.where(q > 0, q - 1, len(o) - 1)
-    s_out = np.asarray(ring.s_out, float); s_in = np.asarray(ring.s_in, float)
-    g = s_in[q] - np.where(q > 0, s_out[np.maximum(q - 1, 0)], 0.0)
-    xin = o[prev, 0] + o[prev, 1] * g; yin = o[prev, 2] + o[prev, 3] * g
-    return 0.5 * (xin + o[q, 0]), 0.5 * (yin + o[q, 2])
+    if not _has_frames(ring):
+        if nominal is not None:
+            raise ValueError("element_centers: nominal требует кольца с рамками ядра (mags[j].fr_in, plane)")
+        s_out = np.asarray(ring.s_out, float); s_in = np.asarray(ring.s_in, float)
+        g = s_in[q] - np.where(q > 0, s_out[np.maximum(q - 1, 0)], 0.0)
+        xin = o[prev, 0] + o[prev, 1] * g; yin = o[prev, 2] + o[prev, 3] * g
+        return 0.5 * (xin + o[q, 0]), 0.5 * (yin + o[q, 2])
+    mags = ring.mags
+    fr = lambda ms, key: np.array([np.asarray(getattr(m, key), float) for m in ms])
+    A = np.array([np.asarray(ring.plane.fr_out if j == 0 else mags[j - 1].fr_out, float) for j in q])
+    Bq = [mags[j] for j in q]
+    sin = carry_frames(o[prev], A, fr(Bq, "fr_in"), [bool(m.same_plane_as_prev) for m in Bq])
+    sout = o[q]
+    if nominal is not None:                                    # оба конца — в номинальные рамки элемента
+        if len(nominal.mags) != len(mags):
+            raise ValueError("element_centers: nominal — другое число магнитов")
+        Nq = [nominal.mags[j] for j in q]
+        sin = carry_frames(sin, fr(Bq, "fr_in"), fr(Nq, "fr_in"))
+        sout = carry_frames(sout, fr(Bq, "fr_out"), fr(Nq, "fr_out"))
+    return 0.5 * (sin[:, 0] + sout[:, 0]), 0.5 * (sin[:, 2] + sout[:, 2])
 
 
 SCREEN_D_DEFAULT = 15.0     # м, плечо центр ИД → экран/XBPM, если у ондулятора нет экрана (= RingModel photon_d)
@@ -247,21 +316,23 @@ def bba(ring, basis, delta=0.05):
 
 
 def beam_in_quads_true(ring, basis):
-    """ИСТИННОЕ положение пучка в квадруполях (для валидации BBA): центр орбиты в квадруполе − его сдвиг.
-    Берётся из трекинга возмущённой машины (орбита) и errors_truth (сдвиг). ring — возмущённая машина с ws."""
+    """ИСТИННОЕ положение пучка в квадруполях (для валидации BBA): центр замкнутой орбиты в СОБСТВЕННОЙ рамке
+    квадруполя (element_centers) — это уже положение относительно оси сдвинутого магнита (то, что меряет BBA);
+    сдвиг вычитать не нужно, таблица ошибок не нужна. ring — возмущённая машина (с ws).
+    ДО 2026-11-28 из центра в смешанной рамке (вход — в рамке предыдущего элемента) вычитался ещё и собственный
+    сдвиг из errors_truth.csv: сдвиг квадруполя вычитался второй раз (выход и так в его рамке), а с опорами —
+    лишь его собственная часть. Реш. 26, APS-U f = 0,5: ошибка 26/10 мкм СКО (до 0,44 мм) при сигнале 139/58 мкм."""
     elems = basis["elems"]
     co = ra.closed_orbit(ring, dims=4)
     if not np.all(np.isfinite(co)):
         return None, None
-    o = ring.track_elements([co])[0]                           # (n_mag+1, 6): строка j — выход элемента j
-    cx, cy = element_centers(ring, o, elems)                   # орбита в центре квадруполя (вход+выход)/2
-    ws = ring.ws
-    dxt, dyt = load_truth(ws, elems)
-    return cx - dxt, cy - dyt                                  # положение пучка в рамке квадруполя
+    o = ring.track_elements([co])[0]                           # (n_mag+1, 6): строка j — выход элемента j, его рамка
+    return element_centers(ring, o, elems)                     # пучок относительно оси квадруполя
 
 
 def load_truth(ws, elems):
-    """Истинные сдвиги (dx,dy) по элементам базиса из errors_truth.csv (для ОЦЕНКИ, не для инференса)."""
+    """СОБСТВЕННЫЕ сдвиги (dx,dy) по элементам базиса из errors_truth.csv (для ОЦЕНКИ, не для инференса). Без
+    сдвига опоры: полный сдвиг магнита (опора + собственный) в номинальной рамке — errors.element_shifts."""
     import csv
     path = os.path.join(ws, "tables", "errors_truth.csv")
     dxs = {}; dys = {}

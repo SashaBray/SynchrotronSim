@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """ПУНКТ 2 (BBA): поэлементная юстировка через beam-based alignment — границы допусков.
 Возмущённое кольцо (сдвиги квадруполей σ встроены в ws через errors.perturbed_workspace) → BBA меряет
-положение пучка в каждом квадруполе xb → реконструкция сдвига dx_est = (орбита в центре квадруполя) − xb →
-остаток dx_true − dx_est. Развёртка по σ: насколько BBA снижает рассинхрон и где потолок замыкания орбиты.
+положение пучка в каждом квадруполе xb → реконструкция сдвига dx_est = (орбита в центре квадруполя в НОМИНАЛЬНОЙ
+рамке) − xb → остаток dx_true − dx_est. xb — пучок относительно оси магнита (его рамка), поэтому орбита берётся в
+номинальной рамке (element_centers(..., nominal=ideal)); до 2026-11-28 центр смешивал рамки (вход — в рамке
+предыдущего элемента, выход — в рамке квадруполя), а истина beam_in_quads_true вычитала сдвиг второй раз. Развёртка по σ: насколько BBA снижает рассинхрон и где потолок замыкания орбиты.
 Запуск: py -3.14 bba_tolerance.py [smoke]
 """
 import os, sys
@@ -27,7 +29,7 @@ def cx_cy(ring):
     if not np.all(np.isfinite(co)):
         return None
     o = ring.track_elements([co])[0]
-    cx, cy = oi.element_centers(ring, o, elems)                  # центр квадруполя: (вход+выход)/2, выход — строка q
+    cx, cy = oi.element_centers(ring, o, elems, nominal=ideal)   # центр квадруполя в номинальной рамке
     return cx, cy, float(np.sqrt(np.mean(o[bpm, 0] ** 2 + o[bpm, 2] ** 2)))
 
 
@@ -36,7 +38,7 @@ def one_machine(sigma, seed):
     wsd = os.path.join(SCR, f"ws_a{int(sigma*1e9)}_{seed}")
     er.perturbed_workspace(26, seed, tol, wsd)
     ring = ring_cpp.CppRing(lattice=26, ws=wsd, design_mev=inf["energy_mev"], nsl=8)
-    dxt, dyt = oi.load_truth(wsd, list(elems))
+    dxt, dyt = (a[elems] for a in er.element_shifts(26, wsd))   # полный сдвиг, номинальная рамка
     cc = cx_cy(ring)
     if cc is None:
         ring.close(); return None
@@ -58,12 +60,12 @@ if SMOKE:
         wsd = os.path.join(SCR, f"ws_sm_{int(sig*1e9)}")
         er.perturbed_workspace(26, 0, tol, wsd)
         ring = ring_cpp.CppRing(lattice=26, ws=wsd, design_mev=inf["energy_mev"], nsl=8)
-        dxt, dyt = oi.load_truth(wsd, list(elems))
+        dxt, dyt = (a[elems] for a in er.element_shifts(26, wsd))
         cc = cx_cy(ring)
         if cc is None:
             print(f"σ={sig*1e6:.1f}: орбита не замкнулась", flush=True); ring.close(); continue
         cx, cy, orb0 = cc
-        btx, bty = oi.beam_in_quads_true(ring, basis)           # истинный beam-in-quad
+        btx, bty = oi.beam_in_quads_true(ring, basis)           # истинный beam-in-quad (своя рамка квадруполя)
         xb, yb = oi.bba(ring, basis); ring.close()
         ok = np.isfinite(xb) & np.isfinite(yb)
         cbba = float(np.corrcoef(np.r_[xb[ok], yb[ok]], np.r_[btx[ok], bty[ok]])[0, 1])  # BBA vs истина
