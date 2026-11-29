@@ -8585,6 +8585,133 @@ class TestEdgeOrder2(unittest.TestCase):
         self.assertAlmostEqual(ch["xi_x"][1] / xi[0], 1.0, delta=2e-4)
 
 
+class TestKickMap(unittest.TestCase):
+    """Кик-карты ИД (synchrotronsim.kickmap, инструмент 10): аналитика Эллома плоского ондулятора со спадом поля ≡
+    численный интеграл Эллома и прямой трекинг RK4 через 3D-поле; RADIA туда-обратно; эталон прохода ≡ pyAT
+    IdTablePass; элемент ядра KMAP (pipe, ext) ≡ эталон, переживает RESET, снимается; на полевом элементе — отказ."""
+
+    KW = dict(start_before_first_m=1.4335, design_mev=3000.0)
+
+    @staticmethod
+    def _map(B0=1.1, lam=0.018, L=0.54, kx=28.0, nx=13, ny=9):
+        from synchrotronsim import kickmap as kmp
+        return kmp.planar_undulator(B0, lam, L, np.linspace(-6e-3, 6e-3, nx), np.linspace(-2.5e-3, 2.5e-3, ny), kx=kx)
+
+    def test_analytic_vs_numeric_and_field_tracking(self):
+        from synchrotronsim import kickmap as kmp
+        B0, lam, L, kx = 1.1, 0.018, 0.54, 28.0
+        ana = self._map(B0, lam, L, kx, nx=7, ny=5)
+        fld = kmp.planar_field(B0, lam, kx=kx)
+        num = kmp.from_field(fld, L, ana.x[::3], ana.y[::2], nz=3000)
+        for a, n in ((ana.kx, num.kx), (ana.ky, num.ky)):
+            self.assertLess(float(np.max(np.abs(n - a[::2, ::3]))) / float(np.max(np.abs(a))), 1e-3)
+        b = kmp.brho(6000.0)
+        s = kmp.track_field(fld, L, 4e-3, 2e-3, 6000.0, nz=4000)
+        pt = kmp.planar_undulator(B0, lam, L, [4e-3, 5e-3], [2e-3, 3e-3], kx=kx)  # аналитика точно в узле
+        kxa, kya = pt.kx[0], pt.ky[0]
+        self.assertAlmostEqual(s[1] * b * b / float(kxa[0]), 1.0, delta=2e-3)
+        self.assertAlmostEqual(s[3] * b * b / float(kya[0]), 1.0, delta=2e-3)
+
+    def test_natural_vertical_focusing_limit(self):
+        from synchrotronsim import kickmap as kmp
+        B0, L = 1.1, 0.54
+        km = kmp.planar_undulator(B0, 0.018, L, np.array([-1e-4, 0.0, 1e-4]), np.array([-1e-5, 0.0, 1e-5]), kx=0.0)
+        g = (km.ky[2, 1] - km.ky[0, 1]) / 2e-5                          # dKy/dy, Т²·м
+        self.assertAlmostEqual(g / (-L * B0 ** 2 / 2), 1.0, delta=2e-5)  # Δy′ = −∫B²dz/(Bρ)²·y; ch: +(ky·y)²/2
+        self.assertTrue(np.all(km.kx == 0))                              # без спада — гор. удара нет
+
+    def test_radia_roundtrip_and_pyat(self):
+        import tempfile
+        from synchrotronsim import kickmap as kmp
+        km = self._map()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "id.txt")
+            km.write_radia(p)
+            back = kmp.KickMap.read_radia(p)
+            np.testing.assert_allclose(back.kx, km.kx, rtol=1e-9, atol=0)
+            np.testing.assert_allclose(back.ky, km.ky, rtol=1e-9, atol=0)
+            self.assertEqual(back.L, km.L)
+            if not _have("at"):
+                return
+            import at
+            st = np.random.default_rng(2).normal(0, [1.5e-3, 1e-5, 8e-4, 1e-5, 0.0, 1e-3], (50, 6))
+            for ns in (1, 5):
+                ref = kmp.apply(st, back, 6000.0, length=km.L, nslice=ns)
+                lat = at.Lattice([at.InsertionDeviceKickMap("ID", ns, p, 6.0)], energy=6e9)
+                lat.disable_6d()
+                pa = np.asfortranarray(np.vstack([st[:, 0], st[:, 1], st[:, 2], st[:, 3], st[:, 5], st[:, 4]]))
+                o = lat.track(pa, nturns=1)[0][:, :, 0, -1]
+                np.testing.assert_allclose(o[:4].T, ref[:, :4], rtol=0, atol=1e-13, err_msg=f"nslice {ns}")
+
+    def test_kernel_element_parity_reset_and_remove(self):
+        import ring_cpp as rc
+        from synchrotronsim import kickmap as kmp
+        st = np.random.default_rng(5).normal(0, [2e-3, 1e-4, 1e-3, 1e-4, 1e-3, 1e-3], (6, 6))
+        for be in ("pipe", "ext"):
+            r = rc.CppRing(2, nsl=8, backend=be, radiation="off", apertures=None, **self.KW)
+            try:
+                j = 3                                                    # s2_SZ — элемент без поля
+                self.assertFalse(r.mags[j].sector or r.mags[j].kick_sector)
+                L = float(r.mags[j].Leff)
+                km = kmp.planar_undulator(1.6, 0.04, L, np.linspace(-0.02, 0.02, 41), np.linspace(-0.01, 0.01, 21),
+                                          kx=40.0)
+                plain = r.track_elements(st)
+                gap = float(r.s_in[j] - r.s_out[j - 1])
+                for ns in (1, 3):
+                    r.set_kickmap(j, km, nslice=ns)
+                    rows = r.track_elements(st)
+                    ent = np.column_stack(kmp._drift([rows[:, j - 1, i] for i in range(6)], gap))
+                    ref = kmp.apply(ent, km, 3000.0, length=L, nslice=ns)
+                    np.testing.assert_allclose(rows[:, j, :4], ref[:, :4], rtol=0, atol=1e-15, err_msg=f"{be} {ns}")
+                    self.assertGreater(float(np.max(np.abs(rows[:, j, 3] - plain[:, j, 3]))), 1e-7)
+                    g = r.track(st, 2)
+                    r.apply_perturb()                                    # RESET: карта остаётся
+                    np.testing.assert_array_equal(r.track(st, 2), g)
+                    r.set_base([("KICK", 10, 0.0)])
+                    np.testing.assert_array_equal(r.track(st, 2), g)
+                c = r.clone()                                            # копия несёт карту, снятие — только у неё
+                try:
+                    np.testing.assert_array_equal(c.track(st, 2), g)
+                    c.remove_kickmap(j)
+                    np.testing.assert_array_equal(r.track(st, 2), g)
+                finally:
+                    c.close()
+                r.remove_kickmap(j)
+                np.testing.assert_array_equal(r.track_elements(st), plain)
+                dip = next(i for i, m in enumerate(r.mags) if m.sector)
+                with self.assertRaises(Exception):
+                    r.set_kickmap(dip, km)
+            finally:
+                r.close()
+
+    def test_map_dormant_while_element_has_field(self):
+        """Полюс ИД реш. 26: BSCALE 0 + карта; set_base([]) возвращает полю полюс — трек как без карты; BSCALE 0
+        снова — карта снова действует."""
+        import itertools
+        import ring_cpp as rc
+        from synchrotronsim import kickmap as kmp
+        r = rc.CppRing(lattice=26, design_mev=6000.0, nsl=5, radiation="off", apertures=None)
+        try:
+            devs = [str(m.dev) for m in r.mags]
+            idx = [j for j, d in enumerate(devs) if d.split("_")[-1] in ("UPM", "UPP", "UE0", "UE1")]
+            g = [j for _, j in next(itertools.groupby(enumerate(idx), lambda t: t[1] - t[0]))[1]]
+            st = np.array([[3e-4, 0, 2e-4, 0, 0, 0]])
+            poles = r.track(st, 3)
+            off = [("BSCALE", j, 0.0) for j in g]
+            r.set_base(off)
+            bare = r.track(st, 3)
+            km = kmp.planar_undulator(1.09, 0.018, 0.538, np.linspace(-0.01, 0.01, 41), np.linspace(-3e-3, 3e-3, 61))
+            r.set_kickmap(g[len(g) // 2], km)
+            with_map = r.track(st, 3)
+            self.assertGreater(float(np.max(np.abs(with_map - bare))), 1e-9)
+            r.set_base([])                                               # полюс снова изгиб — карта ждёт
+            np.testing.assert_array_equal(r.track(st, 3), poles)
+            r.set_base(off)                                              # снова без поля — карта действует
+            np.testing.assert_array_equal(r.track(st, 3), with_map)
+        finally:
+            r.close()
+
+
 class TestHarmonicCavityKernel(unittest.TestCase):
     """Активный гармонический резонатор в ядре (rf: harm_n, harm_volt_mv, harm_phase_deg; RFH / set_rf_harm):
     C++ (pipe и ext) ≡ Python-эталон ra.Ring.rf_kick; снятие напряжения возвращает одну ВЧ."""

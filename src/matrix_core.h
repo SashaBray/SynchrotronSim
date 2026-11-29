@@ -15,6 +15,8 @@
 #include <vector>
 #include <random>
 #include <stdexcept>
+#include <memory>
+#include <algorithm>
 
 namespace mc {
 
@@ -113,6 +115,27 @@ inline void csbend_fields(double x, double y, double b1, double b2, double b3, d
           + (-(h3 * b1) / 3.0 + (h2 * b2) / 3.0 - (h * b3) / 6.0 - b4 / 6.0) * x * y2 * y);
 }
 
+// КИК-КАРТА ВСТАВНОГО УСТРОЙСТВА (Эллом, формат RADIA; synchrotronsim.kickmap): таблицы в РАДИАНАХ при опорной
+// энергии — kx = Kx/(Bρ)², ky = Ky/(Bρ)² (второй порядок), kx1 = Kx1/Bρ (первый, может отсутствовать); строки по
+// y, столбцы по x. Удар Δpx = kx/(1+δ) + kx1 на срез (÷nslice), билинейно — как pyAT IdTablePass; вне таблицы
+// частица потеряна.
+struct KickMapT {
+    std::vector<double> x, y, kx, ky, kx1, ky1;
+    int nslice = 1;
+    bool at(const std::vector<double>& T, double xx, double yy, double& v) const {
+        if (!(xx >= x.front() && xx <= x.back() && yy >= y.front() && yy <= y.back())) return false;
+        const size_t nx = x.size(), ny = y.size();
+        size_t i = (size_t)(std::lower_bound(x.begin(), x.end(), xx) - x.begin());
+        size_t j = (size_t)(std::lower_bound(y.begin(), y.end(), yy) - y.begin());
+        i = (i == 0) ? 0 : i - 1; if (i > nx - 2) i = nx - 2;
+        j = (j == 0) ? 0 : j - 1; if (j > ny - 2) j = ny - 2;
+        double tx = (xx - x[i]) / (x[i + 1] - x[i]), ty = (yy - y[j]) / (y[j + 1] - y[j]);
+        v = (1.0 - tx) * (1.0 - ty) * T[j * nx + i] + tx * (1.0 - ty) * T[j * nx + i + 1]
+            + (1.0 - tx) * ty * T[(j + 1) * nx + i] + tx * ty * T[(j + 1) * nx + i + 1];
+        return true;
+    }
+};
+
 struct Element {
     std::string kind;
     double Leff = 0.0;
@@ -133,6 +156,7 @@ struct Element {
     double vkick = 0;                                     // однородный ВЕРТ. кик корректора, рад
     int    nsl_box = 40;                                  // срезов «ящика» из БД (n_slices) — для кика корректора
     int    edge_order = 1;                                // грани изгиба: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка
+    std::shared_ptr<const KickMapT> kmap;                 // кик-карта ИД на элементе без поля (KMAP); пусто — нет
     double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
     double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
     std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
@@ -206,7 +230,26 @@ struct Element {
 
     // Диспетчер тела: изгиб → секторный интегратор; прямой мультиполь → кик; корректор с киком → «ящик»
     // (дрейф–кик–дрейф, n_slices из БД — как box-тело matrix_tracker для θ0 у неизгибающего); иначе дрейф.
+    // Элемент кик-карты: nslice раз [дрейф ℓ/2 → удар/n → дрейф ℓ/2], ℓ = Leff/nslice (= kickmap.apply).
+    State body_kickmap(const State& st) const {
+        const KickMapT& K = *kmap;
+        const int n = K.nslice; const double l = Leff / n;
+        State p = st;
+        for (int i = 0; i < n; ++i) {
+            p = drift(p, l / 2.0);
+            double ax, ay, bx = 0.0, by = 0.0;
+            if (!K.at(K.kx, p.x, p.y, ax) || !K.at(K.ky, p.x, p.y, ay)) throw ParticleLost("kick map: вне таблицы");
+            if (!K.kx1.empty()) { K.at(K.kx1, p.x, p.y, bx); K.at(K.ky1, p.x, p.y, by); }
+            p.px += (ax / (1.0 + p.delta) + bx) / n;
+            p.py += (ay / (1.0 + p.delta) + by) / n;
+            p = drift(p, l / 2.0);
+        }
+        return p;
+    }
+
+    // Карта действует, пока у элемента нет поля: вернули полю полюса (снят BSCALE 0) — тело снова полюс, карта ждёт.
     State body(const State& st, IsrRng* rng = nullptr) const {
+        if (kmap && !sector && !kick) return body_kickmap(st);
         // полевой-свободный корректор (kind=kicker) — отдельным путём дрейф–кик–дрейф: кик коррекции hkick/vkick
         // и/или статический θ0 прямого элемента (mat_B у kicker), как box-тело matrix_tracker
         if ((hkick != 0.0 || vkick != 0.0 || theta0 != 0.0) && !kick && !sector) return body_kicker(st);

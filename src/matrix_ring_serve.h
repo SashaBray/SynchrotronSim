@@ -25,6 +25,7 @@
 //   BSCALE j f → OK 0: угол и грани изгиба j = f × исходные, рамки заново (живой зазор: поле полюсов ИД ∝ K)
 //   RF on volt_mv harmonic phase_deg freq_hz → OK 0 (параметры ВЧ на лету; переживает RESET)
 //   RFH n volt_mv phase_deg → OK 0 (гармонический резонатор: кратность n, напряжение, фаза; переживает RESET)
+//   KMAP j nx ny nslice has1 + двоичные x[nx] y[ny] kx ky [kx1 ky1] (ny·nx, рад) → OK 0 (кик-карта ИД; nx = 0 — снять)
 //   EDGE k → OK 0 (порядок граней изгибов: 1 — линза elegant, 2 — + TRANSPORT 2-го порядка; переживает RESET)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
@@ -126,6 +127,7 @@ struct RingModel {
     std::vector<KickerPulse> kickers;                // на кольце (узлы ev_* ссылаются по kick_idx)
     std::vector<int> kick_end;                       // кикеры в плоскости наблюдения — удар в конце оборота
     RfMod rfmod;                                     // модуляция фазы/амплитуды ВЧ (RFMOD); переживает RESET
+    std::map<int, std::shared_ptr<const KickMapT>> kmaps;   // кик-карты ИД по индексу магнита (KMAP); переживают RESET
     std::shared_ptr<const std::vector<Aperture>> ap_spec;   // камеры от клиента (ap_set; пусто — без камер)
     bool ap_set = false;                             // false ⇒ из apertures.csv при чтении таблиц ws
     uint64_t requests = 0;
@@ -168,7 +170,26 @@ struct RingModel {
         circumference = s + dot(plane.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
         updateRf();
         setupEvents();
+        for (auto& kv : kmaps)                      // кик-карты — поверх пересобранных магнитов
+            if (kv.first >= 0 && kv.first < (int)mags.size()) mags[kv.first].phys.kmap = kv.second;
         buildPieces();
+    }
+    // KMAP: кик-карта на магните j (элемент без поля: дрейф, корректор, полюс ИД после BSCALE 0); пусто — снять.
+    void setKickMap(int j, std::shared_ptr<const KickMapT> k) {
+        if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("KMAP: нет магнита");
+        if (k) {
+            const Element& e = mags[j].phys;
+            if (e.sector || e.kick) throw std::runtime_error("KMAP: кик-карта — только на элементе без поля "
+                                                             "(полюса ИД сперва BSCALE 0)");
+            if (k->x.size() < 2 || k->y.size() < 2 || k->kx.size() != k->x.size() * k->y.size()
+                || k->ky.size() != k->kx.size() || k->nslice < 1)
+                throw std::runtime_error("KMAP: размеры таблиц");
+            kmaps[j] = k;
+        } else {
+            kmaps.erase(j);
+        }
+        mags[j].phys.kmap = k;
+        pieces_stale = true;
     }
 
     // Резонаторы установки и импульсные кикеры на кольце — те же правила, что beam_injection.build_path
@@ -972,6 +993,20 @@ inline int serveRing(RingModel& R) {
                 double n, v, ph; is >> n >> v >> ph;
                 if (is.fail()) throw std::runtime_error("RFH: ожидается n volt_mv phase_deg");
                 R.setRfHarm(n, v, ph); sendText({});
+            } else if (cmd == "KMAP") {                      // кик-карта: j nx ny nslice has1 + двоичные таблицы
+                int j; long nx, ny; int ns, h1; is >> j >> nx >> ny >> ns >> h1;
+                if (is.fail() || nx < 0 || ny < 0) throw std::runtime_error("KMAP: ожидается j nx ny nslice has1");
+                if (nx == 0) { R.setKickMap(j, nullptr); sendText({}); continue; }
+                size_t m = (size_t)(nx * ny);
+                std::vector<double> b((size_t)nx + (size_t)ny + 2 * m * (h1 ? 2 : 1));
+                if (std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
+                auto k = std::make_shared<KickMapT>();
+                const double* q = b.data();
+                k->x.assign(q, q + nx); q += nx; k->y.assign(q, q + ny); q += ny;
+                k->kx.assign(q, q + m); q += m; k->ky.assign(q, q + m); q += m;
+                if (h1) { k->kx1.assign(q, q + m); q += m; k->ky1.assign(q, q + m); }
+                k->nslice = ns;
+                R.setKickMap(j, k); sendText({});
             } else if (cmd == "RFMOD") {                     // модуляция ВЧ: плоские сигналы фазы и амплитуды
                 long np_, na; is >> np_ >> na;
                 if (is.fail() || np_ < 0 || na < 0) throw std::runtime_error("RFMOD: ожидается np na");

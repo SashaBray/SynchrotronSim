@@ -188,10 +188,14 @@ struct Ring {
         mc::RingConfig cfg = R.cfg;
         auto ks = R.kick_spec; auto ap = R.ap_spec; bool ap_set = R.ap_set;
         mc::RfMod rm = R.rfmod;                                     // модуляция ВЧ — как ВЧ, переживает RESET
+        auto km = R.kmaps;
         R = s.R;
         R.requests = rq; R.cfg = cfg; R.threads = th; R.rfmod = std::move(rm);
         R.updateRf();
         for (auto& m : R.mags) m.phys.edge_order = R.cfg.edge_order;   // порядок граней (cfg) — поверх снимка
+        R.kmaps = km;                                                  // кик-карты переживают откат
+        for (auto& kv : R.kmaps)
+            if (kv.first >= 0 && kv.first < (int)R.mags.size()) R.mags[kv.first].phys.kmap = kv.second;
         R.pieces_stale = true;
         if (R.kick_spec != ks) { R.kick_spec = ks; R.setupEvents(); }
         if (R.ap_spec != ap || R.ap_set != ap_set) {                // камеры, заданные после снимка, переживают RESET
@@ -330,6 +334,15 @@ struct Ring {
         std::lock_guard<std::mutex> g(mu); R.setRf(on, volt_mv, harmonic, phase_deg, freq_hz);
     }
     // Модуляция ВЧ: плоские сигналы фазы (градусы) и относительной амплитуды; пустые — снять.
+    void set_kickmap(int j, const std::vector<double>& x, const std::vector<double>& y, const std::vector<double>& kx,
+                     const std::vector<double>& ky, const std::vector<double>& kx1, const std::vector<double>& ky1,
+                     int nslice) {
+        std::lock_guard<std::mutex> g(mu);
+        if (x.empty()) { R.setKickMap(j, nullptr); return; }
+        auto k = std::make_shared<mc::KickMapT>();
+        k->x = x; k->y = y; k->kx = kx; k->ky = ky; k->kx1 = kx1; k->ky1 = ky1; k->nslice = nslice;
+        R.setKickMap(j, k);
+    }
     void set_edge_order(int k) {
         std::lock_guard<std::mutex> g(mu); R.setEdgeOrder(k);
     }
@@ -422,6 +435,8 @@ NB_MODULE(_engine, m) {
         .def("set_nsl", &Ring::set_nsl, "indices"_a, "n"_a,
              "срезы сектор/кик-тела у элементов (на лету, как nsl_dev при сборке)")
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
+        .def("set_kickmap", &Ring::set_kickmap, "j"_a, "x"_a, "y"_a, "kx"_a, "ky"_a, "kx1"_a, "ky1"_a, "nslice"_a,
+             "кик-карта ИД на магните j (таблицы в рад, ny·nx); пустой x — снять")
         .def("set_edge_order", &Ring::set_edge_order, "k"_a,
              "порядок граней изгибов: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка")
         .def("set_rf_harm", &Ring::set_rf_harm, "n"_a, "volt_mv"_a, "phase_deg"_a,

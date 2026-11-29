@@ -242,6 +242,22 @@ class _PipeBackend:
             if w:
                 w.cancel()
 
+    def kickmap(self, j, tables, nslice):
+        """Команда KMAP j nx ny nslice has1 + двоичные x, y, kx, ky [kx1, ky1] (tables=None — снять)."""
+        if tables is None:
+            self._text(f"KMAP {int(j)} 0 0 0 0")
+            return
+        x, y, kx, ky, kx1, ky1 = tables
+        h1 = kx1 is not None
+        parts = [x, y, np.ravel(kx), np.ravel(ky)] + ([np.ravel(kx1), np.ravel(ky1)] if h1 else [])
+        pay = np.concatenate([np.asarray(a, float) for a in parts])
+        w = self._watch()
+        try:
+            self._send(f"KMAP {int(j)} {len(x)} {len(y)} {int(nslice)} {1 if h1 else 0}", pay)
+        finally:
+            if w:
+                w.cancel()
+
     def rf_mod(self, phase, amp):
         """Команда RFMOD np na + плоские сигналы фазы и амплитуды (0 0 — снять)."""
         pay = np.concatenate([np.asarray(phase, float), np.asarray(amp, float)])
@@ -356,6 +372,14 @@ class _ExtBackend:
     def rf_mod(self, phase, amp):
         self.x._r.set_rf_mod(list(phase), list(amp))
 
+    def kickmap(self, j, tables, nslice):
+        if tables is None:
+            self.x._r.set_kickmap(int(j), [], [], [], [], [], [], 1)
+            return
+        x, y, kx, ky, kx1, ky1 = tables
+        f = lambda a: [] if a is None else np.ravel(np.asarray(a, float)).tolist()
+        self.x._r.set_kickmap(int(j), f(x), f(y), f(kx), f(ky), f(kx1), f(ky1), int(nslice))
+
     def apertures(self, arr):
         self.x._r.set_apertures(np.ascontiguousarray(arr, dtype=float).reshape(-1, 5))
 
@@ -425,6 +449,7 @@ class CppRing:
         if int(edge_order) not in (1, 2):
             raise ValueError("edge_order: 1 (линза, как elegant) или 2 (+ TRANSPORT 2-го порядка)")
         self.edge_order = int(edge_order)                            # порядок граней изгибов (переживает RESET)
+        self._kmaps = {}                                             # кик-карты ИД {j: (таблицы в рад, nslice)}
         self.rf_mod = tuple(rf_mod) if rf_mod else (None, None)      # модуляция ВЧ (фаза, амплитуда): waveforms.Wave
         if any(w is not None for w in self.rf_mod) and not rf:
             raise ValueError("CppRing: модуляция ВЧ без ВЧ (rf=None)")
@@ -484,6 +509,8 @@ class CppRing:
             self._send_rf_harm()
         if getattr(self, "edge_order", 1) != 1:                      # грани изгибов 2-го порядка — EDGE
             self._be.edge_order(self.edge_order)
+        self._kmaps = dict(getattr(self, "_kmaps", {}))
+        self._kmaps_pending = dict(self._kmaps)                      # кик-карты — после базовых возмущений (BSCALE)
         if self.kickers:
             self._send_kickers()
         if any(w is not None for w in self.rf_mod):
@@ -492,11 +519,33 @@ class CppRing:
             from synchrotronsim.apertures import as_array
             self._be.apertures(as_array(self.apertures_spec, self.n_mag))
         self._replay(self._perturb + self._transient)
+        for j, (tables, ns) in getattr(self, "_kmaps_pending", {}).items():   # кик-карты — после BSCALE полюсов
+            self._be.kickmap(j, tables, ns)
+        self._kmaps_pending = {}
         _LIVE.add(self)
 
     def _send_kickers(self):
         from synchrotronsim.modes import kicker_tuples
         self._be.kickers(kicker_tuples(self.kickers))
+
+    def set_kickmap(self, j, km, nslice=1):
+        """Кик-карта ИД (synchrotronsim.kickmap.KickMap, Т²·м² / Т·м) на магните j — элементе без поля (полюса ИД
+        сперва выключить: set_base/apply_perturb bscales=[(j, 0.0)]). Удар нормируется на опорную энергию кольца,
+        как pyAT IdTablePass: Δpx = K/((Bρ)²(1+δ)) + K1/Bρ. nslice — число ударов по длине элемента. Переживает
+        RESET и копии кольца. Карта действует, только пока у магнита нет поля: если базовые возмущения заменить
+        без BSCALE 0 (полюс снова изгиб), магнит идёт своим телом, а карта ждёт. Возврат self."""
+        kx, ky, k1x, k1y = km.scaled(self.design_mev)
+        tables = (np.asarray(km.x, float), np.asarray(km.y, float), kx, ky, k1x, k1y)
+        self._be.kickmap(int(j), tables, int(nslice))
+        self._kmaps[int(j)] = (tables, int(nslice))
+        self._py = None
+        return self
+
+    def remove_kickmap(self, j):
+        self._be.kickmap(int(j), None, 1)
+        self._kmaps.pop(int(j), None)
+        self._py = None
+        return self
 
     def _send_rf_mod(self):
         from synchrotronsim.modes import rf_mod_flats
@@ -863,6 +912,7 @@ class CppRing:
         r.rf = dict(self.rf) if self.rf else self.rf
         r.kickers = list(self.kickers)
         r.rf_mod = tuple(self.rf_mod)
+        r._kmaps = dict(self._kmaps)                                 # кик-карты: свой словарь (ядро копирует сами)
         r._py = None
         if self.backend == "ext":
             r._be = _ExtBackend(_ext=self._be.x.clone())
@@ -884,11 +934,11 @@ class CppRing:
         return self
 
     def set_base(self, perturb):
-        """ЗАМЕНИТЬ базовые возмущения целиком: perturb=[(cmd, j, v)] (KICK/VKICK/DK/DKV/DSK/DK2/DK3). RESET +
+        """ЗАМЕНИТЬ базовые возмущения целиком: perturb=[(cmd, j, v)] (KICK/VKICK/DK/DKV/DSK/DK2/DK3/BSCALE). RESET +
         новые базовые + прежние транзитные (кики коррекции сохраняются). Для ступенчатых сценариев (подъём
         секступолей при наладке), где следующий apply_perturb не должен их сбросить. Возврат self."""
         new = [(str(c).upper(), int(j), float(v)) for c, j, v in perturb]
-        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3")]
+        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE")]
         if bad:
             raise ValueError(f"set_base: {bad[0]} не базовое возмущение")
         tr = list(self._transient)
