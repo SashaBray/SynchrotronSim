@@ -23,7 +23,8 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
     set_rf_mod(phase, amp)            → модуляция фазы (град) и амплитуды ВЧ по абсолютному времени (waveforms.Wave)
     junction(states, A, B)            → стык двух произвольных плоскостей (проверка матриц стыков)
 
-rf = dict(volt_mv, harmonic, phase_deg[, freq_hz]): без freq_hz f_RF = h·c/C (как всегда); с freq_hz —
+rf = dict(volt_mv, harmonic, phase_deg[, freq_hz][, harm_n, harm_volt_mv, harm_phase_deg]) — harm_* — активный
+гармонический резонатор (двойная ВЧ: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF)); без freq_hz f_RF = h·c/C (как всегда); с freq_hz —
 расстроенный резонатор, C_RF = h·c/f_RF (см. шапку src/matrix_ring_serve.h).
 
 radiation = off | mean | quantum — режим излучения вместо флагов sr/isr (mean — классическое СИ, quantum — плюс
@@ -212,6 +213,9 @@ class _PipeBackend:
     def rf(self, on, volt, harm, phase, freq):
         self._text(f"RF {1 if on else 0} {float(volt)!r} {float(harm)!r} {float(phase)!r} {float(freq)!r}")
 
+    def rf_harm(self, n, volt, phase):
+        self._text(f"RFH {float(n)!r} {float(volt)!r} {float(phase)!r}")
+
     def kickers(self, tup):
         """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz [aj tj seed nw]», за строкой
         с nw > 0 — nw чисел плоского сигнала двоично."""
@@ -336,6 +340,9 @@ class _ExtBackend:
 
     def rf(self, on, volt, harm, phase, freq):
         self.x._r.set_rf(bool(on), float(volt), float(harm), float(phase), float(freq))
+
+    def rf_harm(self, n, volt, phase):
+        self.x._r.set_rf_harm(float(n), float(volt), float(phase))
 
     def kickers(self, tup):
         self.x._r.set_kickers(tup)
@@ -463,6 +470,8 @@ class CppRing:
         self.s_in, self.s_out, self.kinds, self.names = be.s_in, be.s_out, list(be.kinds), list(be.names)
         if self.rf and float(self.rf.get("freq_hz") or 0.0) > 0:     # расстроенный ВЧ: частота — командой RF
             self._send_rf()
+        if self.rf and float(self.rf.get("harm_n") or 0.0) > 0:      # двойная ВЧ: гармонический резонатор — RFH
+            self._send_rf_harm()
         if self.kickers:
             self._send_kickers()
         if any(w is not None for w in self.rf_mod):
@@ -542,6 +551,14 @@ class CppRing:
         self._be.rf(bool(self.rf), float(rf.get("volt_mv", 0.0)), float(rf.get("harmonic", 0.0)),
                     float(rf.get("phase_deg", 0.0)), float(rf.get("freq_hz") or 0.0))
 
+    def _send_rf_harm(self):
+        """Гармонический резонатор (rf: harm_n, harm_volt_mv, harm_phase_deg): ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF)."""
+        rf = self.rf or {}
+        n = float(rf.get("harm_n") or 0.0)
+        if n and not ("harm_volt_mv" in rf and "harm_phase_deg" in rf):
+            raise ValueError("rf: harm_n задан — нужны harm_volt_mv и harm_phase_deg")
+        self._be.rf_harm(n, float(rf.get("harm_volt_mv") or 0.0), float(rf.get("harm_phase_deg") or 0.0))
+
     def set_rf(self, **kw):
         """Сменить параметры ВЧ НА ЛЕТУ (volt_mv/harmonic/phase_deg/freq_hz) на том же кольце, без RESET:
         состояние магнитов и возмущения не трогаются, переживает apply_perturb. freq_hz ≤ 0/None ⇒ f_RF = h·c/C.
@@ -550,6 +567,8 @@ class CppRing:
             raise ValueError("set_rf: кольцо построено без ВЧ (rf=None)")
         self.rf = {**self.rf, **kw}
         self._send_rf()
+        if any(k.startswith("harm_") for k in kw) or float(self.rf.get("harm_n") or 0.0) > 0:
+            self._send_rf_harm()
         return self
 
     def rf_circumference(self):

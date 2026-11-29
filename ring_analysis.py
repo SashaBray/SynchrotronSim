@@ -177,8 +177,12 @@ class Ring:
     def rf_kick(self, t, d, share=1.0):
         """RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются."""
         rf = self.rf
-        dE = (rf["volt_mv"] * share) * math.sin(math.radians(rf["phase_deg"]) + 2 * math.pi * rf["harmonic"] * t
-                                                / self.rf_circumference())
+        crf = self.rf_circumference()
+        dE = (rf["volt_mv"] * share) * math.sin(math.radians(rf["phase_deg"]) + 2 * math.pi * rf["harmonic"] * t / crf)
+        hn = float(rf.get("harm_n") or 0.0)
+        if hn > 0 and rf.get("harm_volt_mv"):            # активный гармонический резонатор (двойная ВЧ), как C++
+            dE += (rf["harm_volt_mv"] * share) * math.sin(math.radians(rf["harm_phase_deg"])
+                                                          + 2 * math.pi * hn * rf["harmonic"] * t / crf)
         pc = self.design_mev * (1.0 + d)
         E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + dE
         return math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0

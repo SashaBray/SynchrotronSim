@@ -957,6 +957,7 @@ struct RfSpec {
     enum Type { NONE = 0, IDEAL = 1, SINE = 2 } type = NONE;
     double volt = 0, h = 0, design = 6000.0, c_rf = 0, phase = 0, U0 = 0, L = 0, end_share = -1.0;
     double ideal_delta = 0.0;                        // ideal: δ после резонатора = E_ideal/E_design − 1
+    double hn = 0, hvolt = 0, hphase = 0;            // активный гармонический резонатор: n, V_h (МВ), φ_h (рад)
     bool auto_phase = false;
     RfMod mod;                                       // модуляция фазы/амплитуды по абсолютному времени (sine)
     const char* name() const { return type == IDEAL ? "ideal" : (type == SINE ? "sine" : "none"); }
@@ -975,6 +976,7 @@ struct RfSpec {
         } else {
             dE = (volt * share) * std::sin(phase + 2.0 * PI * h * tau / c_rf);
         }
+        if (hn > 0 && hvolt != 0.0) dE += (hvolt * share) * std::sin(hphase + 2.0 * PI * hn * h * tau / c_rf);
         double pc = design * (1.0 + d);
         double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
         return std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
@@ -1044,8 +1046,10 @@ inline void RfSpec::prepare(const Injection& inj, double freq_hz, bool phase_aut
         double d1 = lineTurn(inj, z).delta;
         double pc0 = design, pc1 = design * (1.0 + d1);
         U0 = std::sqrt(pc0 * pc0 + MC2_MEV * MC2_MEV) - std::sqrt(pc1 * pc1 + MC2_MEV * MC2_MEV);
-        if (!(std::fabs(U0) < volt)) throw std::runtime_error("ВЧ sine: напряжения не хватает на потерю за оборот");
-        phase = PI - std::asin(U0 / volt);
+        // с гармоническим резонатором синхронная фаза основной ВЧ — из V·sin φ + V_h·sin φ_h = U0
+        double need = U0 - ((hn > 0) ? hvolt * std::sin(hphase) : 0.0);
+        if (!(std::fabs(need) < volt)) throw std::runtime_error("ВЧ sine: напряжения не хватает на потерю за оборот");
+        phase = PI - std::asin(need / volt);
     } else {
         phase = phase_deg * PI / 180.0;
     }

@@ -290,13 +290,18 @@ class SineRF:
         self.design = float(spec.get("design_mev") or 6000.0)
         f = float(spec.get("freq_hz") or 0.0)
         self.c_rf = self.h * C_LIGHT / f if f > 0 else float(line_len)
+        # активный гармонический резонатор (двойная ВЧ, как C++ RfSpec.hn/hvolt/hphase): n = 0 — нет
+        self.hn = float(spec.get("harm_n") or 0.0)
+        self.hvolt = float(spec.get("harm_volt_mv") or 0.0)
+        self.hphase = float(spec.get("harm_phase_deg") or 0.0) * math.pi / 180.0
         if spec.get("phase_deg") is None:                    # синхронная фаза по потере опорной частицы
             d1 = float(one_turn_delta())
             pc0 = self.design; pc1 = self.design * (1.0 + d1)
             self.U0 = math.sqrt(pc0 * pc0 + MC2_MEV * MC2_MEV) - math.sqrt(pc1 * pc1 + MC2_MEV * MC2_MEV)
-            if not (abs(self.U0) < self.V):
+            need = self.U0 - (self.hvolt * math.sin(self.hphase) if self.hn > 0 else 0.0)
+            if not (abs(need) < self.V):
                 raise SystemExit(f"ВЧ sine: напряжения {self.V} МВ не хватает на потерю {self.U0:.4g} МэВ/оборот")
-            self.phase = math.pi - math.asin(self.U0 / self.V)
+            self.phase = math.pi - math.asin(need / self.V)
         else:
             self.U0 = None
             self.phase = float(spec["phase_deg"]) * math.pi / 180.0
@@ -317,6 +322,8 @@ class SineRF:
             dE = (V * share) * math.sin(ph + 2.0 * math.pi * self.h * tau / self.c_rf)
         else:
             dE = (self.V * share) * math.sin(self.phase + 2.0 * math.pi * self.h * tau / self.c_rf)
+        if self.hn > 0 and self.hvolt != 0.0:
+            dE += (self.hvolt * share) * math.sin(self.hphase + 2.0 * math.pi * self.hn * self.h * tau / self.c_rf)
         pc = self.design * (1.0 + d)
         E = math.sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE
         return math.sqrt(E * E - MC2_MEV * MC2_MEV) / self.design - 1.0

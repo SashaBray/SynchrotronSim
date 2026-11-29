@@ -137,6 +137,7 @@ static int runServe() {
 // Резонатор опыта из строки radiation_params.csv (rf: none/ideal/sine + rf_voltage_mv/rf_harmonic/rf_phase_deg/
 // rf_freq_hz) — как matrix_tracker.load_radiation + rf_spec. Пустая фаза или auto ⇒ синхронная.
 struct RfRow { std::string type = "none"; double volt = 0, h = 0, phase_deg = 0, freq = 0, ideal_energy = 0;
+               double hn = 0, hvolt = 0, hphase_deg = 0;    // гармонический резонатор (rf_harm_*), n = 0 — нет
                bool phase_auto = true; };
 
 static bool readRfRow(const mc::Table& rp, const std::vector<std::string>& r, RfRow& o, std::string& err) {
@@ -158,6 +159,13 @@ static bool readRfRow(const mc::Table& rp, const std::vector<std::string>& r, Rf
         o.phase_auto = ph.empty() || ph == "auto";
         if (!o.phase_auto) o.phase_deg = std::stod(ph);
         if (!c("rf_freq_hz").empty()) o.freq = std::stod(c("rf_freq_hz"));
+        if (!c("rf_harm_n").empty()) {                               // двойная ВЧ: активный гармонический резонатор
+            o.hn = std::stod(c("rf_harm_n"));
+            if (c("rf_harm_voltage_mv").empty() || c("rf_harm_phase_deg").empty()) {
+                err = "rf_harm_n задан — нужны rf_harm_voltage_mv и rf_harm_phase_deg"; return false;
+            }
+            o.hvolt = std::stod(c("rf_harm_voltage_mv")); o.hphase_deg = std::stod(c("rf_harm_phase_deg"));
+        }
     }
     return true;
 }
@@ -171,6 +179,7 @@ static mc::RfSpec makeRf(const RfRow& rr, const mc::Injection& inj, double desig
     }
     if (rr.type == "sine") {
         rf.type = mc::RfSpec::SINE; rf.volt = rr.volt; rf.h = rr.h; rf.design = design;
+        rf.hn = rr.hn; rf.hvolt = rr.hvolt; rf.hphase = rr.hphase_deg * 3.14159265358979323846 / 180.0;
         rf.prepare(inj, rr.freq, rr.phase_auto, rr.phase_deg);
     }
     return rf;
@@ -275,6 +284,8 @@ static int runTrack(const std::string& ws, int exp, int turns, double x0_mm, dou
     if (rf.type == mc::RfSpec::SINE)
         std::printf("# rf sine: V=%.6g MV h=%.6g C_RF=%.17g m phase=%.17g rad%s U0=%.17g MeV\n",
                     rf.volt, rf.h, rf.c_rf, rf.phase, rf.auto_phase ? " (auto)" : "", rf.U0);
+    if (rf.type == mc::RfSpec::SINE && rf.hn > 0)
+        std::printf("# rf harmonic cavity: n=%.6g V_h=%.6g MV phase_h=%.17g rad\n", rf.hn, rf.hvolt, rf.hphase);
     // трек + сбор turn-by-turn для .npz (mode=long). Частицы НЕЗАВИСИМЫ → OpenMP (кольцо read-only).
     std::vector<double> tx, txp, ty, typ;
     std::vector<int64_t> tt_counts, surv;

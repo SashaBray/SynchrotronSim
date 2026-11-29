@@ -8353,6 +8353,142 @@ class TestKickBodyDistributed(unittest.TestCase):
             cpp.close()
 
 
+class TestIBS(unittest.TestCase):
+    """IBS (synchrotronsim.ibs, инструмент 8): Бьоркен–Мтингва ≡ Нагайцев (две независимые реализации), скорости
+    ∝ N, равновесие без IBS = распределение по декрементам, с IBS — εx растёт с током. Сверка с elegant
+    ibsEmittance — bunch_ibs.py --exp validate (у elegant свой кулоновский логарифм)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ring_cpp as rc
+        from synchrotronsim import ibs
+        r = rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=4, radiation="off", apertures=None)
+        try:
+            cls.opt = ibs.optics(r)
+        finally:
+            r.close()
+        cls.ibs = ibs
+
+    def test_bm_equals_nagaitsev_and_scaling(self):
+        ex, ey, sp, ss, N = 8e-9, 8e-11, 8e-4, 6e-3, 5e10
+        bm = self.ibs.bm_rates(self.opt, ex, ey, sp, ss, N, 3000.0, clog=12.0)
+        na = self.ibs.nagaitsev_rates(self.opt, ex, ey, sp, ss, N, 3000.0, clog=12.0)
+        for a, b in zip(bm, na):
+            self.assertAlmostEqual(a / b, 1.0, delta=1e-7)
+        bm2 = self.ibs.bm_rates(self.opt, ex, ey, sp, ss, 2 * N, 3000.0, clog=12.0)
+        for a, b in zip(bm, bm2):
+            self.assertAlmostEqual(b / a, 2.0, delta=1e-12)
+        self.assertGreater(bm[0], 0.0); self.assertGreater(bm[2], 0.0)
+
+    def test_equilibrium(self):
+        rad = dict(ex0=8e-9, sp0=8e-4, ss0=6e-3, taux=8e-3, tauy=12e-3, taup=6e-3)
+        lo = self.ibs.equilibrium(self.opt, rad, 1.0, 3000.0, coupling=0.2, clog=12.0)
+        self.assertAlmostEqual(lo["ex"] / (rad["ex0"] / (1 + 0.2 * 8 / 12)), 1.0, delta=1e-6)   # без IBS
+        hi = self.ibs.equilibrium(self.opt, rad, 3e11, 3000.0, coupling=0.2, clog=12.0)
+        self.assertTrue(hi["converged"])
+        self.assertGreater(hi["ex"], lo["ex"] * 1.01)
+        self.assertAlmostEqual(hi["ey"] / hi["ex"], 0.2, delta=1e-12)
+        den_x = (1 - rad["taux"] * hi["gx"] / 2) + 0.2 * (8 / 12) * (1 - rad["tauy"] * hi["gy"] / 2)
+        self.assertAlmostEqual(hi["ex"] * den_x / rad["ex0"], 1.0, delta=1e-5)                    # формула ibsEmittance
+        self.assertAlmostEqual(hi["ss"] / rad["ss0"], hi["sp"] / rad["sp0"], delta=1e-12)         # одна ВЧ: σs ∝ σδ
+
+
+class TestDualRF(unittest.TestCase):
+    """Двойная ВЧ (synchrotronsim.dualrf): одна ВЧ ≡ σt = ηT0σδ/(2πνs); плоский потенциал — V(0) = U0, V′ = V″ = 0;
+    наведённое пассивным резонатором напряжение коротким сгустком = 2·I0·Rs·F·cos ψ; ν_s малых амплитуд по
+    потенциалу ≡ νs0. Сверка с elegant haissinski и трекингом — bunch_ibs.py --exp validate."""
+
+    P = dict(E_mev=6000.0, U0_mev=2.6, alphac=5.1e-5, circumference=1110.0, h=1296, V1_mv=8.0, sigma_delta=1.1e-3)
+
+    def test_single_rf_and_tune(self):
+        from synchrotronsim import dualrf as dr
+        m = dr.DoubleRF(**self.P)
+        s = m.solve(span=0.6)
+        self.assertTrue(s["converged"])
+        self.assertAlmostEqual(s["sigma_t"] / s["sigma_t0"], 1.0, delta=5e-4)              # нелинейность синуса
+        nus = dr.synchrotron_tune(s, m.eta, m.T0, [0.3 * s["sigma_t0"]])[0]
+        self.assertAlmostEqual(nus / s["nus0"], 1.0, delta=1e-3)
+
+    def test_flat_potential_conditions(self):
+        from synchrotronsim import dualrf as dr
+        fp = dr.flat_potential(8.0, 2.6, 3)
+        m = dr.DoubleRF(**self.P, active=dict(n=3, V_mv=fp["Vh"], phi=fp["phih"]), phi1=fp["phi1"])
+        V = float(m.v_main(np.array([0.0]))[0] + m.v_active(np.array([0.0]))[0])
+        V1 = 8.0 * m.w * math.cos(fp["phi1"]) + fp["Vh"] * 3 * m.w * math.cos(fp["phih"])          # V′(0)
+        V2 = -8.0 * m.w ** 2 * math.sin(fp["phi1"]) - fp["Vh"] * 9 * m.w ** 2 * math.sin(fp["phih"])  # V″(0)
+        self.assertAlmostEqual(V, 2.6, delta=1e-12)
+        self.assertLess(abs(V1), 1e-12 * 8.0 * m.w)
+        self.assertLess(abs(V2), 1e-12 * 8.0 * m.w ** 2)
+        self.assertAlmostEqual(fp["k"], math.sqrt(1 / 9 - (2.6 / 8) ** 2 / 8), delta=1e-12)
+        s = m.solve(span=0.6)
+        self.assertGreater(s["lengthening"], 3.0)
+
+    def test_passive_induced_voltage(self):
+        from synchrotronsim import dualrf as dr
+        Rs, Q, df, I0 = 4e6, 31000.0, 30e3, 0.2
+        m = dr.DoubleRF(**self.P, passive=[dict(n=3, Rs_ohm=Rs, Q=Q, detune_hz=df)], current_a=I0)
+        s = m.solve(span=0.6)
+        p = s["passive"][0]
+        want = 2 * I0 * Rs * p["F"] * math.cos(p["psi"]) * 1e-6
+        self.assertAlmostEqual(p["V_amp_mv"] / want, 1.0, delta=3e-3)
+        self.assertGreater(p["loss_mev"], 0.0)
+
+    def test_solution_is_stationary_under_tracking(self):
+        """Распределение solve — равновесие продольного трекинга (затухание + квантовый шум, пассивный резонатор с
+        наведённым напряжением по текущему профилю): старт из решения — σt через 3000 оборотов та же (±2 %).
+        Пассивный 8 МОм / 15 кГц при 200 мА — у порога перерастяжения (простая итерация там не сходилась)."""
+        from synchrotronsim import dualrf as dr
+        P = dict(self.P, U0_mev=2.605823, alphac=5.1269e-5, circumference=1110.0886397769054, sigma_delta=1.105e-3)
+        fp = dr.flat_potential(8.0, P["U0_mev"], 3)
+        cases = (dict(active=dict(n=3, V_mv=fp["Vh"], phi=fp["phih"]), phi1=fp["phi1"]),
+                 dict(passive=[dict(n=3, Rs_ohm=8e6, Q=31000.0, detune_hz=15e3)], current_a=0.2))
+        rng = np.random.default_rng(7)
+        for kw in cases:
+            s = dr.DoubleRF(**P, **kw).solve()
+            self.assertTrue(s["converged"])
+            self.assertLess(abs(s["mean_t"]), 5e-12)                                     # сгусток в своей яме
+            cdf = np.cumsum(s["rho"]); cdf /= cdf[-1]
+            t0 = np.interp(rng.random(20000), cdf, s["t"])
+            m = dr.DoubleRF(**P, **kw)
+            m.phi1 = s["phi1"]
+            tr = dr.track_longitudinal(m, n_particles=20000, n_turns=3000, tau_delta_s=0.015968, n_avg=1000, t_init=t0,
+                                       seed=3)
+            self.assertAlmostEqual(tr["sigma_t"] / s["sigma_t"], 1.0, delta=0.02)
+
+
+class TestHarmonicCavityKernel(unittest.TestCase):
+    """Активный гармонический резонатор в ядре (rf: harm_n, harm_volt_mv, harm_phase_deg; RFH / set_rf_harm):
+    C++ (pipe и ext) ≡ Python-эталон ra.Ring.rf_kick; снятие напряжения возвращает одну ВЧ."""
+
+    def test_cpp_python_parity(self):
+        import ring_analysis as ra, ring_cpp as rc
+        rf = dict(volt_mv=1.8, harmonic=75, phase_deg=160.0, harm_n=3, harm_volt_mv=0.5, harm_phase_deg=-12.0)
+        os.environ["SS_SECTOR_NSL"] = "10"; os.environ["SS_SECTOR_ORDER"] = "4"
+        try:
+            py = ra.Ring(2, start_before_first_m=1.4335, design_mev=3000.0, rf=rf)
+        finally:
+            os.environ.pop("SS_SECTOR_NSL", None); os.environ.pop("SS_SECTOR_ORDER", None)
+        st = np.random.default_rng(3).normal(0, [1e-3, 1e-4, 1e-3, 1e-4, 3e-3, 1e-3], (4, 6))
+        ref = py.track(st, 3)
+        plain = dict(rf); plain["harm_volt_mv"] = 0.0
+        for be in ("pipe", "ext"):
+            c = rc.CppRing(2, start_before_first_m=1.4335, design_mev=3000.0, nsl=10, order=4, rf=rf, backend=be)
+            try:
+                got = c.track(st, 3)
+                c.set_rf(harm_volt_mv=0.0)
+                off = c.track(st, 3)
+            finally:
+                c.close()
+            np.testing.assert_allclose(got, ref, atol=1e-11, err_msg=be)
+            self.assertGreater(float(np.max(np.abs(got - off))), 1e-6)
+            c2 = rc.CppRing(2, start_before_first_m=1.4335, design_mev=3000.0, nsl=10, order=4,
+                            rf={k: v for k, v in rf.items() if not k.startswith("harm_")}, backend=be)
+            try:
+                np.testing.assert_array_equal(c2.track(st, 3), off)
+            finally:
+                c2.close()
+
+
 @_ctx.contextmanager
 def _ctx_tempdir():
     import tempfile, shutil

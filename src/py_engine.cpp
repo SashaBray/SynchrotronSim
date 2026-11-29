@@ -328,6 +328,9 @@ struct Ring {
         std::lock_guard<std::mutex> g(mu); R.setRf(on, volt_mv, harmonic, phase_deg, freq_hz);
     }
     // Модуляция ВЧ: плоские сигналы фазы (градусы) и относительной амплитуды; пустые — снять.
+    void set_rf_harm(double n, double volt_mv, double phase_deg) {
+        std::lock_guard<std::mutex> g(mu); R.setRfHarm(n, volt_mv, phase_deg);
+    }
     void set_rf_mod(const std::vector<double>& phase, const std::vector<double>& amp) {
         mc::RfMod m;
         if (!phase.empty()) m.phase = mc::waveFromFlat(phase.data(), phase.size());
@@ -414,6 +417,8 @@ NB_MODULE(_engine, m) {
         .def("set_nsl", &Ring::set_nsl, "indices"_a, "n"_a,
              "срезы сектор/кик-тела у элементов (на лету, как nsl_dev при сборке)")
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
+        .def("set_rf_harm", &Ring::set_rf_harm, "n"_a, "volt_mv"_a, "phase_deg"_a,
+             "гармонический резонатор: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — снять")
         .def("set_rf_mod", &Ring::set_rf_mod, "phase"_a, "amp"_a,
              "модуляция ВЧ по абсолютному времени: плоские сигналы фазы (град) и отн. амплитуды; [] — снять")
         .def_prop_ro("rf_mod_on", [](Ring& r) { return r.R.rfmod.on(); })

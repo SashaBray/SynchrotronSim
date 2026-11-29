@@ -24,6 +24,7 @@
 //     (DK — k1 и k1v вместе, как возбуждение квадруполя; DKV — только вертикальный k1v)
 //   BSCALE j f → OK 0: угол и грани изгиба j = f × исходные, рамки заново (живой зазор: поле полюсов ИД ∝ K)
 //   RF on volt_mv harmonic phase_deg freq_hz → OK 0 (параметры ВЧ на лету; переживает RESET)
+//   RFH n volt_mv phase_deg → OK 0 (гармонический резонатор: кратность n, напряжение, фаза; переживает RESET)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
@@ -82,6 +83,8 @@ struct RingConfig {
     int nsl = SECTOR_NSLICES, order = 4;
     bool rf = false; double volt_mv = 0, harmonic = 0, phase_deg = 0;
     double freq_hz = 0;                              // ≤ 0 ⇒ f_RF = h·c/C (C_RF = периметр); > 0 ⇒ C_RF = h·c/f_RF
+    // активный гармонический резонатор (двойная ВЧ): ΔE += V_h·share·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — нет
+    double harm_n = 0, harm_volt_mv = 0, harm_phase_deg = 0;
     uint64_t seed = 12345;
 };
 
@@ -234,6 +237,11 @@ struct RingModel {
         cfg.freq_hz = freq_hz;
         updateRf();
     }
+    // RFH n V_h φ_h — гармонический резонатор (кратность n к основной ВЧ); живёт в cfg ⇒ переживает RESET.
+    void setRfHarm(double n, double volt_mv, double phase_deg) {
+        if (n < 0) throw std::runtime_error("RFH: кратность n должна быть ≥ 0");
+        cfg.harm_n = n; cfg.harm_volt_mv = volt_mv; cfg.harm_phase_deg = phase_deg;
+    }
 
     // Изгиб → его срезы (копии с L/N, θ/N, одним срезом и краями только на крайних) — ring_analysis._bend_slices.
     // Доп. кик hkick/vkick body() кладёт ПОСЛЕ тела ⇒ у срезов — только на последнем (иначе он вошёл бы N раз).
@@ -308,6 +316,9 @@ struct RingModel {
         } else {
             dE = (cfg.volt_mv * share) * std::sin(cfg.phase_deg * PI / 180.0 + 2.0 * PI * cfg.harmonic * t / c_rf);
         }
+        if (cfg.harm_n > 0 && cfg.harm_volt_mv != 0.0)           // гармонический резонатор (модуляция его не трогает)
+            dE += (cfg.harm_volt_mv * share) * std::sin(cfg.harm_phase_deg * PI / 180.0
+                                                        + 2.0 * PI * cfg.harm_n * cfg.harmonic * t / c_rf);
         double pc = cfg.design_mev * (1.0 + d);
         double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
         return std::sqrt(E * E - MC2_MEV * MC2_MEV) / cfg.design_mev - 1.0;
@@ -943,6 +954,10 @@ inline int serveRing(RingModel& R) {
                 int on; double v, h, ph, f; is >> on >> v >> h >> ph >> f;
                 if (is.fail()) throw std::runtime_error("RF: ожидается on volt_mv harmonic phase_deg freq_hz");
                 R.setRf(on != 0, v, h, ph, f); sendText({});
+            } else if (cmd == "RFH") {                       // гармонический резонатор: n V_h φ_h
+                double n, v, ph; is >> n >> v >> ph;
+                if (is.fail()) throw std::runtime_error("RFH: ожидается n volt_mv phase_deg");
+                R.setRfHarm(n, v, ph); sendText({});
             } else if (cmd == "RFMOD") {                     // модуляция ВЧ: плоские сигналы фазы и амплитуды
                 long np_, na; is >> np_ >> na;
                 if (is.fail() || np_ < 0 || na < 0) throw std::runtime_error("RFMOD: ожидается np na");
