@@ -8208,6 +8208,151 @@ class TestSpectral(unittest.TestCase):
         self.assertLess(abs(want - approx) / approx, 0.2)                                # малая расстройка
 
 
+class TestRdtEngine(unittest.TestCase):
+    """Собственные RDT первого порядка (synchrotronsim.rdt, инструмент 6 обзора): хроматичность ≡ трекинг ν(δ),
+    геометрические f ≡ линии пооборотного спектра реш. 26, f в строке плоскости ≡ f у плоскости."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ring_cpp as rc
+        cls.sib = rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=8, radiation="off",
+                             apertures=None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.sib.close()
+
+    def test_chromaticity_first_order(self):
+        """ξ¹ = −h11001/π, −h00111/π (Сибирь, секступоли выключены — естественная хроматичность) ≡ наклон ν(δ)
+        трекинга ядра до 1,5 % (остаток — краевые и кривизные члены изгибов, их в формуле нет, как у elegant)."""
+        import ring_analysis as ra
+        from synchrotronsim import rdt
+        d = rdt.driving_terms(self.sib, ["h11001", "h00111"], nodes=4)
+        ch = ra.chromaticity(self.sib, order=2)
+        self.assertAlmostEqual(d["xi1"][0] / ch["xi_x"][1], 1.0, delta=0.015)
+        self.assertAlmostEqual(d["xi1"][1] / ch["xi_y"][1], 1.0, delta=0.015)
+
+    def test_geometric_rdts_match_tbt_lines(self):
+        """Реш. 26 (секступоли на проектных силах): |f3000|, |f1002| узлов ≡ линии пооборотного спектра частицы
+        малой амплитуды до 2 %, фаза — до 0,03 рад."""
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import rdt, spectral as sp
+        r = rc.CppRing(lattice=26, nsl=5, radiation="off", apertures=None)
+        try:
+            tw = ra.twiss(r)
+            co = np.asarray(ra.closed_orbit(r), float)
+            st = co.copy(); st[0] += 0.3e-3; st[2] += 0.12e-3
+            tb = r.track_tbt([st], 2048)[0]
+            d = rdt.driving_terms(r, ["h30000", "h10020"], nodes=2)
+        finally:
+            r.close()
+        s = sp.spectrum(tb[:2048], (float(tw["betax"][-1]), float(tw["betay"][-1])),
+                        (float(tw["alphax"][-1]), float(tw["alphay"][-1])), orbit=co, n_lines=24)
+        f = sp.rdt_from_lines(s, ["f3000", "f1002"])
+        for fn, hn in (("f3000", "h30000"), ("f1002", "h10020")):
+            m = d["f"][hn]
+            self.assertLess(abs(abs(f[fn]) / abs(m) - 1.0), 0.02, fn)
+            self.assertLess(abs(np.angle(f[fn] / m)), 0.03, fn)
+
+    def test_f_at_plane_row_equals_plane(self):
+        """f в строке n_mag (снова плоскость) по формуле распространения ≡ f у плоскости."""
+        from synchrotronsim import rdt
+        self.sib.apply_perturb(dsks=[(j, 3e-3) for j in [i for i, k in enumerate(self.sib.kinds) if k == "quad"][2::9]])
+        try:
+            d = rdt.driving_terms(self.sib, ["h10010", "h10100"], nodes=4, at=[self.sib.n_mag, 7])
+        finally:
+            self.sib.apply_perturb()
+        for nm in ("h10010", "h10100"):
+            self.assertAlmostEqual(abs(d["f_at"][nm][0] - d["f"][nm]) / abs(d["f"][nm]), 0.0, delta=1e-9)
+            self.assertGreater(abs(d["f"][nm]), 1e-4)
+
+
+class TestCoupledOptics(unittest.TestCase):
+    """Связанная оптика (synchrotronsim.coupling): RDT связи по нормальным модам ≡ анализ пооборотных данных
+    (точно) и ≡ первый порядок rdt (при слабой связи), Эдвардс–Тенг ≡ Рипкен (γ²·βa = βIx), без связи — твисс."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ring_cpp as rc
+        cls.r = rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=8, radiation="off",
+                           apertures=None)
+        q = [j for j, m in enumerate(cls.r.mags) if m.kind == "quad"]
+        cls.ks = [(q[3], 0.012), (q[11], -0.009), (q[20], 0.015)]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.r.close()
+
+    def test_uncoupled_limit(self):
+        import ring_analysis as ra
+        from synchrotronsim import coupling as cp
+        self.r.apply_perturb()
+        tw = ra.twiss(self.r)
+        c = cp.coupled_optics(self.r)
+        np.testing.assert_allclose(c["betaIx"], tw["betax"], rtol=1e-8)
+        np.testing.assert_allclose(c["betaIIy"], tw["betay"], rtol=1e-8)
+        np.testing.assert_allclose(c["betaa"], tw["betax"], rtol=1e-6)
+        self.assertLess(float(np.max(np.abs(c["f1001"]))), 1e-12)
+        self.assertAlmostEqual(c["nuI"], float(tw["nux"]) % 1.0, delta=1e-8)          # пол разностных матриц
+
+    def test_coupling_rdts_tbt_first_order_edwards_teng(self):
+        import ring_analysis as ra
+        from synchrotronsim import coupling as cp, rdt, spectral as sp
+        self.r.apply_perturb(dsks=self.ks)
+        try:
+            co = np.asarray(ra.closed_orbit(self.r), float)
+            c = cp.coupled_optics(self.r, orbit=co)
+            d = rdt.driving_terms(self.r, ["h10010", "h10100"], nodes=4)
+            st = co.copy(); st[0] += 1e-4; st[2] += 5e-5
+            tb = self.r.track_tbt([st], 2048)[0]
+        finally:
+            self.r.apply_perturb()
+        i = -1
+        s = sp.spectrum(tb[:2048], (c["betaIx"][i], c["betaIIy"][i]), (c["alphaIx"][i], c["alphaIIy"][i]),
+                        orbit=co, n_lines=8)
+        fm = sp.rdt_from_lines(s, ["f1001", "f1010", "f0110"])
+        for k in ("f1001", "f1010", "f0110"):                           # точно ≡ анализ спектра
+            self.assertLess(abs(fm[k] - c[k][i]) / abs(c[k][i]), 1e-4, k)
+        self.assertLess(abs(d["f"]["h10010"] - c["f1001"][i]) / abs(c["f1001"][i]), 5e-3)   # первый порядок
+        self.assertLess(abs(d["f"]["h10100"] - c["f1010"][i]) / abs(c["f1010"][i]), 5e-3)
+        self.assertAlmostEqual(c["nuI"], s["nux"], delta=1e-6)
+        np.testing.assert_allclose(c["gamma"] ** 2 * c["betaa"], c["betaIx"], rtol=1e-4)    # ЭТ ≡ Рипкен
+        np.testing.assert_allclose(c["gamma"] ** 2 * c["betab"], c["betaIIy"], rtol=1e-4)
+        self.assertLess(c["et_offdiag"], 1e-5)
+        self.assertGreater(float(np.max(np.abs(c["etay"]))), 1e-3)     # скью у дисперсии → ηy
+
+
+class TestKickBodyDistributed(unittest.TestCase):
+    """Кик коррекции hkick/vkick у ПРЯМОГО полевого элемента распределён по длине (как b0 = θ0/L у Python-эталона
+    ra.kicked и как у «ящика» корректора): корректор с киком непрерывен по ks (раньше ks = 1e-12 переводил кик на
+    выход и сдвигал орбиту на θ·L/2), кик квадруполя ≡ Python-эталон."""
+
+    def test_kick_continuous_in_ks_and_matches_python(self):
+        import copy
+        import ring_analysis as ra, ring_cpp as rc
+        lat, lead, mev, nsl = 2, 1.4335, 3000.0, 10
+        os.environ["SS_SECTOR_NSL"] = str(nsl); os.environ["SS_SECTOR_ORDER"] = "4"
+        try:
+            py = ra.Ring(lat, start_before_first_m=lead, design_mev=mev)
+        finally:
+            os.environ.pop("SS_SECTOR_NSL", None); os.environ.pop("SS_SECTOR_ORDER", None)
+        cpp = rc.CppRing(lat, start_before_first_m=lead, design_mev=mev, nsl=nsl, order=4)
+        st = np.random.default_rng(5).normal(0, [1e-3, 1e-4, 1e-3, 1e-4, 0.0, 1e-3], (3, 6))
+        try:
+            j = next(i for i, m in enumerate(py.mags) if py.kinds[i] == "sext" and not m.k2 and m.Leff > 0)
+            a = cpp.apply_perturb(kicks=[(j, 2e-4)], vkicks=[(j, -1e-4)]).track_elements(st)
+            b = cpp.apply_perturb(kicks=[(j, 2e-4)], vkicks=[(j, -1e-4)], dsks=[(j, 1e-12)]).track_elements(st)
+            # «ящик» (дрейф–кик–дрейф) и кик-тело (Йошида) расходятся лишь нелинейностью дрейфа (~1e-13);
+            # прежний скачок — сдвиг кика на выход, θ·L/2 ~ 1e-5
+            self.assertLess(float(np.max(np.abs(a - b))), 1e-11)
+            q = next(i for i, k in enumerate(py.kinds) if k == "quad" and i > 5)
+            got = cpp.apply_perturb(kicks=[(q, 1e-4)]).track(st)
+            pert = ra.kicked(py, q, 1e-4)
+            np.testing.assert_allclose(got, pert.track(st), atol=1e-11)
+        finally:
+            cpp.close()
+
+
 @_ctx.contextmanager
 def _ctx_tempdir():
     import tempfile, shutil

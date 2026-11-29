@@ -118,6 +118,11 @@ RDT_LINES = {
     "f2020": ((2, 0, 2, 0), "x", (-1, -2)),
     "f0040": ((0, 0, 4, 0), "y", (0, -3)),
     "f0013": ((0, 0, 1, 3), "y", (0, 3)),
+    # линейная связь (скью-градиент): разностный f1001 и суммарный f1010 — в x по линии ±νy, в y по линии ±νx
+    "f1001": ((1, 0, 0, 1), "x", (0, 1)),
+    "f1010": ((1, 0, 1, 0), "x", (0, -1)),
+    "f0110": ((0, 1, 1, 0), "y", (1, 0)),            # = conj(f1001)
+    "f1010y": ((1, 0, 1, 0), "y", (-1, 0)),
 }
 
 
@@ -152,51 +157,29 @@ def _drift_twiss(b, a, L):
     return b - 2 * a * L + g * L * L, a - g * L, math.atan2(L, b - a * L)
 
 
-def lattice_rdts(ring, names=("f3000", "f1200", "f1020", "f1002"), tw=None):
-    """RDT первого порядка по модели в плоскости наблюдения кольца (s = 0): секступольные (k2) и октупольные (k3)
-    составляющие ВСЕХ элементов (включая изгибы), каждый элемент — по трапеции между Твиссом на входе и выходе.
-    Возврат {имя: f} и {имя: h} (как lattice_rdts(…)[0], [1])."""
-    if tw is None:
-        tw = ra.twiss(ring)
-    nux, nuy = float(tw["nux"]), float(tw["nuy"])
-    bx, ax_, px = tw["betax"], tw["alphax"], tw["psix"]
-    by, ay_, py = tw["betay"], tw["alphay"], tw["psiy"]
-    n = ring.n_mag
-    s_in, s_out = np.asarray(ring.s_in), np.asarray(ring.s_out)
-    mags = ring.mags
-    hs = {nm: 0j for nm in names}
-    for jj in range(n):
-        m = mags[jj]
-        L = float(getattr(m, "Leff", 0.0) or 0.0)
-        k2 = float(getattr(m, "k2", 0.0) or 0.0); k3 = float(getattr(m, "k3", 0.0) or 0.0)
-        if (k2 == 0.0 and k3 == 0.0) or L <= 0:
-            continue
-        # вход: выход предыдущего (или плоскость, Твисс там = конец оборота) + дрейф до входа
-        if jj == 0:
-            b0x, a0x, p0x, b0y, a0y, p0y, gap = bx[-1], ax_[-1], 0.0, by[-1], ay_[-1], 0.0, float(s_in[0])
-        else:
-            b0x, a0x, p0x = bx[jj - 1], ax_[jj - 1], px[jj - 1]
-            b0y, a0y, p0y = by[jj - 1], ay_[jj - 1], py[jj - 1]
-            gap = float(s_in[jj] - s_out[jj - 1])
-        bix, aix, dpx = _drift_twiss(b0x, a0x, gap); biy, aiy, dpy = _drift_twiss(b0y, a0y, gap)
-        pts = ((bix, biy, p0x + dpx, p0y + dpy), (bx[jj], by[jj], px[jj], py[jj]))
-        for nm in names:
-            (j, k, l, mm), _pl, _ln = RDT_LINES[nm]
-            order = j + k + l + mm
-            KL = (k2 if order == 3 else (k3 if order == 4 else 0.0)) * L
-            if KL == 0.0 or (l + mm) % 2:
-                continue
-            c = -KL / (math.factorial(j) * math.factorial(k) * math.factorial(l) * math.factorial(mm) * 2 ** order) \
-                * (1j) ** (l + mm)
-            acc = 0j
-            for b_x, b_y, f_x, f_y in pts:
-                acc += 0.5 * b_x ** ((j + k) / 2) * b_y ** ((l + mm) / 2) * np.exp(1j * ((j - k) * f_x + (l - mm) * f_y))
-            hs[nm] += c * acc
-    fs = {}
+def lattice_rdts(ring, names=("f3000", "f1200", "f1020", "f1002"), tw=None, nodes=4):
+    """RDT первого порядка по модели в плоскости наблюдения кольца (s = 0) — движок synchrotronsim.rdt (узлы
+    Гаусса внутри каждого элемента, оптика машины, feed-down от орбиты, скью-градиенты). Имена — спектральные
+    (f_jklm, как RDT_LINES); f_jklm без своего члена в rdt.TERMS — через сопряжение f_jklm = conj(f_kjml).
+    tw не нужен (оставлен для совместимости). Возврат {имя: f} и {имя: h}."""
+    from synchrotronsim import rdt
+    want = {}
     for nm in names:
-        (j, k, l, mm), _pl, _ln = RDT_LINES[nm]
-        q = (j - k) * nux + (l - mm) * nuy
-        fs[nm] = hs[nm] / (1 - np.exp(2j * math.pi * q))
+        (j, k, l, m), _pl, _ln = RDT_LINES[nm]
+        key = f"h{j}{k}{l}{m}0"
+        if key in rdt.TERMS:
+            want[nm] = (key, False)
+        else:
+            sw = f"h{k}{j}{m}{l}0"
+            want[nm] = (sw, True) if sw in rdt.TERMS else (None, False)
+    d = rdt.driving_terms(ring, sorted({k for k, _ in want.values() if k}), nodes=nodes)
+    fs, hs = {}, {}
+    for nm, (key, conj) in want.items():
+        if key is None:                       # нечётный по y член нормальных мультиполей (скью) — у модели нет
+            fs[nm] = hs[nm] = 0j
+            continue
+        f, h = d["f"][key], d["h"][key]
+        fs[nm], hs[nm] = (np.conj(f), np.conj(h)) if conj else (f, h)
     return fs, hs
 
 

@@ -210,10 +210,12 @@ struct Element {
         // и/или статический θ0 прямого элемента (mat_B у kicker), как box-тело matrix_tracker
         if ((hkick != 0.0 || vkick != 0.0 || theta0 != 0.0) && !kick && !sector) return body_kicker(st);
         State out = sector ? body_sector(st, rng) : (kick ? body_kick(st) : drift(st, Leff));
-        // hkick/vkick на ПОЛЕВОМ элементе (квадруполь/секступоль/изгиб) = доп. дипольный кик: смещённый
-        // магнит (feed-down K1·L·Δ) или ошибка поля. В обычных прогонах поле-элементы кика не несут —
-        // поведение не меняется; нужно для отклика орбиты на сдвиг (orbit_infer).
-        if (hkick != 0.0 || vkick != 0.0) { out.px += hkick; out.py += vkick; }
+        // hkick/vkick на ИЗГИБЕ = доп. дипольный кик на выходе (отклик орбиты на сдвиг/ошибку поля в orbit_infer;
+        // срезы изгиба несут его только на последнем — buildPieces). У прямого полевого элемента (кик-тело) он
+        // распределён по длине внутри body_kick — как b0 = θ0/L у Python-эталона (ra.kicked) и как у «ящика»
+        // корректора: иначе корректор с киком при ЛЮБОМ ks ≠ 0 перескакивал с распределённого кика на кик на
+        // выходе (сдвиг θ·L/2 — 0,7 мкм на 10 мкрад — менял орбиту в секступолях и связь).
+        if (sector && (hkick != 0.0 || vkick != 0.0)) { out.px += hkick; out.py += vkick; }
         return out;
     }
 
@@ -294,6 +296,7 @@ private:
         State p = st;
         int N = nsl; double ds = s_slice;          // Leff/nsl — ПРЕКЭШ
         const double b0 = theta0 / Leff;           // статический дипольный член прямого элемента
+        const double hk = hkick / Leff, vk = vkick / Leff;   // доп. кик коррекции/возмущения — распределённо
         const int J = (int)ys.d.size();
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j < J; ++j) {
@@ -306,6 +309,8 @@ private:
                 p.py += (k1v * y - ks * x + k2 * x * y
                          + (k3 / 6.0) * (3.0 * x * x * y - y * y * y)) * kf;
                 if (b0 != 0.0) p.px += b0 * kf;    // θ0=0 у квадов ⇒ не входит (бит-в-бит)
+                if (hk != 0.0) p.px += hk * kf;
+                if (vk != 0.0) p.py += vk * kf;
             }
         }
         return p;
