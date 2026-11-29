@@ -1,0 +1,210 @@
+# -*- coding: utf-8 -*-
+"""Обмен с другими кодами (инструмент 9 обзора): решётка ядра → pyAT (Accelerator Toolbox) и MAD-X (cpymad),
+пучок ↔ openPMD (HDF5). Это и третий эталон: тот же магнит описан тремя независимыми кодами.
+
+РЕШЁТКА — из описания ядра (ring.mags, s_in/s_out), то есть ровно та машина, которую трекает SynchrotronSim:
+  изгиб (m.sector)      → угол = −θ0 (у ядра θ0 < 0 для изгиба наружу, ρ = −L/θ0), края E1 = −edge1, E2 = −edge2
+                          (соглашение ядра: kEdge = tan(E)·h — сверено), градиент K1, секступоль K2, октуполь K3
+                          в теле; фриндж lf = FINT·FullGap (HGAP = FullGap/2);
+  прямой с полем (kick)  → мультиполь толщины L: K1 (и K1v = K1), K2, K3 (скью Ks — PolynomA[1]);
+  остальное (BPM, корректор без кика) → дрейф своей длины; промежутки между гранями — дрейфы (s_in − s_out).
+Нормировка pyAT: PolynomB = [0, K1, K2/2, K3/6] (B_y + iB_x = Σ (b_n + i·a_n)(x + iy)^n). MAD-X: SBEND (angle, k1,
+k2, e1, e2, fint, hgap), QUADRUPOLE k1, SEXTUPOLE k2, OCTUPOLE k3, MULTIPOLE не нужен (толстые элементы).
+
+Интеграторы pyAT: exact=True — ExactSectorBendPass / ExactMultipolePass / ExactDriftPass (точный гамильтониан,
+как ядро), exact=False — BndMPoleSymplectic4Pass / StrMPoleSymplectic4Pass / DriftPass (разложенный).
+NumIntSteps — срезы ядра у элемента (сравнение «тот же интегратор — та же точность»).
+
+openPMD (стандарт 1.1 + расширение beamphysics): пучок у плоскости s — «экран»: position/{x,y,z} [м] (z = s),
+momentum/{x,y,z} [эВ/c, unitSI = e/c], time [с] (запаздывание t/(β·c) относительно опорной частицы), weight [Кл],
+particleStatus. Состояние ядра (x, px, y, py, t, δ): px = P_x/P0, δ = ΔP/P0, t — запаздывание пути, м.
+"""
+import math
+
+import numpy as np
+
+C_LIGHT = 299792458.0
+E_CHARGE = 1.602176634e-19
+ME_MEV = 0.51099895069
+
+
+# ---------------------------------------------------------------- список элементов
+def element_list(ring, gap_tol=1e-9):
+    """Элементы решётки ядра по порядку с дрейфами-промежутками: список dict(type ∈ {drift, bend, mult},
+    name, L, angle, e1, e2, k1, k2, k3, ks, fint1, fint2, gap, nsl, j (индекс магнита или None))."""
+    mags = ring.mags
+    s_in, s_out = np.asarray(ring.s_in, float), np.asarray(ring.s_out, float)
+    out = []
+
+    def drift(L, name):
+        if L > gap_tol:
+            out.append(dict(type="drift", name=name, L=float(L), j=None))
+        elif L < -gap_tol:
+            raise ValueError(f"перекрытие элементов {L:.3e} м у {name}: обмен не определён")
+    drift(s_in[0], "D_LEAD")
+    for j, m in enumerate(mags):
+        if j > 0:
+            drift(s_in[j] - s_out[j - 1], f"D{j:05d}")
+        L = float(m.Leff)
+        name = f"{str(m.dev or m.kind).upper()}_{j:05d}".replace(".", "_").replace("-", "_")
+        nsl = int(getattr(m, "_nsl_sector", 0) or getattr(m, "nsl", 1) or 1)
+        if m.sector:
+            ang = -float(m.theta0)
+            fg = 1.0                                                  # FullGap — условная; FINT = lf/FullGap
+            out.append(dict(type="bend", name=name, L=L, angle=ang, e1=-float(m.edge1), e2=-float(m.edge2),
+                            k1=float(m.k1), k2=float(m.k2), k3=float(m.k3), ks=float(m.ks),
+                            fint1=float(m.lf1) / fg, fint2=float(m.lf2) / fg, gap=fg, nsl=nsl, j=j, kind=m.kind))
+        elif m.kick_sector or any((m.k1, m.k2, m.k3, m.ks)):
+            if m.k1v != m.k1:
+                raise ValueError(f"{name}: K1v ≠ K1 — несимметричный градиент нельзя передать мультиполем")
+            out.append(dict(type="mult", name=name, L=L, k1=float(m.k1), k2=float(m.k2), k3=float(m.k3),
+                            ks=float(m.ks), nsl=nsl, j=j, kind=m.kind))
+        else:
+            out.append(dict(type="drift", name=name, L=L, j=j, kind=m.kind))
+    drift(float(ring.circumference) - s_out[-1], "D_TAIL")
+    return out
+
+
+# ---------------------------------------------------------------- pyAT
+def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=False):
+    """at.Lattice той же машины. rf — dict(volt_mv, harmonic[, phase_deg]) или None; nsl — общее число шагов
+    интегратора (None — срезы ядра у элемента). radiation — Rad-версии интеграторов изгибов/мультиполей."""
+    import at
+    E_ev = float(energy_mev or getattr(ring, "design_mev", 6000.0)) * 1e6
+    els = []
+    pb = "ExactSectorBendPass" if exact else "BndMPoleSymplectic4Pass"
+    pm = "ExactMultipolePass" if exact else "StrMPoleSymplectic4Pass"
+    pdr = "ExactDriftPass" if exact else "DriftPass"
+    if radiation:
+        pb = pb.replace("Pass", "RadPass"); pm = pm.replace("Pass", "RadPass")
+    for e in element_list(ring):
+        n = int(nsl or e.get("nsl", 1) or 1)
+        if e["type"] == "drift":
+            els.append(at.Drift(e["name"], e["L"], PassMethod=pdr))
+        elif e["type"] == "bend":
+            PB = [0.0, e["k1"], e["k2"] / 2.0, e["k3"] / 6.0]
+            PA = [0.0, e["ks"], 0.0, 0.0]
+            el = at.Dipole(e["name"], e["L"], e["angle"], e["k1"], EntranceAngle=e["e1"], ExitAngle=e["e2"],
+                           PolynomB=PB, PolynomA=PA, MaxOrder=3, NumIntSteps=n, PassMethod=pb,
+                           FringeInt1=e["fint1"], FringeInt2=e["fint2"], FullGap=e["gap"])
+            els.append(el)
+        else:
+            PB = [0.0, e["k1"], e["k2"] / 2.0, e["k3"] / 6.0]
+            PA = [0.0, e["ks"], 0.0, 0.0]
+            els.append(at.Multipole(e["name"], e["L"], PA, PB, MaxOrder=3, NumIntSteps=n, PassMethod=pm))
+    C = float(ring.circumference)
+    if rf:
+        h = float(rf["harmonic"])
+        cav = at.RFCavity("RFC", 0.0, float(rf["volt_mv"]) * 1e6, h * C_LIGHT / C, int(round(h)), E_ev)
+        els.append(cav)
+    lat = at.Lattice(els, name="SynchrotronSim", energy=E_ev, periodicity=1)
+    return lat
+
+
+# ---------------------------------------------------------------- MAD-X
+def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
+    """Текст MAD-X: определения элементов + последовательность (refer=entry) + beam. rf — dict(volt_mv, harmonic,
+    lag (доля 2π, по умолчанию 0,5 — выше критической энергии синхронная фаза у elegant/MAD-X))."""
+    E_gev = float(energy_mev or getattr(ring, "design_mev", 6000.0)) / 1e3
+    lines = ["! SynchrotronSim → MAD-X (synchrotronsim.exchange.to_madx)", "option, -echo, -info, warn;",
+             f"beam, particle=electron, energy={E_gev!r};"]
+    seq_items = []
+    s = 0.0
+    for e in element_list(ring):
+        nm = e["name"]
+        if e["type"] == "drift":
+            s += e["L"]                                              # дрейфы MAD-X строит сам по позициям
+            continue
+        if e["type"] == "bend":
+            lines.append(f"{nm}: sbend, l={e['L']!r}, angle={e['angle']!r}, k1={e['k1']!r}, k2={e['k2']!r},"
+                         f" e1={e['e1']!r}, e2={e['e2']!r}, fint={e['fint1']!r}, fintx={e['fint2']!r},"
+                         f" hgap={0.5 * e['gap']!r};")
+            if e["k3"]:
+                lines.append(f"! {nm}: октуполь в теле изгиба K3={e['k3']!r} в MAD-X не передаётся")
+        else:
+            if e["k3"] and not (e["k1"] or e["k2"]):
+                lines.append(f"{nm}: octupole, l={e['L']!r}, k3={e['k3']!r};")
+            elif e["k2"] and not e["k1"]:
+                lines.append(f"{nm}: sextupole, l={e['L']!r}, k2={e['k2']!r};")
+            else:
+                lines.append(f"{nm}: quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={e['ks']!r};")
+                if e["k2"] or e["k3"]:
+                    lines.append(f"! {nm}: K2/K3 при градиенте в квадруполе MAD-X не передаются")
+        seq_items.append(f"  {nm}, at={s!r};")
+        s += e["L"]
+    if rf:
+        lines.append(f"RFC: rfcavity, l=0, volt={float(rf['volt_mv'])!r}, harmon={int(round(float(rf['harmonic'])))},"
+                     f" lag={float(rf.get('lag', 0.5))!r};")
+        seq_items.append(f"  RFC, at={s!r};")
+    lines.append(f"{seq}: sequence, l={float(ring.circumference)!r}, refer=entry;")
+    lines += seq_items
+    lines.append("endsequence;")
+    lines.append(f"use, sequence={seq};")
+    return "\n".join(lines) + "\n"
+
+
+def madx(ring, energy_mev=None, rf=None, stdout=False):
+    """cpymad.Madx с загруженной последовательностью (use)."""
+    from cpymad.madx import Madx
+    m = Madx(stdout=stdout)
+    m.input(to_madx(ring, energy_mev, rf))
+    return m
+
+
+# ---------------------------------------------------------------- openPMD
+def write_openpmd(path, states, energy_mev, charge_c=None, s=0.0, species="electron", alive=None):
+    """Пучок у плоскости s в openPMD (HDF5, h5py). states — (n, 6) ядра; charge_c — полный заряд (делится поровну);
+    alive — маска живых (иначе все живые)."""
+    import h5py
+    st = np.asarray(states, float)
+    n = len(st)
+    E = float(energy_mev) * 1e6
+    m = ME_MEV * 1e6
+    p0 = math.sqrt(E * E - m * m)                                      # эВ/c
+    P = p0 * (1.0 + st[:, 5])
+    px, py = st[:, 1] * p0, st[:, 3] * p0
+    pz = np.sqrt(np.maximum(P * P - px * px - py * py, 0.0))
+    beta0 = p0 / E
+    w = np.full(n, (float(charge_c) / n) if charge_c else E_CHARGE)
+    status = np.ones(n, np.int32) if alive is None else np.asarray(alive, np.int32)
+    with h5py.File(path, "w") as f:
+        f.attrs.update({"openPMD": "1.1.0", "openPMDextension": "beamphysics", "basePath": "/data/%T/",
+                        "particlesPath": "particles/", "software": "SynchrotronSim", "iterationEncoding": "groupBased",
+                        "iterationFormat": "/data/%T/"})
+        g = f.create_group("data/0/particles/" + species)
+        g.attrs.update({"speciesType": species, "numParticles": n, "chargeUnitSI": 1.0,
+                        "totalCharge": float(np.sum(w)), "s_plane_m": float(s), "reference_pc_eV": p0})
+
+        def ds(path_, arr, unitSI, dim):
+            d = g.create_dataset(path_, data=np.asarray(arr))
+            d.attrs["unitSI"] = unitSI
+            d.attrs["unitDimension"] = np.array(dim, float)
+        L = (1, 0, 0, 0, 0, 0, 0); Pdim = (1, 1, -1, 0, 0, 0, 0); T = (0, 0, 1, 0, 0, 0, 0); Q = (0, 0, 1, 1, 0, 0, 0)
+        ds("position/x", st[:, 0], 1.0, L); ds("position/y", st[:, 2], 1.0, L); ds("position/z", np.full(n, s), 1.0, L)
+        u = E_CHARGE / C_LIGHT                                          # эВ/c → кг·м/с
+        ds("momentum/x", px, u, Pdim); ds("momentum/y", py, u, Pdim); ds("momentum/z", pz, u, Pdim)
+        ds("time", st[:, 4] / (beta0 * C_LIGHT), 1.0, T)
+        ds("weight", w, 1.0, Q)
+        g.create_dataset("particleStatus", data=status)
+    return path
+
+
+def read_openpmd(path, energy_mev=None, species="electron"):
+    """Обратно в состояния ядра: (states (n, 6), meta dict). energy_mev — опорная энергия (по умолчанию из файла)."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        g = f["data/0/particles/" + species]
+        x = g["position/x"][()] * g["position/x"].attrs["unitSI"]
+        y = g["position/y"][()] * g["position/y"].attrs["unitSI"]
+        u = g["momentum/x"].attrs["unitSI"] / (E_CHARGE / C_LIGHT)
+        px, py, pz = (g[f"momentum/{a}"][()] * u for a in "xyz")
+        t = g["time"][()]
+        meta = {k: (v.item() if hasattr(v, "item") else v) for k, v in g.attrs.items()}
+        w = g["weight"][()]
+        status = g["particleStatus"][()] if "particleStatus" in g else np.ones(len(x), np.int32)
+    p0 = float(meta["reference_pc_eV"]) if energy_mev is None else math.sqrt((energy_mev * 1e6) ** 2 - (ME_MEV * 1e6) ** 2)
+    E = math.sqrt(p0 * p0 + (ME_MEV * 1e6) ** 2)
+    P = np.sqrt(px * px + py * py + pz * pz)
+    st = np.column_stack([x, px / p0, y, py / p0, t * (p0 / E) * C_LIGHT, P / p0 - 1.0])
+    meta.update(weight=w, status=status)
+    return st, meta

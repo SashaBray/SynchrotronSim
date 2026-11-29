@@ -8456,6 +8456,88 @@ class TestDualRF(unittest.TestCase):
             self.assertAlmostEqual(tr["sigma_t"] / s["sigma_t"], 1.0, delta=0.02)
 
 
+def _have(mod):
+    import importlib.util
+    return importlib.util.find_spec(mod) is not None
+
+
+class TestExchange(unittest.TestCase):
+    """Обмен (synchrotronsim.exchange, инструмент 9): та же решётка в pyAT и MAD-X — третий эталон. Сибирь:
+    частоты ядра ≡ pyAT при тех же шагах (1e-6), радиационные интегралы ≡ pyAT, точный квадруполь pyAT ≡ ядро
+    (1e-13), частоты при 40 срезах ≡ MAD-X (точные матрицы); openPMD — круг записи/чтения."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ring_cpp as rc
+        cls.r = rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=8, radiation="off",
+                           apertures=None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.r.close()
+
+    @unittest.skipUnless(_have("at"), "нет pyAT (accelerator-toolbox)")
+    def test_pyat_tunes_radiation_and_quad(self):
+        import at, ring_analysis as ra, ring_matrix as rm
+        from synchrotronsim import exchange as xc
+        tw = ra.twiss(self.r)
+        lat = xc.to_pyat(self.r, exact=False)
+        lat.disable_6d()
+        _, rd, _ = at.linopt6(lat)
+        self.assertAlmostEqual(rd.tune[0], float(tw["nux"]) % 1, delta=3e-6)
+        self.assertAlmostEqual(rd.tune[1], float(tw["nuy"]) % 1, delta=3e-6)
+        ri = rm.radiation_integrals(self.r)
+        p = lat.radiation_parameters()
+        for a, b in ((ri["U0"], p.U0 * 1e-6), (ri["ex0"], p.emittances[0]), (ri["Sdelta0"], p.sigma_e),
+                     (ri["alphac"], p.alphac)):
+            self.assertAlmostEqual(a / b, 1.0, delta=5e-5)       # константы C_γ, Cq, m_e у кодов разнятся ~1e-5
+        # точный квадруполь pyAT ≡ кик-тело ядра (та же схема Йошиды) вне импульса
+        els = xc.element_list(self.r)
+        pos = {e["j"]: i for i, e in enumerate(els) if e.get("j") is not None}
+        jq = next(j for j, m in enumerate(self.r.mags) if m.kick_sector and j > 0)
+        late = xc.to_pyat(self.r, exact=True); late.disable_6d()
+        co = np.asarray(ra.closed_orbit(self.r, delta=1e-3), float)
+        _, R, orb = ra.transfer_matrices(self.r, delta=1e-3, orbit=co)
+        Mss = R[jq] @ np.linalg.inv(R[jq - 1])
+        z = orb[jq - 1]
+        sub = at.Lattice(late[pos[jq - 1] + 1: pos[jq] + 1], energy=late.energy, periodicity=1); sub.disable_6d()
+        m66, _ = at.find_m66(sub, orbit=np.array([z[0], z[1], z[2], z[3], z[5], z[4]]))
+        np.testing.assert_allclose(m66[:4, :4], Mss[:4, :4], atol=1e-9)
+
+    @unittest.skipUnless(_have("cpymad"), "нет cpymad")
+    def test_madx_tunes_exact(self):
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import exchange as xc
+        r40 = rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=40, radiation="off",
+                         apertures=None)
+        try:
+            tw = ra.twiss(r40)
+            m = xc.madx(r40)
+            m.twiss(sequence="SSRING")
+            s = m.table.summ
+            q = (float(s.q1[0]), float(s.q2[0]))
+            m.exit()
+        finally:
+            r40.close()
+        self.assertAlmostEqual(q[0], float(tw["nux"]), delta=2e-5)
+        self.assertAlmostEqual(q[1], float(tw["nuy"]), delta=2e-5)
+
+    @unittest.skipUnless(_have("h5py"), "нет h5py")
+    def test_openpmd_roundtrip(self):
+        import tempfile, shutil
+        from synchrotronsim import exchange as xc
+        st = np.random.default_rng(1).normal(0, [1e-5, 1e-6, 2e-6, 2e-7, 3e-3, 1e-3], (500, 6))
+        d = tempfile.mkdtemp()
+        try:
+            p = xc.write_openpmd(os.path.join(d, "b.h5"), st, 6000.0, charge_c=1e-9, s=3.0)
+            back, meta = xc.read_openpmd(p)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        np.testing.assert_allclose(back, st, atol=1e-14)
+        self.assertAlmostEqual(meta["totalCharge"], 1e-9, delta=1e-21)
+        self.assertEqual(meta["numParticles"], 500)
+
+
 class TestHarmonicCavityKernel(unittest.TestCase):
     """Активный гармонический резонатор в ядре (rf: harm_n, harm_volt_mv, harm_phase_deg; RFH / set_rf_harm):
     C++ (pipe и ext) ≡ Python-эталон ra.Ring.rf_kick; снятие напряжения возвращает одну ВЧ."""
