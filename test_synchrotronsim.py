@@ -8585,6 +8585,139 @@ class TestEdgeOrder2(unittest.TestCase):
         self.assertAlmostEqual(ch["xi_x"][1] / xi[0], 1.0, delta=2e-4)
 
 
+class TestGateway(unittest.TestCase):
+    """Шлюз в пультовую (synchrotronsim.gateway, инструмент 11): soft-IOC CA на 127.0.0.1 над DemoPlant — запись
+    уставки → орбита ровно на столбец отклика, контур включается по CA; shadow/twin следуют за источником по CA
+    (зеркало точное, twin сходится к измерению); среда CAEnvironment; ступень токов Arbiter (control.current_stage)."""
+
+    PORT = 5974
+
+    @staticmethod
+    def _session(drift=None):
+        from control.state import ExperimentState
+        from control.plant import DemoPlant
+        from control.scheduler import Scheduler
+        from control.controllers.integral_svd import IntegralSVD
+        p = DemoPlant(seed=0, meas_noise=0.0, sig_drift=0.0, rho=1.0)
+        st = ExperimentState(p.schema(), history=p.history())
+        sch = Scheduler(p, st, dt=1e-3)                                  # reset обнуляет дрейф — скрытая ошибка после
+        if drift is not None:
+            p.drift[:] = drift
+            p._measure(st)
+        sch.add(IntegralSVD(name="fofb", gain=0.5), rate_hz=1000, enabled=False)
+        return sch
+
+    @staticmethod
+    def _wait(follower, src, timeout=5.0):
+        import time
+        t0 = time.perf_counter()
+        want = {a: float(src.state.actual[a]) for a in follower.act_ids}
+        while time.perf_counter() - t0 < timeout:
+            with follower._lock:
+                ra, me = dict(follower._remote_act), dict(follower._measured)
+            if all(ra.get(a) == v for a, v in want.items()) and "bpm" in me and \
+                    np.array_equal(me["bpm"], src.state.observables["bpm"]):
+                return
+            time.sleep(0.002)
+        raise AssertionError("последователь не получил состояние источника по CA")
+
+    def setUp(self):
+        if not _have("caproto"):
+            self.skipTest("нет caproto")
+        import logging
+        from synchrotronsim import gateway as gw
+        logging.getLogger("caproto").setLevel(logging.ERROR)
+        gw.local_env(self.PORT)
+
+    def test_model_mode_put_get_and_loop(self):
+        from caproto.threading.client import Context
+        from synchrotronsim import gateway as gw
+        sch = self._session()
+        g = gw.Gateway(sch, prefix="TG1:").start(run=False)
+        try:
+            ctx = Context()
+            sp, rb, bpm, rms, en = ctx.get_pvs("TG1:act:corr:03:SP", "TG1:act:corr:03:RB", "TG1:obs:bpm",
+                                               "TG1:obs:bpm:RMS", "TG1:loop:fofb:enabled", timeout=5)
+            sp.write([1e-6], wait=True, timeout=5)
+            g.step(wait=True)
+            o = np.array(bpm.read(timeout=5).data)
+            np.testing.assert_allclose(o, sch.plant.R[:, 3] * 1e-6, rtol=0, atol=1e-21)
+            self.assertEqual(float(rb.read(timeout=5).data[0]), 1e-6)
+            self.assertAlmostEqual(float(rms.read(timeout=5).data[0]), float(np.sqrt(np.mean(o * o))), delta=1e-18)
+            en.write([1], wait=True, timeout=5)
+            g.step(wait=True)
+            self.assertTrue(sch.loops["fofb"].enabled)
+            ctx.disconnect()
+        finally:
+            g.stop()
+
+    def test_shadow_and_twin_follow_source(self):
+        from synchrotronsim import gateway as gw
+        hidden = np.random.default_rng(5).normal(0, 2e-6, 12)
+        srv = gw.CAServer()
+        real = gw.Gateway(self._session(hidden), prefix="TR:", server=srv)
+        real.sch.set_enabled("fofb", True)                               # источник со своим контуром
+        shd = gw.Gateway(self._session(), prefix="TS:", mode="shadow", source="TR:", server=srv)
+        twn = gw.Gateway(self._session(), prefix="TT:", mode="twin", source="TR:", server=srv, twin_gain=0.5,
+                         twin={"bpm": [f"corr.{i:02d}" for i in range(12)]})
+        self.assertFalse(shd.sch.loops["fofb"].enabled)                  # у последователя свои контуры выключены
+        srv.start()
+        try:
+            real.start(run=False); shd.start(run=False); twn.start(run=False)
+            d0 = None
+            for k in range(14):
+                real.step(wait=True)
+                self._wait(shd, real); self._wait(twn, real)
+                shd.step(wait=True); twn.step(wait=True)
+                self.assertEqual(shd.mirror_error(), 0.0)
+                self.assertEqual(twn.mirror_error(), 0.0)
+                d0 = d0 or twn.diff_rms()["bpm"]
+            self.assertLess(twn.diff_rms()["bpm"], 1e-3 * d0)                # калибровка сошлась к измерению
+            self.assertGreater(shd.diff_rms()["bpm"], 0.1 * d0)              # тень скрытой ошибки не видит
+        finally:
+            twn.stop(); shd.stop(); real.stop(); srv.stop()
+
+    def test_ca_environment(self):
+        from synchrotronsim import gateway as gw
+        sch = self._session()
+        g = gw.Gateway(sch, prefix="TE:").start(rate_hz=200)
+        try:
+            env = gw.CAEnvironment({"TE:act:corr:01:SP": [-1e-5, 1e-5]}, {"rms": "TE:obs:bpm:RMS"},
+                                   tick_pv="TE:meta:tick", settle_ticks=2)
+            env.set_variables({"TE:act:corr:01:SP": 2e-6})
+            self.assertEqual(env.get_variables(["TE:act:corr:01:SP"])["TE:act:corr:01:SP"], 2e-6)
+            want = float(np.sqrt(np.mean((sch.plant.R[:, 1] * 2e-6) ** 2)))
+            self.assertAlmostEqual(env.get_observables(["rms"])["rms"], want, delta=1e-18)
+            with self.assertRaises(ValueError):
+                env.set_variables({"TE:act:corr:01:SP": 1.0})               # вне диапазона среды
+            env.close()
+        finally:
+            g.stop()
+
+    def test_current_stage(self):
+        from control.current_stage import ExcitationCurve, Channel, CurrentStage
+        from control.state import ExperimentState, Schema
+        I = np.linspace(0.0, 150.0, 61)
+        c = ExcitationCurve(I, 110.0 * np.tanh(I / 70.0))
+        for v in (3.0, 50.0, 92.06):
+            self.assertAlmostEqual(float(c(c.inverse(v))), v, delta=1e-11)
+        with self.assertRaises(ValueError):
+            c.inverse(200.0)                                             # выше насыщения таблицы
+        m = Channel(c, -4.6, 20.0, calibration="model")
+        lin = Channel(c, 4.6, 20.0, calibration="linear")
+        self.assertAlmostEqual(m.realized(m.current(3e-3)), 3e-3, delta=1e-12)
+        self.assertEqual(lin.realized(lin.current(0.0)), 0.0)            # проектная точка точна
+        g_small = lin.realized(lin.current(1e-7)) / 1e-7
+        self.assertAlmostEqual(g_small, float(c.slope(lin.i_design)) * lin.i_design / lin.g_design, delta=1e-6)
+        self.assertLess(lin.gain(), 1.0)                                 # насыщение: дифф. крутизна < секущей
+        st = ExperimentState(Schema(["quad.a.dk", "quad.b.dk"]))
+        stage = CurrentStage({"quad.a.dk": lin})
+        out = stage(st, np.array([1e-4, 2e-4]))
+        self.assertAlmostEqual(out[0], lin.realized(lin.current(1e-4)), delta=1e-15)
+        self.assertEqual(out[1], 2e-4)                                   # без канала — как есть
+        self.assertGreater(stage.currents["quad.a.dk"], lin.i_design)
+
+
 class TestKickMap(unittest.TestCase):
     """Кик-карты ИД (synchrotronsim.kickmap, инструмент 10): аналитика Эллома плоского ондулятора со спадом поля ≡
     численный интеграл Эллома и прямой трекинг RK4 через 3D-поле; RADIA туда-обратно; эталон прохода ≡ pyAT

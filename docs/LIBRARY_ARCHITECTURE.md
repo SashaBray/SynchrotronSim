@@ -832,6 +832,20 @@ MSVC — не подключён.
   `remove_kickmap(j)`; полюса ИД снимаются `set_base([("BSCALE", j, 0.0)])`. Нормировка — как pyAT IdTablePass.
 - Опыт — `kickmap_check.py` (+ `kickmap_report.py`).
 
+### 8.17 Шлюз в пультовую (2026-11-30)
+
+- `synchrotronsim.gateway`: soft-IOC EPICS Channel Access (caproto, чистый Python) над планировщиком. Имена PV —
+  адреса единого пространства (`obs.*`, `act.*:SP/RB`, `loop.*`, `meta.*`) под префиксом. Уставка извне — слот
+  «gateway» доски (требуемое = config + Σ контуров + SP), показание — `state.actual`. Режимы: model (SynchrotronSim
+  — машина), shadow (зеркало реализованных значений другой IOC, публикация «модель − измерение»), twin (shadow +
+  онлайн-калибровка эквивалентными ударами в слоте «twin»). `CAServer` — один сервер на несколько шлюзов;
+  `CAEnvironment` — среда оптимизации в духе Badger поверх любых PV.
+- `control.current_stage`: ступень `Arbiter.stages` «требуемое Δk → ток (калибровка пультовой model/linear) →
+  реализованное Δk по кривой возбуждения `saturation_solve`» (таблица PCHIP, точная обратная задача). Шлюз
+  публикует токи `act.<aid>:I`.
+- Опыт — `gateway_check.py` (+ `gateway_report.py`). pyAML подключается к шлюзу своим бэкендом EPICS, Phoebus/
+  pyepics — по CA; PVAccess (p4p) и Tango не поставлены.
+
 ## 9. Открытые вопросы
 
 1. **Хранение рядов:** `npz` + JSON (без зависимостей, рекомендую) или сразу HDF5/Parquet.
