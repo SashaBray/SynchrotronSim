@@ -216,6 +216,9 @@ class _PipeBackend:
     def rf_harm(self, n, volt, phase):
         self._text(f"RFH {float(n)!r} {float(volt)!r} {float(phase)!r}")
 
+    def edge_order(self, k):
+        self._text(f"EDGE {int(k)}")
+
     def kickers(self, tup):
         """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz [aj tj seed nw]», за строкой
         с nw > 0 — nw чисел плоского сигнала двоично."""
@@ -344,6 +347,9 @@ class _ExtBackend:
     def rf_harm(self, n, volt, phase):
         self.x._r.set_rf_harm(float(n), float(volt), float(phase))
 
+    def edge_order(self, k):
+        self.x._r.set_edge_order(int(k))
+
     def kickers(self, tup):
         self.x._r.set_kickers(tup)
 
@@ -401,7 +407,8 @@ class CppRing:
 
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, timeout=None, nsl_dev=None,
-                 backend=None, machine=None, radiation=None, kickers=None, apertures="db", rf_mod=None):
+                 backend=None, machine=None, radiation=None, kickers=None, apertures="db", rf_mod=None,
+                 edge_order=1):
         self.backend = choose_backend(backend, timeout)   # "ext" (в процессе) | "pipe" (сервер) — см. шапку
         dn, do = _default_slices()
         # машина (synchrotronsim.model.Machine): готовый документ — ядро ext строится из него, таблиц не читает;
@@ -415,6 +422,9 @@ class CppRing:
         sr, isr = radiation_flags(radiation, sr, isr)                # radiation=off|mean|quantum — вместо флагов
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
         self.kickers = list(kickers or [])                           # импульсные кикеры опыта (переживают RESET)
+        if int(edge_order) not in (1, 2):
+            raise ValueError("edge_order: 1 (линза, как elegant) или 2 (+ TRANSPORT 2-го порядка)")
+        self.edge_order = int(edge_order)                            # порядок граней изгибов (переживает RESET)
         self.rf_mod = tuple(rf_mod) if rf_mod else (None, None)      # модуляция ВЧ (фаза, амплитуда): waveforms.Wave
         if any(w is not None for w in self.rf_mod) and not rf:
             raise ValueError("CppRing: модуляция ВЧ без ВЧ (rf=None)")
@@ -472,6 +482,8 @@ class CppRing:
             self._send_rf()
         if self.rf and float(self.rf.get("harm_n") or 0.0) > 0:      # двойная ВЧ: гармонический резонатор — RFH
             self._send_rf_harm()
+        if getattr(self, "edge_order", 1) != 1:                      # грани изгибов 2-го порядка — EDGE
+            self._be.edge_order(self.edge_order)
         if self.kickers:
             self._send_kickers()
         if any(w is not None for w in self.rf_mod):

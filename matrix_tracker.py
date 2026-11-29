@@ -176,6 +176,38 @@ def _edge_kv(edge, psi, rinv, k_edge, d):
     return math.tan(edge - psi / (1.0 + d)) * rinv if psi else k_edge
 
 
+def _edge2(x, px, y, py, d, h, k1, kE, kv, which):
+    """Грань изгиба ВТОРОГО ПОРЯДКА (SS_EDGE_ORDER=2) — ровно C++ Element::edge2 (elegant apply_edge_effects,
+    EDGE_ORDER=2, TRANSPORT): декартовы наклоны грани, ρ = (1+δ)ρ0, n = −K1/h²; первый порядок — коэффициенты ядра
+    kE (x) и kv (y, с фринджем); обратный изгиб — зеркалом x → −x; which = −1 вход, +1 выход."""
+    sg = -1.0 if h < 0.0 else 1.0
+    ha = abs(h)
+    if ha == 0.0:
+        return x, px, y, py
+    pz2 = (1.0 + d) * (1.0 + d) - px * px - py * py
+    if pz2 <= 0.0:
+        raise ParticleLost("грань изгиба: p⊥>p")
+    pz = math.sqrt(pz2)
+    x0 = sg * x; xp0 = sg * px / pz; y0 = y; yp0 = py / pz
+    hh = ha / (1.0 + d)
+    t = kE / ha; t2 = t * t; s2 = 1.0 + t2
+    n = -k1 / (ha * ha)
+    e = float(which); h2 = hh * hh
+    R21 = kE / (1.0 + d); R43 = -kv / (1.0 + d)
+    T111 = e * hh / 2.0 * t2; T133 = -e * hh / 2.0 * s2
+    T211 = -n * h2 * t if which == -1 else -h2 * (n + t2 / 2.0) * t
+    T221 = -e * hh * t2; T331 = T221; T441 = -T331
+    T233 = h2 * (n + 0.5 + t2) * t if which == -1 else h2 * (n - t2 / 2.0) * t
+    T243 = e * hh * t2; T432 = e * hh * s2
+    T431 = h2 * (2.0 * n + (s2 if which == 1 else 0.0)) * t
+    xn = x0 + T111 * x0 * x0 + T133 * y0 * y0
+    xpn = xp0 + R21 * x0 + T211 * x0 * x0 + T221 * x0 * xp0 + T233 * y0 * y0 + T243 * y0 * yp0
+    yn = y0 + T331 * x0 * y0
+    ypn = yp0 + R43 * y0 + T441 * yp0 * x0 + T431 * x0 * y0 + T432 * xp0 * y0
+    q = math.sqrt(1.0 + xpn * xpn + ypn * ypn)
+    return sg * xn, sg * (1.0 + d) * xpn / q, yn, (1.0 + d) * ypn / q
+
+
 def _rot(v, n, a):
     """Поворот вектора v вокруг ЕДИНИЧНОЙ оси n на угол a (формула Родрига)."""
     c, s = math.cos(a), math.sin(a)
@@ -403,6 +435,7 @@ class Magnet:
             self._nsl_sector = int(os.environ.get("SS_SECTOR_NSL", "") or _SECTOR_NSLICES)
             self._nsl_sector = _nsl_by_dev().get(self.dev, self._nsl_sector)   # SS_NSL_DEV по типу устройства
             self._yoshida_dk = _yoshida(int(os.environ.get("SS_SECTOR_ORDER", "") or 4))
+            self.edge_order = int(os.environ.get("SS_EDGE_ORDER", "") or 1)   # грани изгибов: 1 | 2 (как C++ edge_order)
         if self.sector:
             rho = self.Leff / self.theta0
             if os.environ.get("SS_SR", "") == "1":             # распределённое SR включено
@@ -499,8 +532,12 @@ class Magnet:
         b1 = self.k1 * rho0; b2 = self.k2 * rho0; b3 = self.k3 * rho0; b4 = 0.0   # b_n = k_n·ρ (норм. мультиполи)
         N = self._nsl_sector; s = self.Leff / N
         dfrac, kfrac = self._yoshida_dk
-        px += self.kEdge1 * x                                  # вход: краевой фокус E1 (+ фриндж ψ1 по вертикали)
-        py -= _edge_kv(self.edge1, self.psi1, self.rinv, self.kEdge1, d) * y
+        if getattr(self, "edge_order", 1) >= 2:
+            x, px, y, py = _edge2(x, px, y, py, d, h, self.k1, self.kEdge1,
+                                  _edge_kv(self.edge1, self.psi1, self.rinv, self.kEdge1, d), -1)
+        else:
+            px += self.kEdge1 * x                              # вход: краевой фокус E1 (+ фриндж ψ1 по вертикали)
+            py -= _edge_kv(self.edge1, self.psi1, self.rinv, self.kEdge1, d) * y
         X, QX, Y, QY, DP = x, px, y, py, d                     # elegant-обозначения (наши канонические координаты)
         dist = 0.0
         for _ in range(N):
@@ -551,8 +588,12 @@ class Magnet:
                                * math.sqrt(ds_isr * ds_factor) * float(_ISR_RNG.standard_normal()))
                     QX *= (1.0 + DP); QY *= (1.0 + DP)         # наклон → канонич. при НОВОЙ энергии (импульс упал)
         x, px, y, py, d = X, QX, Y, QY, DP
-        px += self.kEdge2 * x                                  # выход: краевой фокус E2 (δ — после излучения, как elegant)
-        py -= _edge_kv(self.edge2, self.psi2, self.rinv, self.kEdge2, d) * y
+        if getattr(self, "edge_order", 1) >= 2:
+            x, px, y, py = _edge2(x, px, y, py, d, h, self.k1, self.kEdge2,
+                                  _edge_kv(self.edge2, self.psi2, self.rinv, self.kEdge2, d), +1)
+        else:
+            px += self.kEdge2 * x                              # выход: краевой фокус E2 (δ — после излучения, как elegant)
+            py -= _edge_kv(self.edge2, self.psi2, self.rinv, self.kEdge2, d) * y
         return (x, px, y, py, t + dist, d)
 
     def _body_kick_symplectic(self, st):

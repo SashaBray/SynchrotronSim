@@ -45,10 +45,11 @@ def figs(mach, d):
     o = d.get("optics")
     if o:
         rows = []
-        for key, lab in (("ss", "SynchrotronSim"), ("pyat", "pyAT обычный (разложенный H)"),
+        for key, lab in (("ss", "SynchrotronSim"), ("ss_e2", "SynchrotronSim, грань 2-го порядка"),
+                         ("pyat", "pyAT обычный (разложенный H)"),
                          ("pyat_exact", "pyAT точный (Exact*Pass)")):
             for nsl in ("8", "40"):
-                v = o[key].get(nsl) or o[key].get(int(nsl))
+                v = (o.get(key) or {}).get(nsl) or (o.get(key) or {}).get(int(nsl))
                 if v:
                     rows.append((lab, nsl, g(v["nu"][0], "{:.6f}"), g(v["nu"][1], "{:.6f}"), g(v["xi"][0], "{:+.4f}"),
                                  g(v["xi"][1], "{:+.4f}")))

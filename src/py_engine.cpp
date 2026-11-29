@@ -191,6 +191,8 @@ struct Ring {
         R = s.R;
         R.requests = rq; R.cfg = cfg; R.threads = th; R.rfmod = std::move(rm);
         R.updateRf();
+        for (auto& m : R.mags) m.phys.edge_order = R.cfg.edge_order;   // порядок граней (cfg) — поверх снимка
+        R.pieces_stale = true;
         if (R.kick_spec != ks) { R.kick_spec = ks; R.setupEvents(); }
         if (R.ap_spec != ap || R.ap_set != ap_set) {                // камеры, заданные после снимка, переживают RESET
             R.ap_spec = ap; R.ap_set = ap_set;
@@ -328,6 +330,9 @@ struct Ring {
         std::lock_guard<std::mutex> g(mu); R.setRf(on, volt_mv, harmonic, phase_deg, freq_hz);
     }
     // Модуляция ВЧ: плоские сигналы фазы (градусы) и относительной амплитуды; пустые — снять.
+    void set_edge_order(int k) {
+        std::lock_guard<std::mutex> g(mu); R.setEdgeOrder(k);
+    }
     void set_rf_harm(double n, double volt_mv, double phase_deg) {
         std::lock_guard<std::mutex> g(mu); R.setRfHarm(n, volt_mv, phase_deg);
     }
@@ -417,6 +422,8 @@ NB_MODULE(_engine, m) {
         .def("set_nsl", &Ring::set_nsl, "indices"_a, "n"_a,
              "срезы сектор/кик-тела у элементов (на лету, как nsl_dev при сборке)")
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
+        .def("set_edge_order", &Ring::set_edge_order, "k"_a,
+             "порядок граней изгибов: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка")
         .def("set_rf_harm", &Ring::set_rf_harm, "n"_a, "volt_mv"_a, "phase_deg"_a,
              "гармонический резонатор: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — снять")
         .def("set_rf_mod", &Ring::set_rf_mod, "phase"_a, "amp"_a,

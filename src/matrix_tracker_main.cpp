@@ -194,13 +194,14 @@ static bool readExpCfg(const std::string& ws, int exp, ExpCfg& c, std::string& e
     mc::Table ex = mc::readTable(ws + "tables/experiments.csv");
     int ce = ex.col("exp_id"), cl = ex.col("lattice_id"), cg = ex.col("group_id");
     int clr = ex.col("loss_radius_mm"), cps = ex.col("plane_same_tol_mm"),
-        cptl = ex.col("plane_parallel_tol"), cns = ex.col("n_slices");
+        cptl = ex.col("plane_parallel_tol"), cns = ex.col("n_slices"), ceo = ex.col("edge_order");
     for (auto& r : ex.rows) if (mc::cell(r, ce) == std::to_string(exp)) {
         c.lattice = std::stoi(mc::cell(r, cl)); c.group = std::stoi(mc::cell(r, cg));
         if (!mc::cell(r, clr).empty())  c.stg.loss_radius_m      = std::stod(mc::cell(r, clr)) * 1e-3;
         if (!mc::cell(r, cps).empty())  c.stg.plane_same_tol_m   = std::stod(mc::cell(r, cps)) * 1e-3;
         if (!mc::cell(r, cptl).empty()) c.stg.plane_parallel_tol = std::stod(mc::cell(r, cptl));
         if (!mc::cell(r, cns).empty())  c.stg.n_slices           = std::stoi(mc::cell(r, cns));
+        if (!mc::cell(r, ceo).empty())  c.stg.edge_order         = std::stoi(mc::cell(r, ceo));
         try { c.planes = mc::readExpPlanes(ex, r); }
         catch (const std::exception& e) { err = e.what(); return false; }
         break;

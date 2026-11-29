@@ -40,11 +40,11 @@ def save(name, d):
     print(f"  → {p}")
 
 
-def ring_of(machine, nsl):
+def ring_of(machine, nsl, edge_order=1):
     if machine == "sib":
         return rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=nsl, radiation="off",
-                          apertures=None)
-    return rc.CppRing(lattice=26, design_mev=6000.0, nsl=nsl, radiation="off", apertures=None)
+                          apertures=None, edge_order=edge_order)
+    return rc.CppRing(lattice=26, design_mev=6000.0, nsl=nsl, radiation="off", apertures=None, edge_order=edge_order)
 
 
 def _pyat_optics(lat):
@@ -56,7 +56,7 @@ def _pyat_optics(lat):
 
 def optics(machine):
     import at
-    out = dict(machine=machine, ss={}, pyat={}, pyat_exact={})
+    out = dict(machine=machine, ss={}, ss_e2={}, pyat={}, pyat_exact={})
     deltas = np.linspace(-2e-3, 2e-3, 9)
     for nsl in (8, 40):
         r = ring_of(machine, nsl)
@@ -68,6 +68,14 @@ def optics(machine):
             for key, exact in (("pyat", False), ("pyat_exact", True)):
                 nu, xi = _pyat_optics(xc.to_pyat(r, exact=exact, nsl=nsl))
                 out[key][nsl] = dict(nu=[ip[0] + nu[0], ip[1] + nu[1]], xi=xi)
+            if nsl == 40:                                   # ядро с гранью 2-го порядка (elegant EDGE_ORDER=2)
+                r2 = ring_of(machine, 40, edge_order=2)
+                try:
+                    tw2 = ra.twiss(r2); ch2 = ra.chromaticity(r2, deltas=deltas, order=2)
+                    out["ss_e2"][nsl] = dict(nu=[float(tw2["nux"]), float(tw2["nuy"])],
+                                             xi=[float(ch2["xi_x"][1]), float(ch2["xi_y"][1])])
+                finally:
+                    r2.close()
             if nsl == 40:
                 els = xc.element_list(r)
                 m = xc.madx(r)
@@ -93,7 +101,7 @@ def optics(machine):
                 out["bend_matrix"] = bend_matrix(r, els)
         finally:
             r.close()
-    for k in ("ss", "pyat", "pyat_exact"):
+    for k in ("ss", "ss_e2", "pyat", "pyat_exact"):
         for nsl, v in out[k].items():
             print(f"[{machine}] {k:10s} nsl {nsl}: ν {v['nu'][0]:.6f} {v['nu'][1]:.6f}  ξ {v['xi'][0]:+.4f} {v['xi'][1]:+.4f}")
     v = out["madx"]

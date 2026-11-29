@@ -132,6 +132,7 @@ struct Element {
     double hkick = 0;                                     // однородный ГОР. кик корректора, рад (возмущение/коррекция)
     double vkick = 0;                                     // однородный ВЕРТ. кик корректора, рад
     int    nsl_box = 40;                                  // срезов «ящика» из БД (n_slices) — для кика корректора
+    int    edge_order = 1;                                // грани изгиба: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка
     double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
     double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
     std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
@@ -221,12 +222,50 @@ struct Element {
 
 private:
     // Секторный интегратор изгиба (+ классическое СИ) — matrix_tracker._body_sector_symplectic.
+    // ГРАНЬ ВТОРОГО ПОРЯДКА (edge_order ≥ 2) — elegant apply_edge_effects (EDGE_ORDER=2, матрица TRANSPORT
+    // Кэри/Брауна; та же, что у MAD-X): в декартовых наклонах грани x′ = px/pz, ρ = (1+δ)ρ0, поле n = −K1/h².
+    // Первый порядок — РОВНО коэффициенты ядра (kE по x, kv по y с фринджем), так что линейная часть прежняя;
+    // поверх — T111…T441, в т.ч. T432·x′·y: грань видна под углом E − x′ ⇒ вертикальная фокусировка ∝ δ (член,
+    // которого нет у линзы первого порядка; MAD-X и pyAT Exact его учитывают). Обратный изгиб (h < 0) —
+    // зеркалом x → −x, как elegant (угол > 0, e1 → −e1). which = −1 — вход, +1 — выход. Не симплектична в 3-м
+    // порядке (как у elegant).
+    void applyEdge2(double& x, double& px, double& y, double& py, double d, double kE, double kv, int which) const {
+        const double sg = (h < 0.0) ? -1.0 : 1.0;
+        const double ha = std::fabs(h);
+        if (ha == 0.0) return;
+        double pz2 = (1.0 + d) * (1.0 + d) - px * px - py * py;
+        if (pz2 <= 0.0) throw ParticleLost("sector edge: p_perp>p");
+        double pz = std::sqrt(pz2);
+        double x0 = sg * x, xp0 = sg * px / pz, y0 = y, yp0 = py / pz;
+        double hh = ha / (1.0 + d);                                  // кривизна траектории с импульсом
+        double t = kE / ha, t2 = t * t, s2 = 1.0 + t2;               // tg и sec² угла грани (из kE = tg E·h)
+        double n = -k1 / (ha * ha);                                  // показатель спада поля
+        double e = (double)which, h2 = hh * hh;
+        double R21 = kE / (1.0 + d), R43 = -kv / (1.0 + d);          // = h_δ·tgE и −h_δ·tg(E − ψ) ядра
+        double T111 = e * hh / 2.0 * t2, T133 = -e * hh / 2.0 * s2;
+        double T211 = (which == -1) ? -n * h2 * t : -h2 * (n + t2 / 2.0) * t;
+        double T221 = -e * hh * t2, T331 = T221, T441 = -T331;
+        double T233 = (which == -1) ? h2 * (n + 0.5 + t2) * t : h2 * (n - t2 / 2.0) * t;
+        double T243 = e * hh * t2, T432 = e * hh * s2;
+        double T431 = h2 * (2.0 * n + (which == 1 ? s2 : 0.0)) * t;
+        double xn  = x0 + T111 * x0 * x0 + T133 * y0 * y0;
+        double xpn = xp0 + R21 * x0 + T211 * x0 * x0 + T221 * x0 * xp0 + T233 * y0 * y0 + T243 * y0 * yp0;
+        double yn  = y0 + T331 * x0 * y0;
+        double ypn = yp0 + R43 * y0 + T441 * yp0 * x0 + T431 * x0 * y0 + T432 * xp0 * y0;
+        double q = std::sqrt(1.0 + xpn * xpn + ypn * ypn);
+        x = sg * xn; px = sg * (1.0 + d) * xpn / q; y = yn; py = (1.0 + d) * ypn / q;
+    }
+
     State body_sector(const State& st, IsrRng* rng) const {
         double x = st.x, px = st.px, y = st.y, py = st.py, t = st.t, d = st.delta;
         const double b4 = 0.0;                     // rho0/h/b1..b3/s_slice — ПРЕКЭШ (Element::make), не пересчёт
         int N = nsl; double s = s_slice;
-        px += kEdge1 * x;                          // вход: краевой фокус E1 (+ фриндж ψ1 по вертикали)
-        py -= edge_kv(edge1, psi1, kEdge1, d) * y;
+        if (edge_order >= 2) {
+            applyEdge2(x, px, y, py, d, kEdge1, edge_kv(edge1, psi1, kEdge1, d), -1);
+        } else {
+            px += kEdge1 * x;                      // вход: краевой фокус E1 (+ фриндж ψ1 по вертикали)
+            py -= edge_kv(edge1, psi1, kEdge1, d) * y;
+        }
         double X = x, QX = px, Y = y, QY = py, DP = d;
         double dist = 0.0;
         const int J = (int)ys.d.size();
@@ -272,8 +311,12 @@ private:
             }
         }
         x = X; px = QX; y = Y; py = QY; d = DP;
-        px += kEdge2 * x;                          // выход: краевой фокус E2 (δ — после излучения, как elegant)
-        py -= edge_kv(edge2, psi2, kEdge2, d) * y;
+        if (edge_order >= 2) {
+            applyEdge2(x, px, y, py, d, kEdge2, edge_kv(edge2, psi2, kEdge2, d), +1);
+        } else {
+            px += kEdge2 * x;                      // выход: краевой фокус E2 (δ — после излучения, как elegant)
+            py -= edge_kv(edge2, psi2, kEdge2, d) * y;
+        }
         return { x, px, y, py, t + dist, d };
     }
 

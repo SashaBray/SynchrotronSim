@@ -25,6 +25,7 @@
 //   BSCALE j f → OK 0: угол и грани изгиба j = f × исходные, рамки заново (живой зазор: поле полюсов ИД ∝ K)
 //   RF on volt_mv harmonic phase_deg freq_hz → OK 0 (параметры ВЧ на лету; переживает RESET)
 //   RFH n volt_mv phase_deg → OK 0 (гармонический резонатор: кратность n, напряжение, фаза; переживает RESET)
+//   EDGE k → OK 0 (порядок граней изгибов: 1 — линза elegant, 2 — + TRANSPORT 2-го порядка; переживает RESET)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
@@ -81,6 +82,7 @@ struct RingConfig {
     double design_mev = 6000.0;
     bool sr = false, isr = false;
     int nsl = SECTOR_NSLICES, order = 4;
+    int edge_order = 1;                              // грани изгибов: 1 — линза (elegant), 2 — + TRANSPORT 2-го порядка
     bool rf = false; double volt_mv = 0, harmonic = 0, phase_deg = 0;
     double freq_hz = 0;                              // ≤ 0 ⇒ f_RF = h·c/C (C_RF = периметр); > 0 ⇒ C_RF = h·c/f_RF
     // активный гармонический резонатор (двойная ВЧ): ΔE += V_h·share·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — нет
@@ -140,6 +142,7 @@ struct RingModel {
 
     void build() {
         Settings stg;
+        stg.edge_order = cfg.edge_order;
         std::vector<Aperture> csv_ap;
         if (spec) {
             mags = buildLineFrom(*spec, cfg.design_mev, cfg.sr || cfg.isr, stg, cfg.nsl, cfg.order, cfg.isr,
@@ -236,6 +239,13 @@ struct RingModel {
         cfg.rf = on; cfg.volt_mv = volt_mv; cfg.harmonic = harmonic; cfg.phase_deg = phase_deg;
         cfg.freq_hz = freq_hz;
         updateRf();
+    }
+    // EDGE k — порядок граней изгибов (1 — линза elegant, 2 — + TRANSPORT 2-го порядка); живёт в cfg ⇒ переживает RESET.
+    void setEdgeOrder(int k) {
+        if (k < 1 || k > 2) throw std::runtime_error("EDGE: порядок граней 1 или 2");
+        cfg.edge_order = k;
+        for (auto& m : mags) m.phys.edge_order = k;
+        pieces_stale = true;
     }
     // RFH n V_h φ_h — гармонический резонатор (кратность n к основной ВЧ); живёт в cfg ⇒ переживает RESET.
     void setRfHarm(double n, double volt_mv, double phase_deg) {
@@ -954,6 +964,10 @@ inline int serveRing(RingModel& R) {
                 int on; double v, h, ph, f; is >> on >> v >> h >> ph >> f;
                 if (is.fail()) throw std::runtime_error("RF: ожидается on volt_mv harmonic phase_deg freq_hz");
                 R.setRf(on != 0, v, h, ph, f); sendText({});
+            } else if (cmd == "EDGE") {                      // порядок граней изгибов: 1 | 2
+                int k; is >> k;
+                if (is.fail()) throw std::runtime_error("EDGE: ожидается порядок 1 или 2");
+                R.setEdgeOrder(k); sendText({});
             } else if (cmd == "RFH") {                       // гармонический резонатор: n V_h φ_h
                 double n, v, ph; is >> n >> v >> ph;
                 if (is.fail()) throw std::runtime_error("RFH: ожидается n volt_mv phase_deg");

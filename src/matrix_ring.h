@@ -54,6 +54,7 @@ struct Settings {
     double plane_same_tol_m  = 1e-4;    // плоскости ближе — одна (снап, без пролёта)
     double plane_parallel_tol = 1e-9;   // |axis_A × axis_B| ниже — нормали параллельны
     int    n_slices          = 40;      // фолбэк box-модели (сектор/кик всегда 5)
+    int    edge_order        = 1;       // грани изгибов: 1 — линза (elegant по умолчанию), 2 — + 2-й порядок TRANSPORT
 };
 
 // АПЕРТУРА (вакуумная камера) узла. Форма 0 — нет, 1 — эллипс (x−dx)²/ax² + (y−dy)²/ay² ≤ 1, 2 — прямоугольник
@@ -277,6 +278,7 @@ inline std::vector<Node> buildLineFrom(const LineSpec& L, double design_mev, boo
         int nsl_box = L.nsl_box[k];
         nd.phys = Element::make(nd.kind, Leff, L.B[k], L.G[k], L.Gv[k], L.S[k], L.O[k], L.e1[k], L.e2[k], nsl,
                                 design_mev, sr, yoshida_order, isr, nsl_box > 0 ? nsl_box : 40, L.lf1[k], L.lf2[k]);
+        nd.phys.edge_order = stg.edge_order;
         nd.sector = nd.phys.sector; nd.monitor = (nd.kind == "monitor");
         nd.center = { L.x[k], L.y[k], L.z[k] };
         frame(L.yaw[k], L.pitch[k], L.roll[k], nd.axis, nd.uhat, nd.vhat);

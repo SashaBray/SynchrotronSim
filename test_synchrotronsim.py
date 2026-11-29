@@ -8538,6 +8538,53 @@ class TestExchange(unittest.TestCase):
         self.assertEqual(meta["numParticles"], 500)
 
 
+class TestEdgeOrder2(unittest.TestCase):
+    """Грань изгиба второго порядка (edge_order=2 ≡ elegant EDGE_ORDER=2, TRANSPORT): C++ (pipe, ext) ≡ Python-
+    эталон (SS_EDGE_ORDER=2), порядок переживает RESET, по умолчанию — прежний первый; ξy Сибири с гранью 2-го
+    порядка ≡ MAD-X (член T432: грань видна под углом E − x′). Сверка с трекингом elegant EDGE_ORDER=2 (4e-9) —
+    в журнале инструмента 9."""
+
+    KW = dict(start_before_first_m=1.4335, design_mev=3000.0)
+
+    def test_cpp_python_parity_and_reset(self):
+        import ring_analysis as ra, ring_cpp as rc
+        st = np.random.default_rng(3).normal(0, [1e-3, 1e-4, 1e-3, 1e-4, 1e-3, 1e-3], (4, 6))
+        os.environ["SS_SECTOR_NSL"] = "8"; os.environ["SS_SECTOR_ORDER"] = "4"; os.environ["SS_EDGE_ORDER"] = "2"
+        try:
+            ref = ra.Ring(2, **self.KW).track(st, 1)
+        finally:
+            for k in ("SS_SECTOR_NSL", "SS_SECTOR_ORDER", "SS_EDGE_ORDER"):
+                os.environ.pop(k, None)
+        for be in ("pipe", "ext"):
+            c2 = rc.CppRing(2, nsl=8, order=4, edge_order=2, backend=be, apertures=None, **self.KW)
+            c1 = rc.CppRing(2, nsl=8, order=4, backend=be, apertures=None, **self.KW)
+            try:
+                g2, g1 = c2.track(st, 1), c1.track(st, 1)
+                c2.apply_perturb()
+                np.testing.assert_array_equal(c2.track(st, 1), g2)                     # переживает RESET
+            finally:
+                c2.close(); c1.close()
+            np.testing.assert_allclose(g2, ref, atol=1e-11, err_msg=be)
+            self.assertGreater(float(np.max(np.abs(g2 - g1))), 1e-7)                   # член второго порядка есть
+
+    @unittest.skipUnless(_have("cpymad"), "нет cpymad")
+    def test_vertical_chromaticity_matches_madx(self):
+        import ring_analysis as ra, ring_cpp as rc
+        from synchrotronsim import exchange as xc
+        r = rc.CppRing(2, nsl=40, edge_order=2, radiation="off", apertures=None, **self.KW)
+        try:
+            ch = ra.chromaticity(r, deltas=np.linspace(-2e-3, 2e-3, 9), order=2)
+            m = xc.madx(r)
+            m.twiss(sequence="SSRING", chrom=True)
+            s = m.table.summ
+            xi = (float(s.dq1[0]), float(s.dq2[0]))
+            m.exit()
+        finally:
+            r.close()
+        self.assertAlmostEqual(ch["xi_y"][1] / xi[1], 1.0, delta=2e-4)
+        self.assertAlmostEqual(ch["xi_x"][1] / xi[0], 1.0, delta=2e-4)
+
+
 class TestHarmonicCavityKernel(unittest.TestCase):
     """Активный гармонический резонатор в ядре (rf: harm_n, harm_volt_mv, harm_phase_deg; RFH / set_rf_harm):
     C++ (pipe и ext) ≡ Python-эталон ra.Ring.rf_kick; снятие напряжения возвращает одну ВЧ."""
