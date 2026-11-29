@@ -17,6 +17,12 @@ z = (x, px, y, py, t, δ) ядра SynchrotronSim (px, py — каноничес
       CSBEND: точный криволинейный дрейф + поле с множителем 1 + x/ρ; прямой мультиполь — точный дрейф +
       мультипольная сила), но решение точное, без срезов интегратора. Экспонента берётся от матрицы D
       в базисе мономов (scipy.linalg.expm).
+      Вариант slices (RingMap(…, slices="ring" | n)) — вместо точного решения тот же СРЕЗОВЫЙ интегратор,
+      что у трекера (n срезов схемы Йошиды: секторный дрейф + кик поля; дрейф + кик мультиполя), над рядами.
+      Это отображение той машины, которую трекает ядро, вместе с ошибкой срезов ∝ 1/n⁴. Она не мала:
+      у СИЛА-26 при 5 срезах (дефолт ядра) тюн смещён на Δνy ≈ −0,031, а перекрёстный сдвиг частот с
+      амплитудой ∂νx/∂Jy — на +9 % против точного (сильные DQ, √|K1|·L ≈ 1,4). Сверять с трекингом — в том
+      же варианте (slices="ring") либо с трекингом при nsl ≥ 20–40 (OPTICS_NSL).
   КРАЯ ИЗГИБА — тонкие линзы px += k·x, py −= k·y, как в ядре.
 
 Из отображения оборота:
@@ -241,26 +247,108 @@ def flow(da, f, L):
     return [E @ da.var(v) for v in range(da.nv)]
 
 
+def sector_slices(da, L, h, b1, b2, b3, nsl, dk):
+    """Тело секторного изгиба СРЕЗОВЫМ интегратором ядра (body_sector без излучения и краёв: nsl срезов,
+    схема Йошиды dk = (доли дрейфа, доли кика)) над рядами — коэффициенты = точные производные отображения
+    интегратора. Опорная частица при конечных срезах с дуги сходит: у ряда есть свободный член."""
+    rho0 = 1.0 / h
+    dfrac, kfrac = dk
+    s = L / nsl
+    X, QX, Y, QY, T, DP = da.identity()
+    one = da.const(1.0) + DP
+    one2 = da.mul(one, one)
+    dist = da.const(0.0)
+    sinA = [math.sin(s * d / rho0) for d in dfrac]
+    cosA = [math.cos(s * d / rho0) for d in dfrac]
+    for _ in range(nsl):
+        for j in range(len(dfrac)):
+            f = da.sqrt(one2 - da.mul(QY, QY))                       # точный секторный дрейф (по кругу)
+            sphi = da.div(QX, f)
+            cphi = da.sqrt(da.const(1.0) - da.mul(sphi, sphi))
+            sine = sinA[j] * cphi + cosA[j] * sphi                     # sin(dsh/ρ + φ)
+            icosi = da.inv(cosA[j] * cphi - sinA[j] * sphi)            # 1/cos(dsh/ρ + φ)
+            QX = da.mul(f, sine)
+            factor = da.mul(da.div(da.mul(da.const(rho0) + X, cphi), f),
+                            da.mul(sine, icosi) - da.div(sphi, cphi))
+            Y = Y + da.mul(QY, factor)
+            dist = dist + da.mul(factor, one)
+            fr = da.mul(cphi, icosi)
+            X = rho0 * (fr - da.const(1.0)) + da.mul(fr, X)
+            if kfrac[j] == 0.0:
+                break
+            ds = s * kfrac[j]                                          # кик поля с множителем (1 + X/ρ)
+            Fx, Fy = _csbend_fields(da, X, Y, b1, b2, b3, h)
+            hx = da.const(1.0) + h * X
+            QX = QX - (ds * h) * da.mul(hx, Fy)
+            QY = QY + (ds * h) * da.mul(hx, Fx)
+    return [X, QX, Y, QY, T + dist, DP]
+
+
+def multipole_slices(da, L, k1, k1v, k2, k3, nsl, dk):
+    """Тело прямого мультиполя СРЕЗОВЫМ интегратором ядра (body_kick: дрейф по слопу + кик, схема Йошиды)."""
+    dfrac, kfrac = dk
+    ds = L / nsl
+    st = da.identity()
+    for _ in range(nsl):
+        for j in range(len(dfrac)):
+            st = drift(da, st, ds * dfrac[j])
+            if kfrac[j] == 0.0:
+                break
+            kf = ds * kfrac[j]
+            x, px, y, py, t, d = st
+            x2, y2 = da.mul(x, x), da.mul(y, y)
+            px = px + kf * (-k1 * x - 0.5 * k2 * (x2 - y2) - (k3 / 6.0) * (da.mul(x2, x) - 3.0 * da.mul(x, y2)))
+            py = py + kf * (k1v * y + k2 * da.mul(x, y) + (k3 / 6.0) * (3.0 * da.mul(x2, y) - da.mul(y2, y)))
+            st = [x, px, y, py, t, d]
+    return st
+
+
+def _yoshida_dk(order):
+    """Доли дрейфа и кика схемы Йошиды порядка 2/4/6 — как ядро (matrix_tracker._yoshida)."""
+    import matrix_tracker as mt
+    return mt._yoshida(int(order))
+
+
 # ============================================================================ оборот
 class RingMap:
     """Отображение оборота кольца до порядка N по описанию магнитов (атрибуты mags/plane кольца)."""
 
-    def __init__(self, ring, order=4):
-        self.ring, self.da = ring, DA(6, order)
+    def __init__(self, ring, order=4, slices=None):
+        """slices — тело элемента: None — точное решение (предел срезов → ∞); "ring" — срезы и схема Йошиды
+        самого трекера у каждого элемента (m._nsl_sector, m._yoshida_dk — как у C++-ядра); целое n — n срезов
+        у всех тел (схема — элемента, иначе 4-го порядка)."""
+        if not (slices is None or slices == "ring"
+                or (isinstance(slices, int) and not isinstance(slices, bool) and slices > 0)):
+            raise ValueError("slices: None, \"ring\" или целое > 0")
+        self.ring, self.da, self.slices = ring, DA(6, order), slices
         self._body = {}
+
+    def _slicing(self, m):
+        """(nsl, (доли дрейфа, доли кика)) тела m в варианте slices."""
+        dk = getattr(m, "_yoshida_dk", None) or _yoshida_dk(4)
+        if self.slices == "ring":
+            nsl = getattr(m, "_nsl_sector", None)
+            if not nsl:
+                raise ValueError(f"slices=\"ring\": у элемента {getattr(m, 'dev', '?')} нет срезов трекера")
+            return int(nsl), (tuple(dk[0]), tuple(dk[1]))
+        return int(self.slices), (tuple(dk[0]), tuple(dk[1]))
 
     def _body_map(self, m):
         """Ряды тела магнита (кэш по параметрам: одинаковые магниты считаются один раз)."""
         L = float(m.Leff)
+        sl = None if self.slices is None else self._slicing(m)
         if getattr(m, "sector", False):
             rho0 = -L / m.theta0; h = 1.0 / rho0
-            key = ("s", L, h, m.k1, m.k2, m.k3)
+            key = ("s", L, h, m.k1, m.k2, m.k3, sl)
             if key not in self._body:
-                self._body[key] = flow(self.da, field_sector(self.da, h, m.k1 * rho0, m.k2 * rho0, m.k3 * rho0), L)
+                b = (m.k1 * rho0, m.k2 * rho0, m.k3 * rho0)
+                self._body[key] = (flow(self.da, field_sector(self.da, h, *b), L) if sl is None
+                                   else sector_slices(self.da, L, h, *b, *sl))
             return self._body[key]
-        key = ("k", L, m.k1, m.k1v, m.k2, m.k3)
+        key = ("k", L, m.k1, m.k1v, m.k2, m.k3, sl)
         if key not in self._body:
-            self._body[key] = flow(self.da, field_multipole(self.da, m.k1, m.k1v, m.k2, m.k3), L)
+            self._body[key] = (flow(self.da, field_multipole(self.da, m.k1, m.k1v, m.k2, m.k3), L) if sl is None
+                               else multipole_slices(self.da, L, m.k1, m.k1v, m.k2, m.k3, *sl))
         return self._body[key]
 
     def element(self, st, m):
@@ -433,7 +521,7 @@ def _invert_near_identity(cda, t, order):
     return u
 
 
-def normal_form(ring, order=4, rmap=None):
+def normal_form(ring, order=4, rmap=None, slices=None):
     """Нормальная форма отображения оборота: сдвиг частот с действием ∂ν/∂J.
 
     Отображение вокруг замкнутой орбиты переводится в комплексный базис, где линейная часть — поворот
@@ -441,8 +529,11 @@ def normal_form(ring, order=4, rmap=None):
     только резонансные: ζ₁ → e^{iμx}·ζ₁·(1 + i·axx·|ζ₁|² + i·axy·|ζ₂|²). Действие J = |ζ|², то есть
     J = (q² + (αq + βp)²)/(2β) — как у elegant (ε = 2J).
 
+    slices — как у RingMap: None — точные тела (предел nsl → ∞); "ring" — та машина, которую трекает ядро
+    с его срезами (для сверки с трекингом при том же nsl).
+
     Возврат dict: nux, nuy (дробные), dnux/dJx, dnux/dJy, dnuy/dJx, dnuy/dJy (1/м)."""
-    r = rmap or RingMap(ring, order)
+    r = rmap or RingMap(ring, order, slices=slices)
     da, M4 = _map4(r)
     return normal_form_of_map(da, M4)
 

@@ -20,6 +20,7 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
     perturbed(kicks, yaws)            → то же для нескольких возмущений
     apply_perturb(kicks, …, dk3s)     → транзитные возмущения на том же сервере (RESET + набор)
     set_rf(volt_mv=…, freq_hz=…)      → параметры ВЧ на лету (частота ВЧ — актуатор энергии), переживает RESET
+    set_rf_mod(phase, amp)            → модуляция фазы (град) и амплитуды ВЧ по абсолютному времени (waveforms.Wave)
     junction(states, A, B)            → стык двух произвольных плоскостей (проверка матриц стыков)
 
 rf = dict(volt_mv, harmonic, phase_deg[, freq_hz]): без freq_hz f_RF = h·c/C (как всегда); с freq_hz —
@@ -30,7 +31,11 @@ radiation = off | mean | quantum — режим излучения вместо 
 (ring_analysis.closed_orbit / one_turn_matrix) отказываются работать — их считают на кольце с radiation="mean".
 
 ИМПУЛЬСНЫЕ КИКЕРЫ (kickers= / set_kickers): удар по абсолютному времени, как у трекера опытов --track; turn0
-трек-запроса — номер оборота от начала отсчёта (T = turn0·L + t, L = C_RF при ВЧ, иначе периметр).
+трек-запроса — номер оборота от начала отсчёта (T = turn0·L + t, L = C_RF при ВЧ, иначе периметр). Форма wave —
+сигнал synchrotronsim.waveforms (AC-диполь, свип частоты, произвольный импульс), шум от импульса к импульсу.
+
+МОДУЛЯЦИЯ ВЧ (rf_mod=(фаза, амплитуда) / set_rf_mod): φ ← φ + w_φ(T/c) (градусы), V ← V·(1 + w_a(T/c)) на каждом
+проходе резонатора по тем же абсолютным часам (turn0). Переживает RESET, копии наследуют.
 
 АПЕРТУРЫ (apertures=): "db" (по умолчанию) — камеры из apertures.csv (synchrotronsim/apertures.py; сервер читает
 таблицу сам), None — без камер, массив (n_mag, 5) — свои. Проверка на входе и выходе каждого элемента; потерянная
@@ -208,15 +213,34 @@ class _PipeBackend:
         self._text(f"RF {1 if on else 0} {float(volt)!r} {float(harm)!r} {float(phase)!r} {float(freq)!r}")
 
     def kickers(self, tup):
-        """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz»."""
-        lines = "".join(" ".join([str(t[0]).replace(" ", "_")] + [repr(int(t[1]))] + [repr(float(v)) for v in t[2:]])
-                        + "\n" for t in tup)
+        """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz [aj tj seed nw]», за строкой
+        с nw > 0 — nw чисел плоского сигнала двоично."""
+        body = b""
+        for t in tup:
+            ext = list(t[14]) if len(t) > 14 else []
+            line = " ".join([str(t[0]).replace(" ", "_")] + [repr(int(t[1]))] + [repr(float(v)) for v in t[2:14]])
+            if ext:
+                wave = ext[3:]
+                line += f" {float(ext[0])!r} {float(ext[1])!r} {float(ext[2])!r} {len(wave)}"
+            body += (line + "\n").encode()
+            if ext and len(ext) > 3:
+                body += np.ascontiguousarray(ext[3:], dtype="<f8").tobytes()
         w = self._watch()
         try:
-            self._proc.stdin.write(f"PULSES {len(tup)}\n{lines}".encode()); self._proc.stdin.flush()
+            self._proc.stdin.write(f"PULSES {len(tup)}\n".encode() + body); self._proc.stdin.flush()
             head = self._proc.stdout.readline().decode("utf-8", "replace").split()
             if not head or head[0] != "OK":
                 raise RuntimeError(f"сервер кольца: {' '.join(head)}")
+        finally:
+            if w:
+                w.cancel()
+
+    def rf_mod(self, phase, amp):
+        """Команда RFMOD np na + плоские сигналы фазы и амплитуды (0 0 — снять)."""
+        pay = np.concatenate([np.asarray(phase, float), np.asarray(amp, float)])
+        w = self._watch()
+        try:
+            self._send(f"RFMOD {len(phase)} {len(amp)}", pay if len(pay) else None)
         finally:
             if w:
                 w.cancel()
@@ -316,6 +340,9 @@ class _ExtBackend:
     def kickers(self, tup):
         self.x._r.set_kickers(tup)
 
+    def rf_mod(self, phase, amp):
+        self.x._r.set_rf_mod(list(phase), list(amp))
+
     def apertures(self, arr):
         self.x._r.set_apertures(np.ascontiguousarray(arr, dtype=float).reshape(-1, 5))
 
@@ -367,7 +394,7 @@ class CppRing:
 
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, timeout=None, nsl_dev=None,
-                 backend=None, machine=None, radiation=None, kickers=None, apertures="db"):
+                 backend=None, machine=None, radiation=None, kickers=None, apertures="db", rf_mod=None):
         self.backend = choose_backend(backend, timeout)   # "ext" (в процессе) | "pipe" (сервер) — см. шапку
         dn, do = _default_slices()
         # машина (synchrotronsim.model.Machine): готовый документ — ядро ext строится из него, таблиц не читает;
@@ -381,6 +408,9 @@ class CppRing:
         sr, isr = radiation_flags(radiation, sr, isr)                # radiation=off|mean|quantum — вместо флагов
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
         self.kickers = list(kickers or [])                           # импульсные кикеры опыта (переживают RESET)
+        self.rf_mod = tuple(rf_mod) if rf_mod else (None, None)      # модуляция ВЧ (фаза, амплитуда): waveforms.Wave
+        if any(w is not None for w in self.rf_mod) and not rf:
+            raise ValueError("CppRing: модуляция ВЧ без ВЧ (rf=None)")
         if not (_is_db(apertures) or apertures is None):             # камеры: "db" | None | массив (n, 5)
             apertures = np.ascontiguousarray(np.asarray(apertures, float).reshape(-1, 5))
         self.apertures_spec = apertures
@@ -435,6 +465,8 @@ class CppRing:
             self._send_rf()
         if self.kickers:
             self._send_kickers()
+        if any(w is not None for w in self.rf_mod):
+            self._send_rf_mod()
         if not _is_db(self.apertures_spec):                          # явные камеры или None («снять») — обоим бэкендам
             from synchrotronsim.apertures import as_array
             self._be.apertures(as_array(self.apertures_spec, self.n_mag))
@@ -444,6 +476,20 @@ class CppRing:
     def _send_kickers(self):
         from synchrotronsim.modes import kicker_tuples
         self._be.kickers(kicker_tuples(self.kickers))
+
+    def _send_rf_mod(self):
+        from synchrotronsim.modes import rf_mod_flats
+        self._be.rf_mod(*rf_mod_flats(*self.rf_mod))
+
+    def set_rf_mod(self, phase=None, amp=None):
+        """Модуляция ВЧ на ТОМ ЖЕ кольце: phase — сигнал фазы (градусы, к φ), amp — относительной амплитуды
+        (V·(1 + a)); synchrotronsim.waveforms.Wave, None — канал выключен (оба None — снять). Время сигнала —
+        абсолютное время опыта T/c (turn0 трек-запросов). Переживает RESET, копии наследуют. Возврат self."""
+        if (phase is not None or amp is not None) and not self.rf:
+            raise ValueError("set_rf_mod: кольцо построено без ВЧ (rf=None)")
+        self.rf_mod = (phase, amp)
+        self._send_rf_mod()
+        return self
 
     @property
     def radiation(self):
@@ -785,6 +831,7 @@ class CppRing:
         r._perturb, r._transient = list(self._perturb), list(self._transient)
         r.rf = dict(self.rf) if self.rf else self.rf
         r.kickers = list(self.kickers)
+        r.rf_mod = tuple(self.rf_mod)
         r._py = None
         if self.backend == "ext":
             r._be = _ExtBackend(_ext=self._be.x.clone())

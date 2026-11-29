@@ -279,9 +279,11 @@ class SineRF:
     (s_c/L)·C_RF, ΔE = V·share·sin(φ + 2πh·τ/C_RF); в конце пролёта t ← t0 + Σ Δt_raw/β(δ) − C_RF (отрезки между
     резонаторами, β по δ в конце отрезка). Без резонаторов внутри — дословно прежнее t ← t0 + путь/β(δ) − C_RF.
     C_RF = h·c/f_RF (freq_hz) или длина линии L. phase_deg=None ⇒ синхронная фаза φs = π − asin(U0/V);
-    U0 — потеря энергии опорной частицы (нули) за пролёт без ВЧ. φ — фаза, которую видит опорная частица."""
+    U0 — потеря энергии опорной частицы (нули) за пролёт без ВЧ. φ — фаза, которую видит опорная частица.
+    Модуляция (mod=(фаза, амплитуда) — synchrotronsim.waveforms.Wave | None; rf_modulation.csv): на каждом проходе
+    по абсолютному времени опыта T (часы KickClock) φ ← φ + w_φ(T/c)·π/180, V ← V·(1 + w_a(T/c)) — как C++ RfSpec."""
 
-    def __init__(self, spec, line_len, one_turn_delta=None, end_share=1.0):
+    def __init__(self, spec, line_len, one_turn_delta=None, end_share=1.0, mod=None):
         self.V = float(spec["volt_mv"]); self.h = float(spec["harmonic"])
         self.L = float(line_len); self.end_share = end_share
         self._fired = False
@@ -298,13 +300,23 @@ class SineRF:
         else:
             self.U0 = None
             self.phase = float(spec["phase_deg"]) * math.pi / 180.0
+        mp, ma = mod or (None, None)
+        self.mod_phase = mp if (mp is not None and not mp.empty()) else None
+        self.mod_amp = ma if (ma is not None and not ma.empty()) else None
+        self.mod_on = self.mod_phase is not None or self.mod_amp is not None
 
     def beta(self, d):
         pc = self.design * (1.0 + d)
         return pc / math.sqrt(pc * pc + MC2_MEV * MC2_MEV)
 
-    def _kick(self, d, tau, share):
-        dE = (self.V * share) * math.sin(self.phase + 2.0 * math.pi * self.h * tau / self.c_rf)
+    def _kick(self, d, tau, share, T=0.0):
+        if self.mod_on:                                      # модуляция по абсолютному времени (= C++ RfSpec::kick)
+            ts = T / C_LIGHT
+            ph = self.phase + (0.0 if self.mod_phase is None else self.mod_phase(ts) * math.pi / 180.0)
+            V = self.V if self.mod_amp is None else self.V * (1.0 + self.mod_amp(ts))
+            dE = (V * share) * math.sin(ph + 2.0 * math.pi * self.h * tau / self.c_rf)
+        else:
+            dE = (self.V * share) * math.sin(self.phase + 2.0 * math.pi * self.h * tau / self.c_rf)
         pc = self.design * (1.0 + d)
         E = math.sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE
         return math.sqrt(E * E - MC2_MEV * MC2_MEV) / self.design - 1.0
@@ -313,14 +325,15 @@ class SineRF:
         """Начало пролёта: часы отрезков (нужно, если на пути есть резонаторы)."""
         self._t0 = t0; self._raw = t0; self._acc = 0.0; self._fired = False
 
-    def at_cavity(self, node, st):
-        """Резонатор на пути: отрезок до него → запаздывание τ, кик δ. t остаётся «сырым» путём."""
+    def at_cavity(self, node, st, T=0.0):
+        """Резонатор на пути: отрезок до него → запаздывание τ, кик δ. t остаётся «сырым» путём. T — абсолютное
+        время прохода (нужно лишь при модуляции)."""
         x, px, y, py, t, d = st
         self._acc = self._acc + (t - self._raw) / self.beta(d); self._raw = t; self._fired = True
         tau = self._t0 + self._acc - (node.s_c / self.L) * self.c_rf
-        return (x, px, y, py, t, self._kick(d, tau, node.share))
+        return (x, px, y, py, t, self._kick(d, tau, node.share, T))
 
-    def apply(self, st, t0):
+    def apply(self, st, t0, T=0.0):
         """Конец пролёта: время → запаздывание от часов ВЧ, затем кик резонатора в плоскости финиша (если есть)."""
         x, px, y, py, t, d = st
         if self._fired:
@@ -328,7 +341,7 @@ class SineRF:
         else:
             t = t0 + (t - t0) / self.beta(d) - self.c_rf
         if self.end_share:
-            d = self._kick(d, t, self.end_share)
+            d = self._kick(d, t, self.end_share, T)
         return (x, px, y, py, t, d)
 
 
@@ -489,27 +502,39 @@ def long_trajectories(lattice, group, source="physical", settings=None, n_turns=
     has_cav = bool(info.get("cavities"))
     n_turns = max(1, int(n_turns))
     clock, kick_begin, kick_end, kick_summary = _kick_setup(info)   # импульсные кикеры опыта (нет — None)
+    from synchrotronsim.waveforms import load_rf_mod
+    mod = load_rf_mod(info.get("exp_id"), mt.TB) if info.get("exp_id") is not None else (None, None)
+    mod_on = any(w is not None and not w.empty() for w in mod)
+    if mod_on and not is_sine:
+        raise SystemExit("rf_modulation: модуляция задана, но ВЧ опыта не sine")
+    if mod_on and clock is None:                               # часы опыта нужны и модуляции ВЧ (= C++)
+        rad = mt.load_radiation(info.get("exp_id"))
+        clock = KickClock(rad["design_mev"] if rad else 6000.0)
 
     def one_turn(st, hook=None, clock=None):                   # старт → путь → финиш (hook — кик резонатора,
         prev = plane                                           # clock — часы импульсных кикеров)
         for m in ordered:
             st = mt.modified_drift(st, prev, m); st = m.body(st)
-            st = _event(m, st, clock)
+            T = 0.0
+            if clock is not None and (getattr(m, "is_kicker", False) or getattr(m, "is_cavity", False)):
+                T = clock.advance(st)                          # = _event: часы — до кика резонатора
+                if m.is_kicker:
+                    st = m.kick(st, T)
             if hook is not None and getattr(m, "is_cavity", False):
-                st = hook(m, st)
+                st = hook(m, st, T)
             prev = m
         return mt.modified_drift(st, prev, finish)
 
     sine = None
     if is_sine:
         sine = SineRF(rf, ring_len, one_turn_delta=lambda: one_turn((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))[5],
-                      end_share=end_share)
+                      end_share=end_share, mod=mod)
     tt_all = []; surv_turns = []; finals = []
     for st0 in states:
         st = tuple(map(float, st0)); done = 0; T = st[4]          # T — абсолютное время опыта (часы кикеров)
         tt = [(st[0], st[1], st[2], st[3])]                     # состояние у плоскости на старте
         if d_ideal is not None:
-            hook = (lambda m, s: (s[0], s[1], s[2], s[3], s[4], d_ideal)) if has_cav else None
+            hook = (lambda m, s, T: (s[0], s[1], s[2], s[3], s[4], d_ideal)) if has_cav else None
         else:
             hook = sine.at_cavity if (sine is not None and has_cav) else None
         try:
@@ -530,7 +555,7 @@ def long_trajectories(lattice, group, source="physical", settings=None, n_turns=
                     if end_share:
                         st = (st[0], st[1], st[2], st[3], st[4], d_ideal)
                 elif sine is not None:                         # реальный резонатор: часы ВЧ + синус-кик
-                    st = sine.apply(st, t0)
+                    st = sine.apply(st, t0, T)
                 tt.append((st[0], st[1], st[2], st[3])); done += 1
         except mt.ParticleLost:
             pass

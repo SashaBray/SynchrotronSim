@@ -1443,6 +1443,72 @@ class TestRingMap(unittest.TestCase):
         self.assertAlmostEqual(nf["dnux/dJy"], nf["dnuy/dJx"], delta=1e-6,
                                msg="перекрёстные коэффициенты обязаны совпадать")
 
+    def test_slices_body_equals_integrator(self):
+        """slices: ряды тела = срезовый интегратор ядра (самый сильный DQ и секступоль реш. 26, 5 срезов) с
+        остатком порядка N+1; точный поток отстоит от интегратора на ошибку срезов (у DQ1B ~1e-5 уже на оси)."""
+        import ring_cpp as rc
+        r = rc.CppRing(lattice=26, nsl=5, radiation="off", apertures=None)
+        try:
+            mags = r.mags
+        finally:
+            r.close()
+        dq = max((m for m in mags if m.sector and m.kind == "dq"), key=lambda m: abs(m.k1) * m.Leff ** 2)
+        sx = next(m for m in mags if m.kick_sector and m.kind == "sext")
+        da = self.da
+        z = 1e-3 * np.array([1.0, 0.3, -0.7, 0.2, 0.0, 0.5])
+        cut, exact = self.m.RingMap(None, 4, slices="ring"), self.m.RingMap(None, 4)
+        for m, body in ((dq, dq._body_sector_symplectic), (sx, sx._body_kick_symplectic)):
+            ref = np.array(body(tuple(z)))
+            got = np.array([self._eval(c, z) for c in cut.element(da.identity(), m)])
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12, err_msg=m.dev)
+        off = (np.array([self._eval(c, z) for c in exact.element(da.identity(), dq)])
+               - np.array(dq._body_sector_symplectic(tuple(z))))
+        self.assertGreater(float(np.max(np.abs(off[:4]))), 1e-6, msg="у DQ1B при 5 срезах ошибка срезов заметна")
+
+    def test_slices_tunes_match_cpp_tracker(self):
+        """Реш. 26 при 5 срезах (дефолт ядра): линейные тюны отображения со срезами трекера = твисс C++-ядра;
+        точные тела — предел nsl → ∞ (паспорт при nsl = 40), νy у него на 0,031 выше."""
+        import ring_cpp as rc, ring_analysis as ra
+        r = rc.CppRing(lattice=26, nsl=5, radiation="off", apertures=None)
+        try:
+            tw = ra.twiss(r)
+            cut = self.m.RingMap(r, 2, slices="ring").chromaticity()
+            ex = self.m.RingMap(r, 2).chromaticity()
+        finally:
+            r.close()
+        self.assertAlmostEqual(cut["nux"], float(tw["nux"]) % 1.0, delta=3e-6)
+        self.assertAlmostEqual(cut["nuy"], float(tw["nuy"]) % 1.0, delta=3e-6)
+        self.assertGreater(ex["nuy"] - cut["nuy"], 0.02)
+
+    def test_slices_normal_form_matches_coarse_tracking(self):
+        """∂ν/∂J нормальной формы со срезами трекера = наклон ν(J) трекинга C++-ядра при тех же грубых срезах
+        (Сибирь, nsl = 2: < 0,5 %), а точные тела от такого трекинга уходят на +2,6 % — сверять ADTS
+        с трекингом надо в одном варианте тел."""
+        import ring_cpp as rc, ring_analysis as ra
+        r = rc.CppRing(lattice=2, start_before_first_m=1.4335, design_mev=3000.0, nsl=2, radiation="off",
+                       apertures=None)
+        try:
+            tw = ra.twiss(r)
+            bx, by = float(tw["betax"][-1]), float(tw["betay"][-1])
+            ax, ay = float(tw["alphax"][-1]), float(tw["alphay"][-1])
+            co = np.asarray(ra.closed_orbit(r), float)
+            cut = self.m.normal_form(r, 4, slices="ring")
+            ex = self.m.normal_form(r, 4)
+            q = []
+            for a in (1e-3, 2e-3):
+                st = co.copy(); st[0] += a; st[2] += 1e-6
+                tb = r.track_tbt([st], 1024)[0]
+                q.append((a * a * (1 + ax * ax) / (2 * bx), ra.tbt_tunes(tb, (bx, by), (ax, ay), orbit=co)))
+        finally:
+            r.close()
+        dJ = q[1][0] - q[0][0]
+        sx, sy = (q[1][1][0] - q[0][1][0]) / dJ, (q[1][1][1] - q[0][1][1]) / dJ
+        self.assertAlmostEqual(cut["nux"], float(tw["nux"]) % 1.0, delta=1e-7)
+        self.assertAlmostEqual(cut["nuy"], float(tw["nuy"]) % 1.0, delta=1e-7)
+        self.assertAlmostEqual(cut["dnux/dJx"] / sx, 1.0, delta=5e-3)
+        self.assertAlmostEqual(cut["dnuy/dJx"] / sy, 1.0, delta=5e-3)
+        self.assertGreater(ex["dnux/dJx"] / sx - 1.0, 0.015, msg="точные тела — другая машина (nsl → ∞)")
+
 
 class TestRadiationIntegrals(unittest.TestCase):
     """Интегралы излучения (ring_matrix.radiation_integrals) — против трекинга ядра и формул."""
@@ -2154,6 +2220,34 @@ class TestRfFrequencyLoop(unittest.TestCase):
         self.assertEqual(float(np.abs(dx).max() + np.abs(dy).max()), 0.0)        # не трогает магниты
         self.assertEqual(d.field(t, 1e-4), {})
         self.assertEqual(dist.Disturbance([], ring).circumference(t, 1e-4), 0.0)
+
+    def test_rf_phase_amp_disturbance(self):
+        """Шум ВЧ (quantity=rf_phase / rf_amp): тоны — сигналы ядра (waveforms.Wave), блуждания — сдвиг на такт;
+        адрес rf.phase — актуатор (act.rf.phase), как rf.freq."""
+        import types
+        import disturbance as dist
+        from synchrotronsim.addresses import canonical
+        m = types.SimpleNamespace(Leff=0.1, theta0=0.0, k1=0.0, k2=0.0, k3=0.0)
+        ring = types.SimpleNamespace(n_mag=3, kinds=["quad"] * 3, s_out=[1.0, 2.0, 3.0], mags=[m, m, m])
+        spec = [dict(name="llrf50", target="ring", plane="", form="tone", correlation="common", quantity="rf_phase",
+                     amplitude=0.02, freq_hz=50.0, phase_deg=30.0),
+                dict(name="llrf_v", target="ring", plane="", form="tone", correlation="common", quantity="rf_amp",
+                     amplitude=1e-4, freq_hz=985.0, phase_deg=0.0),
+                dict(name="drift", target="ring", plane="", form="walk", correlation="common", quantity="rf_phase",
+                     amplitude=0.01, freq_hz=1.0, phase_deg=0.0)]
+        d = dist.Disturbance(spec, ring, seed=1)
+        ph, am = d.rf_waves()
+        t = 0.0123
+        self.assertAlmostEqual(ph(t), 0.02 * np.sin(2 * np.pi * 50 * t + np.radians(30)), places=14)
+        self.assertAlmostEqual(am(t), 1e-4 * np.sin(2 * np.pi * 985 * t), places=16)
+        o1 = d.rf_offsets(0.0, 1e-3); o2 = d.rf_offsets(1e-3, 1e-3)
+        self.assertEqual(o1[1], 0.0); self.assertNotEqual(o1[0], o2[0])                 # блуждание фазы идёт
+        dx, dy = d.offsets(t, 1e-4)
+        self.assertEqual(float(np.abs(dx).max() + np.abs(dy).max()), 0.0)             # магниты не трогает
+        self.assertEqual(d.circumference(t, 1e-4), 0.0)
+        self.assertEqual(dist.Disturbance([], ring).rf_waves(), (None, None))
+        self.assertEqual(canonical("rf.phase"), "act.rf.phase")
+        self.assertEqual(canonical("rf.phase.slew"), "act.rf.phase.slew")
 
     def test_delta_estimate_projection(self):
         from control.controllers.rf_frequency import delta_estimate
@@ -5154,6 +5248,41 @@ class TestEngineExtension(unittest.TestCase):
         e.set_kickers([])
         self.assertTrue(self._bits_equal(e.track_tbt(st, 4), e0.track_tbt(st, 4)))
 
+    def test_waveform_exciters_ext_pipe_bitwise(self):
+        """Временные возбудители (инструмент 5): кикер формы wave (тон в окне) и периодический полусинус с шумом
+        амплитуды/момента, модуляция фазы и амплитуды ВЧ — ext ≡ pipe бит-в-бит; модуляция переживает RESET,
+        продолжение с turn0 ≡ один запрос, снятие — прежнее кольцо бит-в-бит; эффект виден."""
+        from synchrotronsim import waveforms as wf
+        s0, e0 = self._pair(sr=True, rf=dict(self.RF))
+        K = self._kickers(e0)
+        trev = e0.circumference / 299792458.0
+        K[0] = dict(K[0], shape="wave", duration=6 * trev,
+                    wave=wf.tone(1.0, 0.25 / trev).windowed(0.0, 2 * trev, 2 * trev, 2 * trev, "cosine"))
+        K[1] = dict(K[1], period=trev, amp_jitter=0.2, time_jitter=3e-10, jitter_seed=17)
+        ph = wf.tone(0.5, 985.0) + wf.chirp(0.2, 1e4, 3e4, 4 * trev)
+        am = wf.white_noise(1e-3, trev / 2, 12 * trev, seed=2)
+        s, e = self._pair(sr=True, rf=dict(self.RF), kickers=K, rf_mod=(ph, am))
+        self.assertTrue(e._r.rf_mod_on)
+        st = self._states(5)
+        for kw in (dict(), dict(turn0=3)):
+            self.assertTrue(self._bits_equal(s.track_tbt(st, 4, **kw), e.track_tbt(st, 4, **kw)))
+        self.assertTrue(self._bits_equal(s.track_elements(st[:2], turn0=1), e.track_elements(st[:2], turn0=1)))
+        ref = e.track_tbt(st, 6)
+        self.assertGreater(float(np.max(np.abs(ref[:, 1:, 5] - e0.track_tbt(st, 6)[:, 1:, 5]))), 1e-8)
+        # продолжение с turn0: T = 2·L + t восстанавливается по часам ВЧ (β по δ в конце оборота), а внутри запроса
+        # часы кикеров копят β(δ) по отрезкам; с СИ δ меняется вдоль оборота ⇒ ~1e-9 м (3 ас) за оборот. На фронте
+        # 4-нс импульса, бьющего каждый оборот, это 1e-11 м по x; модуляция ВЧ и прежние кикеры — точно (0)
+        a = e.track_tbt(st, 2); b = e.track_tbt(a[:, -1], 4, turn0=2)
+        self.assertLess(float(np.max(np.abs(b[:, -1] - ref[:, -1]))), 1e-10)
+        q = [j for j, k in enumerate(e.kinds) if k == "quad"]
+        for r in (s, e):
+            r.apply_perturb(kicks=[(q[0], 1e-6)]); r.apply_perturb()                 # RESET
+        self.assertTrue(self._bits_equal(e.track_tbt(st, 6), ref))
+        self.assertTrue(self._bits_equal(s.track_tbt(st, 6), ref))
+        e.set_rf_mod(); e.set_kickers([])                                            # снять — прежнее кольцо
+        self.assertFalse(e._r.rf_mod_on)
+        self.assertTrue(self._bits_equal(e.track_tbt(st, 4), e0.track_tbt(st, 4)))
+
     def test_apertures_and_losses(self):
         """Камеры и учёт потерь (инструмент 2 обзора, 2026-11-27): правила выбора apertures.csv одинаковы у C++
         (сервер/ExtRing source=csv) и Python (synchrotronsim.apertures); частица, задевающая камеру элемента j,
@@ -7891,6 +8020,202 @@ class TestDrivers(unittest.TestCase):
             self.assertAlmostEqual(o1["nuy"], o0["nuy"], delta=1e-7)
         finally:
             ctx["ring"].close()
+
+
+def _toy_ring(nux, nuy, bx, by, elems, kicks=None):
+    """Игрушечное кольцо (β постоянны, α = 0): поворот нормированных z + тонкие мультиполи elems [(доля фазы x,
+    доля y, K2L, K3L)] и тонкие кики kicks [(доля фазы x, Δpx(n))]. Возврат функции оборота (zx, zy, n) → (zx, zy)."""
+    def turn(zx, zy, n):
+        phx = phy = 0.0
+        ev = [(fx, fy, k2, k3, None) for fx, fy, k2, k3 in elems] + [(fx, 0.0, 0.0, 0.0, f) for fx, f in (kicks or [])]
+        ev.sort(key=lambda e: e[0])
+        for fx, fy, k2, k3, kf in ev:
+            zx = zx * np.exp(1j * (2 * math.pi * nux * fx - phx)); phx = 2 * math.pi * nux * fx
+            if kf is None:
+                zy = zy * np.exp(1j * (2 * math.pi * nuy * fy - phy)); phy = 2 * math.pi * nuy * fy
+            x = math.sqrt(bx) * zx.real; px = -zx.imag / math.sqrt(bx)
+            y = math.sqrt(by) * zy.real; py = -zy.imag / math.sqrt(by)
+            if kf is None:
+                px += -0.5 * k2 * (x * x - y * y) - (k3 / 6.0) * (x ** 3 - 3 * x * y * y)
+                py += k2 * x * y + (k3 / 6.0) * (3 * x * x * y - y ** 3)
+            else:
+                px += kf(n)
+            zx = (x - 1j * bx * px) / math.sqrt(bx); zy = (y - 1j * by * py) / math.sqrt(by)
+        return zx * np.exp(1j * (2 * math.pi * nux - phx)), zy * np.exp(1j * (2 * math.pi * nuy - phy))
+    return turn
+
+
+class TestWaveforms(unittest.TestCase):
+    """Сигналы во времени (synchrotronsim.waveforms, инструмент 5 обзора): окно, свип, таблица, шум, упаковка
+    для ядра, безсостоятельный шум кикеров, загрузка из БД. C++ ≡ Python по трекингу — test_matrix_core_ring."""
+
+    def test_tone_window_chirp_table(self):
+        from synchrotronsim import waveforms as wf
+        w = wf.ac_dipole(2.0, 1000.0, ramp=1e-3, flat=2e-3, t_on=1e-3, kind="cosine")
+        self.assertEqual(w(0.5e-3), 0.0)                                                # до окна
+        self.assertAlmostEqual(w(1e-3 + 0.5e-3), 0.5 * 2.0 * math.sin(2 * math.pi * 1000 * 0.5e-3), places=12)
+        self.assertAlmostEqual(w(2.25e-3), 2.0 * math.sin(2 * math.pi * 1000 * 1.25e-3), places=12)   # плато
+        self.assertEqual(w(5.01e-3), 0.0)                                               # после спада
+        lin = wf.tone(1.0, 0.0, 90.0).windowed(0.0, 1.0, 0.0, 1.0, "linear")
+        self.assertAlmostEqual(lin(0.25), 0.25, places=14); self.assertAlmostEqual(lin(1.5), 0.5, places=14)
+        c = wf.chirp(1.0, 100.0, 300.0, 1.0)                                            # мгновенная частота 100 → 300
+        ph = lambda t: 2 * math.pi * (100.0 * t + 0.5 * 200.0 * t * t)
+        self.assertAlmostEqual(c(0.37), math.sin(ph(0.37)), places=10)
+        self.assertEqual(c(1.2), 0.0)
+        t = wf.table([0.0, 1.0, 2.0], [0.0, 2.0, -2.0])
+        self.assertEqual((t(0.5), t(1.75), t(2.5), t(-0.1)), (1.0, -1.0, 0.0, 0.0))
+        tp = wf.table([0.0, 1.0, 2.0], [0.0, 2.0, -2.0], periodic=True)
+        self.assertAlmostEqual(tp(3.5), 1.0, places=14); self.assertAlmostEqual(tp(2.5), -1.0, places=14)
+        s = w + wf.white_noise(0.1, 1e-5, 6e-3, seed=4)
+        back = wf.Wave.from_flat(s.flat())
+        for x in np.linspace(0, 6e-3, 101):
+            self.assertEqual(s(float(x)), back(float(x)))                              # упаковка без потерь
+        with self.assertRaises(ValueError):
+            wf.white_noise(1, 1e-3, 1e-2) + wf.white_noise(1, 1e-3, 1e-2)             # две таблицы
+        with self.assertRaises(ValueError):
+            wf.table([0.0, 1.0, 3.0], [0.0, 1.0, 2.0])                                 # неравномерная сетка
+
+    def test_noise_statistics_and_gauss(self):
+        from synchrotronsim import waveforms as wf
+        g = np.array([wf.gauss_at(123, i) for i in range(20000)])
+        self.assertLess(abs(g.mean()), 0.03); self.assertLess(abs(g.std() - 1.0), 0.03)
+        self.assertEqual(wf.gauss_at(123, 7), wf.gauss_at(123, 7))
+        self.assertNotEqual(wf.gauss_at(123, 7), wf.gauss_at(124, 7))
+        self.assertAlmostEqual(wf.gauss_at(7, 0), 0.0648270, places=6)                 # = mc::gaussAt (смоук ядра)
+        a = wf.ar1_noise(2.0, 1e-3, 1e-5, 2.0, seed=1).table[2]
+        self.assertLess(abs(a.std() - 2.0), 0.15)
+        rho = np.corrcoef(a[:-100], a[100:])[0, 1]                                      # лаг 1 мс = τc ⇒ e⁻¹
+        self.assertLess(abs(rho - math.exp(-1.0)), 0.08)
+        b = wf.band_noise(0.5, 100.0, 400.0, 1e-4, 4.0, seed=2)
+        self.assertLess(abs(b.table[2].std() - 0.5), 0.03)
+        f, S = wf.spectrum(b, 0.0, 4.0, 1e-4)
+        inb = (f > 120) & (f < 380); out = (f > 600) & (f < 3000)
+        self.assertGreater(S[inb].mean(), 100 * S[out].mean())                         # спектр в полосе
+
+    def test_db_roundtrip(self):
+        from synchrotronsim import waveforms as wf
+        with _ctx_tempdir() as d:
+            wf.db_put_wave("a", [dict(kind="tone", amp="1.5", freq_hz="50", phase_deg="90", env="linear",
+                                      t_on_s="0", rise_s="0.01", flat_s="1", fall_s="0.01"),
+                                 dict(kind="chirp", amp="0.5", freq_hz="10", freq_end_hz="30", duration_s="2")],
+                            tables=d)
+            wf.db_put_samples("n", wf.white_noise(0.2, 1e-3, 0.1, seed=3), note="белый", tables=d)
+            wf.db_put_rf_mod(5, "phase_deg", "a", tables=d); wf.db_put_rf_mod(5, "amp_rel", "n", tables=d)
+            W = wf.load_waves(d)
+            ref = (wf.tone(1.5, 50, 90) + wf.Wave([(0.5, 10.0, 10.0, 0.0, 0.0)])).windowed(0, 0.01, 1, 0.01, "linear")
+            for t in (0.003, 0.4, 1.005, 1.5):
+                self.assertAlmostEqual(W["a"](t), ref(t), places=12)
+            self.assertEqual(len(W["n"].table[2]), 101)
+            ph, am = wf.load_rf_mod(5, d)
+            self.assertIs(type(ph), wf.Wave); self.assertIsNotNone(am)
+            self.assertEqual(wf.load_rf_mod(6, d), (None, None))
+            wf.db_put_rf_mod(5, "amp_rel", "", tables=d)                                # снять канал
+            self.assertIsNone(wf.load_rf_mod(5, d)[1])
+
+    def test_kicker_wave_and_jitter_reference(self):
+        """Python-эталон кикера: форма wave на [0, D], шум амплитуды/момента от импульса к импульсу (gauss_at)."""
+        import beam_injection as bi
+        from synchrotronsim import waveforms as wf
+        T = lambda sec: sec * bi.C
+        w = wf.tone(1.0, 1e6)
+        k = bi.KickerNode(np.zeros(3), np.array([1.0, 0, 0]),
+                          _kick_spec(np.zeros(3), (1, 0, 0), shape="wave", duration=3e-6, theta_x=1e-5, delay=1e-6,
+                                     wave=w))
+        self.assertEqual(k.amplitude(T(0.9e-6)), 0.0)
+        self.assertAlmostEqual(k.amplitude(T(1.25e-6)), 1.0, places=9)               # τ = 0,25 мкс: sin(π/2)
+        self.assertEqual(k.amplitude(T(4.1e-6)), 0.0)                                  # вне окна D
+        P = 1e-6
+        kj = bi.KickerNode(np.zeros(3), np.array([1.0, 0, 0]),
+                           _kick_spec(np.zeros(3), (1, 0, 0), shape="trapezoid", duration=4e-9, rise=1e-9,
+                                      theta_x=1e-5, period=P, amp_jitter=0.1, time_jitter=1e-10, jitter_seed=5))
+        for n in (0, 3, 17):
+            tau = 2e-9 - 1e-10 * wf.gauss_at(5, 2 * n + 1)
+            want = bi.pulse_shape("trapezoid", 4e-9, 1e-9, tau) * (1 + 0.1 * wf.gauss_at(5, 2 * n))
+            self.assertAlmostEqual(kj.amplitude(T(n * P + 2e-9)), want, places=9)
+        from synchrotronsim.modes import kicker_tuples
+        tup = kicker_tuples([_kick_spec(np.zeros(3), (1, 0, 0), shape="wave", duration=1e-6, wave=w),
+                             _kick_spec(np.zeros(3), (1, 0, 0), amp_jitter=0.1, jitter_seed=3)])
+        self.assertEqual(tup[0][1], 2); self.assertEqual(tup[0][14][:3], [0.0, 0.0, 0.0])
+        self.assertEqual(tup[0][14][3:], w.flat()); self.assertEqual(tup[1][14], [0.1, 0.0, 3.0])
+        with self.assertRaises(ValueError):
+            kicker_tuples([_kick_spec(np.zeros(3), (1, 0, 0), shape="wave")])         # wave без сигнала
+
+
+class TestSpectral(unittest.TestCase):
+    """Спектр пооборотных данных (synchrotronsim.spectral): RDT по линиям ≡ первый порядок модели (модуль и фаза),
+    опознание линий, ADTS октуполя ≡ аналитика, вынужденные колебания AC-диполя ≡ формула."""
+
+    NUX, NUY, BX, BY = 0.2234, 0.3141, 8.0, 3.0
+    ELEMS = [(0.13, 0.11, 1.2, 0.0), (0.41, 0.47, -0.8, 0.0), (0.77, 0.69, 0.5, 0.0)]
+
+    def _tbt(self, turn, ax, ay, N):
+        zx, zy = ax / math.sqrt(self.BX) + 0j, ay / math.sqrt(self.BY) + 0j
+        rows = []
+        for n in range(N):
+            x = math.sqrt(self.BX) * zx.real; px = -zx.imag / math.sqrt(self.BX)
+            y = math.sqrt(self.BY) * zy.real; py = -zy.imag / math.sqrt(self.BY)
+            rows.append((x, px, y, py, 0.0, 0.0))
+            zx, zy = turn(zx, zy, n)
+        return np.array(rows)
+
+    def test_rdt_lines_match_first_order(self):
+        from synchrotronsim import spectral as sp
+        turn = _toy_ring(self.NUX, self.NUY, self.BX, self.BY, self.ELEMS)
+        sp_ = sp.spectrum(self._tbt(turn, 2e-4, 1e-4, 2048), (self.BX, self.BY), (0.0, 0.0))
+        meas = sp.rdt_from_lines(sp_, ["f3000", "f1200", "f1020", "f1002", "f1020y"])
+        # модель: тот же вид h_jklm, что lattice_rdts (β постоянны, фазы — доли набега)
+        for name, f in meas.items():
+            (j, k, l, m), _p, _l = sp.RDT_LINES[name]
+            h = 0j
+            for fx, fy, k2, _k3 in self.ELEMS:
+                c = -k2 / (math.factorial(j) * math.factorial(k) * math.factorial(l) * math.factorial(m) * 8) \
+                    * (1j) ** (l + m) * self.BX ** ((j + k) / 2) * self.BY ** ((l + m) / 2)
+                h += c * np.exp(1j * ((j - k) * 2 * math.pi * self.NUX * fx + (l - m) * 2 * math.pi * self.NUY * fy))
+            th = h / (1 - np.exp(2j * math.pi * ((j - k) * self.NUX + (l - m) * self.NUY)))
+            self.assertLess(abs(f - th) / abs(th), 2e-3, f"{name}: {f} vs {th}")
+        self.assertEqual(len(meas), 5)
+        fx, ax = sp_["x"]
+        ids = sp.identify(fx[:4], self.NUX, self.NUY)
+        self.assertEqual(ids[0], (1, 0, 0))
+        self.assertTrue(set(ids[1:]) & {(-2, 0, 0), (2, 0, 0), (0, 2, 0), (0, -2, 0)})
+
+    def test_adts_octupole(self):
+        """Тонкий октуполь K3L: dνx/dJx = K3L·βx²/(16π) (первый порядок, J — действие)."""
+        from synchrotronsim import spectral as sp
+        K3 = 40.0
+        turn = _toy_ring(self.NUX, self.NUY, self.BX, self.BY, [(0.3, 0.3, 0.0, K3)])
+        J, nu = [], []
+        for a in (2e-4, 4e-4, 6e-4, 8e-4):
+            s = sp.spectrum(self._tbt(turn, a, 1e-6, 1024), (self.BX, self.BY), (0.0, 0.0))
+            J.append(s["Jx"]); nu.append(s["nux"])
+        _nu0, slope, _res = sp.adts_fit(J, nu)
+        want = K3 * self.BX ** 2 / (16 * math.pi)
+        self.assertLess(abs(slope - want) / want, 0.02, f"{slope} vs {want}")
+
+    def test_driven_amplitude_formula(self):
+        """AC-диполь (кик θ·cos(2πν_d n) в доле 0,6 набега), установившиеся колебания ≡ driven_amplitude."""
+        from synchrotronsim import spectral as sp
+        th, nud, fk = 1e-6, self.NUX + 0.012, 0.6
+        ramp = 600
+        env = lambda n: math.sin(0.5 * math.pi * min(1.0, n / ramp)) ** 2
+        turn = _toy_ring(self.NUX, self.NUY, self.BX, self.BY, [],
+                         kicks=[(fk, lambda n: th * env(n) * math.cos(2 * math.pi * nud * n))])
+        X = self._tbt(turn, 0.0, 0.0, ramp + 2048)[ramp:, 0]
+        amp, _ph = sp.driven_optics(X[:, None], nud)
+        want, _X = sp.driven_amplitude(th, self.BX, 2 * math.pi * self.NUX * fk, self.BX, self.NUX, nud)
+        self.assertLess(abs(amp[0] - want) / want, 5e-3, f"{amp[0]} vs {want}")
+        approx = th * self.BX / (4 * abs(math.sin(math.pi * (nud - self.NUX))))
+        self.assertLess(abs(want - approx) / approx, 0.2)                                # малая расстройка
+
+
+@_ctx.contextmanager
+def _ctx_tempdir():
+    import tempfile, shutil
+    d = tempfile.mkdtemp(prefix="ss_wave_")
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

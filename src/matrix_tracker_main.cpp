@@ -230,7 +230,11 @@ static void printPath(const mc::Injection& inj) {
         const mc::KickerPulse& k = inj.kickers[i];
         std::printf("# pulsed kicker %s%s: s=%.9g m from start, theta=(%.9g, %.9g) rad, %s D=%.9g s rise=%.9g s, "
                     "delay=%.12g s, period=%.9g s\n", k.id.c_str(), where, k.s_k, k.thx, k.thy,
-                    k.shape == 0 ? "half_sine" : "trapezoid", k.D, k.rise, k.delay, k.period > 0 ? k.period : 0.0);
+                    k.shape == 0 ? "half_sine" : (k.shape == 1 ? "trapezoid" : "wave"), k.D, k.rise, k.delay,
+                    k.period > 0 ? k.period : 0.0);
+        if (k.amp_jit != 0.0 || k.time_jit != 0.0)
+            std::printf("#   jitter: amplitude %.9g (rel), time %.9g s, seed %llu\n", k.amp_jit, k.time_jit,
+                        (unsigned long long)k.jit_seed);
     };
     for (int i : inj.kick_begin) pk(i, " (start plane, beginning of the pass)");
     for (auto& nd : inj.ordered) if (nd.kicker) pk(nd.kick_idx, "");
@@ -248,7 +252,13 @@ static int runTrack(const std::string& ws, int exp, int turns, double x0_mm, dou
     try {
         inj = mc::inject(ws, c.lattice, c.group, c.planes, c.design, c.sr, c.stg, c.rr.type != "none", exp, c.isr);
         rf = makeRf(c.rr, inj, c.design);
+        if (rf.type == mc::RfSpec::SINE) rf.mod = mc::readRfMod(ws, exp);   // модуляция фазы/амплитуды (rf_modulation.csv)
+        else if (mc::readRfMod(ws, exp).on())
+            throw std::runtime_error("rf_modulation: модуляция задана, но ВЧ опыта не sine");
     } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
+    if (rf.mod.on())
+        std::printf("# rf modulation: phase %s, amplitude %s (absolute time of the experiment)\n",
+                    rf.mod.phase.empty() ? "-" : "wave", rf.mod.amp.empty() ? "-" : "wave");
     if (x0_mm != 0.0 || y0_mm != 0.0) {                        // ОДНА частица со смещением (скан апертуры/затухания)
         inj.states.clear();
         inj.states.push_back({ x0_mm * 1e-3, 0.0, y0_mm * 1e-3, 0.0, 0.0, 0.0 });

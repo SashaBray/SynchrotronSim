@@ -30,13 +30,15 @@ def radiation_mode(sr, isr):
 
 
 # ---- импульсные кикеры ------------------------------------------------------------------------------------
-PULSE_SHAPES = ("half_sine", "trapezoid")
+PULSE_SHAPES = ("half_sine", "trapezoid", "wave")
 
 
 def kicker_tuples(kickers):
     """Импульсные кикеры опыта — список dict, как beam_injection.load_kickers (kicker_id, center, normal, shape,
-    duration, rise, theta_x, theta_y, delay, period) → кортежи ядра (id, shape 0/1, D, rise, θx, θy, delay,
-    period (≤ 0 — один импульс), cx, cy, cz, nx, ny, nz). Проверки длительности и фронта — в ядре."""
+    duration, rise, theta_x, theta_y, delay, period[, wave, amp_jitter, time_jitter, jitter_seed]) → кортежи ядра
+    (id, shape 0/1/2, D, rise, θx, θy, delay, period (≤ 0 — один импульс), cx, cy, cz, nx, ny, nz, ext);
+    ext — [] или [σ_a, σ_t, зерно, плоский сигнал…] (форма wave — synchrotronsim.waveforms.Wave). Проверки
+    длительности и фронта — в ядре."""
     out = []
     for k in kickers or ():
         shape = str(k.get("shape") or "half_sine").strip().lower()
@@ -44,10 +46,27 @@ def kicker_tuples(kickers):
             raise ValueError(f"кикер {k.get('kicker_id')}: форма {shape!r} (допустимо: {', '.join(PULSE_SHAPES)})")
         c = [float(v) for v in k["center"]]; n = [float(v) for v in k["normal"]]
         per = k.get("period")
+        wave = k.get("wave")
+        if shape == "wave" and (wave is None or wave.empty()):
+            raise ValueError(f"кикер {k.get('kicker_id')}: форма wave без сигнала")
+        aj, tj = float(k.get("amp_jitter") or 0.0), float(k.get("time_jitter") or 0.0)
+        seed = int(k.get("jitter_seed") or 0)
+        if seed >= 1 << 53:
+            raise ValueError(f"кикер {k.get('kicker_id')}: зерно шума < 2^53 (передаётся числом double)")
+        ext = []
+        if shape == "wave" or aj or tj:
+            ext = [aj, tj, float(seed)] + (wave.flat() if shape == "wave" else [])
         out.append((str(k["kicker_id"]), PULSE_SHAPES.index(shape), float(k["duration"]), float(k.get("rise") or 0.0),
                     float(k.get("theta_x") or 0.0), float(k.get("theta_y") or 0.0), float(k.get("delay") or 0.0),
-                    float(per) if per is not None else -1.0, *c, *n))
+                    float(per) if per is not None else -1.0, *c, *n, ext))
     return out
+
+
+def rf_mod_flats(phase=None, amp=None):
+    """Модуляция ВЧ (сигналы synchrotronsim.waveforms.Wave фазы в градусах и относительной амплитуды; None —
+    нет) → плоские упаковки для ядра ([] — канал выключен)."""
+    f = lambda w: [] if (w is None or w.empty()) else w.flat()
+    return f(phase), f(amp)
 
 # ---- строки пооборотных показаний (track_bpm) ----------------------------------------------------------------
 def bpm_rows(rows, n_mag):

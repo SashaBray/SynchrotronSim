@@ -15,8 +15,12 @@
     модель↔реальность — ровно предмет опытов режима 2.
 
 Актуаторы (schema): кики корректоров hkick/vkick; opt-in (rf_actuator=True) — ЧАСТОТА ВЧ `rf.freq` (Δf от
-номинала h·c/C, Гц: актуатор энергии пучка, контур control/controllers/rf_frequency.py). Возмущение длины
-кольца (disturbance quantity=circumference, ΔC) plant вносит как эквивалентную длину ВЧ-оборота C_RF − ΔC.
+номинала h·c/C, Гц: актуатор энергии пучка, контур control/controllers/rf_frequency.py); opt-in
+(rf_phase_actuator=True) — ФАЗА ВЧ `rf.phase` (Δφ, градусы: динамический актуатор — синхротронные колебания,
+петля фазы; на замкнутую орбиту не влияет, квазистатического отклика нет). Возмущение длины
+кольца (disturbance quantity=circumference, ΔC) plant вносит как эквивалентную длину ВЧ-оборота C_RF − ΔC; шум
+фазы и амплитуды ВЧ (quantity=rf_phase / rf_amp): тоны — непрерывной модуляцией ВЧ в ядре (часы опыта: turn0 —
+номер оборота от t = 0), блуждания — сдвигом на такт.
 Сенсоры (observables): ebpm.x/ebpm.y (орбита в
 мониторах), photon.x/photon.y (центроид фотонного пучка в прямых промежутках, x+d·x'); history хранит
 снимок (x, px, y, py) во всех мониторах → фазовый портрет и датчики плоскости для режима 2. Возмущение —
@@ -53,7 +57,7 @@ class TbtPlant:
                  dist_rho=1.0, meas_noise=0.0, settle_turns=300, seed=1, dist_seed=11, n_photon=8,
                  avg_chunks=9, resp_dims=4, sr=True, disturbance_spec=None, gap_mm=5.0, observer=None,
                  relative_orbit=False, rf_actuator=False, center_bunch=None, id_pole_nsl=None, nsl_dev=None,
-                 machine=None):
+                 machine=None, rf_phase_actuator=False):
         if machine is None:                                   # машина — документ (docs/DATA_PROTOCOL.md); нет — из хранилища
             from synchrotronsim.store import open_store
             machine = open_store().machine(lattice)
@@ -108,7 +112,9 @@ class TbtPlant:
         self._rf0 = dict(self.ring.rf)                        # исходный ВЧ (для точного возврата к номиналу)
         self.F0 = float(self.ring.rf_frequency())             # номинал f_RF = h·c/C, Гц
         self.rf_ids = ["rf.freq"] if rf_actuator else []
-        self._rf_key = (0.0, 0.0); self.rf_df = 0.0; self.rf_dC = 0.0   # применённые Δf (Гц) и ΔC (м)
+        self.rf_phase_ids = ["rf.phase"] if rf_phase_actuator else []   # фаза ВЧ: Δφ, градусы
+        self._rf_key = (0.0, 0.0, 0.0, 0.0); self.rf_df = 0.0; self.rf_dC = 0.0   # применённые Δf (Гц) и ΔC (м)
+        self.rf_dphase = 0.0; self.rf_damp = 0.0                     # применённые Δφ (град) и ΔV/V
         self.rf_manual_df = 0.0                               # ручной сдвиг частоты резонатора, Гц (окно «Резонатор ВЧ»)
         # потеря энергии за оборот U₀ (МэВ) — энергобаланс равновесной частицы на резонаторе (конец пролёта):
         # V·sin(φ + 2πh·t_co/C_RF) = U₀ (δ_co ≈ 0); от ВЧ не зависит — для ямы при любых V, φ, f
@@ -137,6 +143,7 @@ class TbtPlant:
         self._noise_rev = None                               # ревизия ЖИВОГО закона шума (state.noise), подхват на лету
         self._applied = {}                                   # последнее применённое возмущение (offsets/field) — read-only для state.machine
         self._t = 0.0; self._dt = self.stride * self.TREV    # время/шаг для временных законов возмущения
+        self._turn_origin = 0                                 # оборот, принятый за t = 0 часов ядра (после settle)
         rb = np.random.default_rng(seed + 4)
         self._bunch0 = np.array([self.CO + np.array(
             [rb.normal(0, 5e-6), 0, rb.normal(0, 5e-6), 0, 0, rb.normal(0, 1e-3)]) for _ in range(n_part)])
@@ -156,6 +163,7 @@ class TbtPlant:
         # Observer собирает наблюдаемые из усреднённого сырья; дефолт — орбита (+ свет, если есть источники)
         subs = ["ebpm.x", "ebpm.y"] + (["photon.x", "photon.y"] if self.SIDX.size else [])
         self.observer = observer or Observer(subscribe=subs)
+        self._rf_waves_key = None
 
         # опорная (golden) орбита на BPM: невозмущённое кольцо (design), замкнутая орбита в мониторах.
         # При relative_orbit показания BPM отдаём ОТНОСИТЕЛЬНО неё → отклонения (≈0 на невозмущённой машине;
@@ -189,7 +197,7 @@ class TbtPlant:
 
     # --- контракт Plant --------------------------------------------------------------------------
     def schema(self):
-        return Schema(self.hk_ids + self.vk_ids + self.rf_ids)
+        return Schema(self.hk_ids + self.vk_ids + self.rf_ids + self.rf_phase_ids)
 
     def history(self):
         return History(self.mon_ids, moments=("x", "px", "y", "py"))
@@ -197,6 +205,9 @@ class TbtPlant:
     def build_response(self, actuators, observables):
         if list(actuators) == self.rf_ids and self.rf_ids:     # частота ВЧ → наблюдаемые (через Observer)
             return self._build_rf_resp(list(observables))
+        if self.rf_phase_ids and list(actuators) == self.rf_phase_ids:
+            raise ValueError("TbtPlant: у фазы ВЧ (rf.phase) нет квазистатического отклика орбиты — актуатор "
+                             "динамический (петля фазы по пооборотным данным)")
         cols = [self._col[a] for a in actuators]
         if tuple(observables) == ("ebpm.x",):
             return ResponseMatrix(self.Hc[:, cols], self.mon_ids, actuators)
@@ -208,24 +219,34 @@ class TbtPlant:
         return ("tbt", self.resp_dims, self.Hc.shape)
 
     # --- ВЧ-частота: применение и отклик --------------------------------------------------------------
-    def _set_rf(self, df, dC):
+    def _set_rf(self, df, dC, dph=0.0, dam=0.0):
         """Резонатор на f = F0 + Δf при длине кольца, растянутой на ΔC. Растяжение = лишний путь ΔC за оборот
-        ⇔ часы ВЧ уходят на C_RF − ΔC: f_eff = h·c/(h·c/f − ΔC). Δf = ΔC = 0 ⇒ ровно исходный ВЧ (бит-в-бит)."""
+        ⇔ часы ВЧ уходят на C_RF − ΔC: f_eff = h·c/(h·c/f − ΔC). Фаза φ0 + Δφ (град), напряжение V0·(1 + Δa).
+        Все нули ⇒ ровно исходный ВЧ (бит-в-бит)."""
+        base = dict(self._rf0)
+        if dph:
+            base["phase_deg"] = float(self._rf0["phase_deg"]) + float(dph)
+        if dam:
+            base["volt_mv"] = float(self._rf0["volt_mv"]) * (1.0 + float(dam))
         if df == 0.0 and dC == 0.0:
-            self.ring.rf = dict(self._rf0); self.ring._send_rf()
+            self.ring.rf = base; self.ring._send_rf()
         else:
             hc = float(self._rf0["harmonic"]) * 2.99792458e8
-            self.ring.rf = dict(self._rf0, freq_hz=hc / (hc / (self.F0 + df) - dC)); self.ring._send_rf()
+            self.ring.rf = dict(base, freq_hz=hc / (hc / (self.F0 + df) - dC)); self.ring._send_rf()
         self.rf_df, self.rf_dC = float(df), float(dC)
+        self.rf_dphase, self.rf_damp = float(dph), float(dam)
 
     def _apply_rf(self, state):
         """Частота ВЧ (актуатор rf.freq) + возмущение длины кольца → резонатор. ΔC зовём РАЗ за такт (walk)."""
         df = float(state.actual["rf.freq"] + state.dynamics["rf.freq"]) if self.rf_ids else 0.0
         df += self.rf_manual_df                                   # ручной сдвиг частоты (поверх контура ВЧ)
         dC = self.dist.circumference(self._t, self._dt) if self.dist is not None else 0.0
-        if (df, dC) != self._rf_key:
-            self._set_rf(df, dC)
-            self._rf_key = (df, dC)
+        dph = float(state.actual["rf.phase"] + state.dynamics["rf.phase"]) if self.rf_phase_ids else 0.0
+        wph, wam = self.dist.rf_offsets(self._t, self._dt) if self.dist is not None else (0.0, 0.0)
+        dph += wph
+        if (df, dC, dph, wam) != self._rf_key:
+            self._set_rf(df, dC, dph, wam)
+            self._rf_key = (df, dC, dph, wam)
 
     def set_cavity(self, volt_mv=None, phase_deg=None, df_hz=None):
         """Неидеальный резонатор на ходу: амплитуда V (МВ), фаза φ (град), ручной сдвиг частоты Δf (Гц, поверх
@@ -238,6 +259,14 @@ class TbtPlant:
         if df_hz is not None:
             self.rf_manual_df = float(df_hz)
         self._rf_key = None                                       # заставить _apply_rf переслать ВЧ
+
+    def _apply_rf_waves(self):
+        """Тоны шума ВЧ (disturbance quantity=rf_phase/rf_amp, форма tone) → непрерывная модуляция ВЧ в ядре."""
+        ph, am = self.dist.rf_waves() if self.dist is not None else (None, None)
+        key = (None if ph is None else tuple(ph.flat()), None if am is None else tuple(am.flat()))
+        if key != self._rf_waves_key:
+            self.ring.set_rf_mod(phase=ph, amp=am)
+            self._rf_waves_key = key
 
     def u0_now(self, max_iter=3, eps=1e-8, step_tol=1e-7):
         """Потеря энергии за оборот U₀ (МэВ) ТЕКУЩЕЙ машины — зазоры ондуляторов (один на 5 мм ≈ 14,5 кэВ/об на
@@ -331,7 +360,7 @@ class TbtPlant:
         from .observer import ObsContext
         from .response import ring_fingerprint, CACHE_DIR
         self.ring.apply_perturb(); self._last_kick = None        # чистое кольцо (отпечаток без транзитных)
-        self._set_rf(0.0, 0.0); self._rf_key = (0.0, 0.0)
+        self._set_rf(0.0, 0.0); self._rf_key = (0.0, 0.0, 0.0, 0.0)
         import orbit_infer as oi                                 # строки мониторов/источников — в ключе кэша
         rows = (oi.ROWS_TAG, tuple(int(r) for r in self.mon), tuple(int(r) for r in self.SIDX))
         tag = hashlib.md5(repr((ring_fingerprint(self.ring), "rfresp", self.relative_orbit, list(observables),
@@ -359,7 +388,7 @@ class TbtPlant:
         try:
             R = ((read(+eps) - read(-eps)) / (2.0 * eps)).reshape(-1, 1)
         finally:
-            self._set_rf(0.0, 0.0); self._rf_key = (0.0, 0.0)
+            self._set_rf(0.0, 0.0); self._rf_key = (0.0, 0.0, 0.0, 0.0)
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(path, "wb") as f:
             pickle.dump(R, f)
@@ -393,6 +422,7 @@ class TbtPlant:
             return
         self.dist = dist.Disturbance(nm.spec, self.ring, seed=self.dist_seed) if nm.spec else None
         self._noise_rev = nm.rev
+        self._apply_rf_waves()
         self._last_kick = None                               # закон изменился — форсируем повторный apply_perturb
 
     def _meas_noise(self, state):
@@ -514,7 +544,8 @@ class TbtPlant:
 
     def _snapshot(self):
         """Центроид пучка вдоль линии (track_elements, read-only — выход НЕ переносим)."""
-        return np.mean(np.asarray(self.ring.track_elements(self.bunch.tolist())), axis=0)
+        return np.mean(np.asarray(self.ring.track_elements(self.bunch.tolist(), turn0=self.turn - self._turn_origin)),
+                       axis=0)
 
     def _measure(self, state, snap):
         self._snap_buf.append(snap)                           # окно снимков ВСЕЙ линии → state.beam (снимок+среднее)
@@ -543,7 +574,8 @@ class TbtPlant:
 
     def _track(self):
         """Провести пучок stride оборотов; накопить пооборотный центроид (фазовый портрет)."""
-        adv = np.asarray(self.ring.track_tbt(self.bunch.tolist(), self.stride))   # (NP, stride+1, 6)
+        adv = np.asarray(self.ring.track_tbt(self.bunch.tolist(), self.stride,     # (NP, stride+1, 6); часы ядра:
+                                             turn0=self.turn - self._turn_origin))  # t = 0 — конец settle
         self.bunch = adv[:, self.stride, :]
         self.long_tbt = adv[:, 1:, 4:6].copy()                # продольные (t, δ) по оборотам — портрет ВЧ
         rf = self.ring.rf
@@ -560,8 +592,10 @@ class TbtPlant:
         self._last_kick = None; self.centroid_tbt = []; self._amp = self.dist_amp
         self._buf.clear(); self._snap_buf.clear(); self._t = 0.0   # возмущение держим в t=0 на время декогеренции
         self._sync_noise(state)                               # подхватить закон шума из доски (state.noise)
+        self._apply_rf_waves()                                # тоны шума ВЧ — непрерывно в ядре
         self._apply(state)                                    # корректоры=0 + возмущение
         n_settle = max(0, int(round(self.settle_turns / self.stride)))
+        self._turn_origin = n_settle * self.stride            # t = 0 часов ядра — конец декогеренции
         for _ in range(n_settle):                             # декогеренция бетатрона к искажённой орбите
             self._track()
         self._measure(state, self._snapshot())

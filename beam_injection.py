@@ -30,6 +30,10 @@ theta_x_rad;theta_y_rad;delay_s;period_s;note — пиковый удар, за�
 py += θy·f(τ) в канонике, τ = T/c − delay; T — абсолютное время опыта в c·t (м) с момента, когда опорная
 частица пересекла старт на пролёте 0 (начально T = ct частицы; копится Δt_raw/β(δ), портал мгновенный).
 Кикер в плоскости финиша (у кольца — старта) бьёт в конце пролёта, в старте разомкнутой линии — в начале.
+Форма wave (инструмент 5 обзора) — сигнал опыта kicker_timing.wave_id из waveforms.csv (synchrotronsim.waveforms):
+f(τ) = w(τ) на [0, D] — AC-диполь, свип частоты, произвольный импульс. Шум от импульса к импульсу у любой формы
+(kicker_timing: amp_jitter — СКО амплитуды, отн.; time_jitter_s — СКО момента; jitter_seed): у импульса
+n = ⌊τ/period⌋ (один импульс — 0) τ ← τ − σ_t·g(2n+1), f ← f·(1 + σ_a·g(2n)), g = waveforms.gauss_at(seed, ·).
 
 Положение плоскости в линии (locate_plane): промежуток между элементами (включая шов кольца), где опорная
 прямая [выход mags[i] → вход mags[i+1]] пересекает плоскость по направлению нормали, ближайший к её точке;
@@ -47,8 +51,9 @@ FINISH_COLS = ("finish_x", "finish_y", "finish_z", "finish_nx", "finish_ny", "fi
 LOCAL_COLS = ("x", "xp", "y", "yp", "ct", "delta")
 CAVITY_COLS = ("cavity_id", "lattice_id", "x", "y", "z", "nx", "ny", "nz", "volt_share", "note")
 KICKER_COLS = ("kicker_id", "lattice_id", "x", "y", "z", "nx", "ny", "nz", "shape", "duration_s", "rise_s", "note")
-TIMING_COLS = ("exp_id", "kicker_id", "theta_x_rad", "theta_y_rad", "delay_s", "period_s", "note")
-PULSE_SHAPES = ("half_sine", "trapezoid")
+TIMING_COLS = ("exp_id", "kicker_id", "theta_x_rad", "theta_y_rad", "delay_s", "period_s", "wave_id", "amp_jitter",
+               "time_jitter_s", "jitter_seed", "note")
+PULSE_SHAPES = ("half_sine", "trapezoid", "wave")
 SEAM_TOL = 1e-3                                  # шов замкнут: отрезок выход→вход вдоль осей (рад) — классификация
 
 
@@ -184,16 +189,32 @@ class KickerNode(PlaneMagnet):
         self.duration = float(spec["duration"]); self.rise = float(spec["rise"])
         self.theta_x = float(spec["theta_x"]); self.theta_y = float(spec["theta_y"])
         self.delay = float(spec["delay"]); self.period = spec["period"]
+        self.wave = spec.get("wave")
+        self.amp_jitter = float(spec.get("amp_jitter") or 0.0); self.time_jitter = float(spec.get("time_jitter") or 0.0)
+        self.jitter_seed = int(spec.get("jitter_seed") or 0)
         self.s_k = 0.0
         self.dev = f"PULSE_KICKER_{self.kicker_id}"; self.devs = [self.dev]
 
     def amplitude(self, T):
+        from synchrotronsim.waveforms import gauss_at
         tau = T / C - self.delay
+        n = 0
+        jit = self.amp_jitter != 0.0 or self.time_jitter != 0.0
         if self.period is not None:
             if tau < 0.0:
                 return 0.0
+            if jit:
+                n = int(math.floor(tau / self.period))
             tau = math.fmod(tau, self.period)
-        return pulse_shape(self.shape, self.duration, self.rise, tau)
+        if self.time_jitter != 0.0:
+            tau = tau - self.time_jitter * gauss_at(self.jitter_seed, 2 * n + 1)
+        if self.shape == "wave":
+            f = 0.0 if (tau < 0.0 or tau > self.duration) else self.wave(tau)
+        else:
+            f = pulse_shape(self.shape, self.duration, self.rise, tau)
+        if self.amp_jitter != 0.0 and f != 0.0:
+            f = f * (1.0 + self.amp_jitter * gauss_at(self.jitter_seed, 2 * n))
+        return f
 
     def kick(self, st, T):
         f = self.amplitude(T)
@@ -255,6 +276,7 @@ def load_kickers(lattice, exp_id):
         return []
     hw = {r.get("kicker_id"): r for r in _rows("pulsed_kickers.csv") if r.get("lattice_id") == str(lattice)}
     out = []
+    waves = None
     for r in timing:
         kid = r.get("kicker_id")
         h = hw.get(kid)
@@ -277,9 +299,23 @@ def load_kickers(lattice, exp_id):
         period = _num(r.get("period_s"))
         if period is not None and not period >= D:
             raise ValueError(f"kicker_timing: опыт {exp_id}, кикер {kid} — период {period} с короче импульса {D} с")
+        wave = None
+        if shape == "wave":                                       # сигнал опыта (waveforms.csv)
+            wid = (r.get("wave_id") or "").strip()
+            if not wid:
+                raise ValueError(f"kicker_timing: кикер {kid} формы wave — нужен wave_id")
+            if waves is None:
+                from synchrotronsim.waveforms import load_waves
+                waves = load_waves(mt.TB)
+            if wid not in waves:
+                raise ValueError(f"kicker_timing: нет сигнала {wid} в waveforms.csv")
+            wave = waves[wid]
+        js = (r.get("jitter_seed") or "").strip()
         out.append(dict(kicker_id=kid, center=pl[0], normal=pl[1], shape=shape, duration=D, rise=rise,
                         theta_x=_num(r.get("theta_x_rad")) or 0.0, theta_y=_num(r.get("theta_y_rad")) or 0.0,
-                        delay=_num(r.get("delay_s")) or 0.0, period=period))
+                        delay=_num(r.get("delay_s")) or 0.0, period=period, wave=wave,
+                        amp_jitter=_num(r.get("amp_jitter")) or 0.0, time_jitter=_num(r.get("time_jitter_s")) or 0.0,
+                        jitter_seed=int(js) if js not in ("", "-") else 0))
     return out
 
 

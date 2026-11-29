@@ -98,10 +98,11 @@ std::shared_ptr<const std::vector<mc::CavitySpec>> cavs_of(const std::vector<Cav
     return out;
 }
 
-// Импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny nz)] — как строка PULSES
-// сервера; shape 0 — полусинус, 1 — трапеция; period ≤ 0 — один импульс.
+// Импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny nz, ext)] — как строка PULSES
+// сервера; shape 0 — полусинус, 1 — трапеция, 2 — сигнал; period ≤ 0 — один импульс. ext — [] или
+// [σ_a, σ_t, зерно, плоский сигнал…] (шум от импульса к импульсу и сигнал формы wave, synchrotronsim.modes).
 using KickTuple = std::tuple<std::string, int, double, double, double, double, double, double,
-                             double, double, double, double, double, double>;
+                             double, double, double, double, double, double, std::vector<double>>;
 std::vector<mc::KickerPulse> kicks_of(const std::vector<KickTuple>& ks) {
     std::vector<mc::KickerPulse> out;
     for (const auto& t : ks) {
@@ -110,6 +111,12 @@ std::vector<mc::KickerPulse> kicks_of(const std::vector<KickTuple>& ks) {
         k.period = std::get<7>(t) > 0 ? std::get<7>(t) : -1.0;
         k.pl.c = { std::get<8>(t), std::get<9>(t), std::get<10>(t) };
         k.pl.n = { std::get<11>(t), std::get<12>(t), std::get<13>(t) };
+        const std::vector<double>& e = std::get<14>(t);
+        if (!e.empty()) {
+            if (e.size() < 3) throw std::runtime_error("кикер " + k.id + ": ext — [σ_a, σ_t, зерно, сигнал…]");
+            k.amp_jit = e[0]; k.time_jit = e[1]; k.jit_seed = (uint64_t)e[2];
+            if (e.size() > 3) k.wave = mc::waveFromFlat(e.data() + 3, e.size() - 3);
+        }
         out.push_back(k);
     }
     return out;
@@ -180,8 +187,9 @@ struct Ring {
         uint64_t rq = R.requests; int th = R.threads;
         mc::RingConfig cfg = R.cfg;
         auto ks = R.kick_spec; auto ap = R.ap_spec; bool ap_set = R.ap_set;
+        mc::RfMod rm = R.rfmod;                                     // модуляция ВЧ — как ВЧ, переживает RESET
         R = s.R;
-        R.requests = rq; R.cfg = cfg; R.threads = th;
+        R.requests = rq; R.cfg = cfg; R.threads = th; R.rfmod = std::move(rm);
         R.updateRf();
         if (R.kick_spec != ks) { R.kick_spec = ks; R.setupEvents(); }
         if (R.ap_spec != ap || R.ap_set != ap_set) {                // камеры, заданные после снимка, переживают RESET
@@ -319,6 +327,13 @@ struct Ring {
     void set_rf(bool on, double volt_mv, double harmonic, double phase_deg, double freq_hz) {
         std::lock_guard<std::mutex> g(mu); R.setRf(on, volt_mv, harmonic, phase_deg, freq_hz);
     }
+    // Модуляция ВЧ: плоские сигналы фазы (градусы) и относительной амплитуды; пустые — снять.
+    void set_rf_mod(const std::vector<double>& phase, const std::vector<double>& amp) {
+        mc::RfMod m;
+        if (!phase.empty()) m.phase = mc::waveFromFlat(phase.data(), phase.size());
+        if (!amp.empty()) m.amp = mc::waveFromFlat(amp.data(), amp.size());
+        std::lock_guard<std::mutex> g(mu); R.setRfMod(std::move(m));
+    }
     void reset() { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); R.build(); }
 };
 
@@ -373,7 +388,7 @@ NB_MODULE(_engine, m) {
              "Пооборотный трек со стартом с выхода элемента k (локальный импульсный аксептанс)")
         .def("track_elements", &Ring::elements, "states"_a, "turn0"_a = 0)
         .def("set_kickers", &Ring::set_kickers, "kickers"_a,
-             "импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny, nz)]; [] — убрать")
+             "импульсные кикеры: [(id, shape, D, rise, θx, θy, delay, period, cx, cy, cz, nx, ny, nz, ext)]; [] — убрать")
         .def_prop_ro("n_kickers", [](Ring& r) { return r.R.kickers.size(); })
         .def("track_bpm", &Ring::bpm_tbt, "states"_a, "turns"_a, "rows"_a, "turn0"_a = 0,
              "Пооборотные состояния в строках rows (возрастают; как строки track_elements): (n, turns, |rows|, 6), NaN после потери")
@@ -399,6 +414,9 @@ NB_MODULE(_engine, m) {
         .def("set_nsl", &Ring::set_nsl, "indices"_a, "n"_a,
              "срезы сектор/кик-тела у элементов (на лету, как nsl_dev при сборке)")
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
+        .def("set_rf_mod", &Ring::set_rf_mod, "phase"_a, "amp"_a,
+             "модуляция ВЧ по абсолютному времени: плоские сигналы фазы (град) и отн. амплитуды; [] — снять")
+        .def_prop_ro("rf_mod_on", [](Ring& r) { return r.R.rfmod.on(); })
         .def("reset", &Ring::reset)
         .def_prop_ro("n_mag", [](Ring& r) { return r.R.mags.size(); })
         .def_prop_ro("n_pieces", [](Ring& r) { return r.R.pieces.size(); })

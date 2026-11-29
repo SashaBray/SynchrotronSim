@@ -467,10 +467,192 @@ inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) 
     return out;
 }
 
+// ---- Сигналы во времени (synchrotronsim.waveforms.Wave — дословно та же арифметика) -------------------------
+// w(t) = env(t)·[Σ_i A_i·sin(2π(f_i·τ_i + ½·ḟ_i·τ_i²) + φ_i) + table(t)],  τ_i = t − t_ref,i;  t — секунды.
+// env — окно (t_on, rise, flat, fall): 0 до t_on, подъём за rise, плато flat, спад за fall, 0 после; подъём и спад
+// линейные (env = 1) или «приподнятый косинус» sin²(π/2·u) (env = 2); env = 0 — окна нет (≡ 1).
+// table — равномерная сетка (t0, dt, v[0..n−1]), линейная интерполяция; вне сетки 0, periodic — по модулю n·dt.
+// Плоская упаковка (Python Wave.flat ↔ waveFromFlat): [n_tone, (A, f, ḟ, φ, t_ref)×n_tone, env, t_on, rise, flat,
+// fall, n_v, t0, dt, periodic, v…].
+struct Wave {
+    std::vector<double> tone;                        // по 5 на тон: A, f (Гц), ḟ (Гц/с), φ (рад), t_ref (с)
+    int env = 0; double t_on = 0, rise = 0, flat = 0, fall = 0;
+    double t0 = 0, dt = 0; bool periodic = false; std::vector<double> v;
+    bool empty() const { return tone.empty() && v.empty(); }
+    double envelope(double t) const {
+        if (env == 0) return 1.0;
+        const double PI = 3.14159265358979323846;
+        double u = t - t_on, e;
+        if (u < 0.0) return 0.0;
+        if (u < rise) e = u / rise;
+        else if (u <= rise + flat) return 1.0;
+        else if (u < rise + flat + fall) e = 1.0 - (u - rise - flat) / fall;
+        else return 0.0;
+        if (env == 2) { double s = std::sin(0.5 * PI * e); return s * s; }
+        return e;
+    }
+    double table(double t) const {
+        size_t n = v.size();
+        if (n == 0) return 0.0;
+        double u = (t - t0) / dt;
+        if (periodic) {
+            u = std::fmod(u, (double)n);
+            if (u < 0.0) u = u + (double)n;
+            double fi = std::floor(u); size_t i = (size_t)fi; if (i >= n) i = n - 1;
+            double fr = u - fi; size_t j = (i + 1) % n;
+            return v[i] + (v[j] - v[i]) * fr;
+        }
+        if (!(u >= 0.0) || u > (double)(n - 1)) return 0.0;
+        double fi = std::floor(u); size_t i = (size_t)fi;
+        if (i >= n - 1) return v[n - 1];
+        return v[i] + (v[i + 1] - v[i]) * (u - fi);
+    }
+    double operator()(double t) const {
+        const double PI = 3.14159265358979323846;
+        double e = envelope(t);
+        if (e == 0.0) return 0.0;
+        double s = 0.0;
+        for (size_t k = 0; k + 4 < tone.size(); k += 5) {
+            double tau = t - tone[k + 4];
+            s = s + tone[k] * std::sin(2.0 * PI * (tone[k + 1] * tau + 0.5 * tone[k + 2] * tau * tau) + tone[k + 3]);
+        }
+        if (!v.empty()) s = s + table(t);
+        return e * s;
+    }
+};
+
+inline Wave waveFromFlat(const double* a, size_t n) {
+    Wave w; size_t p = 0;
+    auto need = [&](size_t k) { if (p + k > n) throw std::runtime_error("сигнал: обрыв плоской упаковки"); };
+    need(1); size_t nt = (size_t)a[p++];
+    need(5 * nt); w.tone.assign(a + p, a + p + 5 * nt); p += 5 * nt;
+    need(5); w.env = (int)a[p]; w.t_on = a[p + 1]; w.rise = a[p + 2]; w.flat = a[p + 3]; w.fall = a[p + 4]; p += 5;
+    if (w.env < 0 || w.env > 2) throw std::runtime_error("сигнал: окно 0 (нет), 1 (линейное), 2 (косинус)");
+    if (w.env && (w.rise < 0 || w.flat < 0 || w.fall < 0)) throw std::runtime_error("сигнал: подъём/плато/спад < 0");
+    need(4); size_t nv = (size_t)a[p]; w.t0 = a[p + 1]; w.dt = a[p + 2]; w.periodic = a[p + 3] != 0.0; p += 4;
+    need(nv); w.v.assign(a + p, a + p + nv); p += nv;
+    if (nv && !(w.dt > 0)) throw std::runtime_error("сигнал: шаг таблицы dt должен быть > 0");
+    if (p != n) throw std::runtime_error("сигнал: лишние числа в плоской упаковке");
+    return w;
+}
+
+// Безсостоятельный нормальный шум: g(seed, i) — Бокс–Мюллер из двух равномерных splitmix64(seed, 2i), (…, 2i+1).
+// Одно правило у ядра и Python (synchrotronsim.waveforms.gauss_at): шум кикеров от импульса к импульсу.
+inline uint64_t splitmix64(uint64_t z) {
+    z = z + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+inline double unitAt(uint64_t seed, uint64_t i) {                     // (0, 1), шаг 2⁻⁵³
+    return ((double)(splitmix64(seed ^ (0xD1B54A32D192ED03ULL * (i + 1))) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+inline double gaussAt(uint64_t seed, uint64_t i) {
+    const double PI = 3.14159265358979323846;
+    double u1 = unitAt(seed, 2 * i), u2 = unitAt(seed, 2 * i + 1);
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * PI * u2);
+}
+
+// Таблица сигналов БД (waveforms.csv: wave_id; kind tone|chirp|table; amp; freq_hz; freq_end_hz; phase_deg; t_ref_s;
+// duration_s; env none|linear|cosine; t_on_s; rise_s; flat_s; fall_s; samples_file; periodic) — как
+// synchrotronsim.waveforms.load_waves. Строки одного wave_id складываются; окно — общее для сигнала.
+// chirp: частота f → f_end за duration_s от t_ref (ḟ = (f_end − f)/duration). table: файл отсчётов
+// tables/<samples_file> (столбцы t_s;value, шаг равномерный). Нет файла таблицы ⇒ пусто.
+inline std::map<std::string, Wave> readWaves(const std::string& ws) {
+    std::map<std::string, Wave> out;
+    std::ifstream probe(ws + "tables/waveforms.csv");
+    if (!probe) return out;
+    probe.close();
+    const double PI = 3.14159265358979323846;
+    Table t = readTable(ws + "tables/waveforms.csv");
+    auto num = [](const std::string& s, double d) { return (s.empty() || s == "-") ? d : std::stod(s); };
+    std::map<std::string, std::vector<double>> envs;
+    for (auto& r : t.rows) {
+        std::string id = cell(r, t.col("wave_id"));
+        if (id.empty()) continue;
+        Wave& w = out[id];
+        std::string kind = cell(r, t.col("kind"));
+        for (auto& ch : kind) ch = (char)std::tolower((unsigned char)ch);
+        double A = num(cell(r, t.col("amp")), 0.0), f = num(cell(r, t.col("freq_hz")), 0.0);
+        double ph = num(cell(r, t.col("phase_deg")), 0.0) * PI / 180.0, tr = num(cell(r, t.col("t_ref_s")), 0.0);
+        if (kind == "tone" || kind == "chirp") {
+            double fd = 0.0;
+            if (kind == "chirp") {
+                double T = num(cell(r, t.col("duration_s")), 0.0);
+                if (!(T > 0)) throw std::runtime_error("waveforms: у chirp " + id + " duration_s должна быть > 0");
+                fd = (num(cell(r, t.col("freq_end_hz")), f) - f) / T;
+            }
+            double tn[5] = { A, f, fd, ph, tr };
+            w.tone.insert(w.tone.end(), tn, tn + 5);
+        } else if (kind == "table") {
+            if (!w.v.empty()) throw std::runtime_error("waveforms: у сигнала " + id + " больше одной таблицы");
+            std::string fn = cell(r, t.col("samples_file"));
+            Table s = readTable(ws + "tables/" + fn);
+            int ct = s.col("t_s"), cv = s.col("value");
+            if (ct < 0 || cv < 0 || s.rows.size() < 2)
+                throw std::runtime_error("waveforms: таблица " + fn + " — нужны столбцы t_s;value и ≥ 2 отсчёта");
+            double a0 = std::stod(cell(s.rows[0], ct)), a1 = std::stod(cell(s.rows[1], ct));
+            w.t0 = a0; w.dt = a1 - a0;
+            if (!(w.dt > 0)) throw std::runtime_error("waveforms: таблица " + fn + " — шаг по времени ≤ 0");
+            double sc = (cell(r, t.col("amp")).empty() || cell(r, t.col("amp")) == "-") ? 1.0 : A;
+            for (auto& q : s.rows) w.v.push_back(sc * std::stod(cell(q, cv)));
+            std::string per = cell(r, t.col("periodic"));
+            w.periodic = (per == "1" || per == "true" || per == "yes");
+        } else {
+            throw std::runtime_error("waveforms: сигнал " + id + " — неизвестный вид " + kind + " (tone, chirp, table)");
+        }
+        std::string en = cell(r, t.col("env"));
+        for (auto& ch : en) ch = (char)std::tolower((unsigned char)ch);
+        if (!en.empty() && en != "none" && en != "-") {
+            int ek = (en == "linear") ? 1 : (en == "cosine" ? 2 : -1);
+            if (ek < 0) throw std::runtime_error("waveforms: окно " + en + " (none, linear, cosine)");
+            std::vector<double> e = { (double)ek, num(cell(r, t.col("t_on_s")), 0.0), num(cell(r, t.col("rise_s")), 0.0),
+                                      num(cell(r, t.col("flat_s")), 0.0), num(cell(r, t.col("fall_s")), 0.0) };
+            auto it = envs.find(id);
+            if (it != envs.end() && it->second != e)
+                throw std::runtime_error("waveforms: у сигнала " + id + " разные окна в строках");
+            envs[id] = e;
+            w.env = ek; w.t_on = e[1]; w.rise = e[2]; w.flat = e[3]; w.fall = e[4];
+        }
+    }
+    return out;
+}
+
+// Модуляция ВЧ опыта: фаза (градусы, к φ) и относительная амплитуда (V·(1 + a)) по абсолютному времени опыта T/c.
+// Источник — rf_modulation.csv (exp_id; channel phase_deg|amp_rel; wave_id) или клиент (RFMOD / Ring.set_rf_mod).
+struct RfMod {
+    Wave phase, amp;
+    bool on() const { return !phase.empty() || !amp.empty(); }
+};
+
+inline RfMod readRfMod(const std::string& ws, int exp) {
+    RfMod m;
+    std::ifstream probe(ws + "tables/rf_modulation.csv");
+    if (!probe || exp < 0) return m;
+    probe.close();
+    Table t = readTable(ws + "tables/rf_modulation.csv");
+    std::map<std::string, Wave> waves;
+    bool loaded = false, has_ph = false, has_am = false;
+    for (auto& r : t.rows) {
+        if (cell(r, t.col("exp_id")) != std::to_string(exp)) continue;
+        if (!loaded) { waves = readWaves(ws); loaded = true; }
+        std::string ch = cell(r, t.col("channel")), id = cell(r, t.col("wave_id"));
+        auto it = waves.find(id);
+        if (it == waves.end()) throw std::runtime_error("rf_modulation: нет сигнала " + id + " в waveforms.csv");
+        if (ch == "phase_deg") { if (has_ph) throw std::runtime_error("rf_modulation: два сигнала фазы у опыта"); m.phase = it->second; has_ph = true; }
+        else if (ch == "amp_rel") { if (has_am) throw std::runtime_error("rf_modulation: два сигнала амплитуды у опыта"); m.amp = it->second; has_am = true; }
+        else throw std::runtime_error("rf_modulation: канал " + ch + " (phase_deg, amp_rel)");
+    }
+    return m;
+}
+
 // ---- Импульсные кикеры (beam_injection.KickerNode / load_kickers) ----------------------------------------
-// «Железо» — pulsed_kickers.csv (по lattice_id: плоскость, shape half_sine|trapezoid, duration_s, rise_s), импульс —
-// kicker_timing.csv (по exp_id: theta_x_rad, theta_y_rad, delay_s, period_s). Удар (elegant KICKER при L = 0):
+// «Железо» — pulsed_kickers.csv (по lattice_id: плоскость, shape half_sine|trapezoid|wave, duration_s, rise_s), импульс —
+// kicker_timing.csv (по exp_id: theta_x_rad, theta_y_rad, delay_s, period_s; wave_id — сигнал формы wave;
+// amp_jitter, time_jitter_s, jitter_seed — шум от импульса к импульсу). Удар (elegant KICKER при L = 0):
 // px += θx·f(τ), py += θy·f(τ), τ = T/c − delay (с периодом — по модулю), T — абсолютное время опыта (c·t, м).
+// wave: f(τ) = w(τ) на [0, D] (AC-диполь, свип частоты, произвольная форма). Шум импульса n (n = ⌊τ/period⌋,
+// один импульс — 0): τ ← τ − σ_t·g(seed, 2n+1), f ← f·(1 + σ_a·g(seed, 2n)) — gaussAt, одинаково с Python.
 inline double pulseShape(int shape, double D, double rise, double tau) {
     const double PI = 3.14159265358979323846;
     if (tau < 0.0 || tau > D) return 0.0;
@@ -483,12 +665,24 @@ inline double pulseShape(int shape, double D, double rise, double tau) {
 }
 
 struct KickerPulse {
-    std::string id; PlaneSpec pl; int shape = 0;                        // 0 half_sine, 1 trapezoid
+    std::string id; PlaneSpec pl; int shape = 0;                        // 0 half_sine, 1 trapezoid, 2 wave
     double D = 0, rise = 0, thx = 0, thy = 0, delay = 0, period = -1.0, s_k = 0;   // period ≤ 0 — один импульс
+    Wave wave;                                                          // форма wave: f(τ) = w(τ) на [0, D]
+    double amp_jit = 0.0, time_jit = 0.0; uint64_t jit_seed = 0;        // σ_a (отн.), σ_t (с), зерно
     double amplitude(double T) const {
         double tau = T / C_LIGHT - delay;
-        if (period > 0) { if (tau < 0.0) return 0.0; tau = std::fmod(tau, period); }
-        return pulseShape(shape, D, rise, tau);
+        uint64_t n = 0;
+        if (period > 0) {
+            if (tau < 0.0) return 0.0;
+            if (amp_jit != 0.0 || time_jit != 0.0) n = (uint64_t)std::floor(tau / period);
+            tau = std::fmod(tau, period);
+        }
+        if (time_jit != 0.0) tau = tau - time_jit * gaussAt(jit_seed, 2 * n + 1);
+        double f;
+        if (shape == 2) f = (tau < 0.0 || tau > D) ? 0.0 : wave(tau);
+        else f = pulseShape(shape, D, rise, tau);
+        if (amp_jit != 0.0 && f != 0.0) f = f * (1.0 + amp_jit * gaussAt(jit_seed, 2 * n));
+        return f;
     }
     void apply(State& s, double T) const {
         double f = amplitude(T);
@@ -516,6 +710,7 @@ inline std::vector<KickerPulse> readKickers(const std::string& ws, int lattice, 
         hr = hw.col("rise_s");
     static const char* const C6[6] = { "x", "y", "z", "nx", "ny", "nz" };
     auto num = [](const std::string& s, double dflt) { return (s.empty() || s == "-") ? dflt : std::stod(s); };
+    std::map<std::string, Wave> waves; bool waves_loaded = false;
     for (auto* r : mine) {
         KickerPulse k; k.id = cell(*r, tk);
         const std::vector<std::string>* h = nullptr;
@@ -526,7 +721,19 @@ inline std::vector<KickerPulse> readKickers(const std::string& ws, int lattice, 
         for (auto& ch : sh) ch = (char)std::tolower((unsigned char)ch);
         if (sh.empty() || sh == "half_sine") k.shape = 0;
         else if (sh == "trapezoid") k.shape = 1;
+        else if (sh == "wave") k.shape = 2;
         else throw std::runtime_error("pulsed_kickers: кикер " + k.id + " — неизвестная форма " + sh);
+        if (k.shape == 2) {                                          // сигнал опыта (waveforms.csv)
+            std::string wid = cell(*r, tm.col("wave_id"));
+            if (wid.empty()) throw std::runtime_error("kicker_timing: кикер " + k.id + " формы wave — нужен wave_id");
+            if (!waves_loaded) { waves = readWaves(ws); waves_loaded = true; }
+            auto it = waves.find(wid);
+            if (it == waves.end()) throw std::runtime_error("kicker_timing: нет сигнала " + wid + " в waveforms.csv");
+            k.wave = it->second;
+        }
+        k.amp_jit = num(cell(*r, tm.col("amp_jitter")), 0.0);
+        k.time_jit = num(cell(*r, tm.col("time_jitter_s")), 0.0);
+        { std::string js = cell(*r, tm.col("jitter_seed")); k.jit_seed = (js.empty() || js == "-") ? 0 : (uint64_t)std::stoull(js); }
         k.D = num(cell(*h, hd), 0.0);
         if (!(k.D > 0)) throw std::runtime_error("pulsed_kickers: кикер " + k.id + " — duration_s должна быть > 0");
         k.rise = num(cell(*h, hr), 0.0);
@@ -751,29 +958,40 @@ struct RfSpec {
     double volt = 0, h = 0, design = 6000.0, c_rf = 0, phase = 0, U0 = 0, L = 0, end_share = -1.0;
     double ideal_delta = 0.0;                        // ideal: δ после резонатора = E_ideal/E_design − 1
     bool auto_phase = false;
+    RfMod mod;                                       // модуляция фазы/амплитуды по абсолютному времени (sine)
     const char* name() const { return type == IDEAL ? "ideal" : (type == SINE ? "sine" : "none"); }
     double beta(double d) const { double pc = design * (1.0 + d); return pc / std::sqrt(pc * pc + MC2_MEV * MC2_MEV); }
+    bool modOn() const { return type == SINE && mod.on(); }
     void prepare(const Injection& inj, double freq_hz, bool phase_auto, double phase_deg);
-    double kick(double d, double tau, double share) const {
+    // Tabs — абсолютное время опыта (c·t, м) в момент прохода резонатора; нужно лишь при модуляции.
+    double kick(double d, double tau, double share, double Tabs = 0.0) const {
         const double PI = 3.14159265358979323846;
-        double dE = (volt * share) * std::sin(phase + 2.0 * PI * h * tau / c_rf);
+        double dE;
+        if (mod.on()) {
+            double ts = Tabs / C_LIGHT;
+            double ph = phase + (mod.phase.empty() ? 0.0 : mod.phase(ts) * PI / 180.0);
+            double V = mod.amp.empty() ? volt : volt * (1.0 + mod.amp(ts));
+            dE = (V * share) * std::sin(ph + 2.0 * PI * h * tau / c_rf);
+        } else {
+            dE = (volt * share) * std::sin(phase + 2.0 * PI * h * tau / c_rf);
+        }
         double pc = design * (1.0 + d);
         double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
         return std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
     }
-    void atCavity(State& s, const Node& c, RfClock& k) const {
+    void atCavity(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { s.delta = ideal_delta; return; }
         if (type != SINE) return;
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
         double tau = k.t0 + k.acc - (c.s_c / L) * c_rf;
-        s.delta = kick(s.delta, tau, c.cav_share);
+        s.delta = kick(s.delta, tau, c.cav_share, Tabs);
     }
-    void endPass(State& s, RfClock& k) const {
+    void endPass(State& s, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { if (end_share > 0) s.delta = ideal_delta; return; }
         if (type != SINE) return;
         if (k.fired) s.t = k.t0 + (k.acc + (s.t - k.raw) / beta(s.delta)) - c_rf;
         else s.t = k.t0 + (s.t - k.t0) / beta(s.delta) - c_rf;
-        if (end_share > 0) s.delta = kick(s.delta, s.t, end_share);
+        if (end_share > 0) s.delta = kick(s.delta, s.t, end_share, Tabs);
     }
 };
 
@@ -791,11 +1009,12 @@ inline State lineTurn(const Injection& inj, State s, const RfSpec* rf = nullptr,
         s = nd.body(s, rng);
         checkAperture(nd, s, 2, L, g);
         ++g;
+        double T = 0.0;
         if (kc && (nd.kicker || nd.cavity)) {                  // часы кикеров — до кика резонатора
-            double T = kc->advance(s);
+            T = kc->advance(s);
             if (nd.kicker) inj.kickers[nd.kick_idx].apply(s, T);
         }
-        if (nd.cavity && rf) rf->atCavity(s, nd, *k);
+        if (nd.cavity && rf) rf->atCavity(s, nd, *k, T);       // T — абсолютное время (модуляция ВЧ)
         prev = &nd.fr_out;
     }
     if (L) L->elem = g;
@@ -838,14 +1057,15 @@ struct TrackResult { State final_state; int surv_turns; bool lost; };
 inline TrackResult trackParticle(const Injection& inj, const State& st0, int n_turns, const RfSpec& rf,
                                  IsrRng* rng = nullptr) {
     State s = st0; int done = 0; RfClock k;
-    bool kick = !inj.kickers.empty(); KickClock kc; kc.design = inj.design; double T = s.t;   // T — абсолютное время
+    bool kick = !inj.kickers.empty() || rf.modOn();            // часы — у кикеров и у модуляции ВЧ
+    KickClock kc; kc.design = inj.design; double T = s.t;      // T — абсолютное время
     try {
         for (int turn = 0; turn < n_turns; ++turn) {
             k.start(s.t);
             if (kick) kickPassBegin(inj, s, kc, T);
             s = lineTurn(inj, s, &rf, &k, kick ? &kc : nullptr, rng);
             if (kick) T = kickPassEnd(inj, s, kc);
-            rf.endPass(s, k);
+            rf.endPass(s, k, T);
             done = turn + 1;
         }
     } catch (const ParticleLost&) {
@@ -862,7 +1082,8 @@ struct LongResult { std::vector<std::array<double, 4>> tt; int surv_turns = 0; S
 inline LongResult trackLong(const Injection& inj, const State& st0, int n_turns, const RfSpec& rf,
                             IsrRng* rng = nullptr) {
     LongResult r; State s = st0; RfClock k; Loss* L = &r.loss;
-    bool kick = !inj.kickers.empty(); KickClock kc; kc.design = inj.design; double T = s.t;   // T — абсолютное время
+    bool kick = !inj.kickers.empty() || rf.modOn();            // часы — у кикеров и у модуляции ВЧ
+    KickClock kc; kc.design = inj.design; double T = s.t;      // T — абсолютное время
     r.tt.push_back({ s.x, s.px, s.y, s.py });
     try {
         for (int turn = 0; turn < n_turns; ++turn) {
@@ -871,7 +1092,7 @@ inline LongResult trackLong(const Injection& inj, const State& st0, int n_turns,
             L->turn = turn;
             s = lineTurn(inj, s, &rf, &k, kick ? &kc : nullptr, rng, L);
             if (kick) T = kickPassEnd(inj, s, kc);
-            rf.endPass(s, k);
+            rf.endPass(s, k, T);
             r.tt.push_back({ s.x, s.px, s.y, s.py });
             r.surv_turns = turn + 1;
         }

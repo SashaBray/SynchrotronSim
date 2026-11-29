@@ -10,6 +10,10 @@
                          корреляция не важны. Пучок обязан набрать за оборот прежнее время h/f_RF ⇒ энергия
                          сдвигается δ ≈ −ΔC/(αc·C) — дисперсионная орбита; парирует частота ВЧ (контур rf).
                          Применяет plant (TbtPlant): эквивалентная длина ВЧ-оборота C_RF − ΔC.
+    rf_phase           — ФАЗА ВЧ, градусы (шум/тон задающего генератора, LLRF); rf_amp — ОТНОСИТЕЛЬНАЯ амплитуда
+                         напряжения ВЧ (V·(1 + a)). Одно число на резонатор. Форма tone — непрерывный сигнал ядра
+                         (модуляция ВЧ по абсолютному времени, synchrotronsim.waveforms; rf_waves), walk — сдвиг
+                         на такт (rf_offsets). Применяет plant (TbtPlant).
     У КАЖДОЙ пары (тип магнита × компонента) свой закон — разные обмотки/источники шумят по-разному.
   ФОРМА:   tone — A·sin(2πf·t+φ);   walk — случайная ломаная (кусочно-пост. скорость, рывок с частотой f).
   КОРРЕЛЯЦИЯ: independent — независимо по магнитам; girder — общая на опору (s-близость); ground — гладкая
@@ -70,9 +74,15 @@ class Disturbance:
         gid, ng = girder_groups(ring)
         nom = {c: np.array([float(getattr(ring.mags[i], a, 0.0) or 0.0) for i in range(self.n)])
                for c, a in _FNOM.items()}                    # номиналы b1/k1/k2/k3 по магнитам
-        self.pos = []; self.fld = []; self.circ = []
+        self.pos = []; self.fld = []; self.circ = []; self.rf = []
         for k, c in enumerate(spec):
             rng = np.random.default_rng(seed + 1000 * (k + 1))
+            if c["quantity"] in ("rf_phase", "rf_amp"):       # ВЧ: скаляр на резонатор
+                self.rf.append(dict(name=c["name"], q=c["quantity"], form=c["form"], amp=c["amplitude"],
+                                    f=c["freq_hz"], ph=np.radians(c["phase_deg"]), nu=1, w=np.zeros(1),
+                                    v=(rng.normal(0, c["amplitude"], 1) if c["form"] == "walk" else None),
+                                    rng=rng))
+                continue
             if c["quantity"] == "circumference":              # скаляр на кольцо: одна единица эволюции
                 self.circ.append(dict(name=c["name"], form=c["form"], amp=c["amplitude"], f=c["freq_hz"],
                                       ph=np.radians(c["phase_deg"]), nu=1, w=np.zeros(1),
@@ -143,6 +153,31 @@ class Disturbance:
         """Сдвиг длины кольца ΔC(t), м (сумма компонент quantity=circumference; 0, если их нет). Звать РАЗ за
         такт: walk продвигает интегратор."""
         return float(sum(float(self._u(c, t, dt)[0]) for c in self.circ))
+
+    def rf_waves(self):
+        """Тоны каналов ВЧ как сигналы ядра (synchrotronsim.waveforms.Wave): (фаза, град | None, амплитуда, отн. |
+        None) — модуляция ВЧ по абсолютному времени, непрерывная внутри такта."""
+        from synchrotronsim.waveforms import tone
+        out = {"rf_phase": None, "rf_amp": None}
+        for c in self.rf:
+            if c["form"] != "tone":
+                continue
+            w = tone(c["amp"], c["f"], float(np.degrees(c["ph"])))
+            out[c["q"]] = w if out[c["q"]] is None else out[c["q"]] + w
+        return out["rf_phase"], out["rf_amp"]
+
+    def rf_offsets(self, t, dt):
+        """Сдвиги ВЧ на такт от блужданий (walk): (Δφ, град; Δa, отн.). Звать РАЗ за такт."""
+        dph = dam = 0.0
+        for c in self.rf:
+            if c["form"] == "tone":
+                continue
+            u = float(self._u(c, t, dt)[0])
+            if c["q"] == "rf_phase":
+                dph += u
+            else:
+                dam += u
+        return dph, dam
 
     def field(self, t, dt):
         """{арг apply_perturb: вектор ΔK по магнитам} для компонент поля (рябь тока)."""

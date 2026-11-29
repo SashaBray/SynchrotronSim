@@ -425,6 +425,55 @@ class TestMatrixCoreRing(unittest.TestCase):
               f"удар {eff:.2e}; продолжение с turn0 {wc:.2e}")
 
 
+    def test_waveform_exciters_track_python_server(self):
+        # ВРЕМЕННЫЕ ВОЗБУДИТЕЛИ (инструмент 5 обзора) из БД: кикер формы wave (AC-диполь у νx, окно «косинус»),
+        # полусинусный кикер с шумом амплитуды и момента от импульса к импульсу, модуляция фазы ВЧ (тон) и
+        # амплитуды (таблица шума). --track ≡ Python long_trajectories (эталон) ≡ CppRing(kickers, rf_mod).
+        import exp_planes as ep
+        import beam_injection as bi
+        import matrix_tracker as mt
+        from synchrotronsim import waveforms as wf
+        X0, Y0, TURNS = 0.1, 0.05, 4
+        st = (X0 * 1e-3, 0.0, Y0 * 1e-3, 0.0, 0.0, 0.0)
+        mags = ep._mags(self.LAT26); _r, _l, s_in, s_out, C = ep._arcs(mags)
+        gaps = [k for k in range(len(mags) // 3, len(mags) - 1) if s_in[k + 1] - s_out[k] > 0.3]
+        pa = ep.plane_at_s(self.LAT26, 0.5 * (s_out[gaps[0]] + s_in[gaps[0] + 1]), mags)
+        pb = ep.plane_at_s(self.LAT26, 0.5 * (s_out[gaps[len(gaps) // 2]] + s_in[gaps[len(gaps) // 2] + 1]), mags)
+        trev = C / 299792458.0
+        rad = dict(isr="0", rf="sine", rf_voltage_mv="8", rf_harmonic="1296", rf_phase_deg="165")
+        with _temp_exp(self.EXP_T, self.LAT26, rad), _temp_kick_tables():
+            wf.db_put_wave("acd", [dict(kind="tone", amp="1", freq_hz=repr(0.2 / trev), env="cosine", t_on_s="0",
+                                        rise_s=repr(1.5 * trev), flat_s=repr(1.0 * trev), fall_s=repr(1.5 * trev))])
+            wf.db_put_wave("phm", [dict(kind="tone", amp="2", freq_hz="985"),
+                                   dict(kind="chirp", amp="0.5", freq_hz="1e4", freq_end_hz="2e4", duration_s="1e-4")])
+            wf.db_put_samples("amn", wf.white_noise(0.01, trev / 3, 10 * trev, seed=5))
+            wf.db_put_rf_mod(self.EXP_T, "phase_deg", "phm"); wf.db_put_rf_mod(self.EXP_T, "amp_rel", "amn")
+            k1 = ep.write_kicker(self.LAT26, pa, 4 * trev, shape="wave", note="тест: AC-диполь")
+            ep.write_timing(self.EXP_T, k1, 2e-6, 0.0, 0.0, wave_id="acd")
+            k2 = ep.write_kicker(self.LAT26, pb, 2e-9, note="тест: шум импульсов")
+            t1 = ep.reference_time(self.EXP_T, k2, 0)
+            ep.write_timing(self.EXP_T, k2, 0.0, 1e-6, t1 - 1e-9, period=ep.reference_time(self.EXP_T, k2, 1) - t1,
+                            amp_jitter=0.1, time_jitter=2e-10, jitter_seed=9)
+            cli, out = self._cli_one(self.EXP_T, TURNS, X0, Y0)
+            self.assertIn("rf modulation: phase wave, amplitude wave", out)
+            py = mte.long_trajectories(self.LAT26, 1, n_turns=TURNS, rf=mt.rf_spec(mt.load_radiation(self.EXP_T)),
+                                       exp_id=self.EXP_T, states_override=[st])["finals"][0]
+            K = bi.load_kickers(self.LAT26, self.EXP_T)
+            M = wf.load_rf_mod(self.EXP_T)
+        self.assertEqual([k["shape"] for k in K], ["wave", "half_sine"])
+        ring = self._ring26(radiation="mean", kickers=K, rf_mod=M).track(np.array([st]), TURNS)[0]
+        bare = self._ring26(radiation="mean").track(np.array([st]), TURNS)[0]
+        wp = float(np.max(np.abs(cli - np.array(py))))
+        wr = float(np.max(np.abs(cli - ring)))
+        eff = float(np.max(np.abs(ring - bare)[[1, 3, 5]]))
+        self.assertLess(wp, 1e-9, f"возбудители: --track vs Python {wp:.2e}")
+        # пол: те же две плоскости с нулевыми ударами и без модуляции дают 3,95e-12 за 4 об. (округление стыков в
+        # глобальных XYZ — готча «лишняя остановка на плоскости»); возбудители сверх пола не добавляют
+        self.assertLess(wr, 1e-11, f"возбудители: --track vs CppRing {wr:.2e}")
+        self.assertGreater(eff, 1e-7, "возбудители не видны")
+        print(f"  [СИЛА-26: AC-диполь + шум импульсов + модуляция φ/V ВЧ] --track vs Python {wp:.2e}, "
+              f"vs CppRing {wr:.2e}; эффект {eff:.2e}")
+
     def test_apertures_track_matches_ring_server(self):
         # Камеры (apertures.csv, временная): трекер опытов теряет частицу у того же элемента, на том же обороте и
         # в том же месте (вход), что CppRing.track_loss; строка вывода «i LOST обороты узел где имя».
@@ -493,14 +542,17 @@ def _temp_exp(exp, lattice, rad):
 
 @contextlib.contextmanager
 def _temp_kick_tables():
-    """pulsed_kickers.csv / kicker_timing.csv — по выходе как были (не было файла — удаляется)."""
+    """pulsed_kickers.csv / kicker_timing.csv / waveforms.csv / rf_modulation.csv — по выходе как были (не было
+    файла — удаляется); новые файлы отсчётов tables/waveforms/ — удаляются."""
     import matrix_tracker as mt
     saved = []
-    for n in ("pulsed_kickers.csv", "kicker_timing.csv"):
+    for n in ("pulsed_kickers.csv", "kicker_timing.csv", "waveforms.csv", "rf_modulation.csv"):
         p = os.path.join(mt.TB, n); had = os.path.exists(p)
         if had:
             shutil.copy2(p, p + ".testbak")
         saved.append((p, had))
+    wdir = os.path.join(mt.TB, "waveforms")
+    before = set(os.listdir(wdir)) if os.path.isdir(wdir) else None
     try:
         yield
     finally:
@@ -509,6 +561,11 @@ def _temp_kick_tables():
                 shutil.move(p + ".testbak", p)
             elif os.path.exists(p):
                 os.remove(p)
+        if os.path.isdir(wdir):
+            for f in set(os.listdir(wdir)) - (before or set()):
+                os.remove(os.path.join(wdir, f))
+            if before is None and not os.listdir(wdir):
+                os.rmdir(wdir)
 
 
 if __name__ == "__main__":

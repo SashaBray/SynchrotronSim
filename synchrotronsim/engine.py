@@ -36,7 +36,7 @@ import numpy as np
 
 from . import _engine as _eng_mod
 from .modes import (RADIATION, PULSE_SHAPES, radiation_flags, radiation_mode,  # noqa: F401
-                    kicker_tuples, bpm_rows)
+                    kicker_tuples, bpm_rows, rf_mod_flats)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE = os.path.join(ROOT, "workspace")
@@ -90,7 +90,8 @@ class ExtRing:
 
     def __init__(self, lattice=1, start_before_first_m=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, nsl_dev=None,
-                 machine=None, source="db", _ring=None, radiation=None, kickers=None, apertures="db"):
+                 machine=None, source="db", _ring=None, radiation=None, kickers=None, apertures="db",
+                 rf_mod=None):
         """source="db" (по умолчанию) — решётка из модели `Machine` (`synchrotronsim.db`, ws ⇒ overlay):
         C++ получает массивы и не читает диск ни при сборке, ни при RESET; machine= — готовая Machine.
         source="csv" — C++ сам читает таблицы ws (как сервер; для сверок).
@@ -103,6 +104,7 @@ class ExtRing:
         sr, isr = radiation_flags(radiation, sr, isr)
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
         self.kickers = list(kickers or [])
+        self.rf_mod = tuple(rf_mod) if rf_mod else (None, None)      # модуляция ВЧ (фаза, амплитуда): waveforms.Wave
         self.nsl = int(nsl or dn); self.order = int(order or do); self.seed = int(seed)
         self.nsl_dev = _nsl_dev_from(nsl_dev)
         self.ws = ws
@@ -135,6 +137,10 @@ class ExtRing:
             self._send_rf()
         if self.kickers:                                             # кикеры опыта переживают RESET (reset_to)
             self._r.set_kickers(kicker_tuples(self.kickers))
+        if any(w is not None for w in self.rf_mod):                  # модуляция ВЧ — тоже
+            if not self.rf:
+                raise ValueError("ExtRing: модуляция ВЧ без ВЧ (rf=None)")
+            self._r.set_rf_mod(*rf_mod_flats(*self.rf_mod))
         self._read_info()
         if isinstance(apertures, str) and apertures == "db":
             if self.source != "csv":                                 # csv — C++ прочёл apertures.csv сам
@@ -175,6 +181,15 @@ class ExtRing:
         self.kickers = list(kickers or [])
         return self
 
+    def set_rf_mod(self, phase=None, amp=None):
+        """Модуляция ВЧ (synchrotronsim.waveforms.Wave фазы в градусах и относительной амплитуды; None — канал
+        выключен) по абсолютному времени опыта; переживает RESET. Возврат self."""
+        if (phase is not None or amp is not None) and not self.rf:
+            raise ValueError("set_rf_mod: кольцо построено без ВЧ (rf=None)")
+        self._r.set_rf_mod(*rf_mod_flats(phase, amp))
+        self.rf_mod = (phase, amp)
+        return self
+
     # ---- копии и откат ----------------------------------------------------------------------------
     def clone(self):
         """Независимая копия кольца со всеми текущими возмущениями и ВЧ (для параллельной работы в потоках)."""
@@ -186,7 +201,7 @@ class ExtRing:
 
     def snapshot(self):
         """Снимок живого состояния (магниты с возмущениями, срезы, ВЧ, кикеры); вернуть — restore(snap)."""
-        return (self._r.snapshot(), dict(self.rf) if self.rf else self.rf, list(self.kickers))
+        return (self._r.snapshot(), dict(self.rf) if self.rf else self.rf, list(self.kickers), tuple(self.rf_mod))
 
     def restore(self, snap):
         """Откат к снимку без пересборки. Номер запроса (зерно ISR) не откатывается."""
@@ -195,6 +210,8 @@ class ExtRing:
         self.rf = dict(rf) if rf else rf
         if len(snap) > 2:
             self.kickers = list(snap[2])
+        if len(snap) > 3:
+            self.rf_mod = tuple(snap[3])
         return self
 
     def _read_info(self):

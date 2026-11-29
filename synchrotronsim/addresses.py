@@ -23,7 +23,7 @@
 ПСЕВДОНИМЫ прежних имён (раскладки окон, подписки, пользовательский код продолжают работать):
   drive.<aid>.<f>  → act.<aid>.<f>      (привод — бывшая область drive)
   actual.<aid>     → act.<aid>          (реализованное значение — бывшая область actual)
-  <aid> без области (corr.NNN.hkick, quad.<fam>.dk, sext.<fam>.dk2, oct.<fam>.dk3, rf.freq) → act.<aid>
+  <aid> без области (corr.NNN.hkick, quad.<fam>.dk, sext.<fam>.dk2, oct.<fam>.dk3, rf.freq, rf.phase) → act.<aid>
 `canonical(addr)` приводит любой адрес к канонической форме; `resolve`/`meta` принимают и старые имена.
 
 `resolve` ВСЕГДА возвращает сериализуемое (float | bool | list[float] | None): через шов Link не ходят ни
@@ -127,7 +127,8 @@ def canonical(addr: str) -> str:
         return "act." + rest
     if head in ACTUATOR_TYPES and rest:
         return "act." + addr
-    if addr == "rf.freq" or (head == "rf" and rest.startswith("freq.") and rest[5:] in DRIVE_FIELDS):
+    if addr in ("rf.freq", "rf.phase") or (head == "rf" and any(
+            rest.startswith(p + ".") and rest[len(p) + 1:] in DRIVE_FIELDS for p in ("freq", "phase"))):
         return "act." + addr
     return addr
 

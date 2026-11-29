@@ -24,6 +24,7 @@
 //     (DK — k1 и k1v вместе, как возбуждение квадруполя; DKV — только вертикальный k1v)
 //   BSCALE j f → OK 0: угол и грани изгиба j = f × исходные, рамки заново (живой зазор: поле полюсов ИД ∝ K)
 //   RF on volt_mv harmonic phase_deg freq_hz → OK 0 (параметры ВЧ на лету; переживает RESET)
+//   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
 //
@@ -39,6 +40,12 @@
 // = turn0·L + t (L = C_RF при ВЧ, иначе периметр; у трекера опытов T = n·C_RF + t — то же правило), дальше
 // T копится по пролётам. Кикер в плоскости наблюдения бьёт в конце оборота. shape 0 — полусинус, 1 — трапеция;
 // period ≤ 0 — один импульс. PIECES кикеров не видит (срезы — для диффузии квантового излучения).
+// shape 2 — сигнал (Wave): строка PULSES продолжается «aj tj seed nw», затем nw чисел плоского сигнала двоично;
+// aj/tj/seed — шум от импульса к импульсу (σ амплитуды отн., σ времени с, зерно; см. KickerPulse).
+//
+// МОДУЛЯЦИЯ ВЧ (RFMOD / Ring.set_rf_mod): фаза φ + w_φ(T/c) (градусы) и напряжение V·(1 + w_a(T/c)) на каждом
+// проходе резонатора по абсолютному времени опыта — тем же часам, что у кикеров (turn0 запроса — номер оборота).
+// Пустые сигналы — ВЧ дословно прежний. Переживает RESET.
 // Кикеры и резонаторы — одна лента «событий» промежутка в порядке хода (часы кикеров — до кика резонатора).
 //
 // АПЕРТУРЫ (камеры): у каждого магнита эллипс/прямоугольник в его рамке, проверка на входе и выходе тела
@@ -113,6 +120,7 @@ struct RingModel {
     std::shared_ptr<const std::vector<KickerPulse>> kick_spec;   // импульсные кикеры опыта; переживают RESET
     std::vector<KickerPulse> kickers;                // на кольце (узлы ev_* ссылаются по kick_idx)
     std::vector<int> kick_end;                       // кикеры в плоскости наблюдения — удар в конце оборота
+    RfMod rfmod;                                     // модуляция фазы/амплитуды ВЧ (RFMOD); переживает RESET
     std::shared_ptr<const std::vector<Aperture>> ap_spec;   // камеры от клиента (ap_set; пусто — без камер)
     bool ap_set = false;                             // false ⇒ из apertures.csv при чтении таблиц ws
     uint64_t requests = 0;
@@ -182,7 +190,8 @@ struct RingModel {
     // Импульсные кикеры опыта (замена набора; пусто — убрать). Магниты и их возмущения не трогаются.
     void setKickers(std::vector<KickerPulse> k) {
         for (const KickerPulse& p : k) {
-            if (p.shape != 0 && p.shape != 1) throw std::runtime_error("кикер " + p.id + ": форма 0 (half_sine) или 1 (trapezoid)");
+            if (p.shape < 0 || p.shape > 2) throw std::runtime_error("кикер " + p.id + ": форма 0 (half_sine), 1 (trapezoid) или 2 (wave)");
+            if (p.shape == 2 && p.wave.empty()) throw std::runtime_error("кикер " + p.id + ": форма wave без сигнала");
             if (!(p.D > 0)) throw std::runtime_error("кикер " + p.id + ": длительность должна быть > 0");
             if (p.shape == 1 && (p.rise < 0 || 2.0 * p.rise > p.D)) throw std::runtime_error("кикер " + p.id + ": фронт вне [0; D/2]");
             if (p.period > 0 && !(p.period >= p.D)) throw std::runtime_error("кикер " + p.id + ": период короче импульса");
@@ -192,6 +201,10 @@ struct RingModel {
         setupEvents();
     }
     bool kickOn() const { return !kickers.empty(); }
+    bool rfModOn() const { return cfg.rf && rfmod.on(); }
+    // Абсолютные часы опыта нужны кикерам и модуляции ВЧ.
+    bool clockOn() const { return kickOn() || rfModOn(); }
+    void setRfMod(RfMod m) { rfmod = std::move(m); }
     // Камеры магнитов (по одной на магнит; пусто — снять). Заменяют apertures.csv; переживают RESET.
     void setApertures(std::vector<Aperture> a) {
         if (!a.empty() && a.size() != mags.size()) throw std::runtime_error("APERTURES: нужна одна камера на магнит");
@@ -283,9 +296,18 @@ struct RingModel {
     }
 
     // RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются — Ring.rf_kick.
-    double rfKick(double t, double d, double share = 1.0) const {
+    // Tabs — абсолютное время прохода (c·t, м): при модуляции φ ← φ + w_φ(Tabs/c), V ← V·(1 + w_a(Tabs/c)).
+    double rfKick(double t, double d, double share = 1.0, double Tabs = 0.0) const {
         const double PI = 3.14159265358979323846;
-        double dE = (cfg.volt_mv * share) * std::sin(cfg.phase_deg * PI / 180.0 + 2.0 * PI * cfg.harmonic * t / c_rf);
+        double dE;
+        if (rfmod.on()) {
+            double ts = Tabs / C_LIGHT;
+            double ph = cfg.phase_deg + (rfmod.phase.empty() ? 0.0 : rfmod.phase(ts));
+            double V = rfmod.amp.empty() ? cfg.volt_mv : cfg.volt_mv * (1.0 + rfmod.amp(ts));
+            dE = (V * share) * std::sin(ph * PI / 180.0 + 2.0 * PI * cfg.harmonic * t / c_rf);
+        } else {
+            dE = (cfg.volt_mv * share) * std::sin(cfg.phase_deg * PI / 180.0 + 2.0 * PI * cfg.harmonic * t / c_rf);
+        }
         double pc = cfg.design_mev * (1.0 + d);
         double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
         return std::sqrt(E * E - MC2_MEV * MC2_MEV) / cfg.design_mev - 1.0;
@@ -297,10 +319,10 @@ struct RingModel {
     }
 
     // Резонатор внутри пролёта: отрезок до него → запаздывание τ, кик δ (t остаётся «сырым» путём) — Ring._kick_at.
-    void cavKick(State& s, const Node& c, RfClock& k) const {
+    void cavKick(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
         double tau = k.t0 + k.acc - (c.s_c / circumference) * c_rf;
-        s.delta = rfKick(tau, s.delta, c.cav_share);
+        s.delta = rfKick(tau, s.delta, c.cav_share, Tabs);
     }
     // Дрейф prev → события промежутка перед mags[j] (j = n — хвост до плоскости): резонаторы (при включённом ВЧ)
     // с киками и импульсные кикеры (kc ≠ nullptr) с ударами — порядок и часы как lineTurn трекера опытов.
@@ -310,20 +332,21 @@ struct RingModel {
         for (const Node& e : es) {
             if (e.cavity ? !cavOn() : !kc) continue;
             s = modified_drift(s, *prev, e.fr_in, false); prev = &e.fr_out;
-            if (kc) { double T = kc->advance(s); if (e.kicker) kickers[e.kick_idx].apply(s, T); }
-            if (e.cavity) cavKick(s, e, k);
+            double T = 0.0;
+            if (kc) { T = kc->advance(s); if (e.kicker) kickers[e.kick_idx].apply(s, T); }
+            if (e.cavity) cavKick(s, e, k, T);
         }
     }
     bool cavOn() const { return has_cav && cfg.rf; }
     // Конец оборота у плоскости: запаздывание от часов ВЧ (или периметра) и ВЧ в плоскости — как прежде.
-    void endTurn(State& s, double t0, const RfClock& k) const {
+    void endTurn(State& s, double t0, const RfClock& k, double Tabs = 0.0) const {
         if (cavOn()) {
             s.t = k.fired ? t0 + (k.acc + (s.t - k.raw) / beta(s.delta)) - c_rf
                           : t0 + (s.t - t0) / beta(s.delta) - c_rf;
-            if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share);
+            if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share, Tabs);
         } else {
             s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
-            if (cfg.rf) s.delta = rfKick(s.t, s.delta);
+            if (cfg.rf) s.delta = rfKick(s.t, s.delta, 1.0, Tabs);
         }
     }
     // Удары кикеров в плоскости наблюдения (конец оборота, до ВЧ); T ← время начала следующего оборота.
@@ -354,7 +377,7 @@ struct RingModel {
     bool turn(State& st, IsrRng* rng, double* T = nullptr, Loss* L = nullptr, Rec* rec = nullptr) const {
         double t0 = st.t;
         KickClock kc; KickClock* kp = nullptr;
-        if (T && kickOn()) { kc.design = cfg.design_mev; kc.start(st, *T); kp = &kc; }
+        if (T && clockOn()) { kc.design = cfg.design_mev; kc.start(st, *T); kp = &kc; }
         State s = st;
         const long n = (long)mags.size();
         if (cavOn() || kp) {
@@ -375,7 +398,7 @@ struct RingModel {
                 s = modified_drift(s, *prev, plane.fr_in, false);
                 if (kp) kickEnd(s, kc, T);
                 if (rec) rec->at(n, s);
-                endTurn(s, t0, k);
+                endTurn(s, t0, k, kp ? *T : 0.0);
                 if (!finite(s)) return lostNumeric(L, s);
                 st = s;
                 return true;
@@ -424,7 +447,7 @@ struct RingModel {
         try {
             const Frame* prev = &mags[k].fr_out;
             KickClock kk; KickClock* kp = nullptr;
-            if (T && kickOn()) {                                  // путь до k часы кикеров считают пройденным
+            if (T && clockOn()) {                                 // путь до k часы кикеров считают пройденным
                 kk.design = cfg.design_mev; kk.T0 = *T; kk.acc = (s.t - t0) / beta(s.delta); kk.raw = s.t; kp = &kk;
             }
             if (cavOn() || kp) {
@@ -443,7 +466,7 @@ struct RingModel {
                 passEvents(s, prev, mags.size(), kc, kp);
                 s = modified_drift(s, *prev, plane.fr_in, false);
                 if (kp) kickEnd(s, kk, T);
-                endTurn(s, t0, kc);
+                endTurn(s, t0, kc, kp ? *T : 0.0);
             } else {
                 for (size_t j = k + 1; j < mags.size(); ++j) {
                     if (L) L->elem = (long)j;
@@ -479,7 +502,7 @@ struct RingModel {
         for (long p = 0; p < (long)in.size(); ++p) {
             IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
             State s = in[p]; bool ok = true;
-            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = clockOn() ? &T : nullptr;
             for (int k = 0; k < turns && ok; ++k) ok = turn(s, r, Tp);
             if (ok) { double* o = &out[p * 6]; o[0] = s.x; o[1] = s.px; o[2] = s.y; o[3] = s.py; o[4] = s.t; o[5] = s.delta; }
         }
@@ -500,7 +523,7 @@ struct RingModel {
                 o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
             };
             put(0, s);
-            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = clockOn() ? &T : nullptr;
             for (int k = 0; k < turns; ++k) {
                 if (!turn(s, r, Tp)) break;
                 if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) break;
@@ -527,7 +550,7 @@ struct RingModel {
                 o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
             };
             put(0, s);
-            double T = (double)turn0 * clockLen() + t0; double* Tp = kickOn() ? &T : nullptr;
+            double T = (double)turn0 * clockLen() + t0; double* Tp = clockOn() ? &T : nullptr;
             if (!turnFrom(s, k, t0, r, Tp)) continue;
             if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) continue;
             put(1, s);
@@ -551,7 +574,7 @@ struct RingModel {
         for (long p = 0; p < (long)in.size(); ++p) {
             IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
             State s = in[p]; Loss L;
-            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = clockOn() ? &T : nullptr;
             int k = 0;
             for (; k < turns; ++k) {
                 if (!turn(s, r, Tp, &L)) break;
@@ -588,7 +611,7 @@ struct RingModel {
         for (long p = 0; p < (long)in.size(); ++p) {
             IsrRng rng(particleSeed(p)); IsrRng* r = cfg.isr ? &rng : nullptr;
             State s = in[p];
-            double T = (double)turn0 * clockLen() + s.t; double* Tp = kickOn() ? &T : nullptr;
+            double T = (double)turn0 * clockLen() + s.t; double* Tp = clockOn() ? &T : nullptr;
             for (int k = 0; k < turns; ++k) {
                 Rec rec{ rows.data(), nr, 0, &out[p * W + (size_t)k * nr * 6] };
                 if (!turn(s, r, Tp, nullptr, &rec)) break;
@@ -608,11 +631,11 @@ struct RingModel {
                 double* o = &out[p * row + k * 6];
                 o[0] = q.x; o[1] = q.px; o[2] = q.y; o[3] = q.py; o[4] = q.t; o[5] = q.delta;
             };
-            if (cavOn() || kickOn()) {                // события внутри: кики по пути (конец оборота — turn)
+            if (cavOn() || clockOn()) {               // события внутри: кики по пути (конец оборота — turn)
                 try {
                     RfClock k; k.start(in[p].t);
                     KickClock kc; KickClock* kp = nullptr; double T = 0.0;
-                    if (kickOn()) { kc.design = cfg.design_mev; kc.start(in[p], (double)turn0 * clockLen() + in[p].t); kp = &kc; }
+                    if (clockOn()) { kc.design = cfg.design_mev; kc.start(in[p], (double)turn0 * clockLen() + in[p].t); kp = &kc; }
                     State s = in[p]; const Frame* prev = &plane.fr_out; bool ok = true;
                     for (size_t j = 0; j < n && ok; ++j) {
                         passEvents(s, prev, j, k, kp);
@@ -844,6 +867,15 @@ inline int serveRing(RingModel& R) {
                        >> k.pl.c.x >> k.pl.c.y >> k.pl.c.z >> k.pl.n.x >> k.pl.n.y >> k.pl.n.z;
                     if (ps.fail()) throw std::runtime_error("PULSES: строка кикера — id shape D rise θx θy delay period cx cy cz nx ny nz");
                     if (!(k.period > 0)) k.period = -1.0;
+                    double seed = 0; long nw = 0;
+                    if (ps >> k.amp_jit >> k.time_jit >> seed >> nw) {          // шум и сигнал (необязательно)
+                        k.jit_seed = (uint64_t)seed;
+                        if (nw > 0) {
+                            std::vector<double> wb((size_t)nw);
+                            if (std::fread(wb.data(), sizeof(double), wb.size(), stdin) != wb.size()) { ok = false; break; }
+                            k.wave = waveFromFlat(wb.data(), wb.size());
+                        }
+                    } else { k.amp_jit = 0.0; k.time_jit = 0.0; }
                     ks.push_back(k);
                 }
                 if (!ok) break;
@@ -911,6 +943,15 @@ inline int serveRing(RingModel& R) {
                 int on; double v, h, ph, f; is >> on >> v >> h >> ph >> f;
                 if (is.fail()) throw std::runtime_error("RF: ожидается on volt_mv harmonic phase_deg freq_hz");
                 R.setRf(on != 0, v, h, ph, f); sendText({});
+            } else if (cmd == "RFMOD") {                     // модуляция ВЧ: плоские сигналы фазы и амплитуды
+                long np_, na; is >> np_ >> na;
+                if (is.fail() || np_ < 0 || na < 0) throw std::runtime_error("RFMOD: ожидается np na");
+                std::vector<double> b((size_t)(np_ + na));
+                if (!b.empty() && std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
+                RfMod m;
+                if (np_ > 0) m.phase = waveFromFlat(b.data(), (size_t)np_);
+                if (na > 0) m.amp = waveFromFlat(b.data() + np_, (size_t)na);
+                R.setRfMod(std::move(m)); sendText({});
             } else if (cmd == "RESET") {
                 R.build(); sendText({});
             } else {

@@ -208,8 +208,9 @@ def _ensure(name, cols):
 
 
 def write_kicker(lattice, plane, duration, shape="half_sine", rise=None, kicker_id=None, note=""):
-    """Импульсный кикер установки (pulsed_kickers.csv): плоскость, форма half_sine | trapezoid, длительность
-    основания duration (с), фронт = спад rise (с, трапеция). kicker_id=None ⇒ следующий свободный."""
+    """Импульсный кикер установки (pulsed_kickers.csv): плоскость, форма half_sine | trapezoid | wave (сигнал —
+    у опыта, kicker_timing.wave_id), длительность основания duration (с; у wave — окно, вне которого удара нет),
+    фронт = спад rise (с, трапеция). kicker_id=None ⇒ следующий свободный."""
     if shape not in bi.PULSE_SHAPES:
         raise ValueError(f"форма {shape!r}: допустимо {', '.join(bi.PULSE_SHAPES)}")
     if not float(duration) > 0:
@@ -270,17 +271,27 @@ def reference_time(exp_id, kicker_id, n_pass):
     return (n_pass * c_pass + nodes[0].s_k / beta0) / C_LIGHT
 
 
-def write_timing(exp_id, kicker_id, theta_x=0.0, theta_y=0.0, delay=0.0, period=None, note="", add=False):
-    """Импульс кикера в опыте (kicker_timing.csv). add=False — строки (опыт, кикер) заменяются этой."""
+def write_timing(exp_id, kicker_id, theta_x=0.0, theta_y=0.0, delay=0.0, period=None, note="", add=False,
+                 wave_id=None, amp_jitter=None, time_jitter=None, jitter_seed=None):
+    """Импульс кикера в опыте (kicker_timing.csv). add=False — строки (опыт, кикер) заменяются этой.
+    wave_id — сигнал формы wave (waveforms.csv); amp_jitter (отн.), time_jitter (с), jitter_seed — шум от
+    импульса к импульсу."""
     row = bi.experiment_row(exp_id)
-    kicker_row(int(row["lattice_id"]), kicker_id)                # кикер должен быть у решётки опыта
+    h = kicker_row(int(row["lattice_id"]), kicker_id)            # кикер должен быть у решётки опыта
+    if (h.get("shape") or "").strip().lower() == "wave" and not wave_id:
+        raise ValueError(f"кикер {kicker_id} формы wave — нужен сигнал (--wave-id)")
     _ensure(TIM, bi.TIMING_COLS)
     hdr, rows = _read(TIM)
+    hdr = list(hdr) + [c for c in bi.TIMING_COLS if c not in hdr]   # старый заголовок — дополнить новыми полями
     if not add:
         rows = [r for r in rows if not (r["exp_id"] == str(exp_id) and r["kicker_id"] == str(kicker_id))]
+    opt = lambda v, f=repr: "" if v is None else f(v)
     rows.append(dict(exp_id=str(exp_id), kicker_id=str(kicker_id), theta_x_rad=repr(float(theta_x)),
                      theta_y_rad=repr(float(theta_y)), delay_s=repr(float(delay)),
-                     period_s="" if period is None else repr(float(period)), note=note))
+                     period_s="" if period is None else repr(float(period)), wave_id=wave_id or "",
+                     amp_jitter=opt(amp_jitter, lambda v: repr(float(v))),
+                     time_jitter_s=opt(time_jitter, lambda v: repr(float(v))),
+                     jitter_seed=opt(jitter_seed, lambda v: str(int(v))), note=note))
     rows.sort(key=lambda r: (int(r["exp_id"]), r["kicker_id"]))
     _write(TIM, hdr, rows)
 
@@ -386,6 +397,10 @@ def main():
     ap.add_argument("--on-pass", type=int, help="пик импульса — на приход опорной частицы на этом пролёте")
     ap.add_argument("--offset", type=float, default=0.0, help="сдвиг пика относительно --on-pass, с")
     ap.add_argument("--period", type=float); ap.add_argument("--add", action="store_true")
+    ap.add_argument("--wave-id", help="сигнал формы wave (waveforms.csv; waveforms.py --add …)")
+    ap.add_argument("--amp-jitter", type=float, help="СКО амплитуды от импульса к импульсу, отн.")
+    ap.add_argument("--time-jitter", type=float, help="СКО момента импульса, с")
+    ap.add_argument("--jitter-seed", type=int, help="зерно шума импульсов")
     a = ap.parse_args()
     if a.fire or a.unfire:
         if a.exp is None or a.kicker_id is None:
@@ -403,7 +418,9 @@ def main():
                 delay = t_ref - D / 2.0 + a.offset
                 print(f"приход опорной частицы к кикеру {a.kicker_id} на пролёте {a.on_pass}: {t_ref:.12g} с ⇒ "
                       f"задержка {delay:.12g} с")
-            write_timing(a.exp, a.kicker_id, a.theta_x, a.theta_y, delay, a.period, a.note, a.add)
+            write_timing(a.exp, a.kicker_id, a.theta_x, a.theta_y, delay, a.period, a.note, a.add,
+                         wave_id=a.wave_id, amp_jitter=a.amp_jitter, time_jitter=a.time_jitter,
+                         jitter_seed=a.jitter_seed)
         show(a.exp)
         return
     if a.kicker or a.kicker_remove is not None:
