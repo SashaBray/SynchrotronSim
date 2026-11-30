@@ -8585,6 +8585,119 @@ class TestEdgeOrder2(unittest.TestCase):
         self.assertAlmostEqual(ch["xi_x"][1] / xi[0], 1.0, delta=2e-4)
 
 
+class TestBeamLoading(unittest.TestCase):
+    """Нагрузка пучком (synchrotronsim.beamloading, инструмент 12): равновесие жёстких сгустков — неподвижная точка
+    карты (в т. ч. с пропуском и активным резонатором); фазор равномерного заполнения ≡ замкнутой формуле; Робинсон
+    трекингом ≡ формуле (пассивный ±расстройка, активный с контуром LLRF — эффективный импеданс Z/(1 + H·Z));
+    баланс мощностей при оптимальной связи; поле внутри сгустка; swap-out."""
+
+    E, U0, AC, C, H, V1 = 6e9, 2.605823e6, 5.1266e-5, 1110.0886, 1296, 8e6
+
+    def _mb(self, fill, cavs, **kw):
+        from synchrotronsim import beamloading as bl
+        phi = math.pi - math.asin(self.U0 / self.V1)
+        kw.setdefault("ideal", dict(V=self.V1, phi=phi))
+        return bl.MultiBunch(self.E, self.U0, self.AC, self.C, self.H, fill, cavs, **kw)
+
+    @property
+    def T0(self):
+        return self.C / 299792458.0
+
+    def test_fixed_point_and_closed_form(self):
+        from synchrotronsim import beamloading as bl
+        fill = bl.uniform_fill(self.H, 0.05, self.T0)
+        mb = self._mb(fill, [bl.Cavity(n=3, R=16e6, Q0=31000, detune_hz=36e3)], sigma_delta=1e-3, tau_delta=0.016,
+                      quantum=False)
+        _, _, k, a = mb._consts(0)
+        d = np.exp(a * mb.Trf)
+        seen0 = mb.periodic_phasor(0, np.zeros(self.H), fill)[1]
+        self.assertAlmostEqual(float(seen0[0]), float(np.real(-k * fill[0] * (1 + d) / (1 - d))), delta=1e-6)
+        ref, info = mb.equilibrium(tol=1e-13)
+        mb.tau = ref[mb.bucket].copy(); mb.V[0] = mb.periodic_phasor(0, ref, fill)[0][0]
+        mb.step()
+        self.assertLess(float(np.max(np.abs(mb.tau - ref[mb.bucket]))), 1e-20)
+        self.assertLess(float(np.max(np.abs(mb.delta))), 1e-17)
+
+    def test_gap_equilibrium_with_active_cavity(self):
+        from synchrotronsim import beamloading as bl
+        I0 = 0.2
+        cav = bl.Cavity(n=1, R=26e6, Q0=36000, beta=1.42, active=True)
+        mb = self._mb(bl.train_fill(self.H, I0, self.T0, 1166), [cav], ideal=None, sigma_delta=1e-3, tau_delta=0.016,
+                      quantum=False)
+        mb.compensate(0, bl.phasor(self.V1, math.pi - math.asin(self.U0 / self.V1)), I0)
+        ref, info = mb.equilibrium(tol=1e-13)
+        self.assertGreater(float(np.ptp(ref[mb.fill > 0])), 1e-12)           # переходная нагрузка есть
+        mb.tau = ref[mb.bucket].copy(); mb.V[0] = mb.periodic_phasor(0, ref, mb.fill)[0][0]
+        mb.step()
+        self.assertLess(float(np.max(np.abs(mb.tau - ref[mb.bucket]))), 1e-19)
+        self.assertLess(float(np.max(np.abs(mb.delta))), 1e-15)
+
+    def _rate(self, mb, ref, n, amp=1e-12):
+        from scipy.signal import hilbert
+        mb.tau = ref[mb.bucket] + amp
+        A = np.empty(n)
+        for i in range(n):
+            mb.step(); A[i] = np.mean(mb.tau) - ref[0]
+        an = np.abs(hilbert(A - np.mean(A[-n // 3:])))
+        t = np.arange(n) * mb.T0
+        return float(np.polyfit(t[400:n - 400], np.log(an[400:n - 400]), 1)[0])
+
+    def test_robinson_passive(self):
+        from synchrotronsim import beamloading as bl
+        for df in (-10e3, 10e3):
+            fill = bl.uniform_fill(self.H, 0.1, self.T0)
+            mb = self._mb(fill, [bl.Cavity(n=1, R=20e6, Q0=1e4, detune_hz=df)])
+            ref, _ = mb.equilibrium(tol=1e-13)
+            Vb, _ = mb.periodic_phasor(0, ref, fill); mb.V[0] = Vb[0]
+            sl = self.V1 * mb.w * math.cos(mb.ideal["phi"] + mb.w * ref[0]) + \
+                float(np.real(1j * mb.w * Vb[0] * np.exp(1j * mb.w * ref[0])))
+            rate, _ = bl.robinson_rate(mb, 0, 0.1, sl)
+            self.assertAlmostEqual(self._rate(mb, ref, 3000) / rate, 1.0, delta=0.05)
+            self.assertEqual(np.sign(rate), np.sign(df))                    # выше ω_RF — рост, ниже — затухание
+
+    def test_active_cavity_power_and_llrf_mode0(self):
+        from synchrotronsim import beamloading as bl
+        I0 = 0.2
+        Vset = bl.phasor(self.V1, math.pi - math.asin(self.U0 / self.V1))
+        Pc = self.V1 ** 2 / (2 * 26e6)
+        for ll in (None, bl.LLRF(setpoint=Vset, kp=2.0, ki=0.05), bl.LLRF(setpoint=Vset, kp=0.0, ki=0.0, direct=1.0)):
+            cav = bl.Cavity(n=1, R=26e6, Q0=36000, beta=1 + I0 * self.U0 / Pc, active=True)
+            mb = self._mb(bl.uniform_fill(self.H, I0, self.T0), [cav], ideal=None, llrf=({0: ll} if ll else None))
+            mb.compensate(0, Vset, I0)
+            ref, _ = mb.equilibrium(tol=1e-13)
+            Vb, _ = mb.periodic_phasor(0, ref, mb.fill); mb.V[0] = Vb[0]
+            if ll is None:
+                for _ in range(50):
+                    mb.step()
+                p = mb.powers(0)                                         # оптимальная связь: отражённая — ноль
+                self.assertLess(abs(p["reflected"]), 1e-4 * p["forward"])
+                self.assertAlmostEqual(p["beam"] / (I0 * self.U0), 1.0, delta=1e-4)
+            sl = float(np.real(1j * mb.w * Vb[0] * np.exp(1j * mb.w * ref[0])))
+            rate, _ = bl.robinson_rate(mb, 0, I0, sl, ll)
+            self.assertAlmostEqual(self._rate(mb, ref, 3000, amp=0.2e-12) / rate, 1.0, delta=0.05)
+
+    def test_own_bunch_field_and_swap(self):
+        from synchrotronsim import beamloading as bl
+        fill = np.zeros(self.H); fill[5] = 1e-9
+        cav = bl.Cavity(n=3, R=16e6, Q0=31000, detune_hz=36e3)
+        mb = self._mb(fill, [cav], n_macro=2)
+        mb.tau = np.array([-10e-12, 20e-12]); mb.delta = np.zeros(2)
+        out = mb.step()
+        _, _, k, _ = mb._consts(0)
+        q = 0.5e-9
+        e1, e2 = np.exp(-3j * mb.w * -10e-12), np.exp(-3j * mb.w * 20e-12)
+        want2 = np.real((-2 * k * q * e1 - k * q * e2) * np.conj(e2))     # задний: весь передний + половина своего
+        want1 = np.real((-k * q * e1) * np.conj(e1))
+        np.testing.assert_allclose(out[0][1], [want1, want2], rtol=1e-12)
+        mb2 = self._mb(bl.uniform_fill(self.H, 0.1, self.T0), [cav], n_macro=4)
+        n0 = mb2.tau.size
+        mb2.kill(7)
+        self.assertEqual(mb2.tau.size, n0 - 4); self.assertEqual(mb2.fill[7], 0.0)
+        mb2.inject(7, 1e-10)
+        self.assertEqual(mb2.tau.size, n0); self.assertAlmostEqual(mb2.fill[7], 1e-10)
+        mb2.step()
+
+
 class TestGateway(unittest.TestCase):
     """Шлюз в пультовую (synchrotronsim.gateway, инструмент 11): soft-IOC CA на 127.0.0.1 над DemoPlant — запись
     уставки → орбита ровно на столбец отклика, контур включается по CA; shadow/twin следуют за источником по CA
