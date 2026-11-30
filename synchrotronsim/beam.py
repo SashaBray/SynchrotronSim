@@ -3,8 +3,10 @@
 
   matched_gaussian(M, n, emittances, orbit, seed) — согласованный с кольцом гауссов пучок по собственным модам
       матрицы оборота M (6×6 или 4×4): связь плоскостей учтена, моды — по симплектическому весу (как
-      ring_analysis.eigen_tunes). Состояние частицы z = orbit + Re Σ_k √(2·J_k)·e^{iφ_k}·v_k, J_k ~ Exp(ε_k),
-      φ_k ~ U[0, 2π), v_k — собственный вектор с нормировкой Im(v̄ᵀ·J·v) = 1 (тогда ⟨J_k⟩ = ε_k — эмиттанс моды).
+      ring_analysis.eigen_tunes). Состояние частицы z = orbit + Re Σ_k 2·√J_k·e^{iφ_k}·v_k, J_k ~ Exp(ε_k),
+      φ_k ~ U[0, 2π), v_k — собственный вектор с нормировкой Im(v̄ᵀ·J·v) = 1. Тогда J_k = |v̄_kᵀ·J·z|² — обычное
+      действие (x = √(2Jβ)·cos φ), и ε_k = ⟨J_k⟩ — rms-эмиттанс моды (|Im λ(Σ·J)| матрицы вторых моментов).
+      До 2026-11-30 амплитуда была √(2J): пучок выходил с rms-эмиттансом ε/2 (σ меньше в √2).
   twiss_gaussian(n, twiss, emit_x, emit_y, sigma_delta, sigma_t, center, seed) — пучок по параметрам Твисса в
       плоскости (без связи): инжектируемый пучок из бустера/канала, не согласованный с кольцом.
   from_sdds(path) — частицы из файла elegant (x xp y yp t p) → канонические состояния ядра (нужен elegant).
@@ -41,7 +43,7 @@ def symplectic_form(M):
 def eigenmodes(M):
     """Собственные моды матрицы оборота: [(λ, v)] — по моде на плоскость в порядке x, y[, z]; v нормирован так,
     что Im(v̄ᵀ·J·v) = 1 (знак Крейна положительный; J — symplectic_form(M)). Тогда у частицы z (от орбиты)
-    действие моды J_k = 2·|v̄_kᵀ·J·z|². Плоскость моды — по симплектическому весу пары координат."""
+    действие моды J_k = |v̄_kᵀ·J·z|² (x = √(2Jβ)·cos φ). Плоскость моды — по симплектическому весу пары координат."""
     M = np.asarray(M, float)
     n = M.shape[0]
     if n not in (4, 6) or M.shape != (n, n):
@@ -70,7 +72,7 @@ def eigenmodes(M):
 
 
 def matched_gaussian(M, n, emittances, orbit=None, seed=0):
-    """Согласованный гауссов пучок: emittances — (εx, εy) или (εx, εy, εz) эмиттансы мод (м·рад; εz = σδ·σt по
+    """Согласованный гауссов пучок: emittances — (εx, εy) или (εx, εy, εz) rms-эмиттансы мод (м·рад; εz = σδ·σt по
     продольной моде, м). orbit — центр (замкнутая орбита, 6 чисел; None — нули). Для 4×4 δ и t = орбите."""
     modes = eigenmodes(M)
     k = len(modes)
@@ -82,7 +84,7 @@ def matched_gaussian(M, n, emittances, orbit=None, seed=0):
     for (lam_k, v), e in zip(modes, eps):
         J = g.exponential(e, size=int(n)) if e > 0 else np.zeros(int(n))
         phi = g.uniform(0.0, 2.0 * np.pi, size=int(n))
-        z += np.real(np.sqrt(2.0 * J)[:, None] * np.exp(1j * phi)[:, None] * v[None, :])
+        z += np.real(2.0 * np.sqrt(J)[:, None] * np.exp(1j * phi)[:, None] * v[None, :])
     out = np.zeros((int(n), 6))
     if orbit is not None:
         out[:] = np.asarray(orbit, float)[:6]

@@ -5379,9 +5379,11 @@ class TestEngineExtension(unittest.TestCase):
         rel = np.abs(np.diag(S1) - np.diag(S)) / np.diag(S)
         self.assertLess(float(np.max(rel)), 0.03)
         Jm = beam.symplectic_form(M)
-        for (lam, v), e_ in zip(beam.eigenmodes(M), eps):           # эмиттанс моды: ⟨J_k⟩ = 2·⟨|v̄ᵀ J z|²⟩ = ε
+        for (lam, v), e_ in zip(beam.eigenmodes(M), eps):           # эмиттанс моды: ⟨J_k⟩ = ⟨|v̄ᵀ J z|²⟩ = ε
             a = (b - co) @ (Jm.T @ np.conj(v))
-            self.assertAlmostEqual(float(2.0 * np.mean(np.abs(a) ** 2)) / e_, 1.0, delta=0.03)
+            self.assertAlmostEqual(float(np.mean(np.abs(a) ** 2)) / e_, 1.0, delta=0.03)
+        from synchrotronsim import ramp as rp                         # и rms: |Im λ(Σ·J)| матрицы вторых моментов
+        np.testing.assert_allclose(rp.eigen_emittances(S, Jm), eps, rtol=0.03)
         t = beam.twiss_gaussian(40000, dict(betax=8.0, alphax=-1.0, betay=4.0, alphay=0.5, etax=0.02), 1e-9, 2e-10,
                                 sigma_delta=1e-3, seed=1)
         self.assertAlmostEqual(float(np.std(t[:, 2])) / np.sqrt(4.0 * 2e-10), 1.0, delta=0.02)
@@ -8583,6 +8585,142 @@ class TestEdgeOrder2(unittest.TestCase):
             r.close()
         self.assertAlmostEqual(ch["xi_y"][1] / xi[1], 1.0, delta=2e-4)
         self.assertAlmostEqual(ch["xi_x"][1] / xi[0], 1.0, delta=2e-4)
+
+
+class TestRamp(unittest.TestCase):
+    """Подъём энергии и цепочка машин (synchrotronsim.ramp, synchrotronsim.chain, инструмент 14): энергия ядра на ходу
+    ≡ сборке на этой энергии (оба бэкенда, после RESET, снимок); адиабатика без СИ (εp постоянен, σδ — продольный
+    инвариант), ν_s ≡ формуле; FSE: все магниты ×(1+ε) ⇒ δ = ε при тех же частотах; градиентное рассогласование и
+    секступоль вихревых токов ≡ интегралам первого порядка; огибающая сходится к равновесию; канал и цепочка."""
+
+    SIB = dict(lattice=2, start_before_first_m=1.4335)
+    RF = dict(volt_mv=2.5, harmonic=75, phase_deg=180.0)
+
+    def ring(self, E=450.0, radiation="off", backend=None, phase=180.0):
+        import ring_cpp as rc
+        r = rc.CppRing(nsl=8, radiation=radiation, apertures=None, design_mev=E, backend=backend,
+                       rf=dict(self.RF, phase_deg=phase), **self.SIB)
+        self.addCleanup(r.close)
+        return r
+
+    @staticmethod
+    def m6(r):
+        import ring_analysis as ra
+        co = np.asarray(ra.closed_orbit(r, dims=6), float)
+        return co, ra.one_turn_matrix(r, orbit=co)[1]
+
+    def test_energy_on_the_fly_bitwise(self):
+        Z = np.zeros((6, 6)); Z[:, 0] = np.linspace(-1e-3, 1e-3, 6); Z[:, 5] = 1e-3
+        for be in ("ext", "pipe"):
+            a = self.ring(2500.0, "quantum", be, 165.0)
+            b = self.ring(450.0, "quantum", be, 165.0)
+            b.set_energy(2500.0)
+            self.assertEqual(b.design_mev, 2500.0)
+            self.assertTrue(np.array_equal(a.track(Z, 20), b.track(Z, 20)))
+            a.apply_perturb(dks=[(5, 1e-3)]); b.apply_perturb(dks=[(5, 1e-3)])   # энергия переживает RESET
+            self.assertTrue(np.array_equal(a.track(Z, 20), b.track(Z, 20)))
+        from synchrotronsim.engine import ExtRing
+        x = ExtRing(nsl=8, radiation="mean", design_mev=450.0, rf=dict(self.RF), apertures=None, **self.SIB)
+        snap = x.snapshot()
+        x.set_energy(2500.0)
+        self.assertEqual(x._r.energy(), 2500.0)
+        x.restore(snap)
+        self.assertEqual((x.design_mev, x._r.energy()), (450.0, 450.0))
+
+    def test_adiabatic_ramp_and_nu_s(self):
+        import math
+        from synchrotronsim import beam, ramp as rp
+        r = self.ring(450.0)
+        scal = rp.RingScaling.from_ring(r)
+        co, M = self.m6(r)
+        np.testing.assert_array_equal(beam.symplectic_form(M), rp.KERNEL_J)
+        lam = np.linalg.eigvals(M)
+        nus = float(np.min(np.angle(lam[np.angle(lam) > 0]))) / (2 * math.pi)
+        self.assertAlmostEqual(nus / float(scal.nu_s(450.0, 2.5, 0.0)), 1.0, delta=1e-3)
+        st = 3e-4 * float(scal.eta(450.0)) * scal.T0 * rp.C_LIGHT / (2 * math.pi * nus)
+        Z = beam.matched_gaussian(M, 200, (20e-9, 2e-9, 3e-4 * st), orbit=co, seed=2)
+        prog = rp.EnergyProgram.cosine(450.0, 2500.0, 3000 * scal.T0)       # ~60 синхротронных периодов — адиабатично
+        rf = rp.RfProgram(volt=2.5)
+        _, rec = rp.track_ramp(r, prog, Z, rf=rf, record_every=1000)
+        self.assertEqual(r.design_mev, 2500.0)
+        p = rp.momentum(rec["E"])
+        self.assertAlmostEqual(rec["eps"][-1, 0] * p[-1] / (rec["eps"][0, 0] * p[0]), 1.0, delta=0.02)
+        self.assertAlmostEqual(rec["eps"][-1, 1] * p[-1] / (rec["eps"][0, 1] * p[0]), 1.0, delta=0.01)
+        self.assertAlmostEqual(rec["eps"][-1, 2] * rec["E"][-1] / (rec["eps"][0, 2] * rec["E"][0]), 1.0, delta=0.01)
+        env = rp.envelope(scal, prog, rf, rec["eps"][0, 0], rec["eps"][0, 1], None, eps_z0=rec["eps"][0, 2],
+                          radiation=False, n_steps=4000, n_out=50)       # огибающая: σ согласованного пучка с тем же εz
+        self.assertAlmostEqual(env["sigma_delta"][-1] * env["sigma_z"][-1] / rec["eps"][-1, 2], 1.0, delta=0.01)
+
+    def test_fse_uniform_and_quad_mistrack(self):
+        import ring_analysis as ra
+        from synchrotronsim import ramp as rp
+        r = self.ring(2500.0)
+        S = rp._strengths(r)
+        co0, M0 = self.m6(r)
+        t0 = ra.tunes_from_matrix(M0[:4, :4])
+        eps = 1e-3
+        r.apply_perturb(**rp.perturbation(S, 2500.0, 0.0, [rp.Mistrack([q[0] for q in S], eps)]))
+        co, M = self.m6(r)
+        t1 = ra.tunes_from_matrix(M[:4, :4])
+        self.assertAlmostEqual((co[5] - co0[5]) / eps, 1.0, delta=1e-4)     # пучок уходит на энергию полей
+        np.testing.assert_allclose(t1, t0, atol=1e-6)                       # динамика та же
+        quads = [q[0] for q in S if q[4] != 0.0 and not q[7]]
+        r.apply_perturb()
+        mt = rp.Mistrack(quads, 1e-4)
+        f = rp.mistrack_tune_shift(r, [mt], 2500.0)
+        r.apply_perturb(**rp.perturbation(S, 2500.0, 0.0, [mt]))
+        _, M = self.m6(r)
+        t2 = ra.tunes_from_matrix(M[:4, :4])
+        np.testing.assert_allclose(np.asarray(t2) - np.asarray(t0), f, rtol=0.01)
+
+    def test_eddy_chromaticity_and_envelope_equilibrium(self):
+        import ring_analysis as ra
+        from synchrotronsim import ramp as rp
+        r = self.ring(2500.0)
+        scal = rp.RingScaling.from_ring(r)                                  # интегралы — при ВЧ с напряжением
+        r.set_rf(volt_mv=0.0)
+        ed = rp.Eddy(sigma=1.35e6, d=1.5e-3, g=15e-3)
+        dl = np.linspace(-2e-3, 2e-3, 5)
+        c0 = ra.chromaticity(r, dl, order=2)
+        pdot = 20.0
+        r.apply_perturb(**rp.perturbation(rp._strengths(r), 2500.0, pdot * float(rp.momentum(2500.0)) ** 2 / 2500.0,
+                                          eddy=ed))
+        c1 = ra.chromaticity(r, dl, order=2)
+        fx, fy = rp.eddy_chromaticity(r, ed, pdot)
+        self.assertGreater(fx, 0.0); self.assertLess(fy, 0.0)               # подъём: Δξx > 0, Δξy < 0
+        self.assertAlmostEqual((c1["xi_x"][1] - c0["xi_x"][1]) / fx, 1.0, delta=0.01)
+        self.assertAlmostEqual((c1["xi_y"][1] - c0["xi_y"][1]) / fy, 1.0, delta=0.01)
+        tx = float(scal.taus(2500.0)[0])
+        env = rp.envelope(scal, rp.EnergyProgram.constant(2500.0, 12 * tx), rp.RfProgram(volt=2.5), 1e-9, 1e-9, 1e-4,
+                          n_steps=4000, n_out=10)
+        self.assertAlmostEqual(env["eps_x"][-1] / float(scal.eps_x_eq(2500.0)), 1.0, delta=1e-6)
+        self.assertAlmostEqual(env["sigma_delta"][-1] / float(scal.sigma_delta_eq(2500.0)), 1.0, delta=1e-6)
+        U = float(scal.U0(2500.0))
+        V = scal.volt_for_acceptance(2500.0, U, 0.01)
+        self.assertAlmostEqual(float(scal.delta_max(2500.0, V, U)), 0.01, delta=1e-9)
+
+    def test_chain_transfer_and_storage(self):
+        from synchrotronsim import beam, chain as cx, ramp as rp
+        tin = dict(betax=8.0, alphax=-1.0, betay=4.0, alphay=0.5)
+        tout = dict(betax=3.0, alphax=0.4, betay=9.0, alphay=-0.2)
+        Z = beam.twiss_gaussian(40000, tin, 2e-9, 1e-9, 1e-3, 1e-3, seed=1)
+        tr = cx.Transfer("канал", twiss_in=tin, twiss_out=tout, energy_mev=2000.0)
+        b, _ = tr.apply(cx.Beam(Z, 1000.0))
+        self.assertEqual(b.E_mev, 2000.0)
+        np.testing.assert_allclose(b.Z[:, 5], (1.0 + Z[:, 5]) * 0.5 - 1.0, rtol=0, atol=1e-15)
+        bb = b.rereference(1000.0)                                           # обратно — те же частицы
+        S = np.cov(bb.Z.T)
+        for i, p, e in ((0, "x", 2e-9), (2, "y", 1e-9)):
+            self.assertAlmostEqual(S[i, i] / (tout[f"beta{p}"] * e), 1.0, delta=0.03)
+            self.assertAlmostEqual(-S[i, i + 1] / (tout[f"alpha{p}"] * e), 1.0, delta=0.06)
+        r = self.ring(2500.0, "mean")
+        co, M = self.m6(r)
+        src = cx.Source.matched("согл.", M, 64, (5e-8, 5e-9, 1e-7), 2500.0, orbit=co)
+        res = cx.Complex([src, cx.Transfer("стык"), cx.RingStage("Сибирь", r, turns=200, record_every=50)]).run(seed=3)
+        self.assertEqual([s["kind"] for s in res.stages], ["source", "transfer", "ring"])
+        self.assertEqual(res.stages[-1]["efficiency"], 1.0)
+        self.assertAlmostEqual(res.beam.t_s, 200 * r.rf_circumference() / rp.C_LIGHT, delta=1e-15)
+        self.assertEqual(list(res.records["Сибирь"]["turn"]), [0, 50, 100, 150, 200])
 
 
 class TestSpin(unittest.TestCase):

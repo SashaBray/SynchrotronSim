@@ -152,6 +152,8 @@ struct Element {
     bool   kick   = false;                                // прямой мультиполь (quad/sext/oct)
     double rad_coef = 0;                                  // распределённое СИ (классическое)
     double isr_coef = 0;                                  // квантовое возбуждение (ISR), нужен IsrRng
+    double fse = 0;                                       // ошибка поля изгиба (FSE elegant CSBEND): поле ×(1+fse) при
+                                                          // НЕПОДВИЖНОЙ геометрии (рамки, грани) — рассогласование с энергией
     double hkick = 0;                                     // однородный ГОР. кик корректора, рад (возмущение/коррекция)
     double vkick = 0;                                     // однородный ВЕРТ. кик корректора, рад
     int    nsl_box = 40;                                  // срезов «ящика» из БД (n_slices) — для кика корректора
@@ -191,6 +193,13 @@ struct Element {
         psi2 = fringe_psi(lf2, e2, r);
         sector = (kind == "dipole" || kind == "dq") && std::fabs(theta0) > 0.0;
         precache();                                                  // флаг kick (по полю, не по виду) + прекэш
+        setRadiation(design_mev, sr, isr);
+    }
+
+    // Коэффициенты СИ изгиба при опорной энергии design_mev (МэВ): классическое ∝ γ³/ρ², квантовое ∝ γ^2.5/|ρ|^1.5.
+    // Отдельно от setBend — для подъёма энергии на ходу (RingModel::setEnergy): та же арифметика ⇒ кольцо,
+    // переведённое на энергию E, бит-в-бит равно собранному сразу на E.
+    void setRadiation(double design_mev, bool sr, bool isr) {
         rad_coef = 0.0; isr_coef = 0.0;
         if (sector && sr) {                                          // распределённое СИ (классическое)
             double gamma = design_mev / MC2_MEV;
@@ -303,7 +312,12 @@ private:
         double x = st.x, px = st.px, y = st.y, py = st.py, t = st.t, d = st.delta;
         const double b4 = 0.0;                     // rho0/h/b1..b3/s_slice — ПРЕКЭШ (Element::make), не пересчёт
         int N = nsl; double s = s_slice;
-        if (edge_order >= 2) {
+        const double fs = 1.0 + fse;               // FSE: поле (и краевые линзы — ∝ 1/ρ поля) ×(1+fse), геометрия та же
+        if (fse != 0.0) {
+            double kE = kEdge1 * fs, kv = edge_kv(edge1, psi1 * fs, kEdge1, d) * fs;
+            if (edge_order >= 2) applyEdge2(x, px, y, py, d, kE, kv, -1);
+            else { px += kE * x; py -= kv * y; }
+        } else if (edge_order >= 2) {
             applyEdge2(x, px, y, py, d, kEdge1, edge_kv(edge1, psi1, kEdge1, d), -1);
         } else {
             px += kEdge1 * x;                      // вход: краевой фокус E1 (+ фриндж ψ1 по вертикали)
@@ -334,6 +348,7 @@ private:
                 if (ys.k[j] == 0.0) break;
                 double ds = s * ys.k[j];           // -- КИК поля с фактором кривизны (1+X/ρ) --
                 double Fx, Fy; csbend_fields(X, Y, b1, b2, b3, b4, h, Fx, Fy);
+                if (fse != 0.0) { Fx *= fs; Fy *= fs; }
                 QX += -ds * (1.0 + X / rho0) * Fy / rho0;
                 QY +=  ds * (1.0 + X / rho0) * Fx / rho0;
                 if (rad_coef != 0.0 || isr_coef != 0.0) {   // -- РАДИАЦИЯ: классическая + квантовая --
@@ -354,7 +369,11 @@ private:
             }
         }
         x = X; px = QX; y = Y; py = QY; d = DP;
-        if (edge_order >= 2) {
+        if (fse != 0.0) {
+            double kE = kEdge2 * fs, kv = edge_kv(edge2, psi2 * fs, kEdge2, d) * fs;
+            if (edge_order >= 2) applyEdge2(x, px, y, py, d, kE, kv, +1);
+            else { px += kE * x; py -= kv * y; }
+        } else if (edge_order >= 2) {
             applyEdge2(x, px, y, py, d, kEdge2, edge_kv(edge2, psi2, kEdge2, d), +1);
         } else {
             px += kEdge2 * x;                      // выход: краевой фокус E2 (δ — после излучения, как elegant)

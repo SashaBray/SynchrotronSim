@@ -219,6 +219,9 @@ class _PipeBackend:
     def edge_order(self, k):
         self._text(f"EDGE {int(k)}")
 
+    def energy(self, mev):
+        self._text(f"ENERGY {float(mev)!r}")
+
     def kickers(self, tup):
         """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz [aj tj seed nw]», за строкой
         с nw > 0 — nw чисел плоского сигнала двоично."""
@@ -337,7 +340,7 @@ class _ExtBackend:
     """Модуль расширения synchrotronsim._engine в процессе Python (synchrotronsim.engine.ExtRing)."""
     kind = "ext"
     _CMD = {"KICK": "kick", "VKICK": "vkick", "YAW": "yaw", "DK": "dk", "DKV": "dkv", "DSK": "dsk",
-            "DK2": "dk2", "DK3": "dk3", "BSCALE": "bscale"}
+            "DK2": "dk2", "DK3": "dk3", "BSCALE": "bscale", "FSE": "fse"}
 
     def __init__(self, ring=None, _ext=None):
         from synchrotronsim.engine import ExtRing
@@ -365,6 +368,9 @@ class _ExtBackend:
 
     def edge_order(self, k):
         self.x._r.set_edge_order(int(k))
+
+    def energy(self, mev):
+        self.x.set_energy(float(mev))
 
     def kickers(self, tup):
         self.x._r.set_kickers(tup)
@@ -538,6 +544,28 @@ class CppRing:
         tables = (np.asarray(km.x, float), np.asarray(km.y, float), kx, ky, k1x, k1y)
         self._be.kickmap(int(j), tables, int(nslice))
         self._kmaps[int(j)] = (tables, int(nslice))
+        self._py = None
+        return self
+
+    def set_energy(self, mev):
+        """Опорная энергия на ходу, МэВ (подъём энергии — synchrotronsim.ramp): СИ изгибов, удар ВЧ, β(δ) часов и
+        кикеров следуют E; поля магнитов нормированы на опорную жёсткость (идеальное слежение — рассогласование
+        задаётся возмущениями). Кик-карты ИД (поле постоянно) пересчитываются на новую жёсткость: K/(Bρ)² и K1/Bρ.
+        Переживает RESET и копии. Возврат self."""
+        mev = float(mev)
+        if not mev > MC2_MEV:
+            raise ValueError("set_energy: энергия должна быть больше mc² электрона")
+        p_old = math.sqrt(self.design_mev ** 2 - MC2_MEV ** 2)
+        p_new = math.sqrt(mev * mev - MC2_MEV ** 2)
+        self._be.energy(mev)
+        self.design_mev = mev
+        if self._kmaps:
+            r = p_old / p_new
+            for j, (tables, ns) in list(self._kmaps.items()):
+                x, y, kx, ky, k1x, k1y = tables
+                t = (x, y, kx * r * r, ky * r * r, None if k1x is None else k1x * r, None if k1y is None else k1y * r)
+                self._be.kickmap(j, t, ns)
+                self._kmaps[j] = (t, ns)
         self._py = None
         return self
 
@@ -825,18 +853,19 @@ class CppRing:
         """Кольцо с магнитом j, повёрнутым на α вокруг вертикали входа (ring_analysis.yaw_element)."""
         return self._copy_with("YAW", j, alpha)
 
-    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=()):
+    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=()):
         """Применить возмущения НА ТОМ ЖЕ сервере (RESET + KICK/VKICK/DK/DSK/DK2/DK3), без нового процесса. Для
         матрицы отклика, коррекции орбиты, BBA, коррекции связи и нелинейного тюнера. RESET пересобирает кольцо
         из ws (ошибки рассогласования СОХРАНЯЮТСЯ), затем возвращаются базовые возмущения кольца (with_*/
         perturbed) — сбрасываются только транзитные от прежнего apply_perturb. dks=[(j,dk)] — k1 квадруполя
         (BBA); dsks=[(j,ks)] — скью (связь); dk2s=[(j,dk2)]/dk3s=[(j,dk3)] — секступ./октуп. силы (нелинейный
         тюнер ν(δ)); dkvs=[(j,dk1v)] — ТОЛЬКО вертикальный градиент; bscales=[(j,f)] — масштаб изгиба полюса
-        (угол и грани = f × исходные, рамки заново: живой зазор ондулятора).
+        (угол и грани = f × исходные, рамки заново: живой зазор ондулятора); fses=[(j, v)] — ошибка поля секторного
+        изгиба ×(1+v) при НЕПОДВИЖНОЙ геометрии (FSE elegant; рассогласование с энергией — synchrotronsim.ramp).
         Описание mags/plane следует за ними. apply_perturb() — вернуть кольцо в исходное. Возврат self."""
         new = [(cmd, int(j), float(v)) for cmd, pairs in (("KICK", kicks), ("VKICK", vkicks), ("DK", dks),
                                                           ("DSK", dsks), ("DK2", dk2s), ("DK3", dk3s),
-                                                          ("DKV", dkvs), ("BSCALE", bscales))
+                                                          ("DKV", dkvs), ("BSCALE", bscales), ("FSE", fses))
                for j, v in pairs]
         self._py = None
         self._transient = []                    # до RESET: при сбое описание не припишет кольцу чужих возмущений
@@ -938,7 +967,7 @@ class CppRing:
         новые базовые + прежние транзитные (кики коррекции сохраняются). Для ступенчатых сценариев (подъём
         секступолей при наладке), где следующий apply_perturb не должен их сбросить. Возврат self."""
         new = [(str(c).upper(), int(j), float(v)) for c, j, v in perturb]
-        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE")]
+        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE")]
         if bad:
             raise ValueError(f"set_base: {bad[0]} не базовое возмущение")
         tr = list(self._transient)

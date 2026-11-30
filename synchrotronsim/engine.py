@@ -200,8 +200,9 @@ class ExtRing:
         return c
 
     def snapshot(self):
-        """Снимок живого состояния (магниты с возмущениями, срезы, ВЧ, кикеры); вернуть — restore(snap)."""
-        return (self._r.snapshot(), dict(self.rf) if self.rf else self.rf, list(self.kickers), tuple(self.rf_mod))
+        """Снимок живого состояния (магниты с возмущениями, срезы, ВЧ, кикеры, опорная энергия); вернуть — restore(snap)."""
+        return (self._r.snapshot(), dict(self.rf) if self.rf else self.rf, list(self.kickers), tuple(self.rf_mod),
+                self.design_mev)
 
     def restore(self, snap):
         """Откат к снимку без пересборки. Номер запроса (зерно ISR) не откатывается."""
@@ -212,6 +213,8 @@ class ExtRing:
             self.kickers = list(snap[2])
         if len(snap) > 3:
             self.rf_mod = tuple(snap[3])
+        if len(snap) > 4:
+            self.design_mev = float(snap[4])
         return self
 
     def _read_info(self):
@@ -233,6 +236,15 @@ class ExtRing:
             raise ValueError("set_rf: кольцо построено без ВЧ (rf=None)")
         self.rf = {**self.rf, **kw}
         self._send_rf()
+        return self
+
+    # ---- опорная энергия (подъём энергии, synchrotronsim.ramp) --------------------------------------
+    def set_energy(self, mev):
+        """Опорная энергия кольца на ходу, МэВ: коэффициенты СИ изгибов (∝ γ³ и γ^2.5), нормировка удара ВЧ, β(δ)
+        часов и кикеров. Поля магнитов нормированы на опорную жёсткость ⇒ магниты идеально следуют энергии.
+        Переживает RESET; кольцо на E бит-в-бит равно собранному сразу на E. Возврат self."""
+        self._r.set_energy(float(mev))
+        self.design_mev = float(mev)
         return self
 
     def rf_circumference(self):
@@ -291,7 +303,7 @@ class ExtRing:
 
     # ---- возмущения (семантика CppRing) ----------------------------------------------------------
     _CMD = {"KICK": "kick", "VKICK": "vkick", "YAW": "yaw", "DK": "dk", "DKV": "dkv", "DSK": "dsk",
-            "DK2": "dk2", "DK3": "dk3", "BSCALE": "bscale"}
+            "DK2": "dk2", "DK3": "dk3", "BSCALE": "bscale", "FSE": "fse"}
     _ADDITIVE = {"dks": "DK", "dkvs": "DKV", "dsks": "DSK", "dk2s": "DK2", "dk3s": "DK3"}
 
     def _apply(self, cmds):
@@ -303,11 +315,11 @@ class ExtRing:
         self._r.reset_to(self._fresh)
         return self
 
-    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=()):
+    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=()):
         """RESET + новый набор транзитных возмущений — как CppRing.apply_perturb (ВЧ переживает RESET)."""
         new = [(cmd, int(j), float(v)) for cmd, pairs in (("KICK", kicks), ("VKICK", vkicks), ("DK", dks),
                                                           ("DSK", dsks), ("DK2", dk2s), ("DK3", dk3s),
-                                                          ("DKV", dkvs), ("BSCALE", bscales))
+                                                          ("DKV", dkvs), ("BSCALE", bscales), ("FSE", fses))
                for j, v in pairs]
         self.reset()
         self._apply(new)

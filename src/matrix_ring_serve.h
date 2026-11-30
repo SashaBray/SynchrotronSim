@@ -27,6 +27,8 @@
 //   RFH n volt_mv phase_deg → OK 0 (гармонический резонатор: кратность n, напряжение, фаза; переживает RESET)
 //   KMAP j nx ny nslice has1 + двоичные x[nx] y[ny] kx ky [kx1 ky1] (ny·nx, рад) → OK 0 (кик-карта ИД; nx = 0 — снять)
 //   EDGE k → OK 0 (порядок граней изгибов: 1 — линза elegant, 2 — + TRANSPORT 2-го порядка; переживает RESET)
+//   FSE j v → OK 0 (ошибка поля секторного изгиба: поле и краевые линзы ×(1+v), рамки и грани неподвижны — FSE elegant)
+//   ENERGY E → OK 0 (опорная энергия, МэВ, на ходу: СИ изгибов, удар ВЧ, β часов; подъём энергии; переживает RESET)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
@@ -266,6 +268,19 @@ struct RingModel {
         if (k < 1 || k > 2) throw std::runtime_error("EDGE: порядок граней 1 или 2");
         cfg.edge_order = k;
         for (auto& m : mags) m.phys.edge_order = k;
+        pieces_stale = true;
+    }
+    // ENERGY E — опорная энергия кольца на ходу (подъём энергии, synchrotronsim.ramp): коэффициенты СИ изгибов,
+    // нормировка удара ВЧ, β(δ) часов и кикеров берут новую E. Поля магнитов нормированы (k = QP·mat_* по
+    // суррогатной жёсткости) ⇒ магниты «идеально следуют» энергии; рассогласование — возмущениями. Живёт в cfg ⇒
+    // переживает RESET (сервер пересобирает на cfg.design_mev; модуль после отката к снимку — refreshRadiation).
+    void setEnergy(double mev) {
+        if (!(mev > MC2_MEV)) throw std::runtime_error("ENERGY: энергия должна быть больше mc² электрона");
+        cfg.design_mev = mev;
+        refreshRadiation();
+    }
+    void refreshRadiation() {
+        for (auto& m : mags) m.phys.setRadiation(cfg.design_mev, cfg.sr || cfg.isr, cfg.isr);
         pieces_stale = true;
     }
     // RFH n V_h φ_h — гармонический резонатор (кратность n к основной ВЧ); живёт в cfg ⇒ переживает RESET.
@@ -787,6 +802,12 @@ struct RingModel {
         mags[j].phys.precache();
         pieces_stale = true;
     }
+    void fse(int j, double v) {                       // ошибка поля изгиба: поле ×(1+v) при неподвижной геометрии (ЗАДАТЬ)
+        if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("FSE: нет магнита");
+        if (!mags[j].phys.sector) throw std::runtime_error("FSE: не секторный изгиб");
+        mags[j].phys.fse = v;
+        pieces_stale = true;
+    }
     void bscale(int j, double f) {                    // живой зазор ИД: угол и грани изгиба = f × исходные
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("BSCALE: нет магнита");
         Node& nd = mags[j];
@@ -989,6 +1010,14 @@ inline int serveRing(RingModel& R) {
                 int k; is >> k;
                 if (is.fail()) throw std::runtime_error("EDGE: ожидается порядок 1 или 2");
                 R.setEdgeOrder(k); sendText({});
+            } else if (cmd == "FSE") {                       // ошибка поля изгиба при неподвижной геометрии
+                int j; double v; is >> j >> v;
+                if (is.fail()) throw std::runtime_error("FSE: ожидается j v");
+                R.fse(j, v); sendText({});
+            } else if (cmd == "ENERGY") {                    // опорная энергия на ходу (подъём энергии), МэВ
+                double e; is >> e;
+                if (is.fail()) throw std::runtime_error("ENERGY: ожидается энергия, МэВ");
+                R.setEnergy(e); sendText({});
             } else if (cmd == "RFH") {                       // гармонический резонатор: n V_h φ_h
                 double n, v, ph; is >> n >> v >> ph;
                 if (is.fail()) throw std::runtime_error("RFH: ожидается n volt_mv phase_deg");

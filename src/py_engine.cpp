@@ -193,6 +193,7 @@ struct Ring {
         R.requests = rq; R.cfg = cfg; R.threads = th; R.rfmod = std::move(rm);
         R.updateRf();
         for (auto& m : R.mags) m.phys.edge_order = R.cfg.edge_order;   // порядок граней (cfg) — поверх снимка
+        R.refreshRadiation();                                          // опорная энергия (cfg) — поверх снимка
         R.kmaps = km;                                                  // кик-карты переживают откат
         for (auto& kv : R.kmaps)
             if (kv.first >= 0 && kv.first < (int)R.mags.size()) R.mags[kv.first].phys.kmap = kv.second;
@@ -326,6 +327,7 @@ struct Ring {
     void dk2(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.dk2(j, v); }
     void dk3(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.dk3(j, v); }
     void bscale(int j, double v) { std::lock_guard<std::mutex> g(mu); R.bscale(j, v); }
+    void fse(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.fse(j, v); }
     void set_nsl(const std::vector<int>& idx, int n) {
         std::lock_guard<std::mutex> g(mu);
         for (int j : idx) R.setNsl(j, n);
@@ -345,6 +347,12 @@ struct Ring {
     }
     void set_edge_order(int k) {
         std::lock_guard<std::mutex> g(mu); R.setEdgeOrder(k);
+    }
+    void set_energy(double mev) {
+        std::lock_guard<std::mutex> g(mu); R.setEnergy(mev);
+    }
+    double energy() {
+        std::lock_guard<std::mutex> g(mu); return R.cfg.design_mev;
     }
     void set_rf_harm(double n, double volt_mv, double phase_deg) {
         std::lock_guard<std::mutex> g(mu); R.setRfHarm(n, volt_mv, phase_deg);
@@ -432,6 +440,7 @@ NB_MODULE(_engine, m) {
         .def("dk2", &Ring::dk2, "j"_a, "dk"_a)
         .def("dk3", &Ring::dk3, "j"_a, "dk"_a)
         .def("bscale", &Ring::bscale, "j"_a, "f"_a)
+        .def("fse", &Ring::fse, "j"_a, "v"_a, "ошибка поля секторного изгиба ×(1+v), геометрия неподвижна (FSE)")
         .def("set_nsl", &Ring::set_nsl, "indices"_a, "n"_a,
              "срезы сектор/кик-тела у элементов (на лету, как nsl_dev при сборке)")
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
@@ -439,6 +448,9 @@ NB_MODULE(_engine, m) {
              "кик-карта ИД на магните j (таблицы в рад, ny·nx); пустой x — снять")
         .def("set_edge_order", &Ring::set_edge_order, "k"_a,
              "порядок граней изгибов: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка")
+        .def("set_energy", &Ring::set_energy, "mev"_a,
+             "опорная энергия на ходу (подъём энергии): СИ изгибов, удар ВЧ, β часов; переживает RESET")
+        .def("energy", &Ring::energy, "текущая опорная энергия, МэВ")
         .def("set_rf_harm", &Ring::set_rf_harm, "n"_a, "volt_mv"_a, "phase_deg"_a,
              "гармонический резонатор: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — снять")
         .def("set_rf_mod", &Ring::set_rf_mod, "phase"_a, "amp"_a,
