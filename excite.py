@@ -510,13 +510,34 @@ def exp_rfko(quick=False):
         return dict(theta=th, alive=alive[::10].tolist(), rms_x_um=(rmsx[::10] * 1e6).tolist(),
                     lost_frac=float(1 - alive[-1]), final_rms_x_um=float(rmsx[-1] * 1e6))
     runs = [one(th) for th in thetas]
-    r.set_kickers([])
-    r.close()
     for q in runs:
         print(f"  θ = {q['theta'] * 1e6:.1f} мкрад: потеряно {q['lost_frac'] * 100:.0f} %, СКО x в конце "
               f"{q['final_rms_x_um']:.1f} мкм")
+    # Широкий свип νx − 0,02 → νx + 0,16 (через резонанс 4νx у 0,25): учёт мест и оборотов потерь (track_loss)
+    Nw = 3000 if quick else 6000
+    nu0, nu1 = nux - 0.02, nux + 0.16
+    wide = []
+    for th in ((40e-6,) if quick else (10e-6, 40e-6)):
+        w = wf.chirp(1.0, nu0 / trev, nu1 / trev, Nw * trev, ramp=50 * trev)
+        r.set_kickers([dict(kicker_id="ko", center=pt, normal=nrm, shape="wave", duration=Nw * trev, rise=0.0,
+                            theta_x=th, theta_y=0.0, delay=0.0, period=None, wave=w)])
+        L = r.track_loss(bunch, Nw + 500)
+        lost = ~np.asarray(L["alive"], bool)
+        tl = np.asarray(L["turn"])
+        alive = [1.0 - float(np.mean(lost & (tl <= k))) for k in range(0, Nw + 500, 10)]
+        nu_at = (nu0 + (nu1 - nu0) * np.clip(tl[lost] / Nw, 0, 1)).tolist() if lost.any() else []
+        wide.append(dict(theta=th, alive=alive, lost_frac=float(lost.mean()), lost_turns=tl[lost].tolist(),
+                         lost_s=np.asarray(L["s"])[lost].tolist(), nu_drive_at_loss=nu_at))
+        print(f"  широкий свип, θ = {th * 1e6:g} мкрад: потеряно {lost.mean() * 100:.0f} %; частота удара при потере "
+              f"{(np.median(nu_at) if nu_at else float('nan')):.4f}; {time.time() - t0:.0f} с", flush=True)
+    r.set_kickers([])
+    r.close()
     res = dict(nux=nux, f_sweep_hz=[f0, f1], sweep_turns=Nsw, turns=N, n_particles=n, emittances=em,
-               kicker=dict(j=j, betax=float(tw["betax"][j])), runs=runs, seconds=time.time() - t0)
+               kicker=dict(j=j, betax=float(tw["betax"][j])), runs=runs,
+               wide=dict(f_sweep_hz=[nu0 / trev, nu1 / trev], nu_span=[nu0, nu1], sweep_turns=Nw, turns=Nw + 500,
+                         runs=wide),
+               beam_note="matched_gaussian с rms-эмиттансом (исправлен 2026-11-30; прежний прогон — ε/2)",
+               seconds=time.time() - t0)
     save("rfko", res)
     return res
 
