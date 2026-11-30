@@ -8585,6 +8585,96 @@ class TestEdgeOrder2(unittest.TestCase):
         self.assertAlmostEqual(ch["xi_x"][1] / xi[0], 1.0, delta=2e-4)
 
 
+class TestSpin(unittest.TestCase):
+    """Спин (synchrotronsim.spin, инструмент 13): спиновый тюн плоского кольца ≡ aγ (без ВЧ) и aγ(1+δ_s) (с ВЧ);
+    поворот на элементе ≡ интегрированию Т-БМТ по спирали (с членом B∥); ДК идеального кольца ≡ СТ, I3 ≡ интегралам
+    излучения; инвариантность n(z) = n0 + W·z на машине с ошибками; Фруассар–Стора; кватернионы ≡ поэлементному циклу."""
+
+    SIB = dict(lattice=2, start_before_first_m=1.4335, design_mev=2500.0)
+    RF = dict(volt_mv=1.8, harmonic=75, phase_deg=165.0)
+
+    def test_spin_tune_and_st(self):
+        import ring_analysis as ra, ring_cpp as rc, ring_matrix as rmx
+        from synchrotronsim import spin as sp
+        r = rc.CppRing(nsl=8, radiation="off", apertures=None, **self.SIB)
+        try:
+            s = sp.SpinRing(r)
+            b = s.closed_orbit_spin(np.asarray(ra.closed_orbit(r), float))
+            self.assertAlmostEqual(b["nu"], s.ag, delta=1e-10)
+            np.testing.assert_allclose(b["n0"], [0, 1, 0], atol=1e-12)
+        finally:
+            r.close()
+        r = rc.CppRing(nsl=8, radiation="off", apertures=None, rf=self.RF, **self.SIB)
+        try:
+            s = sp.SpinRing(r)
+            co = np.asarray(ra.closed_orbit(r, dims=6), float)
+            P = s.polarization(s.linear(co))
+            self.assertAlmostEqual(P["nu"], s.ag * (1 + co[5]), delta=1e-11)
+            self.assertAlmostEqual(P["P_DK"], sp.P_ST, delta=1e-9)                 # плоское кольцо без ошибок: d = 0
+            self.assertAlmostEqual(P["I3"] / rmx.radiation_integrals(r)["I3"], 1.0, delta=1e-6)
+            self.assertAlmostEqual(1.0 / (sp.C_ST * (1000.0 / sp.ME_MEV) ** 5), 98.66, delta=0.05)
+        finally:
+            r.close()
+
+    def test_element_rotation_vs_helix(self):
+        from synchrotronsim import spin as sp
+        ag = 13.6; a_gm1 = sp.A_E * (ag / sp.A_E - 1)
+        rng = np.random.default_rng(1)
+        for yp, phi in ((0.0, 0.25), (0.01, 0.25), (0.03, -0.1)):
+            v_in = np.array([0.0, 1.0, yp]); v_in /= np.linalg.norm(v_in)
+            S0 = rng.normal(size=3); S0 /= np.linalg.norm(S0)
+            Sref, v_out = sp.helix_spin_exact(S0, v_in, np.array([0.0, 0.0, 1.0]), phi, ag, a_gm1, n_steps=2000)
+            rr = sp.element_rotations(v_in[None], v_out[None], np.array([0, 1.0, 0])[None], np.array([ag]),
+                                      np.array([a_gm1]))
+            S = S0.copy()
+            for (k, c, s_) in ((rr[0][0], rr[1][0], rr[2][0]), (rr[3][0], rr[4][0], rr[5][0])):
+                S = S * c + np.cross(k, S) * s_ + k * (k @ S) * (1 - c)
+            np.testing.assert_allclose(S, Sref, atol=1e-11)
+
+    def test_invariant_field_and_quaternions(self):
+        import tempfile
+        import ring_analysis as ra, ring_cpp as rc, errors as errmod
+        from synchrotronsim import spin as sp
+        tol = {k: {c: v for c, v in d.items()} for k, d in errmod.load_tolerances().items()}
+        with tempfile.TemporaryDirectory() as d:
+            ws = errmod.perturbed_workspace(2, 7, tol, d)
+            r = rc.CppRing(nsl=8, radiation="mean", apertures=None, rf=self.RF, ws=ws, **self.SIB)
+            try:
+                s = sp.SpinRing(r, energy_mev=2620.0)
+                co = np.asarray(ra.closed_orbit(r, dims=6), float)
+                lin = s.linear(co)
+                base, W = lin["base"], lin["W"]
+                self.assertGreater(float(np.linalg.norm(W[:, 5])), 1e-3)              # с ошибками d ≠ 0
+                dz = np.array([[2e-4, 0, 1e-4, 0, 0, 5e-4], [-3e-4, 1e-5, -5e-5, 0, 2e-4, -4e-4]])
+                nz = base["n0"][None] + (dz @ W.T) @ np.array([base["m0"], base["l0"]])
+                nz /= np.linalg.norm(nz, axis=1, keepdims=True)
+                n0 = np.repeat(base["n0"][None], 2, 0)
+                S = s.to_global(np.stack([nz, n0], axis=1))                          # (2 частицы, 2 спина)
+                Zt, St = s.track(co + dz, S, 200)
+                a0, b0 = s.deviation_at_plane(lin, Zt, St[:, :, 0])
+                a1, b1 = s.deviation_at_plane(lin, Zt, St[:, :, 1])
+                dev_nz = float(np.max(np.hypot(a0, b0))); dev_n0 = float(np.max(np.hypot(a1, b1)))
+                self.assertLess(dev_nz, 0.2 * dev_n0)                                # спин из n(z) держится у n(z)
+                B = r.track_bpm(co + dz, 5, list(range(s.n_rows)))                   # кватернионы ≡ поэлементному циклу
+                zz, S2 = co + dz, S.copy()
+                for k in range(5):
+                    _, S2 = s.turn(zz, S2, rows=B[:, k]); zz = B[:, k, -1]
+                np.testing.assert_allclose(St[:, 4], S2, atol=1e-12)
+            finally:
+                r.close()
+
+    def test_froissart_stora(self):
+        from synchrotronsim import spin as sp
+        ag, kick = 13.6, 1e-3
+        eps = (1 + ag) * kick / (4 * math.pi)
+        for val in (0.3, 1.5):
+            alpha = math.pi * eps * eps / (2 * val)
+            sweep = 2 * math.pi * alpha
+            n = int(0.2 / sweep)                                                     # окно ±0,1 ≈ ±86ε
+            res = sp.depolarizer_model(0.3, 1.0, n, kick, 0.7 - sweep * n / 2, sweep_hz_per_turn=sweep, ag=ag)
+            self.assertAlmostEqual(float(np.mean(res["Py"][-n // 20:])), sp.froissart_stora(eps, alpha), delta=0.03)
+
+
 class TestBeamLoading(unittest.TestCase):
     """Нагрузка пучком (synchrotronsim.beamloading, инструмент 12): равновесие жёстких сгустков — неподвижная точка
     карты (в т. ч. с пропуском и активным резонатором); фазор равномерного заполнения ≡ замкнутой формуле; Робинсон
