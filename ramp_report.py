@@ -217,10 +217,39 @@ def fig_sila(d):
     return [(f, 420)]
 
 
+def fig_bump(d):
+    b = d["best"]
+    out = []
+    rows = []
+    for case, rr in d["cases"].items():
+        for q in rr:
+            rows.append((case, f"{q['dx_mm']:g}", f"{q['amp_sigma']:.3g}", f"{q['amp_um']:.3g}",
+                         f"{q['alive_frac'] * 100:.0f} %"))
+    kk = ", ".join(f"K{i + 1} s = {k[2]:.2f} м ({b['theta'][i] * 1e3:.2f} мрад)" for i, k in enumerate(b["K"]))
+    out.append(table(f"Бамп из 4 кикеров в РЕГУЛЯРНЫХ ячейках реш. 1 (септум — середина промежутка, s = "
+                     f"{d['s_sep']:.2f} м): {kk}; бамп задевает {b['n_sect'] if 'n_sect' in b else b['n_sext']} "
+                     f"секступоля, max |x| в них {b['x_sext_max'] * 1e3:.2f} мм. Остаток колебаний накопленного пучка "
+                     f"после одного прохода бампа (импульс 3 мкс), σ = √(72 пм·βx)",
+                     ["случай", "бамп, мм", "остаток, σ", "остаток, мкм", "живых за 1000 об."], rows,
+                     [2.2, 0.5, 0.6, 0.6, 0.7], chars=48))
+    t = d["transparency"]
+    rows = [("одна ошибка кикера K1 / K2 на δ: остаток A/σ = θ·δ·√(β/ε)", f"{t['single_kicker'][0]:.0f}·δ / "
+                                                                         f"{t['single_kicker'][1]:.0f}·δ"),
+            ("4 кикера, независимые ошибки σ_δ: A_rms/σ", f"{t['per_unit']:.0f}·σ_δ")]
+    for k, v in t["rms_at"].items():
+        rows.append((f"σ_δ = {float(k) * 100:g} %" + (" (тиратроны EBS)" if k == "0.002" else
+                                                      " (IGBT EBS)" if k == "0.0005" else ""), f"{v:.2f}σ"))
+    rows.append(("σ_δ для остатка 0,1σ (критерий прозрачности)", f"{t['delta_for_0p1sigma']:.1e}"))
+    out.append(table("Прозрачность бампа с оптикой статьи (табл. 2: θ 2,55 / 2,71 мрад при β 7,91 / 6,69 м; ε 72 пм)",
+                     ["величина", "итог"], rows, [3, 1.2], chars=80))
+    return out
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     fs = []
-    for name, fn in (("validate", fig_validate), ("fast", fig_fast), ("siberia", fig_siberia), ("sila_inj", fig_sila)):
+    for name, fn in (("validate", fig_validate), ("fast", fig_fast), ("siberia", fig_siberia), ("sila_inj", fig_sila),
+                     ("bump", fig_bump)):
         d = load(name)
         if d:
             fs += fn(d)
