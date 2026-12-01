@@ -82,6 +82,9 @@ def loop_rate_hz(l: LoopSpec, dt: float, window: int, run) -> float:
 
 def resolve_machine(exp: Experiment, store=None, machine=None):
     """Машина опыта: заданный документ или из хранилища по ссылке опыта (решётка + ревизия; "" — последняя)."""
+    if machine is None and exp.machine_file:               # машина файлом (опыт без БД)
+        from .documents import load_machine
+        machine = load_machine(exp.machine_path())
     if machine is not None:
         if int(machine.lattice_id) != int(exp.lattice_id):
             raise ValueError(f"машина решётки {machine.lattice_id}, а опыт «{exp.name}» — на решётке {exp.lattice_id}")
@@ -142,15 +145,49 @@ def build_session(exp: Experiment, store=None, machine=None) -> Session:
         state = ExperimentState(plant.schema(), history=plant.history())
     if exp.noise is not None:
         state.noise = NoiseModel(exp.noise)                # закон шума — в доске (живой)
+    later = apply_setup(plant, None, exp.setup) if exp.setup else {}   # до планировщика: он сбрасывает plant
     if exp.drive_profile is not None:                      # реалистичные приводы ВСЕХ магнитов (slew+лаг+ОДЗ)
         state.limits.set_profile(DRIVE_PROFILE_DEFAULTS if exp.drive_profile == "default" else exp.drive_profile)
     dt = (plant.stride * plant.TREV) if hasattr(plant, "stride") else 1.0   # optics: абстрактный такт
     window = int(getattr(plant, "avg_chunks", 1) or 1)
     sch = Scheduler(plant, state, dt)
     sch.machine = machine                                  # паспорт прогона: машина с ревизией (Runner фиксирует)
+    if later:
+        apply_setup(plant, state, later)                   # зазоры ондуляторов — на доску после её заполнения
     for spec, ctl in zip(exp.loops, loops):
         sch.add(ctl, rate_hz=loop_rate_hz(spec, dt, window, exp.run), enabled=bool(spec.enabled))
     return Session(exp, plant, state, sch, loops, dt, window, machine=machine)
+
+
+def apply_setup(plant, state, setup):
+    """Начальное состояние опыта {адрес: значение}: ручки кольца (element.*, rf.*, design-силы через живые ручки) —
+    живыми командами и фиксацией в базовые возмущения кольца plant'а (переживают каждый шаг и сброс); зазоры
+    undulator.<id>.gap — на доску (state=None — вернуть их для второго вызова после планировщика). Ручки
+    применяются к кольцу ОБЪЕКТА; модель контуров (отклики) считается по проектной машине — как у живой машины."""
+    tp = getattr(plant, "tbt", None) or plant
+    ring = getattr(tp, "ring", None)
+    rest = {}
+    for addr, v in dict(setup).items():
+        a = str(addr)
+        if a.startswith("undulator.") and a.endswith((".gap", ".gap_target")):
+            if state is None:
+                rest[a] = v
+                continue
+            gid = a.split(".")[1]
+            u = state.undulators.get(gid)
+            if u is None:
+                raise ValueError(f"setup {a}: нет ондулятора {gid}")
+            u.gap_target = float(v)
+            u.gap_mm = float(v)
+            continue
+        if state is not None:
+            continue
+        if ring is None:
+            raise ValueError(f"setup {a}: у plant нет кольца ядра")
+        ring.knob(a).set(np.asarray(v, float) if isinstance(v, (list, tuple)) else float(v))
+    if state is None and ring is not None and any(not str(a).startswith("undulator.") for a in setup):
+        ring.commit()
+    return rest
 
 
 def is_channel_watch(w) -> bool:

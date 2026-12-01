@@ -1206,6 +1206,16 @@ class CppRing:
         self._py = None
         return self
 
+    def commit(self):
+        """Транзитные команды (живые ручки, push_perturb, apply_perturb) → БАЗОВЫЕ: переживают следующий
+        apply_perturb и RESET (начальное состояние опыта, synchrotronsim.experiment.Experiment.setup). Возврат self."""
+        tr = list(self._transient)
+        self._py = None
+        self._perturb, self._transient = list(self._perturb) + tr, []
+        self._be.reset()
+        self._replay(self._perturb)
+        return self
+
     def set_base(self, perturb):
         """ЗАМЕНИТЬ базовые возмущения целиком: perturb=[(cmd, j, v)] (KICK/VKICK/DK/DKV/DSK/DK2/DK3/BSCALE). RESET +
         новые базовые + прежние транзитные (кики коррекции сохраняются). Для ступенчатых сценариев (подъём

@@ -110,6 +110,8 @@ class Experiment:
     source: str = ""
     machine_rev: str = ""          # ревизия машины (отпечаток); "" — последняя (docs/DATA_PROTOCOL.md)
     program: List[Dict[str, Any]] = field(default_factory=list)   # уставки по времени (synchrotronsim.program)
+    setup: Dict[str, Any] = field(default_factory=dict)    # начальное состояние: {адрес ручки: значение} (apply_setup)
+    machine_file: str = ""         # машина файлом .ssmachine (путь — относительно файла опыта); "" — из хранилища
 
     def __post_init__(self):
         if self.program:
@@ -211,8 +213,9 @@ class Experiment:
     # ---- сериализация ----------------------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
         d = _jsonable(asdict(self))
-        if not d.get("program"):                         # без программы / контрольных точек — прежняя запись
-            d.pop("program", None)
+        for k in ("program", "setup", "machine_file"):   # без них — прежняя запись (и отпечаток опыта)
+            if not d.get(k):
+                d.pop(k, None)
         if (d.get("run") or {}).get("save_every") is None:
             (d.get("run") or {}).pop("save_every", None)
         _defaults = {"kind": "", "period": None, "on_change": False, "keep": None, "video": False, "window": 1}
@@ -246,7 +249,8 @@ class Experiment:
                    drive_profile=d.get("drive_profile"),
                    record=[Watch(**w) for w in d.get("record") or []], run=RunLimits(**(d.get("run") or {})),
                    seed=int(d.get("seed", 1)), note=d.get("note", ""), source=d.get("source", ""),
-                   machine_rev=str(d.get("machine_rev", "") or ""), program=list(d.get("program") or []))
+                   machine_rev=str(d.get("machine_rev", "") or ""), program=list(d.get("program") or []),
+                   setup=dict(d.get("setup") or {}), machine_file=str(d.get("machine_file", "") or ""))
 
     def to_json(self, path: str) -> str:
         with open(path, "w", encoding="utf-8") as f:
@@ -294,6 +298,99 @@ class Experiment:
     BUNDLE_TABLES = ("lattice_configs", "element_connectivity", "element_groups", "rf_cavities", "pulsed_kickers",
                      "bpm_config", "screens")                       # строки ЭТОЙ решётки (по lattice_id)
     BUNDLE_LIBRARY = ("hardware_library", "element_transforms", "field_maps")   # строки использованных типов
+
+    # ---- опыт без БД: файл, папка, хранилище ----------------------------------------------------------
+    def machine_path(self) -> Optional[str]:
+        """Абсолютный путь файла машины (machine_file относительно файла опыта, из которого он прочитан)."""
+        if not self.machine_file:
+            return None
+        if os.path.isabs(self.machine_file):
+            return self.machine_file
+        return os.path.join(getattr(self, "_base", "") or os.getcwd(), self.machine_file)
+
+    def save(self, path: str, machine=None, root: Optional[str] = None) -> str:
+        """Опыт без БД:
+          *.ssexp / *.zip — ОДИН файл: опыт + документ машины + исходники контуров (save_bundle);
+          *.toml / *.json — текст опыта; машина (если дана) — рядом «<имя>.ssmachine», в опыте machine_file;
+          иначе — ПАПКА: experiment.toml + machine.ssmachine + code/*.sscode.
+        machine — документ Machine (конструктор, документ, БД); не дана — machine_file опыта или хранилище."""
+        import copy
+        from .documents import save_machine
+        low = path.lower()
+        if machine is None and self.machine_file:
+            from .documents import load_machine
+            machine = load_machine(self.machine_path())
+        if low.endswith((".ssexp", ".zip")):
+            return self.save_bundle(path, root=root, machine=machine)
+        exp = copy.copy(self)
+        if low.endswith((".toml", ".json")):
+            base = os.path.dirname(os.path.abspath(path))
+            os.makedirs(base, exist_ok=True)
+            if machine is not None:
+                mf = os.path.splitext(os.path.basename(path))[0] + ".ssmachine"
+                save_machine(machine, os.path.join(base, mf))
+                exp.machine_file = mf
+            return exp.to_toml(path) if low.endswith(".toml") else exp.to_json(path)
+        os.makedirs(path, exist_ok=True)
+        if machine is not None:
+            save_machine(machine, os.path.join(path, "machine.ssmachine"))
+            exp.machine_file = "machine.ssmachine"
+        if self.code_refs():
+            from . import code as _code
+            os.makedirs(os.path.join(path, "code"), exist_ok=True)
+            for r in self.code_refs():
+                b = _code.get(r)
+                with open(os.path.join(path, "code", f"{b.sha}.sscode"), "wb") as f:
+                    f.write(_code.sscode_bytes(b))
+        exp.to_toml(os.path.join(path, "experiment.toml"))
+        return path
+
+    @classmethod
+    def load(cls, path: str, trust_code: bool = False):
+        """Опыт из файла/папки → (Experiment, Machine | None): .ssexp/.zip — пакет (open_bundle); .toml/.json —
+        текст (machine_file — относительно файла); папка — experiment.toml (+ machine.ssmachine, code/*.sscode)."""
+        low = path.lower()
+        if low.endswith((".ssexp", ".zip")):
+            return cls.open_bundle(path, trust_code=trust_code)
+        if os.path.isdir(path):
+            code_dir = os.path.join(path, "code")
+            if os.path.isdir(code_dir):
+                from . import code as _code
+                for fn in sorted(os.listdir(code_dir)):
+                    if fn.endswith(".sscode"):
+                        with open(os.path.join(code_dir, fn), "rb") as f:
+                            _code.register(_code.bundle_from_sscode(f.read(), os.path.join(code_dir, fn)),
+                                           trusted=trust_code)
+            fn = next((os.path.join(path, n) for n in ("experiment.toml", "experiment.json")
+                       if os.path.exists(os.path.join(path, n))), None)
+            if fn is None:
+                raise FileNotFoundError(f"{path}: нет experiment.toml/experiment.json")
+            path = fn
+        exp = cls.from_file(path)
+        object.__setattr__(exp, "_base", os.path.dirname(os.path.abspath(path)))
+        m = None
+        if exp.machine_file:
+            from .documents import load_machine
+            m = load_machine(exp.machine_path())
+        return exp, m
+
+    def to_store(self, store=None, machine=None, note: str = "", id: Optional[str] = None):
+        """Опыт в хранилище ревизий: машина (если дана или из machine_file) — ревизией документа (pin), опыт
+        ссылается на неё (machine_rev); возврат ссылки на ревизию опыта."""
+        import copy
+        if store is None:
+            from .store import open_store
+            store = open_store()
+        if machine is None and self.machine_file:
+            from .documents import load_machine
+            machine = load_machine(self.machine_path())
+        exp = copy.copy(self)
+        if machine is not None:
+            ref = store.pin(machine, note=note or f"машина опыта {self.name}")
+            exp.machine_rev = ref.rev
+            exp.lattice_id = int(machine.lattice_id)
+            exp.machine_file = ""
+        return store.commit("experiment", id or self.name, exp, note=note)
 
     def save_bundle(self, path: str, root: Optional[str] = None, machine=None) -> str:
         """Один zip: experiment.json + документ машины `machine.ssd` (synchrotronsim.documents — по нему модель

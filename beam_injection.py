@@ -362,8 +362,11 @@ def seam_is_drift(mags):
     if L < 1e-9:
         return True
     ax = AB / L
-    return (float(ax @ mags[-1].axis) > 0 and float(np.linalg.norm(np.cross(ax, mags[-1].axis))) < SEAM_TOL
-            and float(np.linalg.norm(np.cross(ax, mags[0].axis))) < SEAM_TOL)
+    # касательные на выходе последнего и входе первого (у изгиба ось ящика в центре повёрнута на пол-угла) — как C++
+    a1 = np.asarray(mags[-1].fr_out[1], float) if getattr(mags[-1], "fr_out", None) is not None else mags[-1].axis
+    a0 = np.asarray(mags[0].fr_in[1], float) if getattr(mags[0], "fr_in", None) is not None else mags[0].axis
+    return (float(ax @ a1) > 0 and float(np.linalg.norm(np.cross(ax, a1))) < SEAM_TOL
+            and float(np.linalg.norm(np.cross(ax, a0))) < SEAM_TOL)
 
 
 def same_plane(p, q, settings=None):

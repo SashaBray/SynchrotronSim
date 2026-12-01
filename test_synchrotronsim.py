@@ -11221,5 +11221,86 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(int(run.series("n_mag")[2][0]), m.n_elements)
 
 
+
+class TestExperimentWithoutDb(unittest.TestCase):
+    """Работа без БД: машина → решётка конструктора (from_machine; игрушка с ондулятором, мультиполем, кикером и
+    резонатором — ядро то же; решётка Сибири из БД — те же частоты), опыт файлом/папкой/текстом с машиной рядом и в
+    хранилище, начальное состояние ручек (setup) — базовыми возмущениями кольца объекта."""
+
+    def test_from_machine_roundtrip(self):
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import lattice as lt, db
+        lat = _toy_cells(und=dict(period=0.02, n_periods=20, B0=0.8, name="U1", gap_mm=6.0))
+        self.addCleanup(lt.undulator_model, reset=True)
+        lat.add(lt.Multipole("M4", 0.0, knl={4: 120.0}, ksl={2: 0.3}))
+        lat.elements[5].k2 = 1.5
+        lat.elements.insert(1, lt.Cavity("RF", volt_mv=1.0))
+        m1 = lat.machine(997)
+        back = lt.Lattice.from_machine(m1)
+        self.assertEqual(back.report, {})
+        m2 = back.machine(998)
+        r1 = rc.CppRing(machine=m1, design_mev=1000.0, nsl=8, backend="ext", apertures=None)
+        r2 = rc.CppRing(machine=m2, design_mev=1000.0, nsl=8, backend="ext", apertures=None)
+        self.addCleanup(r1.close); self.addCleanup(r2.close)
+        D1, D2 = r1.describe(), r2.describe()
+        for k in ("Leff", "theta0", "k1", "k1v", "k2", "k3", "ks", "hkick", "vkick", "edge1", "edge2"):
+            np.testing.assert_allclose(D2[k], D1[k], atol=1e-12, err_msg=k)
+        np.testing.assert_allclose(r2.s_out, r1.s_out, atol=1e-9)
+        self.assertEqual(len(m2.cavities), 1)
+        mp1, mp2 = r1.multipoles(), r2.multipoles()
+        for (a1, b1), (a2, b2) in zip(mp1, mp2):
+            np.testing.assert_allclose(a2, a1, atol=1e-12); np.testing.assert_allclose(b2, b1, atol=1e-12)
+        sib = db.open_db().machine(2)                               # решётка БД → конструктор → те же частоты
+        ls = lt.Lattice.from_machine(sib)
+        rs1 = rc.CppRing(machine=sib, design_mev=3000.0, nsl=8, backend="ext", apertures=None)
+        rs2 = rc.CppRing(machine=ls.machine(999), design_mev=3000.0, nsl=8, backend="ext", apertures=None)
+        self.addCleanup(rs1.close); self.addCleanup(rs2.close)
+        t1, t2 = ra.twiss(rs1), ra.twiss(rs2)
+        self.assertAlmostEqual(float(t2["nux"]), float(t1["nux"]), delta=1e-8)
+        self.assertAlmostEqual(float(t2["nuy"]), float(t1["nuy"]), delta=1e-8)
+
+    def test_save_load_store_setup(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.experiment import Experiment, PlantSpec, RunLimits
+        from synchrotronsim.simulation import Simulation, build_session
+        from synchrotronsim.run import Watch
+        from synchrotronsim.store_sqlite import SqliteStore
+        tmp = tempfile.mkdtemp(prefix="ss_nodb_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat = _toy_cells(und=dict(period=0.02, n_periods=20, B0=0.8, name="U1", gap_mm=6.0))
+        self.addCleanup(lt.undulator_model, reset=True)
+        m = lat.machine(1001)
+        exp = Experiment(name="nodb", lattice_id=1001, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=10, n_part=4,
+                                                                                     gap_mm=6.0)),
+                         record=[Watch("undulator.und_01.gap")], run=RunLimits(steps=18),
+                         setup={"element.QF.k1": 2.6, "undulator.und_01.gap": 8.0})
+        self.assertNotIn("setup", Experiment(name="y").to_dict())
+        outs = []
+        for path in (os.path.join(tmp, "one.ssexp"), os.path.join(tmp, "txt", "exp.toml"),
+                     os.path.join(tmp, "folder")):
+            exp.save(path, machine=m)
+            e2, m2 = Experiment.load(path)
+            self.assertEqual(e2.setup, exp.setup)
+            self.assertEqual(m2.fingerprint, m.fingerprint)
+            outs.append(e2)
+        self.assertTrue(os.path.exists(os.path.join(tmp, "txt", "exp.ssmachine")))
+        e_txt = outs[1]
+        S = build_session(e_txt)                                     # машина — по machine_file, без БД
+        self.addCleanup(S.close)
+        D = S.plant.ring.describe()
+        qf = [j for j, d in enumerate(S.plant.ring.names) if d == "QF"]
+        np.testing.assert_allclose(D["k1"][qf], 2.6, atol=1e-12)    # setup — базой: пережил сброс plant'а
+        S.plant.ring.apply_perturb()
+        np.testing.assert_allclose(S.plant.ring.describe()["k1"][qf], 2.6, atol=1e-12)
+        self.assertAlmostEqual(S.state.undulators["und_01"].gap_mm, 8.0, delta=1e-12)
+        run = Simulation(e_txt, root=tmp, progress=None).run()
+        self.assertAlmostEqual(float(run.series("undulator.und_01.gap")[2][0]), 8.0, delta=1e-12)
+        st = SqliteStore(os.path.join(tmp, "store", "store.sqlite"), working=tmp)
+        ref = e_txt.to_store(st, note="опыт без БД")
+        e3 = st.get("experiment", ref.id, ref.rev)
+        self.assertEqual(e3.setup, exp.setup)
+        self.assertEqual(st.get("machine", str(e3.lattice_id), e3.machine_rev).fingerprint, m.fingerprint)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

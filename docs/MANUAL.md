@@ -3131,6 +3131,31 @@ run = Simulation(exp, machine=lat.machine(961)).run()
   видео `screen_<id>.mp4` (H.264; нужен пакет imageio-ffmpeg — установлен 2026-12-01).
 Тесты — `TestProgramAndPid`, `TestOpenLine.test_noise_targets`.
 
+### Опыт без БД: машина и опыт файлами, начальное состояние (`Lattice.from_machine`, `Experiment.save/load`)
+
+```python
+from synchrotronsim import lattice as lt, db
+lat = lt.Lattice.from_machine(db.open_db().machine(2))   # решётка БД (или документ) → конструктор: правьте
+lat.elements[3].k1 += 0.01; lat.report                   # что не перенеслось (наклоны вне плоскости и т. п.)
+m = lat.machine(902); lat.save("my.ssmachine")           # обратно в машину / документ
+
+exp = Experiment(name="jaws", lattice_id=902, plant=PlantSpec("tbt", dict(gap_mm=6.0)),
+                 setup={"element.QF.k1": 2.6, "undulator.und_01.gap": 8.0})   # начальное состояние ручек
+exp.save("jaws.ssexp", machine=m)     # ОДИН файл: опыт + документ машины + исходники контуров
+exp.save("jaws.toml", machine=m)      # текст опыта; машина рядом jaws.ssmachine (machine_file в опыте)
+exp.save("jaws_dir", machine=m)       # ПАПКА: experiment.toml + machine.ssmachine + code/
+exp, m = Experiment.load("jaws.toml") # любой из трёх; machine_file — относительно файла опыта
+Simulation(exp).run()                 # машина берётся из machine_file — БД не нужна
+exp.to_store(store, machine=m)        # в хранилище ревизий: машина — ревизией документа, опыт ссылается на неё
+```
+
+- `from_machine` — дрейфы по расстояниям ядра (та геометрия, что трекается), силы MAD-X (K = QP·поле, угол −QP·mat_B·L),
+  грани, фриндж, крен, мультиполи и скью (knl/ksl), резонаторы в своих промежутках, паспорт (энергия, ВЧ, линия).
+  Решётка Сибири из БД → конструктор → машина: частоты до 10⁻⁸; обмотки одного магнита — один элемент.
+- `setup` — живыми ручками кольца объекта, затем в базовые возмущения (`CppRing.commit`): переживает каждый шаг и
+  сброс plant'а; зазоры ондуляторов — на доску. Модель контуров (отклики) — по проектной машине, как у живой машины.
+- Тест — `TestExperimentWithoutDb`.
+
 ### Самописец и запись результата: папка, один файл HDF5, память, хранилище (`synchrotronsim.recorder`, `synchrotronsim.recording`)
 
 Самописец — один объект для пакетного прогона, живого сеанса и обычного цикла скрипта: ему говорят, ЗА ЧЕМ следить

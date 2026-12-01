@@ -929,8 +929,9 @@ inline bool seamIsDrift(const std::vector<Node>& mags) {
     double L = norm(AB);
     if (L < 1e-9) return true;
     Vec3 ax = AB * (1.0 / L);
-    return dot(ax, mags.back().axis) > 0 && norm(cross(ax, mags.back().axis)) < TOL
-        && norm(cross(ax, mags.front().axis)) < TOL;
+    // касательные на выходе последнего и входе первого (у изгиба ось ящика в центре повёрнута на пол-угла)
+    const Vec3& a1 = mags.back().fr_out.axis; const Vec3& a0 = mags.front().fr_in.axis;
+    return dot(ax, a1) > 0 && norm(cross(ax, a1)) < TOL && norm(cross(ax, a0)) < TOL;
 }
 
 // Совпадение плоскостей — matrix_tracker._plane_relation(...) == 'same' и нормали сонаправлены.

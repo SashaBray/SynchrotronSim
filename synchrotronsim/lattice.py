@@ -603,6 +603,11 @@ class Lattice:
                                label=f"lattice:{self.name}:{h[:16]}")
         return rep.machine(int(lattice_id))
 
+    @classmethod
+    def from_machine(cls, machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice":
+        """Машина → решётка конструктора (см. функцию from_machine)."""
+        return from_machine(machine, name=name, nsl=nsl)
+
     def magnets(self) -> List[Element]:
         """Элементы, ставшие магнитами Machine (без дрейфов и резонаторов): индекс j — номер элемента ядра."""
         return [e for e in self.elements if e.kind not in ("drift", "cavity")]
@@ -657,6 +662,129 @@ class Lattice:
                 w = csv.writer(fh, delimiter=";")
                 w.writerow(t["header"]); w.writerows(t["rows"])
         return tb
+
+
+# ---------------------------------------------------------------------------------------------- машина → решётка
+_KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", "oct": "oct",
+            "multipole": "multipole", "kicker": "kicker", "corrector": "kicker", "monitor": "monitor",
+            "marker": "marker"}
+
+
+def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice":
+    """Машина (решётка БД, конструктора, документ .ssmachine) → решётка конструктора: элементы с силами MAD-X
+    (K = QP·поле, угол изгиба = −QP·mat_B·L, грани −edge, фриндж, крен roll = TILT, мультиполи и скью — knl/ksl),
+    дрейфы — по расстояниям ядра (s_in/s_out: ровно та геометрия, что трекается), резонаторы — в своих промежутках
+    (доля напряжения × напряжение паспорта), паспорт (энергия, ВЧ, суперпериоды, линия). Обмотки одного магнита —
+    один элемент с суммарным полем. Что не переносится (наклоны pitch/yaw вне плоскости, смещения с опорной орбиты,
+    вертикальные изгибы) — в report. Обратно: lat.machine() / lat.save(…) / lat.write_tables(…)."""
+    import numpy as np
+    import matrix_tracker as mt
+    import ring_cpp
+    from .machines import info_of
+    QP = float(mt.QP)
+    inf = info_of(machine)
+    meta = machine.meta
+    ring = ring_cpp.CppRing(machine=machine, design_mev=float(inf["energy_mev"]), nsl=nsl, backend="ext",
+                            apertures=None)
+    try:
+        D = ring.describe()
+        s_in, s_out, C = np.asarray(ring.s_in, float), np.asarray(ring.s_out, float), float(ring.circumference)
+        E = machine.elements
+        ptr, mpn, mps = machine.element_multipoles()
+        report = collections.Counter()
+        out: List[Element] = []
+        n = len(E)
+        gaps = [float(s_in[0])] + [float(s_in[j] - s_out[j - 1]) for j in range(1, n)] + [C - float(s_out[-1])]
+        cav_at: Dict[int, list] = {}                      # промежуток g (перед элементом g; n — хвост) → резонаторы
+        volt = float(inf["rf"][0])
+        for c in machine.cavities:
+            P = np.asarray(c.point, float)
+            best = None
+            for g in range(n + 1):
+                A = (np.asarray(D["plane_fr_out"][0], float) if g == 0 else np.asarray(D["fr_out"][g - 1][0], float))
+                B = (np.asarray(D["fr_in"][g][0], float) if g < n
+                     else np.asarray(D.get("finish_fr_in", D["plane_fr_in"])[0], float))
+                d = B - A
+                L2 = float(d @ d)
+                u = float(np.clip((P - A) @ d / L2, 0.0, 1.0)) if L2 > 0 else 0.0
+                dist = float(np.linalg.norm(A + u * d - P))
+                if best is None or dist < best[0]:
+                    best = (dist, g, u)
+            if best[0] > 1e-3:
+                report[f"резонатор {c.cavity_id}: не на опорном пути ({best[0]:.3g} м)"] += 1
+            cav_at.setdefault(best[1], []).append((best[2], c))
+        mp_of = lambda arr, k: ([] if ptr is None else list(arr[ptr[k]:ptr[k + 1]]))
+
+        def gap(g):
+            Lg = gaps[g]
+            pos = 0.0
+            for u, c in sorted(cav_at.get(g, []), key=lambda x: x[0]):
+                if u * Lg - pos > 1e-12:
+                    out.append(Drift(u * Lg - pos))
+                out.append(Cavity(c.cavity_id, 0.0, volt_mv=float(c.volt_share) * volt))
+                pos = u * Lg
+            if Lg - pos > 1e-12:
+                out.append(Drift(Lg - pos))
+            elif Lg - pos < -1e-9:
+                report["перекрытие соседних элементов (отрицательный промежуток)"] += 1
+
+        for j in range(n):
+            gap(j)
+            dev = str(E.device_type[j]) or f"E{j}"
+            kind0 = str(E.kind[j])
+            kind = _KIND_OF.get(kind0)
+            if kind is None:
+                kind = "multipole"
+                report[f"вид {kind0} → multipole"] += 1
+            L = float(E.eff_length[j])
+            if abs(float(E.pitch[j])) > 1e-12 or abs(float(E.z[j])) > 1e-9:
+                report["наклон pitch / высота z (вне плоскости)"] += 1
+            matB, matG, matGv = float(E.mat_B[j]), float(E.mat_G[j]), float(E.mat_Gv[j])
+            mn, ms = mp_of(mpn, j), mp_of(mps, j)
+            kw = dict(L=L, tilt=float(E.roll[j]) / TILT_SIGN, n_slices=int(E.n_slices[j]), device=dev,
+                      lf1=float(E.lf1[j]), lf2=float(E.lf2[j]), e1=-float(E.edge1[j]), e2=-float(E.edge2[j]))
+            knl, ksl = {}, {}
+            for k_, v in enumerate(mn):
+                if v:
+                    if L > 0 and k_ in (1, 2, 3):
+                        knl[k_] = QP * v
+                    elif k_ == 0:
+                        knl[0] = -QP * v
+                    else:
+                        knl[k_] = QP * v
+            for k_, v in enumerate(ms):
+                if v:
+                    ksl[k_] = QP * v
+            if kind == "dipole":
+                kw["angle"] = -QP * matB * L if L > 0 else 0.0
+            elif matB:
+                kw["hkick"] = QP * matB * L if L > 0 else QP * matB
+            if kind in ("kicker",) and 0 in knl:
+                kw["hkick"] = kw.get("hkick", 0.0) - knl.pop(0)
+            if kind in ("kicker", "dipole", "quad", "sext", "oct") and 0 in ksl:
+                kw["vkick"] = ksl.pop(0) * (L if L > 0 else 1.0)
+            if L > 0:
+                kw["k1"], kw["k2"], kw["k3"] = QP * matG, QP * float(E.mat_S[j]), QP * float(E.mat_O[j])
+                if abs(matGv - matG) > 1e-15 * max(1.0, abs(matG)):
+                    kw["k1v"] = QP * matGv
+            else:
+                for k_, v in ((1, matG), (2, float(E.mat_S[j])), (3, float(E.mat_O[j]))):
+                    if v:
+                        knl[k_] = knl.get(k_, 0.0) + QP * v
+            kw["knl"], kw["ksl"] = knl, ksl
+            if kind in ("monitor", "marker"):
+                kw = dict(L=L, device=dev, tilt=kw["tilt"])
+            if kind != "dipole":
+                kw.pop("e1", None); kw.pop("e2", None); kw.pop("lf1", None); kw.pop("lf2", None)
+            out.append(Element(dev, kind, **kw))
+        gap(n)
+        rf = (float(inf["rf"][0]), int(inf["rf"][1])) if inf["rf"][1] else None
+        lat = Lattice(name or (meta.label if meta else f"machine {machine.lattice_id}"), out,
+                      energy_mev=float(inf["energy_mev"]), rf=rf, superperiods=int(inf["superperiods"]),
+                      report=dict(report), line=bool(meta is not None and meta.is_line))
+        return lat
+    finally:
+        ring.close()
 
 
 # ---------------------------------------------------------------------------------------------- .lte
