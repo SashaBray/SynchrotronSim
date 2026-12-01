@@ -3131,6 +3131,52 @@ run = Simulation(exp, machine=lat.machine(961)).run()
   видео `screen_<id>.mp4` (H.264; нужен пакет imageio-ffmpeg — установлен 2026-12-01).
 Тесты — `TestProgramAndPid`, `TestOpenLine.test_noise_targets`.
 
+### Самописец и запись результата: папка, один файл HDF5, память, хранилище (`synchrotronsim.recorder`, `synchrotronsim.recording`)
+
+Самописец — один объект для пакетного прогона, живого сеанса и обычного цикла скрипта: ему говорят, ЗА ЧЕМ следить
+(адрес или своя функция) и КОГДА писать; запись — в одной из трёх равноправных форм.
+
+```python
+from synchrotronsim.recorder import Recorder
+rec = Recorder("results/jaws")                 # папка; "results/jaws.h5" — один файл HDF5; None — память
+rec.watch("obs.ebpm.x:rms", every="window")    # адрес доски прогона, окно усреднения
+rec.watch("orbit.x", kind="vector", every=10)  # наблюдаемая модуля отклика по кольцу (orbit.*, optics.*, rad.*…)
+rec.watch("element.QF.k1", on_change=True)     # живая ручка — только при изменении
+rec.watch("screen.SCR_U1", every="window", video=True, params={"res": 61, "quantity": "flux"})  # карта + спектр
+rec.watch(lambda c: c.states, name="beam", kind="particles", at=("start", "end"))   # своя функция от контекста
+rec.watch(lambda c: float(np.std(c.states[:, 0])), name="sigma_x", window=10, keep=5000)
+
+for k in range(n):                             # свой цикл
+    Z = ring.track(Z, 1, k)
+    rec.sample(ring=ring, states=Z, turn=k, step=k)
+R = rec.close(ring=ring, states=Z, step=n)     # финальный отсчёт (at="end"), видео, завершение записи
+
+run = Simulation(exp, recorder=rec).run()      # в прогоне: rec без своей записи пишет в прогон опыта
+```
+
+**Типы каналов**: scalar, vector (подписи labels), profile (вдоль s), map (2D, оси extent — у канала или на
+кадре), spectrum ((x, y) или dict x/y; длина может меняться), particles (N×6, N может меняться — NaN-дополнение и
+len_value), histogram ((counts, edges)), matrix. Тип — по значению или kind=.
+
+**Когда писать**: `every` (N вызовов или "window" — граница окна усреднения Simulation), `period` (с модельного
+времени), `at` ("each" | "start" | "end"), `when` (условие от контекста), `on_change`, `window` (среднее по N
+отсчётам), `keep` (кольцевой буфер для бесконечного режима). Контекст (`recorder.Context`): ring, states, state,
+plant, sch, machine, step, t, turn, window, final, extra. Ошибка источника — событие `channel_error` (или
+`errors="raise"`).
+
+**Подписка опыта** (`Experiment.record`, `Watch`) — то же самое декларативно (сохраняется в файл/БД): адресные
+Watch пишет самописец (результаты прежних опытов — те же), новые поля: `kind`, `period`, `on_change`, `keep`,
+`video`, `window`. Экраны и рекордеры-обработчики (`orbit_rms`, `screen`…) — прежним путём.
+
+**Формы записи** (`synchrotronsim.recording`): папка — `Run.create(kind, path=…)` (своя папка, без индекса
+runs.csv; лёгкие каналы — signals.npz, тяжёлые — `channels/<имя>/part_*.npz` дозаписью по ходу, события —
+`events.jsonl`); один файл — `H5Run` (`.h5`: `/channels/<имя>/{step,t,turn,value,…}` с атрибутами kind/unit/
+labels/axes, `/events`, `/artifacts`, `/files`, атрибут manifest — MATLAB читает `h5read`/`h5info`); память —
+`MemoryRun` (`.save(путь)`). Перенос без потерь — `export(запись, путь)`, `run.to_h5(…)`; в хранилище —
+`запись.to_store(store)`. Чтение одинаково: `open_recording(путь)` → `.channels()`, `.channel(имя)` (step, t,
+turn, value, x, extent, len_*), `.series(имя)`, `.events()`, `.files()`, `.load_artifact()`, `.video(имя,
+"x.mp4")`. Тесты — `TestRecordingForms`, `TestRecorder`.
+
 ### JSON-API: симулятор для любой среды — MATLAB, Julia, curl (`synchrotronsim.jsonapi`, `matlab/`)
 
 ```

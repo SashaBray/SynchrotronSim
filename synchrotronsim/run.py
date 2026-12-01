@@ -2,15 +2,21 @@
 """Прогон (`Run`) — результат с паспортом происхождения, и подписка на запись (`Watch`).
 Слой 4 модели данных (docs/LIBRARY_ARCHITECTURE.md, разделы 3.6–3.7; шаг 4).
 
-Папка прогона `workspace/runs/<run_id>/`:
+Папка прогона — `workspace/runs/<run_id>/` (по умолчанию) или ЛЮБАЯ папка (`Run.create(…, path=…)`):
     manifest.json   паспорт: вид прогона, ПОЛНАЯ копия конфигурации, отпечаток машины, seed, git sha (+ признак
                     незакоммиченных правок), сборка движка (версия компилятора, хэши модуля и сервера), версии
                     Python/numpy, время начала/конца, статус (in_progress | done | stopped | failed), состав рядов
-    signals.npz     временные ряды по адресам: для ряда i — s<i>_step, s<i>_t, s<i>_value; имена — `names`
-    tables/signals.csv  те же скалярные ряды для человека (десятичная ЗАПЯТАЯ, «;» — открывается в Excel)
-    artifacts/      тяжёлые массивы (.npz) и картинки
+                    (signals) и каналов (channels: тип, единицы, подписи, оси, число отсчётов)
+    signals.npz     лёгкие каналы (scalar, vector): для ряда i — s<i>_step, s<i>_t, s<i>_turn, s<i>_value; `names`
+    channels/<имя>/part_NNNNNN.npz   тяжёлые каналы (profile, map, spectrum, particles, histogram, matrix) кусками —
+                    дозапись по ходу опыта, падение процесса не теряет записанного (synchrotronsim.recording)
+    events.jsonl    события (журнал: потери, команды программы, переключения контуров) — строка JSON на событие
+    tables/signals.csv  скалярные ряды для человека (десятичная ЗАПЯТАЯ, «;» — открывается в Excel)
+    artifacts/      массивы (.npz) и файлы (картинки, HTML, видео)
     log.txt         журнал прогона
-Индекс прогонов — `workspace/tables/runs.csv` (машинная таблица: десятичная точка).
+Индекс прогонов — `workspace/tables/runs.csv` (машинная таблица: десятичная точка) — только у прогонов в рабочей
+папке проекта; запись в произвольную папку индекс не трогает. Та же запись одним файлом — H5Run (.h5), в памяти —
+MemoryRun, перенос — synchrotronsim.recording.export.
 
     run = Run.create("fb_mode4", config=cfg_dict, machine=m, seed=1, source="fb_exp_id=1")
     run.record("obs.ebpm.x:rms", step, value, t=model_time)
@@ -54,13 +60,22 @@ class Watch:
     cadence — per_step (каждый такт) | per_window (каждое окно усреднения) | final (один раз в конце);
     every   — прореживание: записывать каждый every-й раз;
     store   — series (временной ряд в signals.npz) | artifact (массив в artifacts/).
-    recorder/params — рекордер-обработчик (control/recorders.py) для производных и дорогих величин."""
+    recorder/params — рекордер-обработчик (control/recorders.py) для производных и дорогих величин;
+    kind, period, on_change, keep, video, window — параметры канала самописца (synchrotronsim.recorder)."""
     addr: str
     cadence: str = "per_window"
     every: int = 1
     store: str = "series"
     recorder: str = ""
     params: str = ""
+    # самописец (synchrotronsim.recorder): тип канала, период модельного времени, только при изменении,
+    # кольцевой буфер, видео карты, среднее по окну; по умолчанию — как прежде
+    kind: str = ""
+    period: Optional[float] = None
+    on_change: bool = False
+    keep: Optional[int] = None
+    video: bool = False
+    window: int = 1
 
     def __post_init__(self):
         if self.cadence not in CADENCES and not self.recorder:   # рекордер сам ведёт свой каденс
@@ -121,6 +136,28 @@ def provenance(root: str = PROJECT_ROOT) -> Dict[str, Any]:
             "platform": platform.platform(terse=True)}
 
 
+def new_manifest(kind: str, config: Any = None, machine=None, seed=None, source: str = "", note: str = "",
+                 run_id: Optional[str] = None, code: Optional[dict] = None, machine_ref: Optional[str] = None,
+                 machine_edits: Optional[list] = None, root: str = PROJECT_ROOT) -> Dict[str, Any]:
+    """Паспорт прогона (общий для папки, HDF5 и памяти)."""
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_id = run_id or f"{stamp}-{kind}-{secrets.token_hex(2)}"
+    mach = None
+    if machine is not None:
+        mach = {"lattice_id": machine.lattice_id, "fingerprint": machine.fingerprint,
+                "label": machine.meta.label if machine.meta else None, "source": machine.source,
+                "ref": machine_ref}                      # machine:<id>@<ревизия> — снимок документа в хранилище
+        if machine_edits:                                # правки проекта в модели на момент прогона (этап 4)
+            mach["edits"] = list(machine_edits)
+    man = {"format": "synchrotronsim.run/1", "run_id": run_id, "kind": kind, "source": source, "note": note,
+           "status": "in_progress", "started": _now(), "finished": None, "seed": _jsonable(seed),
+           "machine": mach, "config": _jsonable(config), "provenance": provenance(root),
+           "signals": {}, "artifacts": {}, "channels": {}}
+    if code:                                             # код контуров: code:<sha> или модуль.Класс@sha исходника
+        man["code"] = dict(code)
+    return man
+
+
 def _jsonable(o):
     if is_dataclass(o) and not isinstance(o, type):
         return _jsonable(asdict(o))
@@ -147,44 +184,54 @@ def _human(v) -> str:
 
 
 # ---------------------------------------------------------------------------------------------- Run
-class Run:
-    """Прогон: папка с паспортом, рядами и артефактами + строка в индексе runs.csv."""
+def _read_mixin():
+    from .recording import ReadMixin
+    return ReadMixin
 
-    def __init__(self, path: str, manifest: Dict[str, Any], writable: bool, root: str):
+
+class Run(_read_mixin()):
+    """Прогон: папка с паспортом, каналами и артефактами (+ строка в индексе runs.csv у прогонов рабочей папки)."""
+
+    CHUNK = 64                                           # отсчётов тяжёлого канала в одном куске на диске
+
+    def __init__(self, path: str, manifest: Dict[str, Any], writable: bool, root: Optional[str], index: bool = True):
         self.path, self.manifest, self.writable, self.root = path, manifest, writable, root
+        self.index = bool(index)
         self._series: Dict[str, Dict[str, list]] = {}
         self._loaded = None
+        self._buf: Dict[str, Any] = {}                    # тяжёлые каналы: отсчёты до записи куском
+        self._keep: Dict[str, int] = {}                   # кольцевой буфер канала: держать последние N
 
     # ---- создание ---------------------------------------------------------------------------------
     @classmethod
     def create(cls, kind: str, config: Any = None, machine=None, seed=None, source: str = "", note: str = "",
                root: Optional[str] = None, run_id: Optional[str] = None, machine_ref: Optional[str] = None,
-               machine_edits: Optional[list] = None, code: Optional[dict] = None) -> "Run":
+               machine_edits: Optional[list] = None, code: Optional[dict] = None, path: Optional[str] = None,
+               index: Optional[bool] = None) -> "Run":
         """Новый прогон: папка, manifest (статус in_progress — прерванный прогон так и останется) и строка индекса.
-        machine — synchrotronsim.model.Machine (берутся номер решётки, подпись, отпечаток) или None."""
+        machine — synchrotronsim.model.Machine (берутся номер решётки, подпись, отпечаток) или None.
+        path — своя папка (пустая или новая; индекс runs.csv не трогается, если index не True); иначе
+        <рабочая папка root>/runs/<run_id> с индексом."""
         root = os.path.abspath(root or PROJECT_ROOT)
-        ws = root if os.path.isdir(os.path.join(root, "tables")) else os.path.join(root, "workspace")
-        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        run_id = run_id or f"{stamp}-{kind}-{secrets.token_hex(2)}"
-        path = os.path.join(ws, "runs", run_id)
-        if os.path.exists(path):
-            raise FileExistsError(f"прогон {run_id} уже есть: {path}")
-        os.makedirs(os.path.join(path, "artifacts"))
-        os.makedirs(os.path.join(path, "tables"))
-        mach = None
-        if machine is not None:
-            mach = {"lattice_id": machine.lattice_id, "fingerprint": machine.fingerprint,
-                    "label": machine.meta.label if machine.meta else None, "source": machine.source,
-                    "ref": machine_ref}                  # machine:<id>@<ревизия> — снимок документа в хранилище
-            if machine_edits:                            # правки проекта в модели на момент прогона (этап 4)
-                mach["edits"] = list(machine_edits)
-        man = {"format": "synchrotronsim.run/1", "run_id": run_id, "kind": kind, "source": source, "note": note,
-               "status": "in_progress", "started": _now(), "finished": None, "seed": _jsonable(seed),
-               "machine": mach, "config": _jsonable(config), "provenance": provenance(root),
-               "signals": {}, "artifacts": {}}
-        if code:                                         # код контуров: code:<sha> или модуль.Класс@sha исходника
-            man["code"] = dict(code)
-        run = cls(path, man, True, ws)
+        man = new_manifest(kind, config, machine, seed, source, note, run_id, code, machine_ref, machine_edits, root)
+        run_id = man["run_id"]
+        if path is not None:
+            path = os.path.abspath(path)
+            if os.path.isdir(path) and os.listdir(path):
+                raise FileExistsError(f"папка {path} не пуста — запись прогона только в новую/пустую папку")
+            ws = None
+            index = bool(index)
+        else:
+            ws = root if os.path.isdir(os.path.join(root, "tables")) else os.path.join(root, "workspace")
+            path = os.path.join(ws, "runs", run_id)
+            if os.path.exists(path):
+                raise FileExistsError(f"прогон {run_id} уже есть: {path}")
+            index = True if index is None else bool(index)
+        os.makedirs(os.path.join(path, "artifacts"), exist_ok=True)
+        os.makedirs(os.path.join(path, "tables"), exist_ok=True)
+        if index and ws is None:
+            ws = root if os.path.isdir(os.path.join(root, "tables")) else os.path.join(root, "workspace")
+        run = cls(path, man, True, ws, index=index)
         run._write_manifest()
         run._index_upsert()
         run.log(f"создан прогон {run_id} ({kind}{', ' + source if source else ''})")
@@ -200,6 +247,7 @@ class Run:
             p = os.path.join(ws, "runs", run_id_or_path)
         with open(os.path.join(p, "manifest.json"), encoding="utf-8") as f:
             man = json.load(f)
+        man.setdefault("channels", {})
         return cls(p, man, False, os.path.dirname(os.path.dirname(p)))
 
     @property
@@ -215,13 +263,87 @@ class Run:
         if not self.writable:
             raise RuntimeError(f"прогон {self.run_id} открыт на чтение")
 
-    def record(self, name: str, step: int, value, t: Optional[float] = None) -> None:
-        """Точка ряда: имя — адрес (`obs.ebpm.x:rms`, `rec.orbit_rms.x`, …; псевдонимы приводятся)."""
+    def record(self, name: str, step: int, value, t: Optional[float] = None, turn: Optional[int] = None) -> None:
+        """Точка ряда: имя — адрес (`obs.ebpm.x:rms`, `rec.orbit_rms.x`, …; псевдонимы приводятся) или своё имя."""
         self._check()
-        key = AD.canonical(name)
-        s = self._series.setdefault(key, {"step": [], "t": [], "value": []})
+        key = AD.canonical(name) if AD.is_address(name) else str(name)
+        s = self._series.setdefault(key, {"step": [], "t": [], "turn": [], "value": []})
         s["step"].append(int(step)); s["t"].append(np.nan if t is None else float(t))
+        s["turn"].append(-1 if turn is None else int(turn))
         s["value"].append(np.asarray(value, float) if not np.isscalar(value) else float(value))
+        keep = self._keep.get(key)
+        if keep and len(s["step"]) > keep:
+            for k in s:
+                del s[k][0]
+
+    # ---- типизированные каналы (synchrotronsim.recording) ----------------------------------------------
+    def declare(self, name: str, kind: str, unit: str = "", labels=None, axes=None, note: str = "",
+                keep: Optional[int] = None) -> None:
+        """Объявить канал: тип (scalar, vector, profile, map, spectrum, particles, histogram, matrix), единицы,
+        подписи компонент, оси (map: extent=[x0, x1, y0, y1], подписи осей), keep — кольцевой буфер."""
+        from .recording import KINDS
+        self._check()
+        if kind not in KINDS:
+            raise ValueError(f"тип канала {kind!r}; допустимы {KINDS}")
+        ch = self.manifest.setdefault("channels", {})
+        if name not in ch:
+            ch[name] = {"kind": kind, "unit": unit, "labels": list(labels) if labels is not None else None,
+                        "axes": _jsonable(axes), "note": note, "n": 0, "parts": []}
+        elif ch[name]["kind"] != kind:
+            raise ValueError(f"канал {name}: уже {ch[name]['kind']}, не {kind}")
+        if keep:
+            self._keep[name] = int(keep)
+
+    def put(self, name: str, value, step: int = 0, t: Optional[float] = None, turn: Optional[int] = None,
+            kind: str = "auto", unit: str = "", labels=None, axes=None, keep: Optional[int] = None, **extra) -> None:
+        """Отсчёт канала любого типа (первый отсчёт объявляет канал; тип — по значению или kind). Лёгкие (scalar,
+        vector) — как record; тяжёлые копятся и пишутся на диск кусками по CHUNK отсчётов."""
+        from .recording import ChannelBuffer, LIGHT, infer_kind, normalize
+        self._check()
+        ch = (self.manifest.get("channels") or {}).get(name)
+        k = ch["kind"] if ch else (infer_kind(value) if kind == "auto" else kind)
+        if ch is None:
+            self.declare(name, k, unit, labels, axes, keep=keep)
+        if k in LIGHT:
+            v = normalize(k, value)["value"]
+            self.record(name, step, float(v) if k == "scalar" else v, t, turn)
+            return
+        b = self._buf.get(name)
+        if b is None:
+            b = self._buf[name] = ChannelBuffer(self.manifest["channels"][name])
+        b.add(normalize(k, value, **extra), step, t, turn)
+        if len(b) >= self.CHUNK:
+            self._write_part(name)
+
+    def _write_part(self, name: str) -> None:
+        from .recording import safe_name
+        b = self._buf.get(name)
+        if not b or not len(b):
+            return
+        info = self.manifest["channels"][name]
+        d = os.path.join(self.path, "channels", safe_name(name))
+        os.makedirs(d, exist_ok=True)
+        k = (info["parts"][-1][0] + 1) if info["parts"] else 1
+        data = b.take()
+        rel = f"channels/{safe_name(name)}/part_{k:06d}.npz"
+        tmp = os.path.join(self.path, rel + ".tmp.npz")
+        np.savez(tmp, **data)
+        os.replace(tmp, os.path.join(self.path, rel))
+        info["parts"].append([k, int(len(data["step"])), rel])
+        keep = self._keep.get(name)
+        while keep and len(info["parts"]) > 1 and sum(p[1] for p in info["parts"][1:]) >= keep:
+            _, n0, r0 = info["parts"].pop(0)                 # кольцевой буфер: старые куски — прочь
+            try:
+                os.remove(os.path.join(self.path, r0))
+            except OSError:
+                pass
+        info["n"] = int(sum(p[1] for p in info["parts"]))
+
+    def event(self, name: str, step: Optional[int] = None, t: Optional[float] = None, **fields) -> None:
+        """Событие (журнал): строка JSON в events.jsonl — пишется сразу."""
+        self._check()
+        with open(os.path.join(self.path, "events.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(_jsonable(dict(name=name, step=step, t=t, **fields)), ensure_ascii=False) + "\n")
 
     def record_rows(self, rows, prefix: str = "rec.", t_of_step: Optional[Dict[int, float]] = None) -> int:
         """Строки рекордеров (signal, step, value) → ряды `rec.<signal>`; t — по номеру окна, если дан."""
@@ -268,6 +390,8 @@ class Run:
     def flush(self) -> None:
         """Сохранить ряды и паспорт сейчас (контрольная точка; прогон остаётся in_progress)."""
         self._check()
+        for nm in list(self._buf):                           # тяжёлые каналы — остаток куском
+            self._write_part(nm)
         names = sorted(self._series)
         out = {"names": np.array(names, dtype=str)}
         info = {}
@@ -283,10 +407,15 @@ class Run:
                 val = np.full(len(s["step"]), np.nan)
             out[f"s{i}_step"] = np.asarray(s["step"], np.int64)
             out[f"s{i}_t"] = np.asarray(s["t"], float)
+            out[f"s{i}_turn"] = np.asarray(s["turn"], np.int64)
             out[f"s{i}_value"] = val
-            m = AD.meta(nm)
+            m = AD.meta(nm) if AD.is_address(nm) else AD.AddrMeta(nm, nm, "", "scalar", "")
             info[nm] = {"index": i, "n": len(s["step"]), "shape": list(val.shape[1:]), "units": m.units,
                         "name": m.name}
+            ch = self.manifest.setdefault("channels", {}).setdefault(
+                nm, {"kind": "vector" if val.ndim > 1 else "scalar", "unit": m.units, "labels": None, "axes": None,
+                     "note": "", "n": 0, "parts": []})
+            ch["n"] = len(s["step"])
         np.savez(os.path.join(self.path, "signals.npz"), **out)
         self._write_human(names)
         self.manifest["signals"] = info
@@ -309,13 +438,96 @@ class Run:
 
     # ---- чтение -----------------------------------------------------------------------------------
     def names(self) -> List[str]:
+        """Лёгкие ряды (как прежде); все каналы — channels()."""
         if self.writable:
             return sorted(self._series)
         return sorted(self.manifest.get("signals", {}))
 
+    def channels(self) -> Dict[str, Dict[str, Any]]:
+        """Каналы прогона: {имя: {kind, unit, labels, axes, n, …}} (лёгкие ряды прежних прогонов — тоже)."""
+        out = {nm: {"kind": "vector" if inf.get("shape") else "scalar", "unit": inf.get("units", ""), "labels": None,
+                    "axes": None, "n": inf.get("n", 0)} for nm, inf in (self.manifest.get("signals") or {}).items()}
+        out.update(self.manifest.get("channels") or {})
+        if self.writable:
+            for nm, s in self._series.items():
+                out.setdefault(nm, {"kind": "scalar" if np.isscalar(s["value"][0]) else "vector", "unit": "",
+                                    "labels": None, "axes": None})["n"] = len(s["step"])
+        return out
+
+    def channel(self, name: str) -> Dict[str, np.ndarray]:
+        """Отсчёты канала: step, t, turn, value (+ x у спектра/гистограммы, extent у карты, len_<поле> при разной
+        длине) — тяжёлые склеиваются из кусков с NaN-дополнением."""
+        from .recording import LIGHT, _pad_cat
+        info = self.channels().get(name)
+        if info is None:
+            key = AD.canonical(name) if AD.is_address(name) else name
+            info, name = self.channels().get(key), key
+        if info is None:
+            raise KeyError(f"нет канала {name}")
+        if info["kind"] in LIGHT:
+            if self.writable:
+                s = self._series[name]
+                return {"step": np.asarray(s["step"]), "t": np.asarray(s["t"]), "turn": np.asarray(s["turn"]),
+                        "value": np.asarray(s["value"], float)}
+            if self._loaded is None:
+                self._loaded = dict(np.load(os.path.join(self.path, "signals.npz"), allow_pickle=False))
+            i = self.manifest["signals"][name]["index"]
+            z = self._loaded
+            n = len(z[f"s{i}_step"])
+            return {"step": z[f"s{i}_step"], "t": z[f"s{i}_t"],
+                    "turn": z.get(f"s{i}_turn", np.full(n, -1, np.int64)), "value": z[f"s{i}_value"]}
+        if self.writable:
+            self._write_part(name)
+        parts = [dict(np.load(os.path.join(self.path, p[2]), allow_pickle=False)) for p in info.get("parts", [])]
+        keys = []
+        for p in parts:
+            keys += [k for k in p if k not in keys]
+        out = {}
+        for k in keys:
+            if k.startswith("len_"):
+                continue
+            cols = [p.get(k) for p in parts]
+            out[k] = _pad_cat(cols)
+            if any(("len_" + k) in p for p in parts):
+                out["len_" + k] = np.concatenate([p["len_" + k] if ("len_" + k) in p
+                                                  else np.full(len(p["step"]), p[k].shape[1] if p[k].ndim > 1 else 1,
+                                                               np.int64) for p in parts])
+        return out
+
+    def events(self) -> List[Dict[str, Any]]:
+        p = os.path.join(self.path, "events.jsonl")
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def logs(self) -> List[str]:
+        p = os.path.join(self.path, "log.txt")
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as f:
+            return [line.rstrip("\n") for line in f]
+
+    def files(self) -> Dict[str, bytes]:
+        out = {}
+        for nm, a in (self.manifest.get("artifacts") or {}).items():
+            if a.get("file"):
+                with open(os.path.join(self.path, a["path"]), "rb") as f:
+                    out[nm] = f.read()
+        return out
+
+    def to_h5(self, path: str, overwrite: bool = False):
+        """Тот же прогон одним файлом HDF5 (synchrotronsim.recording.H5Run)."""
+        from .recording import export
+        return export(self, path, overwrite=overwrite)
+
     def series(self, name: str):
-        """(step, t, value) ряда по адресу (псевдонимы приводятся)."""
-        key = AD.canonical(name)
+        """(step, t, value) ряда по адресу (псевдонимы приводятся) или своему имени; тяжёлый канал — стеком."""
+        key = AD.canonical(name) if AD.is_address(name) else name
+        if key not in self._series and key not in (self.manifest.get("signals") or {}) \
+                and key in (self.manifest.get("channels") or {}):
+            c = self.channel(key)
+            return c["step"], c["t"], c["value"]
         if self.writable:
             s = self._series[key]
             return np.asarray(s["step"]), np.asarray(s["t"]), np.asarray(s["value"], float)
@@ -345,11 +557,14 @@ class Run:
                 s = self._series[nm]
                 if s["value"] and not np.isscalar(s["value"][0]):
                     continue                                 # векторные ряды — только в signals.npz
-                m = AD.meta(nm)
+                m = AD.meta(nm) if AD.is_address(nm) else None
+                name, units = (m.name, m.units) if m else (nm, (self.manifest.get("channels") or {}).get(nm, {}).get("unit", ""))
                 for st, t, v in zip(s["step"], s["t"], s["value"]):
-                    w.writerow([nm, m.name, m.units, st, "" if t != t else _human(t), _human(v)])
+                    w.writerow([nm, name, units, st, "" if t != t else _human(t), _human(v)])
 
     def _index_upsert(self):
+        if not self.index or self.root is None:          # прогон в своей папке — без индекса рабочей папки
+            return
         tb = os.path.join(self.root, "tables")
         os.makedirs(tb, exist_ok=True)
         path = os.path.join(tb, "runs.csv")

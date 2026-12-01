@@ -153,11 +153,19 @@ def build_session(exp: Experiment, store=None, machine=None) -> Session:
     return Session(exp, plant, state, sch, loops, dt, window, machine=machine)
 
 
-def records_of(exp: Experiment):
-    """Подписка опыта → строки fb_config.Record для control.recorders.build (рекордеры и адреса)."""
+def is_channel_watch(w) -> bool:
+    """Подписка, которую пишет самописец (адрес, не экран и не рекордер-обработчик)."""
+    return not w.recorder and not str(w.addr).startswith("screen.")
+
+
+def records_of(exp: Experiment, channels: bool = False):
+    """Подписка опыта → строки fb_config.Record для control.recorders.build (рекордеры и экраны). channels=True —
+    и адреса (прежний путь WatchRecorder; по умолчанию их пишет самописец synchrotronsim.recorder)."""
     from control.fb_config import Record
     out = []
     for w in exp.record:
+        if not channels and is_channel_watch(w):
+            continue
         params = w.params
         if not w.recorder and w.every > 1 and "every=" not in (params or ""):
             params = f"every={w.every}" + (f";{params}" if params else "")
@@ -399,11 +407,14 @@ class Simulation:
     legacy_fb — для опытов из БД (source «fb_exp_id=N») писать и прежние fb_results/fb_artifacts/статус."""
 
     def __init__(self, exp: Experiment, root: Optional[str] = None, legacy_fb: Optional[bool] = None,
-                 progress: Optional[Callable[[str], None]] = print, store=None, machine=None, on=None):
+                 progress: Optional[Callable[[str], None]] = print, store=None, machine=None, on=None,
+                 recorder=None):
         self.exp = exp
         self.root = root
         self.store, self.machine = store, machine         # хранилище и/или готовый документ машины
         self.on = on                                      # площадка (Site) / вычислитель — счёт не в этом процессе
+        self.recorder = recorder                          # свой самописец (synchrotronsim.recorder); без записи —
+        #                                                   пишет в прогон опыта
         self.legacy_fb = exp.source.startswith("fb_exp_id=") if legacy_fb is None else bool(legacy_fb)
         self.progress = progress or (lambda s: None)
         self.session: Optional[Session] = None
@@ -447,6 +458,15 @@ class Simulation:
         run = R.begin_pass(config=exp, note=exp.note)
         if run is None:
             raise RuntimeError(R.err or "не удалось создать прогон")
+        from .recorder import Context, Recorder, from_watches
+        wrec = from_watches([w for w in exp.record if is_channel_watch(w)], Recorder()).bind(run)
+        recorders_ = [wrec] + ([self.recorder.bind(run)] if self.recorder is not None else [])
+        ring_of = lambda: getattr(getattr(S.plant, "tbt", None) or S.plant, "ring", None)
+
+        def _ctx(step, widx=None, final=False):
+            return Context(ring=ring_of(), state=S.state, plant=S.plant, sch=S.sch, machine=S.machine, step=step,
+                           t=float(S.state.t), turn=R.turn(), window=widx, final=final)
+
         fb = None
         if self.legacy_fb:
             from control import fb_store
@@ -465,7 +485,11 @@ class Simulation:
                 if prog is not None:
                     prog.tick(step, R.turn())
                 R.step()
-                if (step + 1) % window == 0:
+                boundary = (step + 1) % window == 0
+                ctx = _ctx(step, widx if boundary else None)
+                for r_ in recorders_:
+                    r_.sample(ctx)
+                if boundary:
                     t_win[widx] = float(S.state.t)
                     for rec in recs:
                         rec.sample(S.state, widx, S.plant)
@@ -481,10 +505,18 @@ class Simulation:
                     break
             for rec in recs:
                 rec.finalize(S.state, S.plant)
+            fin = _ctx(n_steps, final=True)
+            for r_ in recorders_:
+                r_.sample(fin)
+                r_.close()
             if prog is not None and prog.log:              # поданные программой команды — ряды prog.<адрес>
                 for st_, t_, a_, v_ in prog.log:
                     run.record("prog." + a_, st_, v_, t=t_)
             rows = []
+            for ch in wrec.channels:                      # скалярные адресные ряды — и в прежнюю fb_results
+                if (run.channels().get(ch) or {}).get("kind") == "scalar":
+                    st_, _, v_ = run.series(ch)
+                    rows += [(ch, int(a), float(b)) for a, b in zip(st_, v_)]
             for rec in recs:
                 rows += rec.result_rows()
                 run.record_rows(rec.series_rows(), prefix=rec.prefix, t_of_step=t_win)

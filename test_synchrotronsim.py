@@ -11057,5 +11057,169 @@ class TestProgramAndPid(unittest.TestCase):
         np.testing.assert_allclose(out["pid_svd"], out["integral_svd"], rtol=1e-9)
 
 
+
+class TestRecordingForms(unittest.TestCase):
+    """Запись результата в трёх формах (папка Run(path=…), один файл H5Run, память MemoryRun) — каналы всех типов,
+    переменная длина (частицы), события, вложения, массивы; перенос папка → .h5 → папка → память без потерь;
+    кольцевой буфер; видео канала-карты; HDF5 читается без нашей библиотеки (h5py — как MATLAB h5read);
+    запись в хранилище ревизий."""
+
+    def _fill(self, r):
+        rng = np.random.default_rng(1)
+        for k in range(150):                                         # > CHUNK — несколько кусков на диске
+            r.put("rms", 1e-6 * k, step=k, t=1e-3 * k, turn=10 * k)
+            r.put("bpm", np.arange(4) * k, step=k, labels=["B1", "B2", "B3", "B4"], unit="м")
+            if k % 10 == 0:
+                r.put("map", np.full((3, 5), float(k)), step=k, kind="map", extent=[-1, 1, -2, 2], unit="Вт/мм²")
+                r.put("spec", (np.linspace(0, 1, 7 + k // 10), np.ones(7 + k // 10) * k), step=k, kind="spectrum")
+                r.put("beam", rng.normal(0, 1e-4, (20 - k // 10, 6)), step=k, t=1e-3 * k)
+                r.put("hist", (np.ones(4) * k, np.arange(5.0)), step=k, kind="histogram")
+                r.put("R", np.eye(3) * k, step=k, kind="matrix")
+        r.event("loss", step=7, n=3, where="QF")
+        r.attach("note.txt", b"hello", meta="m")
+        r.artifact("arr", {"a": np.arange(3)}, meta="x")
+
+    def _check(self, r):
+        ch = r.channels()
+        self.assertEqual({ch[k]["kind"] for k in ("rms", "bpm", "map", "spec", "beam", "hist", "R")},
+                         {"scalar", "vector", "map", "spectrum", "particles", "histogram", "matrix"})
+        c = r.channel("rms")
+        self.assertEqual(len(c["step"]), 150)
+        self.assertAlmostEqual(float(c["value"][149]), 149e-6, delta=1e-18)
+        self.assertEqual(int(c["turn"][3]), 30)
+        self.assertEqual(r.channel("bpm")["value"].shape, (150, 4))
+        m = r.channel("map")
+        self.assertEqual(m["value"].shape, (15, 3, 5)); self.assertEqual(float(m["value"][14, 0, 0]), 140.0)
+        np.testing.assert_array_equal(m["extent"][0], [-1, 1, -2, 2])
+        b = r.channel("beam")
+        self.assertEqual(b["value"].shape, (15, 20, 6))
+        self.assertEqual(list(b["len_value"][:3]), [20, 19, 18])
+        self.assertTrue(np.all(np.isnan(b["value"][14, 6:])))               # дополнение NaN
+        sp = r.channel("spec")
+        self.assertEqual(int(sp["len_value"][14]), 21)
+        self.assertEqual(r.channel("hist")["x"].shape, (15, 5))
+        self.assertEqual(r.events()[0]["where"], "QF")
+        self.assertEqual(r.files()["note.txt"], b"hello")
+        np.testing.assert_array_equal(r.load_artifact("arr")["a"], [0, 1, 2])
+        st, t, v = r.series("rms")
+        self.assertEqual(len(v), 150)
+
+    def test_forms_export_keep_video_store(self):
+        import tempfile, shutil, h5py
+        from synchrotronsim import recording as RC
+        from synchrotronsim.run import Run
+        from synchrotronsim.store_sqlite import SqliteStore
+        tmp = tempfile.mkdtemp(prefix="ss_recf_"); self.addCleanup(shutil.rmtree, tmp, True)
+        folder = RC.create(os.path.join(tmp, "my_results"), kind="script", config={"a": 1})
+        self._fill(folder); folder.finish()
+        self.assertFalse(os.path.exists(os.path.join(tmp, "my_results", "..", "tables", "runs.csv")))  # без индекса
+        r1 = RC.open_recording(os.path.join(tmp, "my_results"))
+        self._check(r1)
+        self.assertGreater(len(r1.manifest["channels"]["map"]["parts"]), 0)
+        h5 = RC.create(os.path.join(tmp, "one.h5"), kind="script")
+        self._fill(h5); h5.finish()
+        r2 = RC.open_recording(os.path.join(tmp, "one.h5"))
+        self._check(r2)
+        with h5py.File(os.path.join(tmp, "one.h5"), "r") as f:                   # без нашей библиотеки
+            self.assertEqual(f["channels/map/value"].shape, (15, 3, 5))
+            self.assertEqual(f["channels/map"].attrs["kind"], "map")
+            self.assertIn("manifest", f.attrs)
+        mem = RC.create(None, kind="script")
+        self._fill(mem); mem.finish()
+        self._check(mem)
+        r3 = r1.to_h5(os.path.join(tmp, "conv.h5"))                               # папка → .h5 → папка → память
+        self._check(r3)
+        r4 = RC.export(r3, os.path.join(tmp, "back"))
+        self._check(r4)
+        np.testing.assert_array_equal(r4.channel("beam")["value"], r1.channel("beam")["value"])
+        self._check(RC.open_recording(mem.save(os.path.join(tmp, "mem.h5")).path))
+        ring = RC.create(os.path.join(tmp, "ring"), kind="script")                # кольцевой буфер
+        ring.declare("big", "map", keep=100)
+        ring.declare("s", "scalar", keep=10)
+        for k in range(300):
+            ring.put("big", np.ones((2, 2)) * k, step=k)
+            ring.put("s", float(k), step=k)
+        ring.finish()
+        rr = Run.open(os.path.join(tmp, "ring"))
+        st, _, v = rr.series("s")
+        self.assertEqual(list(st), list(range(290, 300)))
+        big = rr.channel("big")
+        self.assertGreaterEqual(len(big["step"]), 100); self.assertLess(len(big["step"]), 100 + Run.CHUNK + 1)
+        self.assertEqual(int(big["step"][-1]), 299)
+        out = r1.video("map", os.path.join(tmp, "map.gif"))
+        from PIL import Image
+        self.assertEqual(Image.open(out).n_frames, 15)
+        st_ = SqliteStore(os.path.join(tmp, "store", "store.sqlite"), working=tmp)
+        r2.to_store(st_)
+        self.assertIn(r2.run_id, [x["run_id"] for x in st_.list_runs()])
+
+
+class TestRecorder(unittest.TestCase):
+    """Самописец: свой цикл скрипта (кольцо ядра, частицы) — адреса по кольцу (живые ручки, наблюдаемые отклика),
+    функции, every/period/on_change/window/at; запись в .h5; ошибка источника — событие; в прогоне Simulation —
+    свой самописец и подписка опыта с новыми полями Watch (on_change, keep) пишут в тот же прогон."""
+
+    def test_script_loop_h5(self):
+        import tempfile, shutil, ring_cpp as rc
+        from synchrotronsim.recorder import Recorder
+        from synchrotronsim import recording as RC
+        tmp = tempfile.mkdtemp(prefix="ss_rec_"); self.addCleanup(shutil.rmtree, tmp, True)
+        r = rc.CppRing(machine=_toy_cells().machine(995), design_mev=1000.0, nsl=8, backend="ext", apertures=None)
+        self.addCleanup(r.close)
+        rec = Recorder(os.path.join(tmp, "loop.h5"), kind="script")
+        rec.watch(lambda c: float(np.sqrt(np.mean(c.states[:, 0] ** 2))), name="x_rms", unit="м")
+        rec.watch("element.QF.k1", on_change=True)
+        rec.watch("orbit.x", kind="vector", every=5)
+        rec.watch(lambda c: c.states, name="beam", kind="particles", at=("start", "end"))
+        rec.watch(lambda c: float(c.turn), name="turn_avg", window=4)
+        rec.watch(lambda c: 1 / 0, name="bad")
+        Z = np.random.default_rng(2).normal(0, 1e-4, (50, 6)); Z[:, 4:] = 0
+        k1 = r.knob("element.QF.k1")
+        for k in range(20):
+            if k == 10:
+                k1.set(float(k1.get()[0]) + 0.01)
+            Z = r.track(Z, 1, k)
+            rec.sample(ring=r, states=Z, turn=k, step=k)
+        R = rec.close(final=None, ring=r, states=Z, turn=20, step=20)
+        self.assertIsInstance(R, RC.H5Run)
+        self.assertEqual(len(R.channel("x_rms")["step"]), 20)
+        self.assertEqual(len(R.channel("element.QF.k1")["step"]), 2)                 # только при изменении
+        self.assertEqual(list(R.channel("orbit.x")["step"]), [0, 5, 10, 15])
+        b = R.channel("beam")
+        self.assertEqual(list(b["step"]), [0, 20]); self.assertEqual(b["value"].shape, (2, 50, 6))
+        self.assertEqual(list(R.channel("turn_avg")["value"]), [1.5, 5.5, 9.5, 13.5, 17.5])
+        self.assertTrue(any(e["name"] == "channel_error" and e["channel"] == "bad" for e in R.events()))
+
+    def test_simulation_with_recorder_and_watch_options(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.experiment import Experiment, PlantSpec, RunLimits
+        from synchrotronsim.simulation import Simulation
+        from synchrotronsim.run import Watch
+        from synchrotronsim.recorder import Recorder
+        tmp = tempfile.mkdtemp(prefix="ss_recsim_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat = _toy_cells(und=dict(period=0.02, n_periods=20, B0=0.8, name="U1", gap_mm=6.0))
+        self.addCleanup(lt.undulator_model, reset=True)
+        m = lat.machine(996)
+        exp = Experiment(name="rec", lattice_id=996, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=10, n_part=4,
+                                                                                   gap_mm=6.0)),
+                         record=[Watch("undulator.und_01.gap", on_change=True), Watch("obs.ebpm.x:rms", keep=3)],
+                         run=RunLimits(steps=36),
+                         program=[{"addr": "undulator.und_01.slew", "at": 0, "value": 1e9},
+                                  {"addr": "undulator.und_01.gap", "at": 18, "value": 9.0, "unit": "step"}])
+        d = exp.to_dict()
+        self.assertTrue(d["record"][0]["on_change"]); self.assertNotIn("kind", d["record"][0])
+        rec = Recorder()
+        rec.watch(lambda c: float(c.turn), name="turn", every=6)
+        rec.watch(lambda c: c.plant.ring.n_mag, name="n_mag", at="end")
+        run = Simulation(exp, root=tmp, machine=m, progress=None, recorder=rec).run()
+        _, _, g = run.series("undulator.und_01.gap")
+        self.assertEqual(list(g), [6.0, 9.0])                                       # только изменения
+        st, _, _ = run.series("obs.ebpm.x:rms")
+        self.assertEqual(len(st), 3)                                                # кольцевой буфер
+        self.assertEqual(len(run.series("turn")[0]), 6)
+        self.assertEqual(int(run.series("n_mag")[2][0]), m.n_elements)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -215,6 +215,11 @@ class Experiment:
             d.pop("program", None)
         if (d.get("run") or {}).get("save_every") is None:
             (d.get("run") or {}).pop("save_every", None)
+        _defaults = {"kind": "", "period": None, "on_change": False, "keep": None, "video": False, "window": 1}
+        for w in d.get("record") or []:                  # поля самописца по умолчанию — прежняя запись
+            for k, v in _defaults.items():
+                if w.get(k, v) == v:
+                    w.pop(k, None)
         for l in d.get("loops") or []:                   # контур без кода — прежняя запись (и отпечаток опыта)
             if l.get("code") is None:
                 l.pop("code", None)
