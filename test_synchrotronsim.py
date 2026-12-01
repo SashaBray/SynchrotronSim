@@ -18,7 +18,7 @@
 Тесты ядра — на СЕКТОРНОМ режиме (бит-в-бит с elegant): SS_SECTOR=1 включается ДО импорта.
 Без БД и без elegant (эталонные значения зашиты как golden из проверенных прогонов).
 """
-import os, sys, math, unittest, importlib, warnings
+import os, sys, math, json, unittest, importlib, warnings
 
 warnings.filterwarnings("ignore", category=ResourceWarning)   # предсущ. утечки чтения в ядре — не цель тестов
 os.environ["SS_SECTOR"] = "1"                    # секторный (симплектический) режим — ДО импорта matrix_tracker
@@ -10622,6 +10622,400 @@ class TestMatch(unittest.TestCase):
                           limits={"element.QF.k1": (-0.05, 0.05)})
         self.assertLessEqual(abs(lim.deltas["element.QF.k1"]), 0.05 + 1e-15)
         self.assertFalse(lim.converged)
+
+
+
+class TestOpenLine(unittest.TestCase):
+    """Открытая линия (порталы): финишная плоскость ядра вместо замыкающего стыка — матрица линии ≡ толстым линзам
+    (ядро ext, Python-эталон), проходы через портал ≡ степени матрицы, Твисс от заданных β0/α0 ≡ перенос руками,
+    подгонка β на финише; BPM и корректор нулевой длины в одной точке — два элемента (не склеиваются)."""
+
+    @staticmethod
+    def _m(L):
+        return np.array([[1.0, L], [0.0, 1.0]])
+
+    @staticmethod
+    def _q(k, L):
+        w = math.sqrt(abs(k))
+        if k > 0:
+            return np.array([[math.cos(w * L), math.sin(w * L) / w], [-w * math.sin(w * L), math.cos(w * L)]])
+        return np.array([[math.cosh(w * L), math.sinh(w * L) / w], [w * math.sinh(w * L), math.cosh(w * L)]])
+
+    def _line(self, k=2.5):
+        from synchrotronsim import lattice as lt
+        return lt.Lattice("line", [lt.Drift(0.5), lt.Quad("QF", 0.2, k), lt.Drift(1.0), lt.Quad("QD", 0.2, -k),
+                                   lt.Drift(1.0), lt.Monitor("BPM"), lt.Drift(0.7)], energy_mev=3000.0)
+
+    def test_line_matrix_portal_and_mirror(self):
+        import ring_cpp as rc, ring_analysis as ra
+        lat = self._line()
+        self.assertTrue(lat.is_line())
+        p = lat.passport()
+        self.assertAlmostEqual(p["start_m"], 0.5, delta=1e-15); self.assertAlmostEqual(p["finish_m"], 0.7, delta=1e-12)
+        m = lat.machine(941)
+        self.assertTrue(m.meta.is_line)
+        r = rc.CppRing(machine=m, design_mev=3000.0, nsl=40, backend="ext", apertures=None)
+        self.addCleanup(r.close)
+        self.assertAlmostEqual(r.circumference, 3.6, delta=1e-12)
+        np.testing.assert_allclose(r.s_in, [0.5, 1.7, 2.9], atol=1e-12)
+        Mx = self._m(0.7) @ self._m(1.0) @ self._q(-2.5, 0.2) @ self._m(1.0) @ self._q(2.5, 0.2) @ self._m(0.5)
+        My = self._m(0.7) @ self._m(1.0) @ self._q(2.5, 0.2) @ self._m(1.0) @ self._q(-2.5, 0.2) @ self._m(0.5)
+        _, R, _ = ra.transfer_matrices(r, orbit=np.zeros(6))
+        np.testing.assert_allclose(R[-1][:2, :2], Mx, atol=1e-8)
+        np.testing.assert_allclose(R[-1][2:4, 2:4], My, atol=1e-8)
+        st = np.array([[1e-4, -2e-5, 3e-5, 1e-5, 0.0, 0.0]])
+        three = r.track(st, 3)[0]                                       # порталы: финиш → старт, те же координаты
+        np.testing.assert_allclose(three[:2], np.linalg.matrix_power(Mx, 3) @ st[0, :2], atol=1e-12)
+        py = r._python_ring()
+        self.assertTrue(ra.is_line(py))
+        np.testing.assert_array_equal(py.track(st, 1), r.track(st, 1))            # эталон бит-в-бит
+        np.testing.assert_allclose(ra.closed_orbit(r), np.zeros(6), atol=0)         # опорная — вход пучка
+
+    def test_line_twiss_and_match(self):
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import match
+        t0 = dict(beta_x=3.0, alpha_x=-0.4, beta_y=2.0, alpha_y=0.3, eta_x=0.1)
+        r = rc.CppRing(machine=self._line().machine(942), design_mev=3000.0, nsl=40, backend="ext", apertures=None,
+                       twiss0=t0)
+        self.addCleanup(r.close)
+        tw = ra.twiss(r)
+        _, R, _ = ra.transfer_matrices(r, orbit=np.zeros(6))
+        b0, a0 = t0["beta_x"], t0["alpha_x"]
+        B0 = np.array([[b0, -a0], [-a0, (1 + a0 * a0) / b0]])
+        Bf = R[-1][:2, :2] @ B0 @ R[-1][:2, :2].T                     # σ-матрица Твисса: B = R·B0·Rᵀ
+        self.assertAlmostEqual(float(tw["betax"][-1]), Bf[0, 0], delta=1e-9)
+        self.assertAlmostEqual(float(tw["alphax"][-1]), -Bf[0, 1], delta=1e-9)
+        self.assertAlmostEqual(float(tw["etax"][-1]), float(R[-1][0, 0] * 0.1), delta=1e-9)   # дрейфы/квадруполи: η = R11·η0
+        with self.assertRaises(ValueError):
+            ra.twiss(rc.CppRing(machine=self._line().machine(943), design_mev=3000.0, backend="ext", apertures=None))
+        ref = rc.CppRing(machine=self._line(k=2.8).machine(946), design_mev=3000.0, nsl=40, backend="ext",
+                         apertures=None, twiss0=t0)                    # достижимая цель: β при других силах
+        self.addCleanup(ref.close)
+        twr = ra.twiss(ref)
+        bx, by = float(twr["betax"][-1]), float(twr["betay"][-1])
+        res = match.match(r, ["element.QF.k1", "element.QD.k1"], {"optics.beta_x@plane": bx, "optics.beta_y@plane": by})
+        self.assertTrue(res.converged, res.summary())
+        tw2 = ra.twiss(r)
+        self.assertAlmostEqual(float(tw2["betax"][-1]), bx, delta=1e-8)
+        self.assertAlmostEqual(float(tw2["betay"][-1]), by, delta=1e-8)
+
+    def test_bpm_and_kicker_at_one_point_stay_separate(self):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt, response as rs
+        cell = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, 2 * math.pi / 16),
+                lt.Drift(0.3), lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, 2 * math.pi / 16),
+                lt.Drift(0.3), lt.Monitor("BPM"), lt.Kicker("HC"), lt.Drift(0.2)]
+        m = lt.Lattice("toy", cell * 8, energy_mev=3000.0).machine(944)
+        self.assertEqual(len(m.elements), 48)
+        r = rc.CppRing(machine=m, design_mev=3000.0, nsl=8, backend="ext", apertures=None)
+        self.addCleanup(r.close)
+        self.assertEqual(sum(k == "kicker" for k in r.kinds), 8)
+        self.assertEqual(sum(k == "monitor" for k in r.kinds), 8)
+        R = rs.response(r, ["element.HC[*].hkick"], ["obs.ebpm.x"])
+        self.assertEqual(R.matrix.shape, (8, 8))
+        self.assertGreater(float(np.min(np.abs(np.diag(R.matrix)))), 0.0)
+
+    def test_noise_targets(self):
+        import ring_cpp as rc
+        import disturbance as dist
+        from synchrotronsim import lattice as lt
+        cell = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, 2 * math.pi / 16),
+                lt.Drift(0.3), lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, 2 * math.pi / 16),
+                lt.Drift(0.5)]
+        r = rc.CppRing(machine=lt.Lattice("toy", cell * 8, energy_mev=3000.0).machine(945), design_mev=3000.0, nsl=4,
+                       backend="ext", apertures=None)
+        self.addCleanup(r.close)
+        cnt = lambda t: int(dist.target_mask(r, t).sum())
+        self.assertEqual(cnt("all"), 32)
+        self.assertEqual(cnt("quad"), 16)                    # вид элемента — как раньше
+        self.assertEqual(cnt("QF"), 8)                       # тип устройства — группа
+        self.assertEqual(cnt("#3"), 1)                       # один элемент
+        self.assertEqual(cnt("QF,QD,#0"), 16)                # объединение (#0 — первый QF, без повтора)
+        self.assertEqual(cnt("kind:dipole"), 16)
+        with self.assertRaises(ValueError):
+            dist.target_mask(r, "NOPE")
+        spec = [dict(name="one", target="#3", plane="x", form="tone", correlation="independent", quantity="position",
+                     amplitude=1e-6, freq_hz=50.0, phase_deg=0.0)]
+        D = dist.Disturbance(spec, r, seed=1)
+        self.assertEqual(int(np.count_nonzero(D.pos[0]["B"])), 1)
+
+
+
+def _toy_cells(E=1000.0, ncell=8, und=None):
+    """Игрушечное кольцо FODO из конструктора (BPM и корректор в каждой ячейке); und — kwargs Lattice.undulator
+    вместо первого дрейфа 0,5 м (длина ондулятора 0,4 м + дрейф 0,1 м)."""
+    from synchrotronsim import lattice as lt
+    ang = 2 * math.pi / (2 * ncell)
+    lat = lt.Lattice("toy", energy_mev=E, rf=(1.0, 20))
+    for i in range(ncell):
+        c = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+             lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3), lt.Monitor("BPM"),
+             lt.Drift(0.05), lt.Kicker("HC"), lt.Drift(0.15)]
+        if i == 0 and und is not None:
+            lat.undulator(**und)
+            lat.add(lt.Drift(0.1)); c = c[1:]
+        lat.extend(c)
+    return lat
+
+
+class TestJsonApi(unittest.TestCase):
+    """JSON-форма сообщений (jsonwire: base64 и списки, NaN, метки) и JSON-API симулятора по HTTP чистым JSON —
+    как из чужой среды: линия из текста .lte ≡ матрица толстых линз, кольцо из списка элементов, воздействия,
+    наблюдаемые, отклик, BPM, внятная ошибка; сервер хранилища отвечает JSON на application/json."""
+
+    def test_jsonwire_roundtrip(self):
+        from synchrotronsim import jsonwire as jw
+        a = np.array([[1.0, np.nan], [np.inf, -2.5]])
+        obj = {"a": a, "t": (1, 2), "b": b"\x00\xff", "f": float("nan"), "i": np.arange(3, dtype=np.int64),
+               "m": {1: "x"}}
+        back = jw.loads(jw.dumps(obj))
+        np.testing.assert_array_equal(back["a"], a)
+        self.assertEqual(back["t"], (1, 2)); self.assertEqual(back["b"], b"\x00\xff")
+        self.assertTrue(math.isnan(back["f"])); self.assertEqual(back["i"].dtype, np.int64)
+        self.assertEqual(back["m"], {1: "x"})
+        lst = json.loads(jw.dumps({"a": a}, arrays="list"))
+        self.assertEqual(lst["a"], [[1.0, None], [None, -2.5]])
+        np.testing.assert_array_equal(jw.array([[1, None], [2, 3]]), [[1, np.nan], [2, 3]])
+
+    def test_http_session_flow(self):
+        import urllib.request
+        from synchrotronsim.jsonapi import SimServer
+        srv = SimServer(port=0).start()
+        self.addCleanup(srv.close)
+
+        def raw(body):
+            rq = urllib.request.Request(srv.url + "/v1/call", data=json.dumps(body).encode(), method="POST",
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(rq, timeout=300) as f:
+                return json.loads(f.read())
+
+        lte = ("D05: DRIF, L=0.5\nD10: DRIF, L=1.0\nQF: KQUAD, L=0.2, K1=2.5\nQD: KQUAD, L=0.2, K1=-2.5\n"
+               "BPM: MONI\nLN: LINE=(D05, QF, D10, QD, D10, BPM, D05)\n")
+        o = raw({"op": "open", "lte": lte, "energy_mev": 3000, "line": True, "nsl": 40, "arrays": "list",
+                 "twiss0": {"beta_x": 3.0, "alpha_x": -0.4, "beta_y": 2.0, "alpha_y": 0.3}})
+        self.assertTrue(o["ok"], o.get("message"))
+        r = o["result"]; sid = r["session"]
+        self.assertTrue(r["line"]); self.assertEqual(r["names"], ["QF", "QD", "BPM"])
+        self.assertAlmostEqual(r["length"], 3.4, delta=1e-12)
+        M = raw({"op": "matrix", "session": sid, "arrays": "list"})["result"]["R"]
+        q = lambda k, L: (np.array([[math.cos(math.sqrt(k) * L), math.sin(math.sqrt(k) * L) / math.sqrt(k)],
+                                    [-math.sqrt(k) * math.sin(math.sqrt(k) * L), math.cos(math.sqrt(k) * L)]])
+                          if k > 0 else
+                          np.array([[math.cosh(math.sqrt(-k) * L), math.sinh(math.sqrt(-k) * L) / math.sqrt(-k)],
+                                    [math.sqrt(-k) * math.sinh(math.sqrt(-k) * L), math.cosh(math.sqrt(-k) * L)]]))
+        d = lambda L: np.array([[1.0, L], [0.0, 1.0]])
+        Mx = d(0.5) @ d(1.0) @ q(-2.5, 0.2) @ d(1.0) @ q(2.5, 0.2) @ d(0.5)
+        np.testing.assert_allclose(np.array(M)[:2, :2], Mx, atol=1e-8)
+        t = raw({"op": "track", "session": sid, "particles": [[1e-3, 0, 0, 0, 0, 0]], "arrays": "list"})["result"]
+        self.assertAlmostEqual(t[0][0], float(Mx[0, 0] * 1e-3), delta=1e-9)      # 1 мм: нелинейность ~1e-10
+        b64 = raw({"op": "twiss", "session": sid})["result"]["betax"]
+        self.assertIn("$nd", b64)                                 # по умолчанию — base64
+        s = raw({"op": "set", "session": sid, "values": {"element.QF.k1": 2.8}, "arrays": "list"})["result"]
+        self.assertAlmostEqual(s["element.QF.k1"][0], 2.8, delta=1e-12)
+        ob = raw({"op": "observe", "session": sid, "observables": ["optics.beta_x@plane"], "arrays": "list"})
+        self.assertTrue(ob["ok"])
+        lat = _toy_cells()
+        els = []
+        for e in lat.elements:                                    # то же кольцо — списком элементов JSON
+            typ = {"dipole": "bend"}.get(e.kind, e.kind)
+            el = {"type": typ, "L": e.L}
+            if typ != "drift":
+                el["name"] = e.name
+                for k in ("angle", "k1"):
+                    if getattr(e, k):
+                        el[k] = getattr(e, k)
+                if typ == "monitor" or typ == "kicker":
+                    el = {"type": typ, "name": e.name}
+            els.append(el)
+        ring = raw({"op": "open", "elements": els, "energy_mev": 1000, "arrays": "list"})
+        self.assertTrue(ring["ok"], ring.get("message")); self.assertFalse(ring["result"]["line"])
+        sid2 = ring["result"]["session"]
+        R = raw({"op": "response", "session": sid2, "knobs": ["element.HC[*].hkick"], "observables": ["obs.ebpm.x"],
+                 "arrays": "list"})["result"]
+        self.assertEqual(np.array(R["matrix"]).shape, (8, 8))
+        bpm = raw({"op": "track", "session": sid2, "particles": [[1e-4, 0, 0, 0, 0, 0]], "turns": 4, "mode": "bpm",
+                   "arrays": "list"})["result"]
+        self.assertEqual(np.array(bpm["states"]).shape, (1, 4, 8, 6))
+        bad = raw({"op": "track", "session": 999, "particles": [[0] * 6]})
+        self.assertFalse(bad["ok"]); self.assertEqual(bad["error"], "ApiError")
+        self.assertEqual(len(raw({"op": "sessions"})["result"]), 2)
+        self.assertTrue(raw({"op": "close", "session": sid})["ok"])
+
+
+class TestVizScene(unittest.TestCase):
+    """synchrotronsim.viz по ядру: блоки по видам (изгиб — дугой), траектория в глобальных координатах ≡ рамка
+    выхода элемента + x·u + y·v, HTML (plotly внутри), кадр pyvista, GIF по оборотам, фазовые портреты."""
+
+    def test_scene_track_html_gif(self):
+        import tempfile, shutil
+        from PIL import Image
+        from synchrotronsim import viz
+        tmp = tempfile.mkdtemp(prefix="ss_viz_"); self.addCleanup(shutil.rmtree, tmp, True)
+        sc = viz.Scene(_toy_cells(), scale=100.0)
+        self.assertEqual(sc.counts["dipole"], 16); self.assertEqual(sc.counts["kicker"], 8)
+        sc.track(np.array([[1e-3, 0, 0, 0, 0, 0], [0, 0, 5e-4, 0, 0, 0]]), turns=2)
+        self.assertEqual(sc.states.shape, (2, 2, sc.ring.n_mag + 1, 6))
+        P = sc.paths
+        D = sc.D
+        j = 5
+        exp = D["fr_out"][j][0] + 100.0 * sc.states[0, 0, j, 0] * D["fr_out"][j][2] + \
+            100.0 * sc.states[0, 0, j, 2] * D["fr_out"][j][3]
+        np.testing.assert_allclose(P[0, 0, j], exp, atol=1e-12)
+        pts, lab = sc._particle_path(0)
+        self.assertEqual(len(pts), len(lab))
+        self.assertTrue(np.all(np.isfinite(pts)))
+        html = sc.to_html(os.path.join(tmp, "s.html"))
+        self.assertGreater(os.path.getsize(html), 1_000_000)          # plotly внутри файла
+        png = sc.screenshot(os.path.join(tmp, "s.png"), view="xy")
+        self.assertGreater(os.path.getsize(png), 1000)
+        gif = sc.animate(os.path.join(tmp, "s.gif"))
+        self.assertEqual(Image.open(gif).n_frames, 2)
+        B = np.random.default_rng(1).normal(0, 1e-4, (500, 6))
+        fig = viz.phase_space(B, sc.ring.track(B, 3), os.path.join(tmp, "b.html"))
+        self.assertEqual(len(fig.data), 8)
+
+
+class TestPassportAnyMachine(unittest.TestCase):
+    """synchrotronsim.passport: паспорт кольца из конструктора — те же секции, что facility_report, частоты ≡
+    ra.twiss; паспорт линии — матрица ≡ transfer_matrices, Твисс на финише от twiss0; HTML-отчёты пишутся;
+    ВЧ ниже потерь — синхротронные величины NaN, а не исключение."""
+
+    def test_ring_and_line(self):
+        import tempfile, shutil, ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import passport as pp, lattice as lt
+        tmp = tempfile.mkdtemp(prefix="ss_pp_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat = _toy_cells()
+        d = pp.passport(lat)
+        for k in ("geom", "lin", "chroma", "rad", "detune", "fam"):
+            self.assertIn(k, d)
+        r = rc.CppRing(machine=lat.machine(990), design_mev=1000.0, nsl=40, backend="ext", apertures=None)
+        self.addCleanup(r.close)
+        tw = ra.twiss(r)
+        self.assertAlmostEqual(d["lin"]["nux"], float(tw["nux"]), delta=1e-6)
+        self.assertGreater(d["rad"]["ex0"], 0)
+        self.assertTrue(os.path.getsize(pp.report(lat, os.path.join(tmp, "r.html"), d=d)) > 10000)
+        hot = _toy_cells(E=3000.0)                                    # U0 ≈ 2,8 МэВ > 1 МВ ВЧ
+        dh = pp.passport(hot)
+        self.assertTrue(dh["rad"].get("rf_below_U0"))
+        line = lt.Lattice("line", [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(1.0), lt.Quad("QD", 0.2, -2.5),
+                                   lt.Drift(1.0), lt.Monitor("BPM"), lt.Drift(0.7)], energy_mev=3000.0)
+        t0 = dict(beta_x=3.0, alpha_x=-0.4, beta_y=2.0, alpha_y=0.3)
+        dl = pp.passport(line, twiss0=t0)
+        self.assertTrue(dl["line"]); self.assertAlmostEqual(dl["geom"]["length"], 3.6, delta=1e-12)
+        rl = rc.CppRing(machine=line.machine(991), design_mev=3000.0, nsl=40, backend="ext", apertures=None,
+                        twiss0=t0)
+        self.addCleanup(rl.close)
+        _, R, _ = ra.transfer_matrices(rl, orbit=np.zeros(6))
+        np.testing.assert_allclose(dl["R"], R[-1], atol=1e-12)
+        self.assertAlmostEqual(dl["final"]["betax"], float(ra.twiss(rl)["betax"][-1]), delta=1e-12)
+        self.assertTrue(os.path.getsize(pp.report(line, os.path.join(tmp, "l.html"), d=dl)) > 10000)
+
+
+class TestBuilderUndulatorScreens(unittest.TestCase):
+    """Ондулятор конструктора — модель полюсов БД (замыкание I1 = I2 = 0: орбита вне ондулятора не меняется),
+    опознаётся как und_01 (группа, ручки field/gap, шум group:), естественная вертикальная фокусировка ∝ B0²;
+    экраны (ось ондулятора, касательная изгиба) — геометрия как build_screens; камеры — правила и элемент;
+    незамкнутое «кольцо» — предупреждение."""
+
+    def test_undulator_screens_apertures(self):
+        import warnings
+        import ring_cpp as rc, ring_analysis as ra, disturbance as dist
+        from synchrotronsim import lattice as lt, response as rs
+        lat = _toy_cells(und=dict(period=0.02, n_periods=20, B0=0.8, name="U1", gap_mm=6.0))
+        self.addCleanup(lt.undulator_model, reset=True)
+        lat.set_aperture("*", "ellipse", 0.015, 0.008)
+        lat.elements[3].aperture = None
+        lat.screen("SCR_U1", "U1", dist_m=10.0)
+        lat.screen("SCR_B", "B", dist_m=5.0, mode="bend")
+        self.assertTrue(lat.closure()["closed"])
+        m = lat.machine(992)
+        self.assertEqual([g.group_id for g in m.groups], ["und_01"])
+        self.assertEqual(len(m.groups[0].instance_ids), 40)
+        self.assertEqual([s.screen_id for s in m.screens], ["SCR_U1", "SCR_B"])
+        g = m.groups[0]
+        c = np.array(m.screens[0].center)
+        self.assertAlmostEqual(float(np.linalg.norm(c - np.array(g.pivot))), 10.0, delta=1e-9)
+        self.assertAlmostEqual(float(np.dot(m.screens[0].normal, (c - np.array(g.pivot)) / 10.0)), -1.0, delta=1e-12)
+        r = rc.CppRing(machine=m, design_mev=1000.0, nsl=8, backend="ext")
+        self.addCleanup(r.close)
+        A = r._be.x.apertures()
+        self.assertTrue(np.all(A[:, 0] == 1) and np.allclose(A[:, 1:3], [0.015, 0.008]))
+        idx = rs.Index(r)
+        und = idx.undulators()
+        self.assertEqual([(u, len(p)) for u, p in und], [("und_01", 40)])
+        poles = und[0][1]
+        D = r.describe()
+        th = D["theta0"][poles]
+        self.assertLess(abs(float(np.sum(th))), 1e-18)                      # I1 = Σθ = 0
+        self.assertLess(abs(float(np.sum(np.arange(40) * th))), 1e-16)      # I2 = Σiθ = 0
+        bpm = [j for j, k in enumerate(r.kinds) if k == "monitor"]
+        o1 = r.track_elements([ra.closed_orbit(r)])[0][bpm, 0]
+        self.assertAlmostEqual(float(r.knob("undulator.und_01.gap").get()[0]), 6.0, delta=1e-9)
+        nuy1 = float(ra.twiss(r)["nuy"])
+        r.knob("undulator.und_01.field").set(0.0)
+        nuy0 = float(ra.twiss(r)["nuy"])
+        o0 = r.track_elements([ra.closed_orbit(r)])[0][bpm, 0]
+        self.assertLess(float(np.max(np.abs(o1 - o0))), 1e-9)              # ондулятор не трогает орбиту вне себя
+        self.assertGreater(nuy1 - nuy0, 1e-4)                                # естественная верт. фокусировка
+        r.knob("undulator.und_01.field").set(0.5)
+        nuyh = float(ra.twiss(r)["nuy"])
+        self.assertAlmostEqual((nuyh - nuy0) / (nuy1 - nuy0), 0.25, delta=0.01)   # ∝ B0²
+        self.assertEqual(int(dist.target_mask(r, "group:und_01").sum()), 40)
+        bad = _toy_cells(und=dict(period=0.02, n_periods=20, B0=0.8))
+        bad.add(lt.Drift(0.5))
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            self.assertTrue(bad.is_line())
+        self.assertTrue(any("не замыкается" in str(x.message) for x in w))
+
+
+class TestProgramAndPid(unittest.TestCase):
+    """Программа опыта (уставки по времени: рампа зазора при ограниченной скорости привода, ступенька, таблица),
+    контрольные точки долгого прогона, вид контура pid_svd: при kp = kd = 0 совпадает с integral_svd."""
+
+    def test_program_checkpoint_and_pid(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.experiment import Experiment, PlantSpec, LoopSpec, RunLimits
+        from synchrotronsim.simulation import Simulation
+        from synchrotronsim.run import Watch
+        from synchrotronsim.program import value_at
+        tmp = tempfile.mkdtemp(prefix="ss_prog_"); self.addCleanup(shutil.rmtree, tmp, True)
+        self.assertEqual(value_at({"addr": "a", "table": [[0, 1], [2, 3]]}, 1.0), 2.0)
+        self.assertIsNone(value_at({"addr": "a", "ramp": [1, 2], "from": 0, "to": 1}, 0.5))
+        with self.assertRaises(ValueError):
+            Experiment(name="x", program=[{"addr": "undulator.und_01.gap", "at": 0}])
+        lat = _toy_cells(und=dict(period=0.02, n_periods=20, B0=0.8, name="U1", gap_mm=6.0))
+        self.addCleanup(lt.undulator_model, reset=True)
+        m = lat.machine(993)
+        exp = Experiment(name="prog", lattice_id=993, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=10, n_part=4,
+                                                                                    gap_mm=6.0)),
+                         record=[Watch("undulator.und_01.gap")], run=RunLimits(steps=45, save_every=2),
+                         program=[{"addr": "undulator.und_01.slew", "at": 0, "value": 1e9},
+                                  {"addr": "undulator.und_01.gap", "ramp": [0, 36], "from": 6.0, "to": 12.0,
+                                   "unit": "step"}])
+        d = exp.to_dict()
+        self.assertEqual(Experiment.from_dict(d).program, exp.program)
+        self.assertNotIn("program", Experiment(name="y").to_dict())          # без программы — прежняя запись
+        self.assertNotIn("save_every", Experiment(name="y").to_dict()["run"])
+        run = Simulation(exp, root=tmp, machine=m, progress=None).run()
+        _, _, g = run.series("undulator.und_01.gap")
+        self.assertAlmostEqual(float(np.asarray(g)[-1]), 12.0, delta=1e-9)
+        _, _, pg = run.series("prog.undulator.und_01.gap")
+        self.assertAlmostEqual(float(np.asarray(pg)[0]), 6.0, delta=1e-12)
+        self.assertTrue(os.path.exists(os.path.join(run.path, "checkpoint.npz")))
+        m2 = _toy_cells().machine(994)
+        noise = [dict(name="q", target="QF", plane="x", form="walk", correlation="independent",
+                      quantity="position", amplitude=1e-6, freq_hz=2000.0, phase_deg=0.0)]
+        out = {}
+        for kind, kw in (("integral_svd", dict(gain=0.3)), ("pid_svd", dict(params=dict(kp=0.0, ki=0.3, kd=0.0)))):
+            e = Experiment(name=kind, lattice_id=994,
+                           plant=PlantSpec("tbt", dict(nsl=4, settle_turns=10, n_part=4)),
+                           loops=[LoopSpec("fb", kind=kind, sensor="ebpm.x", actuator="hkick", rcond=1e-2, **kw)],
+                           noise=noise, record=[Watch("obs.ebpm.x:rms")], run=RunLimits(steps=36))
+            out[kind] = np.asarray(Simulation(e, root=tmp, machine=m2, progress=None).run()
+                                   .series("obs.ebpm.x:rms")[2])
+        np.testing.assert_allclose(out["pid_svd"], out["integral_svd"], rtol=1e-9)
 
 
 if __name__ == "__main__":

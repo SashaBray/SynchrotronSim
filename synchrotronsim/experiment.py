@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Union
 from .run import Watch, _jsonable
 
 PLANT_KINDS = ("tbt", "optics", "composite")
-LOOP_KINDS = ("integral_svd", "rf_frequency", "optics_tune", "optics_chroma", "optics_adts", "code")
+LOOP_KINDS = ("integral_svd", "pid_svd", "rf_frequency", "optics_tune", "optics_chroma", "optics_adts", "code")
 # темп контура: "auto" — раз в окно усреднения plant'а; "cycle" — раз в управляющий цикл (run.steps_per_cycle);
 # "optics" — медленный оптический темп (run.optics_period_ticks); число — Гц модельного времени
 RATES = ("auto", "cycle", "optics")
@@ -36,7 +36,9 @@ class LoopSpec:
     """Контур управления: класс (kind), датчик, актуатор, усиление, порог SVD, уставка, темп, включён ли.
     None — значение по умолчанию класса контура (у оптических контуров датчик/актуатор/уставка зашиты в класс);
     ref "" — явно без уставки (как пустая ячейка fb_loops). kind="code" — свой класс из хранилища: code — ссылка
-    «code:<sha256>» на связку исходников (synchrotronsim.code), params — аргументы конструктора (кроме name)."""
+    «code:<sha256>» на связку исходников (synchrotronsim.code), params — аргументы конструктора (кроме name).
+    kind="pid_svd" — ПИД по SVD (control.controllers.pid_svd): params kp, ki, kd, d_filter (на шаг контура; gain —
+    это ki, ручка оператора)."""
     name: str
     kind: str = "integral_svd"
     sensor: Optional[str] = None
@@ -86,6 +88,7 @@ class RunLimits:
     steps_per_cycle: int = 9
     optics_period_ticks: int = 90
     record_mesh: int = 121
+    save_every: Optional[int] = None   # контрольная точка прогона каждые N окон рекордеров (checkpoint.npz); None — нет
 
 
 @dataclass
@@ -106,6 +109,12 @@ class Experiment:
     note: str = ""
     source: str = ""
     machine_rev: str = ""          # ревизия машины (отпечаток); "" — последняя (docs/DATA_PROTOCOL.md)
+    program: List[Dict[str, Any]] = field(default_factory=list)   # уставки по времени (synchrotronsim.program)
+
+    def __post_init__(self):
+        if self.program:
+            from .program import check_program
+            self.program = check_program(self.program)
 
     def machine_ref(self):
         """Ссылка на машину опыта: machine:<lattice_id>[@ревизия]."""
@@ -202,6 +211,10 @@ class Experiment:
     # ---- сериализация ----------------------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
         d = _jsonable(asdict(self))
+        if not d.get("program"):                         # без программы / контрольных точек — прежняя запись
+            d.pop("program", None)
+        if (d.get("run") or {}).get("save_every") is None:
+            (d.get("run") or {}).pop("save_every", None)
         for l in d.get("loops") or []:                   # контур без кода — прежняя запись (и отпечаток опыта)
             if l.get("code") is None:
                 l.pop("code", None)
@@ -228,7 +241,7 @@ class Experiment:
                    drive_profile=d.get("drive_profile"),
                    record=[Watch(**w) for w in d.get("record") or []], run=RunLimits(**(d.get("run") or {})),
                    seed=int(d.get("seed", 1)), note=d.get("note", ""), source=d.get("source", ""),
-                   machine_rev=str(d.get("machine_rev", "") or ""))
+                   machine_rev=str(d.get("machine_rev", "") or ""), program=list(d.get("program") or []))
 
     def to_json(self, path: str) -> str:
         with open(path, "w", encoding="utf-8") as f:

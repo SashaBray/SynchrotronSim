@@ -40,6 +40,8 @@ import os
 import re
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
+
 KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift")
 TILT_SIGN = 1.0           # roll ядра = TILT_SIGN·TILT: квадруполь с TILT = π/4 ⇒ J₁ = −K₁ (сверено с MAD-X, тест)
 
@@ -67,6 +69,8 @@ class Element:
     n_slices: int = 0                      # срезы «ящика» (0 — по настройке опыта); N_SLICES .lte — в nsl_dev()
     volt_mv: float = 0.0                   # резонатор: напряжение, МВ
     device: str = ""
+    aperture: Optional[tuple] = None       # камера: (форма ellipse|rect|none, ax, ay[, dx, dy]) — полуоси/сдвиг, м
+    group: str = ""                        # группа (ондулятор): элементы с одним group — одно устройство
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -125,6 +129,135 @@ def Cavity(name, L=0.0, volt_mv=0.0, **kw) -> Element:
     return Element(name, "cavity", L, volt_mv=volt_mv, **kw)
 
 
+UND_HARD_EDGE = 8.0 / math.pi ** 2       # L'/(λ_u/2): полюс-эквивалент «жёсткий край» (∫B и ∫B² полупериода)
+
+
+def undulator_poles(period, n_periods, B0, energy_mev):
+    """Углы 2N полюсов (знакопеременные; концевые решены на замыкание I1 = Σθ = 0, I2 = Σiθ = 0), длина полюса L',
+    промежуток, θ_full = B0·λ_u/(π·Bρ) = 2K/γ — модель undulators/build_undulator_lte.py (как ондуляторы БД)."""
+    mc2 = 0.51099895069
+    brho = math.sqrt(float(energy_mev) ** 2 - mc2 ** 2) / 299.792458        # Т·м
+    ell = float(period) / 2.0
+    th = float(B0) * float(period) / (math.pi * brho)
+    M = 2 * int(n_periods)
+    if M < 4:
+        raise ValueError("ондулятор: нужно хотя бы 2 периода (концевые полюса решаются на замыкание)")
+    b = [((-1) ** i) * th for i in range(M)]
+    s1 = sum(b[i] for i in range(1, M - 1))
+    si = sum(i * b[i] for i in range(1, M - 1))
+    c1 = -si / (b[M - 1] * (M - 1))
+    c0 = -(c1 * b[M - 1] + s1) / b[0]
+    ang = list(b)
+    ang[0], ang[M - 1] = c0 * b[0], c1 * b[M - 1]
+    Lp = UND_HARD_EDGE * ell
+    return ang, Lp, ell - Lp, th
+
+
+def Undulator(period, n_periods, B0=None, K=None, energy_mev=6000.0, name="", n_slices=1, set_model=True,
+              gap_mm=None) -> List[Element]:
+    """Планарный ондулятор: 2N полюсов-диполей «жёсткий край» (L' = (8/π²)·λ_u/2, поле (π/4)·B0, грани ANGLE/2,
+    концевые — на замыкание), промежутки и полупромежутки по торцам — ровно модель ондуляторов БД. Поле — B0 (Т)
+    или K (K = 0,0934·B0·λ_u[мм]). energy_mev — опорная энергия решётки (угол полюса ∝ 1/Bρ).
+
+    Полюса — типы und_UE0/und_UPM/und_UPP/und_UE1 (как в БД): ондулятор опознают все инструменты SynchrotronSim
+    (ручки undulator.und_NN.gap/field, состояние зазора, экраны и рекордеры спектров/карт, шум group:und_NN);
+    группа (element_groups) — und_NN по порядку вдоль решётки. В одной машине — один тип ондулятора (период).
+    set_model=True — параметры излучения и закона зазора (undulator_sr.P: λ_u, N, длина, B0 при зазоре gap_mm или
+    прежнем опорном) ставятся по этому ондулятору — ОБЩИЕ на процесс (см. undulator_model)."""
+    period, n_periods = float(period), int(n_periods)
+    if (B0 is None) == (K is None):
+        raise ValueError("ондулятор: задайте B0 (Т) или K")
+    if B0 is None:
+        B0 = float(K) / (0.0934 * period * 1e3)
+    ang, Lp, gap, _ = undulator_poles(period, n_periods, B0, energy_mev)
+    M = len(ang)
+    grp = name or "und"
+    els: List[Element] = [Drift(gap / 2.0)]
+    for i, a in enumerate(ang):
+        dev = "und_UE0" if i == 0 else ("und_UE1" if i == M - 1 else ("und_UPP" if a > 0 else "und_UPM"))
+        els.append(Element(dev, "dipole", Lp, angle=a, e1=a / 2.0, e2=a / 2.0, n_slices=n_slices, group=grp))
+        els.append(Drift(gap if i < M - 1 else gap / 2.0))
+    if set_model:
+        undulator_model(period=period, n_periods=n_periods, B0=float(B0), gap_mm=gap_mm, energy_mev=energy_mev)
+    return els
+
+
+def undulator_model(period=None, n_periods=None, B0=None, gap_mm=None, energy_mev=None, reset=False, **extra):
+    """Параметры модели излучения и закона зазора ондуляторов (undulator_sr.P — ОБЩИЕ на процесс: экраны, спектры,
+    тепловые карты, ручка зазора, состояние зазора опыта). B0 — поле при зазоре gap_mm (опорном; None — прежний
+    опорный зазор). extra — прочие поля P (I, emit_x, kappa, sig_E, beta_x, beta_y, gap_min, gap_max).
+    reset=True — вернуть параметры CPMU18 СИЛА. Возврат словаря текущих параметров."""
+    import undulator_sr as usr
+    if not hasattr(usr, "_P_DEFAULTS"):
+        usr._P_DEFAULTS = {k: v for k, v in vars(usr.P).items() if not k.startswith("_")}
+    if reset:
+        for k, v in usr._P_DEFAULTS.items():
+            setattr(usr.P, k, v)
+    if period is not None:
+        usr.P.lam_u = float(period)
+    if n_periods is not None:
+        usr.P.N = int(n_periods)
+    if period is not None or n_periods is not None:
+        usr.P.L = float(usr.P.lam_u) * int(usr.P.N)
+    if B0 is not None:
+        usr.P.B0_ref = float(B0)
+    if gap_mm is not None:
+        usr.P.gap_ref = float(gap_mm)
+    if energy_mev is not None:
+        usr.P.E = float(energy_mev) / 1000.0
+    for k, v in extra.items():
+        if not hasattr(usr.P, k):
+            raise ValueError(f"undulator_model: нет параметра {k}")
+        setattr(usr.P, k, v)
+    return {k: getattr(usr.P, k) for k in usr._P_DEFAULTS}
+
+
+@dataclasses.dataclass
+class Screen:
+    """Фотонный экран (не элемент трека — таблица screens): source — ондулятор (имя группы Undulator(name=…) или
+    und_NN) при mode="axis", либо имя/номер изгиба при mode="bend" (точка дуги под углом отбора extract_mrad от
+    входа; None — середина дуги). Центр — dist_m вдоль оси/касательной (± увод los_h/los_v), экран смотрит на
+    источник (± наклон tilt_h/tilt_v, крен roll). Как undulators/build_screens.py."""
+    name: str
+    source: str
+    dist_m: float
+    width_mm: float = 50.0
+    height_mm: float = 50.0
+    mode: str = "axis"
+    extract_mrad: Optional[float] = None
+    los_h_mrad: float = 0.0
+    los_v_mrad: float = 0.0
+    tilt_h_mrad: float = 0.0
+    tilt_v_mrad: float = 0.0
+    roll_mrad: float = 0.0
+
+    def __post_init__(self):
+        if self.mode not in ("axis", "bend"):
+            raise ValueError(f"экран {self.name}: mode axis | bend")
+        if not self.dist_m > 0:
+            raise ValueError(f"экран {self.name}: dist_m > 0")
+
+
+def _rotv(vec, axis, ang):
+    import numpy as np
+    v = np.asarray(vec, float); a = np.asarray(axis, float)
+    c, s_ = math.cos(ang), math.sin(ang)
+    return v * c + np.cross(a, v) * s_ + a * float(np.dot(a, v)) * (1.0 - c)
+
+
+def _screen_frame(n, roll=0.0):
+    import numpy as np
+    n = n / np.linalg.norm(n)
+    up = np.array([0.0, 0.0, 1.0])
+    if abs(float(np.dot(n, up))) > 0.999:
+        up = np.array([1.0, 0.0, 0.0])
+    u = np.cross(up, n); u /= np.linalg.norm(u)
+    v = np.cross(n, u); v /= np.linalg.norm(v)
+    if roll:
+        u, v = _rotv(u, n, roll), _rotv(v, n, roll)
+    return u, v
+
+
 # ---------------------------------------------------------------------------------------------- геометрия
 def step(x, y, theta, L, angle):
     """Один элемент вдоль опорной орбиты: (центр x, y, yaw центра, x, y, θ после) — формула
@@ -149,8 +282,14 @@ class Lattice:
     суперпериодов. report — что не перенесено при импорте .lte (тип/параметр → число элементов)."""
 
     def __init__(self, name: str = "lattice", elements: Iterable[Element] = (), energy_mev: float = 6000.0,
-                 rf: Optional[Tuple[float, int]] = None, superperiods: int = 1, report: Optional[dict] = None):
+                 rf: Optional[Tuple[float, int]] = None, superperiods: int = 1, report: Optional[dict] = None,
+                 line: Optional[bool] = None, aperture: Optional[tuple] = None):
         self.name = str(name)
+        self.screens: List[Screen] = []
+        self.aperture_rules: Dict[str, tuple] = {}     # match (* | kind:<вид> | <тип>) → (форма, ax, ay, dx, dy), м
+        if aperture is not None:
+            self.set_aperture("*", *aperture)
+        self.line = line                     # None — по геометрии; True — открытая линия (порталы); False — кольцо
         self.elements: List[Element] = []
         self.energy_mev = float(energy_mev)
         self.rf = rf
@@ -167,6 +306,25 @@ class Lattice:
 
     def extend(self, elements: Iterable[Element]) -> "Lattice":
         return self.add(*list(elements))
+
+    def undulator(self, period, n_periods, B0=None, K=None, name="", **kw) -> "Lattice":
+        """Добавить ондулятор (Undulator) при энергии решётки."""
+        return self.extend(Undulator(period, n_periods, B0=B0, K=K, energy_mev=self.energy_mev, name=name, **kw))
+
+    def screen(self, name, source, dist_m, **kw) -> "Lattice":
+        """Фотонный экран (Screen) — в таблицу screens машины."""
+        self.screens.append(Screen(name, str(source), float(dist_m), **kw))
+        return self
+
+    def set_aperture(self, match: str, shape: str, ax: float, ay: float, dx: float = 0.0, dy: float = 0.0) -> "Lattice":
+        """Правило камеры: match — * (все), kind:<вид>, <тип устройства>; форма ellipse | rect | none; полуоси и
+        смещение центра — м. Камера отдельного элемента — Element(aperture=(форма, ax, ay[, dx, dy]))."""
+        if shape not in ("ellipse", "rect", "none"):
+            raise ValueError("камера: форма ellipse | rect | none")
+        if shape != "none" and not (ax > 0 and ay > 0):
+            raise ValueError("камера: полуоси > 0")
+        self.aperture_rules[str(match)] = (shape, float(ax), float(ay), float(dx), float(dy))
+        return self
 
     def __len__(self):
         return len(self.elements)
@@ -226,7 +384,9 @@ class Lattice:
                    "edge1", "edge2", "lf1", "lf2"]
         lc, cn, mp, cav, devs = [], [], [], [], {}
         iid = 0
-        for e, s0, xc, yc, yaw in self.survey():
+        iid_of: Dict[int, int] = {}                     # индекс элемента в self.elements → instance_id
+        geo: Dict[int, tuple] = {}                      # индекс → (центр x, y, yaw, L, угол)
+        for k_el, (e, s0, xc, yc, yaw) in enumerate(self.survey()):
             if e.kind == "drift":
                 continue
             if e.kind == "cavity":
@@ -235,6 +395,8 @@ class Lattice:
                 cav[-1].append(e.volt_mv)              # временно: доля считается ниже
                 continue
             iid += 1
+            iid_of[k_el] = iid
+            geo[k_el] = (xc, yc, yaw, float(e.L), float(e.angle))
             L = float(e.L)
             matB = matG = matS = matO = 0.0
             matGv = ""
@@ -300,12 +462,137 @@ class Lattice:
                                              "note"], "rows": cav}
         if mp:
             out["multipoles"] = {"header": ["lattice_id", "instance_id", "order", "normal", "skew"], "rows": mp}
+        groups = self._groups(iid_of, geo, lid)
+        if groups:
+            out["element_groups"] = {"header": ["group_id", "lattice_id", "kind", "pivot_x", "pivot_y", "pivot_z", "yaw",
+                                                "pitch", "roll", "instance_ids"],
+                                     "rows": [g["row"] for g in groups]}
+        ap = []
+        for match, (shape, ax, ay, dx, dy) in self.aperture_rules.items():
+            ap.append([lid, match, shape, f(ax * 1e3), f(ay * 1e3), f(dx * 1e3), f(dy * 1e3), "конструктор"])
+        for k_el, e in enumerate(self.elements):
+            if e.aperture is not None and k_el in iid_of:
+                a = tuple(e.aperture) + (0.0, 0.0)
+                ap.append([lid, f"inst:{iid_of[k_el]}", str(a[0]), f(a[1] * 1e3), f(a[2] * 1e3), f(a[3] * 1e3),
+                           f(a[4] * 1e3), e.name])
+        if ap:
+            out["apertures"] = {"header": ["lattice_id", "match", "shape", "ax_mm", "ay_mm", "dx_mm", "dy_mm", "note"],
+                                "rows": ap}
+        if self.screens:
+            out["screens"] = {"header": ["lattice_id", "screen_id", "source_ref", "source_kind", "cx", "cy", "cz", "nx",
+                                         "ny", "nz", "ux", "uy", "uz", "vx", "vy", "vz", "width_mm", "height_mm", "mode",
+                                         "dist_m", "extract_mrad", "los_h_mrad", "los_v_mrad", "tilt_h_mrad",
+                                         "tilt_v_mrad", "roll_mrad"],
+                              "rows": [self._screen_row(sc, groups, iid_of, geo, lid) for sc in self.screens]}
         return out
+
+    def _groups(self, iid_of, geo, lid):
+        """Группы ондуляторов (подряд идущие элементы с одним group): und_NN по порядку, центр и yaw — середина
+        от входа первого полюса до выхода последнего. [{gid, name, row, pivot, axis}]."""
+        import numpy as np
+        runs, cur, name = [], [], None
+        for k, e in enumerate(self.elements):
+            g = e.group if k in iid_of else None
+            if g is None:                                  # дрейфы внутри ондулятора не рвут группу
+                continue
+            if g and g == name:
+                cur.append(k)
+            else:
+                if cur and name:
+                    runs.append((name, cur))
+                cur, name = ([k], g) if g else ([], None)
+        if cur and name:
+            runs.append((name, cur))
+        out = []
+        for n_und, (gname, ks) in enumerate(runs, 1):
+            gid = gname if gname.startswith("und_") else f"und_{n_und:02d}"
+            ends = []
+            for k, sgn in ((ks[0], -1), (ks[-1], +1)):
+                xc, yc, yaw, L, ang = geo[k]
+                ends.append(np.array([xc + sgn * 0.5 * L * math.cos(yaw), yc + sgn * 0.5 * L * math.sin(yaw), 0.0]))
+            piv = 0.5 * (ends[0] + ends[1])
+            d = ends[1] - ends[0]
+            yaw_g = math.atan2(d[1], d[0])
+            row = [gid, lid, "undulator", repr(float(piv[0])), repr(float(piv[1])), repr(0.0), repr(yaw_g), "0", "0",
+                   "|".join(str(iid_of[k]) for k in ks)]
+            out.append(dict(gid=gid, name=gname, row=row, pivot=piv,
+                            axis=np.array([math.cos(yaw_g), math.sin(yaw_g), 0.0])))
+        return out
+
+    def _screen_row(self, sc, groups, iid_of, geo, lid):
+        import numpy as np
+        f = lambda v: repr(float(v))
+        up = np.array([0.0, 0.0, 1.0])
+        if sc.mode == "axis":
+            g = next((g for g in groups if sc.source in (g["gid"], g["name"])), None)
+            if g is None:
+                raise ValueError(f"экран {sc.name}: нет ондулятора {sc.source!r} (есть: "
+                                 f"{', '.join(g['gid'] + '/' + g['name'] for g in groups) or 'нет'})")
+            axis = g["axis"]; uhat = np.cross(up, axis)
+            d = _rotv(_rotv(axis, up, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
+            C = g["pivot"] + sc.dist_m * d
+            src, skind, extract = g["gid"], "undulator", 0.0
+        else:
+            ks = [k for k, e in enumerate(self.elements) if k in iid_of and e.kind == "dipole" and e.angle
+                  and (e.name == sc.source or str(iid_of[k]) == str(sc.source))]
+            if not ks:
+                raise ValueError(f"экран {sc.name}: нет изгиба {sc.source!r} (имя элемента или instance_id)")
+            xc, yc, yaw, L, ang = geo[ks[0]]
+            th0 = -ang                                     # знак изгиба ядра (θ0 < 0 при изгибе влево)
+            rho = L / th0
+            axis = np.array([math.cos(yaw), math.sin(yaw), 0.0]); uhat = np.cross(up, axis)
+            O = np.array([xc, yc, 0.0]) + rho * uhat
+            phi = abs(th0) / 2.0 if sc.extract_mrad is None else sc.extract_mrad * 1e-3
+            if not (-1e-9 <= phi <= abs(th0) + 1e-9):
+                raise ValueError(f"экран {sc.name}: угол отбора {phi * 1e3:.3f} мрад вне дуги {abs(th0) * 1e3:.3f}")
+            alpha = -th0 / 2.0 + math.copysign(phi, th0)
+            Pp = O + _rotv(np.array([xc, yc, 0.0]) - O, up, alpha)
+            t = _rotv(axis, up, alpha)
+            ut = np.cross(up, t); ut /= np.linalg.norm(ut)
+            d = _rotv(_rotv(t, up, sc.los_h_mrad * 1e-3), ut, sc.los_v_mrad * 1e-3)
+            C = Pp + sc.dist_m * d
+            src, skind, extract = str(iid_of[ks[0]]), "bend", phi * 1e3
+        n0 = -d / np.linalg.norm(d)
+        us, vs = _screen_frame(n0)
+        n = _rotv(_rotv(n0, vs, sc.tilt_h_mrad * 1e-3), us, sc.tilt_v_mrad * 1e-3)
+        us, vs = _screen_frame(n, sc.roll_mrad * 1e-3)
+        return [lid, sc.name, src, skind, *(f(x) for x in C), *(f(x) for x in n), *(f(x) for x in us),
+                *(f(x) for x in vs), f(sc.width_mm), f(sc.height_mm), sc.mode, f(sc.dist_m), f(extract),
+                f(sc.los_h_mrad), f(sc.los_v_mrad), f(sc.tilt_h_mrad), f(sc.tilt_v_mrad), f(sc.roll_mrad)]
+
+    def is_line(self) -> bool:
+        """Открытая линия (порталы) или кольцо: явно `Lattice(..., line=True/False)`, иначе по геометрии
+        (`closure()["closed"]`)."""
+        if self.line is not None:
+            return bool(self.line)
+        c = self.closure()
+        if not c["closed"] and c["turns"] != 0:
+            import warnings
+            warnings.warn(f"{self.name}: сумма углов {c['turns']}·2π, но кольцо не замыкается (зазор {c['gap_m']:.3g} м, "
+                          f"угол {c['angle_err']:.3g} рад) — считаю открытой линией; если это кольцо — поправьте длины "
+                          f"(ондулятор ставят ВМЕСТО дрейфа той же длины) или Lattice(line=False)", stacklevel=2)
+        return not c["closed"]
+
+    def portals(self) -> Tuple[float, float]:
+        """(start_m, finish_m) линии: от старта (s = 0) до входа первого магнита и от выхода последнего до конца."""
+        s, first, last_end = 0.0, None, None
+        for e in self.elements:
+            if e.kind not in ("drift", "cavity"):
+                if first is None:
+                    first = s
+                last_end = s + e.L
+            s += e.L
+        if first is None:
+            raise ValueError("в решётке нет ни одного элемента кроме дрейфов")
+        return float(first), float(s - last_end)
 
     def passport(self) -> dict:
         volt, harm = self.rf if self.rf else (0.0, 0)
-        return dict(label=self.name, energy_mev=self.energy_mev, rf=(float(volt), int(harm)),
-                    superperiods=self.superperiods)
+        out = dict(label=self.name, energy_mev=self.energy_mev, rf=(float(volt), int(harm)),
+                   superperiods=self.superperiods)
+        if self.is_line():
+            out["start_m"], out["finish_m"] = self.portals()
+        return out
 
     def machine(self, lattice_id: int = 900):
         """Machine этой решётки — разбор таблиц `tables()` тем же кодом, что у БД (MemoryRepository)."""

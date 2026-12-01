@@ -187,6 +187,62 @@ KSEXT, KOCT, MULT (KNL порядка ORDER, тонкий при L = 0), HKICK/V
 типа — скью. Не поддержано: изгибы с TILT (вертикальные), RPN-выражения в значениях, файлы мультиполей
 (SYSTEMATIC_MULTIPOLES) — попадают в `report`. Тест — `TestLatticeBuilder`.
 
+**Открытая линия (порталы).** Решётка, которая не замыкается (`closure()["closed"]` ложно; явно — `Lattice(…,
+line=True)`), становится линией: старт — плоскость в начале (s = 0), финиш — в конце; ядро идёт старт → элементы →
+финиш без замыкающего стыка (`MachineMeta.start_m/finish_m`, команда ядра `FINISH`). Финиш — портал: следующий
+«оборот» — снова линия с теми же локальными координатами. Матрица линии — `ra.transfer_matrices(ring)`
+(последняя строка — до финиша), Твисс — от заданных у старта: `CppRing(…, twiss0=dict(beta_x=…, alpha_x=…, beta_y=…,
+alpha_y=…[, eta_x, eta_xp]))` или `ra.twiss(ring, twiss0=…)`; «замкнутая орбита» линии — вход пучка `orbit0`
+(по умолчанию нули). Отклик, подгонка (`optics.beta_x@plane` — на финише) и наблюдаемые работают так же. Если сумма
+углов кратна 2π, а зазор есть (ондулятор вставили, удлинив прямолинейку) — предупреждение: ставьте элемент ВМЕСТО
+дрейфа той же длины. Тест — `TestOpenLine`.
+
+**BPM и корректор в одной точке.** Элементы нулевой длины подряд стоят в одной точке; строки БД с одинаковыми
+x, y, z — обмотки ОДНОГО магнита, но только при совместимом виде (пустой kind — как у соседа). Разные непустые виды
+(monitor и kicker) — разные элементы, в любом порядке.
+
+**Ондулятор, экраны СИ, камеры.**
+
+```python
+lat.undulator(period=0.02, n_periods=20, B0=0.8, name="U1", gap_mm=6.0)   # или K=…; при энергии решётки
+lat.screen("SCR_U1", "U1", dist_m=10.0, width_mm=40, height_mm=40)        # по оси ондулятора (± los/tilt/roll)
+lat.screen("SCR_B", "B", dist_m=5.0, mode="bend", extract_mrad=None)      # касательная изгиба (None — середина дуги)
+lat.set_aperture("*", "ellipse", 0.015, 0.008)                            # камера: * | kind:<вид> | <тип>, м
+qf = lt.Quad("QF", 0.2, 2.5, aperture=("rect", 0.02, 0.01))               # камера одного элемента
+```
+
+Ондулятор — модель полюсов БД («жёсткий край»: L′ = (8/π²)·λ_u/2, поле (π/4)·B0, грани ANGLE/2, концевые решены на
+замыкание I1 = Σθ = 0, I2 = Σiθ = 0; полюса — типы und_UE0/UPM/UPP/UE1). Его опознают все инструменты:
+группа `und_NN` (element_groups), ручки `undulator.und_NN.gap|field`, состояние зазора опыта, экраны и рекордеры
+спектров/тепловых карт, шум `group:und_NN`. Естественная вертикальная фокусировка ∝ B0² (Δν_y ≈ 2,7·10⁻⁴ у
+пробного ондулятора). ВАЖНО: параметры излучения и закона зазора (`undulator_sr.P`: λ_u, N, B0 при опорном зазоре,
+E) — ОБЩИЕ на процесс; `Undulator(…, set_model=True)` ставит их по этому ондулятору, `lt.undulator_model(reset=True)`
+возвращает CPMU18 СИЛА. В одной машине — один тип ондулятора. Экраны — геометрия undulators/build_screens.py (экран
+смотрит на источник). Тест — `TestBuilderUndulatorScreens`.
+
+### Паспорт любой машины и визуализация по ядру (`synchrotronsim.passport`, `synchrotronsim.viz`)
+
+```python
+from synchrotronsim import passport as pp, viz
+d = pp.passport(lat)                         # кольцо: geom, lin (νx, νy, β…), struct, chroma, rad (εx, U0, τ…),
+                                             # detune, fam, foot — те же секции, что facility_report.py
+d = pp.passport(lat, tracking=True, turns=512, probes=dict(x_probe_mm=5))   # + ДА, карта частот, импульсная ап.
+pp.report(lat, "passport.html", d=d)        # HTML паспорта (кольцо — как facility_report; линия — R, Твисс)
+dl = pp.passport(line, twiss0=dict(beta_x=3, alpha_x=-0.4, beta_y=2, alpha_y=0.3))   # линия: R, twiss, final
+
+sc = viz.Scene(lat, scale=200)               # магниты по рамкам ядра (изгиб — дугой), без STL и experiments.csv
+sc.track(states, turns=3)                    # траектории (N, 6) за обороты/проходы; потеря — обрыв
+sc.show()                                    # окно pyvista; sc.screenshot("ring.png", view="xy")
+sc.to_html("ring.html")                      # самодостаточный HTML (plotly внутри): наведение — оборот, элемент, x, px…
+sc.animate("beam.gif")                       # анимация по оборотам (Pillow); .mp4 — если установлен imageio-ffmpeg
+viz.phase_space(before, after, "beam.html")  # пучок до/после: x–px, y–py, x–y, t–δ
+viz.save_frames(viz.heatmap_frames(frames, extent), "screen.gif")   # тепловые карты → GIF
+```
+
+Паспорт строит ядро по документу машины (решётки БД, конструктора, `.ssmachine`); ВЧ ниже потерь на излучение —
+синхротронные величины NaN и флаг `rad["rf_below_U0"]`. Шрифт окна pyvista без кириллицы — подписи в окне латиницей
+(P0, turn), в HTML — по-русски. Тесты — `TestPassportAnyMachine`, `TestVizScene`.
+
 ### Подгонка решётки (matching): силы под цели (`synchrotronsim.match`)
 
 Ручки и цели — адреса модуля отклика (`docs/MANUAL.md`, «Матрицы отклика»); итерации Гаусса — Ньютона, у каждой —
@@ -209,6 +265,8 @@ match.values(ring, ["optics.beta_x@#12"])   # значения наблюдае�
 - Остановка: невязка ≤ `tol` (1e-10) — сошлась; за две итерации не убыла вдвое — шумовой пол наблюдаемой
   (хроматизм ~1e-7, ADTS грубее) — `stalled`, дальше итерации бесполезны. Шаг, после которого машина
   неустойчива (нет замкнутой орбиты), откатывается и делится пополам.
+- Поиск по линии: шаг, после которого невязка не убыла (перешагнули нелинейность), делится пополам; если ни один
+  шаг не уменьшает невязку — `stalled` (шумовой пол или локальный минимум: цель недостижима этими ручками).
 - Частоты и хроматизм подгоняйте вместе: у сильных изгибов (FODO из конструктора с углом 0,2–0,4 рад) интегратор
   сектора при 5 срезах оставляет замкнутую орбиту в микроны–десятки мкм (∝ угол⁴…⁵, как у elegant CSBEND), и
   секступоли на ней сдвигают частоты. У решёток СИЛА (малые углы) это пренебрежимо. Тест — `TestMatch`.
@@ -3030,6 +3088,64 @@ steps = 200
 `Watch` → `Run`): на нём и `Simulation.run`, и поток кокпита `EngineThread`. Параметры конструктора plant'а лежат в опыте дословно
 (`exp.plant.kwargs`), поэтому `mode4_run` после перехода даёт ряды бит-в-бит как раньше. Пакет `save_bundle`
 сверяет отпечаток машины при распаковке (`load_bundle` — с таблицами, `open_bundle` — документом).
+
+### Программа опыта, контрольные точки и ПИД (`Experiment.program`, `RunLimits.save_every`, `pid_svd`)
+
+```python
+exp = Experiment(name="jaws", lattice_id=961, plant=PlantSpec("tbt", dict(gap_mm=6.0)),
+                 loops=[LoopSpec("fb", kind="pid_svd", sensor="ebpm.x", actuator="hkick",
+                                 params=dict(kp=0.2, ki=0.3, kd=0.05, d_filter=0.5))],
+                 noise=[dict(name="q", target="QF", plane="x", form="walk", correlation="independent",
+                             quantity="position", amplitude=1e-6, freq_hz=2000, phase_deg=0)],
+                 record=[Watch("obs.ebpm.x:rms"), Watch("undulator.und_01.gap"),
+                         Watch("screen.SCR_U1", every=1, params="quantity=flux;res=41")],
+                 run=RunLimits(steps=20000, save_every=10),            # контрольная точка каждые 10 окон
+                 program=[{"addr": "undulator.und_01.slew", "at": 0, "value": 0.5},          # мм/с
+                          {"addr": "undulator.und_01.gap", "ramp": [0, 0.01], "from": 6, "to": 12},   # с
+                          {"addr": "loop.fb.enabled", "at": 2e-3, "value": 1}])
+run = Simulation(exp, machine=lat.machine(961)).run()
+```
+
+- **Программа** (`synchrotronsim.program`): `at`/`value` — ступенька, `ramp`/`from`/`to` — линейно, `table` —
+  [[t, v], …]; время — модельное (с), `"unit": "turn"|"step"` — обороты/шаги. Адреса — те, что принимает кокпит:
+  `undulator.<id>.gap|gap_target|slew`, `loop.<имя>.enabled|gain`, `cavity.<volt_mv|phase_deg|df_hz>`,
+  `act.<aid>.<slew|lag_tau|res|act>`. Зазор — уставка привода: реализованный едет к ней со скоростью `slew`.
+  Поданные команды — ряды `prog.<адрес>` прогона.
+- **Контрольные точки**: `RunLimits(save_every=N)` — каждые N окон рекордеров ряды «на сейчас» в `checkpoint.npz`
+  папки прогона (перезапись); итог — как обычно в конце.
+- **ПИД** (`control/controllers/pid_svd.py`): e = R⁺·(m − r); I += e; D = a·D + (1−a)·Δe; u = −(kp·e + ki·I +
+  kd·D) — коэффициенты на шаг контура; kp = kd = 0, ki = gain ≡ integral_svd. От непрерывных: kp = Kp,
+  ki = Kp/(Ti·f), kd = Kp·Td·f при темпе f.
+- **Шум на элемент и группу**: мишень `target` компоненты возмущения — `all`, вид (`quad`), или любой селектор:
+  `#12`, `SP03.QF`, `inst:<id>` (один элемент), `QF`, `QF*`, `group:und_01`, `QF,QD,#5` (группа).
+- Экраны записываются в прогон кадрами (`screen.<id>` в record) — артефакт с кадрами/спектрами и GIF-анимация.
+Тесты — `TestProgramAndPid`, `TestOpenLine.test_noise_targets`.
+
+### JSON-API: симулятор для любой среды — MATLAB, Julia, curl (`synchrotronsim.jsonapi`, `matlab/`)
+
+```
+py -3.14 ss_server.py sim --port 8703                                        # этот компьютер, без токена
+py -3.14 ss_server.py sim --host 0.0.0.0 --port 8703 --token-file lab.token   # в сети — только с токеном
+```
+
+`POST /v1/call` — тело JSON `{"op": …}`, ответ `{"ok", "result" | "error", "message"}`; токен — заголовок
+`Authorization: Bearer …`. Сеанс — кольцо ядра в памяти сервера: `open` (lattice_id | lte — текст `.lte` |
+elements — список {type, name, L, k1, angle…}; nsl, radiation, rf, line, twiss0, orbit0) → `set` (воздействия:
+{адрес ручки: значение}) → `track` (particles N×6, turns, mode final|turns|elements|bpm|loss), `observe`, `twiss`,
+`matrix`, `response`, `reset`, `close`. Логика контуров — только в SynchrotronSim; внешняя среда задаёт готовые
+воздействия и забирает результат.
+
+Массивы (`synchrotronsim.jsonwire`): на входе — вложенные списки или `{"$nd": [dtype, форма, base64]}`; на выходе по
+умолчанию base64 (`"arrays": "list"` — списки, null вместо NaN). Замер на 48 МБ координат: двоичный wire —
+25/33 мс упаковка/разбор, JSON+base64 — 0,7/0,5 с, JSON-списки — 17/12 с; на скорость счёта формат не влияет
+(трекинг таких объёмов — секунды), поэтому внешний вход — JSON, а части SynchrotronSim между собой — двоичный wire.
+Сервер хранилища тоже понимает JSON: запрос с `Content-Type: application/json` получает ответ в JSON.
+
+MATLAB — `matlab/SynchrotronSim.m` (+ `matlab/example_line.m`): `ss = SynchrotronSim('http://127.0.0.1:8703')`,
+`m = ss.open('lte', fileread('line.lte'), 'energy_mev', 3000, 'line', true)`,
+`ss.set(m.session, containers.Map({'element.QF.k1'}, {2.8}))`, `out = ss.track(m.session, P, 100)`,
+`tw = ss.twiss(m.session)`. Массивы приходят в порядке индексов Python (N×6, N×T×6). Тест — `TestJsonApi`
+(чистым JSON, без нашей библиотеки на стороне клиента); MATLAB-клиент в этой среде не запускался.
 
 ### Хранилище ревизий и рабочая копия таблиц (`ss_store.py`, `synchrotronsim.store`)
 

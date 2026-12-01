@@ -22,6 +22,7 @@ import os
 import sys
 import webbrowser
 
+os.environ.setdefault("SS_SECTOR", "1")       # аналитические матрицы ring_matrix — секторный режим
 import numpy as np
 import plotly.graph_objects as go
 

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
+import numpy as np
+
 from .experiment import Experiment, LoopSpec
 from .run import Run
 
@@ -27,6 +29,7 @@ OPTICS_SERVES = ("tune", "chroma", "adts")
 def make_loop(l: LoopSpec):
     """LoopSpec → объект контура (класс по виду). None-поля — значения по умолчанию класса."""
     from control.controllers.integral_svd import IntegralSVD
+    from control.controllers.pid_svd import PidSVD
     from control.controllers.rf_frequency import RfFrequencyLoop
     from control.controllers.optics_tune import TuneLoop
     from control.controllers.optics_chroma import ChromaLoop
@@ -40,12 +43,14 @@ def make_loop(l: LoopSpec):
             kw[k] = float(getattr(l, k))
     if l.ref is not None:
         kw["ref"] = l.ref or None                          # "" — явно без уставки
-    if l.kind in ("integral_svd", "rf_frequency"):
+    if l.kind in ("integral_svd", "pid_svd", "rf_frequency"):
         if l.sensor is not None:
             kw["sensor"] = l.sensor
         if l.actuator is not None:
             kw["actuator_key"] = l.actuator
-    cls = {"integral_svd": IntegralSVD, "rf_frequency": RfFrequencyLoop, "optics_tune": TuneLoop,
+    if l.kind == "pid_svd":
+        kw.update({k: float(v) for k, v in (l.params or {}).items()})
+    cls = {"integral_svd": IntegralSVD, "pid_svd": PidSVD, "rf_frequency": RfFrequencyLoop, "optics_tune": TuneLoop,
            "optics_chroma": ChromaLoop, "optics_adts": AdtsLoop}[l.kind]
     return cls(**kw)
 
@@ -356,6 +361,38 @@ class Runner:
             self.err = f"кадр экрана {addr}: {type(e).__name__}: {e}"
 
 
+def _checkpoint(run, recs, t_win, step, prog=None) -> None:
+    """Контрольная точка долгого прогона: ряды рекордеров на сейчас → checkpoint.npz папки прогона (перезапись);
+    паспорт и итоговые ряды пишутся как обычно в конце. Падение процесса не теряет сделанного."""
+    import os
+    out, names = {}, []
+    for rec in recs:
+        try:
+            rows = rec.series_rows()
+        except Exception:                                  # noqa: BLE001 — рекордер без промежуточных рядов
+            continue
+        by = {}
+        for sig, st, val in rows:
+            by.setdefault(f"{rec.prefix}{sig}", []).append((int(st), val))
+        for nm, pts in by.items():
+            i = len(names); names.append(nm)
+            out[f"s{i}_step"] = np.array([p[0] for p in pts], np.int64)
+            out[f"s{i}_t"] = np.array([t_win.get(p[0], np.nan) for p in pts], float)
+            try:
+                out[f"s{i}_value"] = np.array([p[1] for p in pts], float)
+            except (ValueError, TypeError):
+                out[f"s{i}_value"] = np.array([np.nan] * len(pts))
+    if prog is not None and prog.log:
+        out["program_step"] = np.array([p[0] for p in prog.log], np.int64)
+        out["program_value"] = np.array([p[3] for p in prog.log], float)
+        out["program_addr"] = np.array([p[2] for p in prog.log], dtype=str)
+    out["names"] = np.array(names, dtype=str)
+    out["at_step"] = np.array(int(step))
+    tmp = os.path.join(run.path, "checkpoint.tmp.npz")
+    np.savez(tmp, **out)
+    os.replace(tmp, os.path.join(run.path, "checkpoint.npz"))
+
+
 class Simulation:
     """Исполнение опыта без UI: шаги планировщика, рекордеры по окнам, прогон Run с паспортом.
 
@@ -416,16 +453,25 @@ class Simulation:
             fb = fb_store
             fb.set_status(self._fb_id(), "in_progress")
         t_win, status = {}, "failed"
+        prog = None
+        if exp.program:                                    # уставки по времени (synchrotronsim.program)
+            from .program import Program
+            prog = Program(exp.program, S.sch, S.state, S.plant)
+        save_every = int(exp.run.save_every or 0)
         try:
             widx = 0
             window = S.window
             for step in range(n_steps):
+                if prog is not None:
+                    prog.tick(step, R.turn())
                 R.step()
                 if (step + 1) % window == 0:
                     t_win[widx] = float(S.state.t)
                     for rec in recs:
                         rec.sample(S.state, widx, S.plant)
                     widx += 1
+                    if save_every and widx % save_every == 0:
+                        _checkpoint(run, recs, t_win, step + 1, prog)
                     if widx % 4 == 0 or step + 1 == n_steps:
                         last = recs[0].rows[-1] if (recs and recs[0].rows) else None
                         msg = f"{last[0]}={last[2]:.4g}" if last else "—"
@@ -435,6 +481,9 @@ class Simulation:
                     break
             for rec in recs:
                 rec.finalize(S.state, S.plant)
+            if prog is not None and prog.log:              # поданные программой команды — ряды prog.<адрес>
+                for st_, t_, a_, v_ in prog.log:
+                    run.record("prog." + a_, st_, v_, t=t_)
             rows = []
             for rec in recs:
                 rows += rec.result_rows()
