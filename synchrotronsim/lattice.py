@@ -47,7 +47,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
 
-KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift")
+KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot")
+NOT_MAGNETS = ("drift", "cavity", "srot")      # не становятся магнитами Machine (srot — поворот рамки, геометрия)
 TILT_SIGN = 1.0           # roll ядра = TILT_SIGN·TILT: квадруполь с TILT = π/4 ⇒ J₁ = −K₁ (сверено с MAD-X, тест)
 
 
@@ -98,6 +99,17 @@ class Element:
 # ---------------------------------------------------------------------------------------------- фабрики
 def Drift(L: float, name: str = "D") -> Element:
     return Element(name, "drift", L)
+
+
+def Rotate(angle: float, name: str = "SROT") -> Element:
+    """Плоскость поворота (SROT MAD-X, ROTATE elegant): перпендикулярна опорной орбите, поворачивает систему
+    координат опорной орбиты вокруг оси пучка на angle (рад, в смысле TILT: Rotate(ψ) + элемент + Rotate(−ψ) ≡
+    элемент с tilt = ψ) для ВСЕГО, что дальше. Не магнит: без поля, длины, ошибок и шума; координаты после неё — в
+    повёрнутой системе. Кольцо замыкается, только если суммарный поворот вернулся (closure)."""
+    return Element(name, "srot", 0.0, tilt=float(angle))
+
+
+SRot = Rotate
 
 
 def Bend(name, L, angle, e1=0.0, e2=0.0, k1=0.0, k2=0.0, k3=0.0, lf1=0.0, lf2=0.0, **kw) -> Element:
@@ -411,8 +423,8 @@ class Lattice:
     # ---- геометрия --------------------------------------------------------------------------------------
     @property
     def planar(self) -> bool:
-        """Плоская решётка: ни один изгиб не повёрнут (TILT = 0) — геометрия прежней формулой step."""
-        return not any(e.angle and e.tilt for e in self.elements)
+        """Плоская решётка: ни один изгиб не повёрнут (TILT = 0) и нет плоскостей поворота — формула step."""
+        return not any((e.angle and e.tilt) or (e.kind == "srot" and e.tilt) for e in self.elements)
 
     def survey(self) -> List[Pose]:
         """Позы элементов по опорной орбите от (0, 0, 0) вдоль X (см. шапку модуля)."""
@@ -439,6 +451,11 @@ class Lattice:
         for e in self.elements:
             psi = TILT_SIGN * float(e.tilt)
             L, th = float(e.L), float(e.angle)
+            if e.kind == "srot":                                # плоскость поворота: рамка вокруг оси пучка
+                a, u, v = _orthonormal(a, _rotv(u, a, psi))
+                yaw, pitch, roll = pose_angles(a, u)
+                out.append(Pose(e, s, P.copy(), a, u, v, yaw, pitch, roll, False))
+                continue
             if th and L > 0:                                    # изгиб в своей (повёрнутой на TILT) плоскости
                 ue, ve = _rotv(u, a, psi), _rotv(v, a, psi)
                 rho = L / th
@@ -501,7 +518,7 @@ class Lattice:
                    "correct_coeff", "mat_B", "mat_G", "mat_S", "mat_O", "mat_Gv", "eff_length", "kind", "n_slices",
                    "edge1", "edge2", "lf1", "lf2"]
         lc, cn, mp, cav, devs = [], [], [], [], {}
-        with_tilt = any(e.tilt for e in self.elements if e.kind not in ("drift", "cavity"))
+        with_tilt = (not self.planar) or any(e.tilt for e in self.elements if e.kind not in NOT_MAGNETS)
         if with_tilt:                                   # проектный крен — отдельным столбцом (строки — в опорной рамке)
             lc_head = lc_head + ["tilt"]
         iid = 0
@@ -510,7 +527,7 @@ class Lattice:
         for k_el, ps in enumerate(self.survey()):
             e = ps.element
             xc, yc, yaw = float(ps.center[0]), float(ps.center[1]), ps.yaw
-            if e.kind == "drift":
+            if e.kind in ("drift", "srot"):
                 continue
             if e.kind == "cavity":
                 opt = lambda v: "" if v is None else f(v)
@@ -730,7 +747,7 @@ class Lattice:
         """(start_m, finish_m) линии: от старта (s = 0) до входа первого магнита и от выхода последнего до конца."""
         s, first, last_end = 0.0, None, None
         for e in self.elements:
-            if e.kind not in ("drift", "cavity"):
+            if e.kind not in NOT_MAGNETS:
                 if first is None:
                     first = s
                 last_end = s + e.L
@@ -745,6 +762,14 @@ class Lattice:
                    superperiods=self.superperiods)
         if self.is_line():
             out["start_m"], out["finish_m"] = self.portals()
+            tail = 0.0                                     # плоскости поворота за последним магнитом — рамка финиша
+            for e in reversed(self.elements):
+                if e.kind not in NOT_MAGNETS:
+                    break
+                if e.kind == "srot":
+                    tail += TILT_SIGN * float(e.tilt)
+            if tail:
+                out["finish_roll"] = tail
         return out
 
     def machine(self, lattice_id: int = 900):
@@ -763,7 +788,7 @@ class Lattice:
 
     def magnets(self) -> List[Element]:
         """Элементы, ставшие магнитами Machine (без дрейфов и резонаторов): индекс j — номер элемента ядра."""
-        return [e for e in self.elements if e.kind not in ("drift", "cavity")]
+        return [e for e in self.elements if e.kind not in NOT_MAGNETS]
 
     def apply_match(self, result, deltas: Optional[Dict[str, float]] = None) -> "Lattice":
         """Перенести найденные подгонкой (`synchrotronsim.match`) приращения в элементы решётки. Ручки —
@@ -850,6 +875,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         out: List[Element] = []
         n = len(E)
         tilts = machine.element_tilts() if getattr(machine, "tilts", None) is not None else None
+        jumps = ring.frame_rolls() if tilts is not None else None   # плоскости поворота: скачок перед элементом j
         gaps = [float(s_in[0])] + [float(s_in[j] - s_out[j - 1]) for j in range(1, n)] + [C - float(s_out[-1])]
         cav_at: Dict[int, list] = {}                      # промежуток g (перед элементом g; n — хвост) → резонаторы
         volt = float(inf["rf"][0])
@@ -874,6 +900,8 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         def gap(g):
             Lg = gaps[g]
             pos = 0.0
+            if jumps is not None and g < n and jumps[g]:
+                out.append(Rotate(float(jumps[g]) / TILT_SIGN))
             for u, c in sorted(cav_at.get(g, []), key=lambda x: x[0]):
                 if u * Lg - pos > 1e-12:
                     out.append(Drift(u * Lg - pos))
@@ -939,6 +967,8 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 kw.pop("e1", None); kw.pop("e2", None); kw.pop("lf1", None); kw.pop("lf2", None)
             out.append(Element(dev, kind, **kw))
         gap(n)
+        if jumps is not None and jumps[n]:                 # плоскости поворота за последним магнитом
+            out.append(Rotate(float(jumps[n]) / TILT_SIGN))
         rf = (float(inf["rf"][0]), int(inf["rf"][1])) if inf["rf"][1] else None
         lat = Lattice(name or (meta.label if meta else f"machine {machine.lattice_id}"), out,
                       energy_mev=float(inf["energy_mev"]), rf=rf, superperiods=int(inf["superperiods"]),
@@ -959,7 +989,7 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
             "EKICKER": "kicker", "HKICKER": "kicker", "VKICKER": "kicker",
             "MONI": "monitor", "HMON": "monitor", "VMON": "monitor", "MONITOR": "monitor",
             "MARK": "marker", "MARKER": "marker", "WATCH": "marker",
-            "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity",
+            "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity", "ROTATE": "srot", "SROT": "srot",
             "DRIF": "drift", "DRIFT": "drift", "EDRIFT": "drift", "CSRDRIFT": "drift", "LSCDRIFT": "drift"}
 # переносятся (прочие ненулевые — в report): силы, углы, грани, фриндж, наклон, кики, срезы, ВЧ
 _USED = {"L", "ANGLE", "K1", "K2", "K3", "J1", "J2", "J3", "E1", "E2", "TILT", "HGAP", "FINT", "FINT1", "FINT2",
@@ -1035,6 +1065,8 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
     L = float(p.get("L", 0.0))
     nsl = int(p.get("N_SLICES", p.get("N_KICKS", 0)) or 0)
     tilt = float(p.get("TILT", 0.0))
+    if kind == "srot":                                  # ROTATE (elegant) TILT=… / SROT (MAD) ANGLE=…
+        return Element(name, "srot", 0.0, tilt=float(p.get("TILT", p.get("ANGLE", 0.0))))
     if kind == "drift":
         return Element(name, "drift", L)
     if kind == "marker":

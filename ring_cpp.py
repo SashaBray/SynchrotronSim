@@ -842,7 +842,7 @@ class CppRing:
     # turn0 — номер первого оборота от начала отсчёта часов импульсных кикеров (без кикеров не влияет)
     def track(self, states, n_turns=1, turn0=0):
         out = self._be.track(self._states(states), int(n_turns), int(turn0))
-        if np.any(self.row_tilt) and self.end_tilt:        # финиш линии — в опорной рамке
+        if self.end_tilt:                                   # финиш линии — в опорной рамке
             out = self._rot_xy(np.asarray(out, float), math.cos(self.end_tilt), math.sin(self.end_tilt))
         return out
 
@@ -867,6 +867,53 @@ class CppRing:
         return t
 
     @property
+    def tilt_aware(self) -> bool:
+        """Машина знает опорную рамку 3D (столбец tilt: конструктор с TILT/плоскостями поворота)."""
+        v = getattr(self, "_tilt_aware", None)
+        if v is None:
+            try:
+                v = getattr(self.machine, "tilts", None) is not None
+            except Exception:
+                v = False
+            self._tilt_aware = v
+        return v
+
+    def frame_rolls(self):
+        """Скачки опорной рамки (плоскости поворота SROT), рад, n_mag + 1 значений: [j] — перед элементом j (угол
+        вокруг оси пучка от опорной рамки на выходе предыдущего элемента, у первого — плоскость старта, до опорной на
+        входе элемента j), [n] — хвост: у линии — крен финиша по паспорту (finish_roll), у кольца — от последнего
+        элемента до плоскости наблюдения. Нули — у машин без опорной рамки 3D."""
+        n = self.n_mag
+        out = np.zeros(n + 1)
+        if not self.tilt_aware:
+            return out
+        D = self.describe()
+        t = self.row_tilt
+
+        def ref_u(F, psi):
+            u, v = np.asarray(F[2], float), np.asarray(F[3], float)
+            return math.cos(psi) * u - math.sin(psi) * v
+        prev = np.asarray(D["plane_fr_out"][2], float)
+        for j in range(n):
+            ax = np.asarray(D["fr_in"][j][1], float)
+            ui = ref_u(D["fr_in"][j], float(t[j]))
+            up = prev - (prev @ ax) * ax
+            up /= np.linalg.norm(up)
+            r = math.atan2(float(np.cross(up, ui) @ ax), float(up @ ui))
+            out[j] = 0.0 if abs(r) < 1e-12 else r                 # численный шум переноса — не поворот
+            prev = ref_u(D["fr_out"][j], float(t[j]))
+        if getattr(self, "finish_m", None) is not None:
+            meta = getattr(self.machine, "meta", None)
+            out[n] = float(getattr(meta, "finish_roll", None) or 0.0)
+        else:
+            ax, up_ = np.asarray(D["plane_fr_in"][1], float), np.asarray(D["plane_fr_in"][2], float)
+            q = prev - (prev @ ax) * ax
+            q /= np.linalg.norm(q)
+            r = math.atan2(float(np.cross(q, up_) @ ax), float(q @ up_))
+            out[n] = 0.0 if abs(r) < 1e-12 else r
+        return out
+
+    @property
     def end_tilt(self):
         """Крен рамки плоскости конца ЛИНИИ (финиш ядра строится «по уровню»: u горизонтальна) относительно опорной
         рамки, перенесённой по элементам, рад: после наклонного изгиба (TILT не кратен 90°) или пары «вертикальный,
@@ -875,7 +922,7 @@ class CppRing:
         t = getattr(self, "_end_tilt", None)
         if t is None:
             t = 0.0
-            if np.any(self.row_tilt) and getattr(self, "finish_m", None) is not None:
+            if self.tilt_aware and getattr(self, "finish_m", None) is not None:
                 D = self.describe()
                 j = self.n_mag - 1
                 a, u, v = (np.asarray(D["fr_out"][j][q], float) for q in (1, 2, 3))
@@ -885,6 +932,10 @@ class CppRing:
                 ax, uf = np.asarray(F[1], float), np.asarray(F[2], float)
                 u_ref = u_ref - (u_ref @ ax) * ax
                 u_ref /= np.linalg.norm(u_ref)
+                meta = getattr(self.machine, "meta", None)
+                fr = float(getattr(meta, "finish_roll", None) or 0.0)   # плоскости поворота за последним магнитом
+                if fr:
+                    u_ref = math.cos(fr) * u_ref + math.sin(fr) * np.cross(ax, u_ref)
                 t = math.atan2(float(np.cross(u_ref, uf) @ ax), float(u_ref @ uf))
             self._end_tilt = t
         return t
@@ -903,7 +954,7 @@ class CppRing:
         """Состояния Z (…, |rows|, …, 6) в строках rows → опорная рамка (sign=−1 — обратно в рамку элемента)."""
         t = self.row_tilt
         rows = np.asarray(rows, int)
-        e = self.end_tilt if np.any(t) else 0.0
+        e = self.end_tilt
         psi = np.array([t[r] if r < self.n_mag else e for r in rows], float) * sign
         if not np.any(psi):
             return Z
@@ -925,7 +976,7 @@ class CppRing:
 
     def track_elements(self, states, turn0=0):
         out = self._be.track_elements(self._states(states), int(turn0))
-        if np.any(self.row_tilt):                          # строки — в опорной рамке (проектный крен снят)
+        if np.any(self.row_tilt) or self.end_tilt:         # строки — в опорной рамке (проектный крен снят)
             out = self._rows_to_ref(out, np.arange(self.n_mag + 1))
         return out
 
@@ -935,7 +986,7 @@ class CppRing:
         from synchrotronsim.modes import bpm_rows
         u, inv = bpm_rows(rows, self.n_mag)
         out = self._be.track_bpm(self._states(states), int(n_turns), u, int(turn0))
-        if np.any(self.row_tilt):
+        if np.any(self.row_tilt) or self.end_tilt:
             out = self._rows_to_ref(out, u)
         return out[:, :, inv, :] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else out
 
@@ -954,11 +1005,11 @@ class CppRing:
         for k, (a, b) in enumerate(self._UPPER):
             cov[..., a, b] = cov[..., b, a] = out[..., 7 + k]
         mean = out[..., 1:7]
-        if np.any(self.row_tilt):                          # опорная рамка: среднее и ковариация поворотом Q
+        if np.any(self.row_tilt) or self.end_tilt:         # опорная рамка: среднее и ковариация поворотом Q
             rows = [u[i] for i in inv] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else list(u)
             mean = self._rows_to_ref(mean, rows)
             for r_i, r in enumerate(rows):
-                psi = float(self.row_tilt[r]) if r < self.n_mag else 0.0
+                psi = float(self.row_tilt[r]) if r < self.n_mag else float(self.end_tilt)
                 if psi:
                     Q = self._rot_xy(np.eye(6), math.cos(psi), math.sin(psi)).T   # столбцы — образы ортов
                     cov[:, r_i] = Q @ cov[:, r_i] @ Q.T
@@ -1060,7 +1111,7 @@ class CppRing:
         pl.fr_in = tuple(pin[q].copy() for q in range(4)); pl.fr_out = tuple(pout[q].copy() for q in range(4))
         r.plane = pl
         r.finish = pl                                             # конец оборота: кольцо — та же плоскость
-        r.end_tilt = float(self.end_tilt) if np.any(self.row_tilt) else 0.0   # финиш линии — в опорную рамку
+        r.end_tilt = float(self.end_tilt)                       # финиш линии — в опорную рамку
         if getattr(self, "finish_m", None) is not None and "finish_fr_in" in D:
             fin_, fout = D["finish_fr_in"], D["finish_fr_out"]   # открытая линия — финиш ядра
             fp = PlaneMagnet(fin_[0].copy(), fin_[1].copy())

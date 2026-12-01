@@ -275,12 +275,11 @@ class Repository:
 
     @staticmethod
     def _tilts(lc: Table, rows):
-        """Проектный крен обмоток (необязательный столбец `tilt`, рад) или None — нет столбца / все нули."""
+        """Проектный крен обмоток (необязательный столбец `tilt`, рад) или None — нет столбца."""
         if "tilt" not in lc.header:
             return None
         t = np.array([_f(lc.cell(r, "tilt")) for r in rows], dtype=float)
-        t = np.where(np.isfinite(t), t, 0.0)
-        return t if np.any(t) else None
+        return np.where(np.isfinite(t), t, 0.0)
 
     @staticmethod
     def _instances(lc: Table, rows) -> InstanceTable:
@@ -465,7 +464,7 @@ def _meta_from_info(inf) -> Optional[MachineMeta]:
     opt = lambda k: None if inf.get(k) in (None, "") else float(inf[k])
     return MachineMeta(label=inf["label"], design_energy_mev=float(inf["energy_mev"]),
                        rf_volt_mv=float(volt), rf_harmonic=int(harm), superperiods=int(inf["superperiods"]),
-                       start_m=opt("start_m"), finish_m=opt("finish_m"))
+                       start_m=opt("start_m"), finish_m=opt("finish_m"), finish_roll=opt("finish_roll"))
 
 
 class MemoryRepository(Repository):

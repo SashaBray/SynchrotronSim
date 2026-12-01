@@ -57,6 +57,12 @@ def element_list(ring, gap_tol=1e-9):
     mags = ring.mags
     s_in, s_out = np.asarray(ring.s_in, float), np.asarray(ring.s_out, float)
     out = []
+    # крен элемента в системе MAD-X/pyAT: проектный TILT + накопленные плоскости поворота (SROT) — силы K/J ядра
+    # заданы в рамке элемента; Rotate(φ) + элемент + Rotate(−φ) ≡ элемент с TILT φ
+    rt = np.asarray(getattr(ring, "row_tilt", np.zeros(len(mags))), float)
+    fj = (np.asarray(ring.frame_rolls(), float)[:len(mags)] if hasattr(ring, "frame_rolls")
+          else np.zeros(len(mags)))
+    tilt = rt + np.cumsum(fj)
 
     def drift(L, name):
         if L > gap_tol:
@@ -76,15 +82,16 @@ def element_list(ring, gap_tol=1e-9):
             fg = 1.0                                                  # FullGap — условная; FINT = lf/FullGap
             out.append(dict(type="bend", name=name, L=L, angle=ang, e1=-float(m.edge1), e2=-float(m.edge2),
                             k1=float(m.k1), k2=float(m.k2), k3=float(m.k3), ks=float(m.ks), K=K, J=J,
-                            fint1=float(m.lf1) / fg, fint2=float(m.lf2) / fg, gap=fg, nsl=nsl, j=j, kind=m.kind))
+                            fint1=float(m.lf1) / fg, fint2=float(m.lf2) / fg, gap=fg, nsl=nsl, j=j, kind=m.kind,
+                            tilt=float(tilt[j])))
         elif L == 0.0 and getattr(m, "mp_on", False):
             out.append(dict(type="thin", name=name, L=0.0, K=K, J=J, k1=K[1], k2=K[2], k3=K[3], ks=-J[1],
-                            nsl=1, j=j, kind=m.kind))
+                            nsl=1, j=j, kind=m.kind, tilt=float(tilt[j])))
         elif m.kick_sector or getattr(m, "mp_on", False) or any((m.k1, m.k2, m.k3, m.ks)):
             if m.k1v != m.k1:
                 raise ValueError(f"{name}: K1v ≠ K1 — несимметричный градиент нельзя передать мультиполем")
             out.append(dict(type="mult", name=name, L=L, k1=float(m.k1), k2=float(m.k2), k3=float(m.k3),
-                            ks=float(m.ks), K=K, J=J, nsl=nsl, j=j, kind=m.kind))
+                            ks=float(m.ks), K=K, J=J, nsl=nsl, j=j, kind=m.kind, tilt=float(tilt[j])))
         else:
             out.append(dict(type="drift", name=name, L=L, j=j, kind=m.kind))
     drift(float(ring.circumference) - s_out[-1], "D_TAIL")
@@ -124,6 +131,14 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
         h = float(rf["harmonic"])
         cav = at.RFCavity("RFC", 0.0, float(rf["volt_mv"]) * 1e6, h * C_LIGHT / C, int(round(h)), E_ev)
         els.append(cav)
+    for el, e in zip([x for x in els if x.FamName != "RFC"], element_list(ring)):
+        if e.get("tilt"):                                      # TILT/плоскости поворота: R1/R2 — чистый поворот
+            c, s_ = math.cos(float(e["tilt"])), math.sin(float(e["tilt"]))   # (at.tilt_elem у диполя крутит
+            R = np.eye(6)                                                    #  вокруг центра дуги — не TILT MAD-X)
+            R[0, 0] = R[1, 1] = R[2, 2] = R[3, 3] = c
+            R[0, 2] = R[1, 3] = s_
+            R[2, 0] = R[3, 1] = -s_
+            el.R1, el.R2 = R, R.T.copy()
     lat = at.Lattice(els, name="SynchrotronSim", energy=E_ev, periodicity=1)
     return lat
 
@@ -139,19 +154,20 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
     s = 0.0
     for e in element_list(ring):
         nm = e["name"]
+        tl = f", tilt={float(e['tilt'])!r}" if e.get("tilt") else ""     # TILT/плоскости поворота (SROT)
         if e["type"] == "drift":
             s += e["L"]                                              # дрейфы MAD-X строит сам по позициям
             continue
         if e["type"] == "thin":                                      # тонкий мультиполь: knl/ksl = KₙL/JₙL
             knl = ", ".join(repr(float(v)) for v in e["K"]); ksl = ", ".join(repr(float(v)) for v in e["J"])
-            lines.append(f"{nm}: multipole, knl={{{knl}}}, ksl={{{ksl}}};")
+            lines.append(f"{nm}: multipole, knl={{{knl}}}, ksl={{{ksl}}}{tl};")
             seq_items.append(f"  {nm}, at={s!r};")
             continue
         K, J = e["K"], e["J"]
         if e["type"] == "bend":
             lines.append(f"{nm}: sbend, l={e['L']!r}, angle={e['angle']!r}, k1={e['k1']!r}, k2={e['k2']!r},"
                          f" e1={e['e1']!r}, e2={e['e2']!r}, fint={e['fint1']!r}, fintx={e['fint2']!r},"
-                         f" hgap={0.5 * e['gap']!r};")
+                         f" hgap={0.5 * e['gap']!r}{tl};")
             if e["k3"]:
                 lines.append(f"! {nm}: октуполь в теле изгиба K3={e['k3']!r} в MAD-X не передаётся")
             lost = [f"K{n}={K[n]!r}" for n in range(len(K)) if K[n] and n not in (1, 2, 3)]
@@ -164,11 +180,11 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
             if lost:
                 lines.append(f"! {nm}: мультиполи {', '.join(lost)} толстого элемента в MAD-X не передаются")
             if e["k3"] and not (e["k1"] or e["k2"]):
-                lines.append(f"{nm}: octupole, l={e['L']!r}, k3={e['k3']!r};")
+                lines.append(f"{nm}: octupole, l={e['L']!r}, k3={e['k3']!r}{tl};")
             elif e["k2"] and not e["k1"]:
-                lines.append(f"{nm}: sextupole, l={e['L']!r}, k2={e['k2']!r};")
+                lines.append(f"{nm}: sextupole, l={e['L']!r}, k2={e['k2']!r}{tl};")
             else:
-                lines.append(f"{nm}: quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={-e['ks']!r};")   # k1s = J₁ = −ks
+                lines.append(f"{nm}: quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={-e['ks']!r}{tl};")   # k1s = J₁ = −ks
                 if e["k2"] or e["k3"]:
                     lines.append(f"! {nm}: K2/K3 при градиенте в квадруполе MAD-X не передаются")
         seq_items.append(f"  {nm}, at={s!r};")

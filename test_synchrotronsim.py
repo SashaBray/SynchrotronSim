@@ -11962,5 +11962,141 @@ class TestNonPlanarLattice(unittest.TestCase):
                                    + sc.states[0, 0, j, 2] * sc.Drows["fr_out"][j][3], atol=1e-12)
 
 
+class TestRotatePlanes(unittest.TestCase):
+    """Плоскость поворота (lt.Rotate — SROT MAD-X / ROTATE elegant): поворачивает систему координат опорной орбиты
+    вокруг оси пучка для всего, что дальше. Rotate(ψ) + изгиб + Rotate(−ψ) ≡ изгиб с tilt ψ (геометрия, трекинг;
+    строка самого изгиба — в повёрнутой системе), кольцо с дог-легами через повороты ≡ дог-легам TILT, хвостовой
+    поворот линии поворачивает координаты финиша, ROTATE elegant ≡ импорт, машина → конструктор сохраняет повороты,
+    экспорт pyAT/MAD-X с TILT ≡ частотам ядра."""
+
+    def _ring(self, lat, lid, nsl=8):
+        import ring_cpp as rc
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=float(lat.energy_mev), nsl=nsl, apertures=None,
+                       backend="ext")
+        self.addCleanup(r.close)
+        return r
+
+    @staticmethod
+    def _dogleg_rot(E=3000.0, ncell=8):
+        from synchrotronsim import lattice as lt
+        ang = 2 * math.pi / (2 * ncell)
+        lat = lt.Lattice("rotdog", energy_mev=E, rf=(6.0, 20))
+        for i in range(ncell):
+            c = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                 lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3), lt.Monitor("BPM"),
+                 lt.Drift(0.2)]
+            if i in (1, 5):
+                th = 0.04 if i == 1 else -0.04
+                c = [lt.Rotate(math.pi / 2), lt.Bend("BV1", 0.15, th), lt.Drift(0.2), lt.Bend("BV2", 0.15, -th),
+                     lt.Rotate(-math.pi / 2)] + c[1:]
+            if i == 0:
+                c = [lt.Drift(0.2), lt.Cavity("RF", volt_mv=6.0), lt.Drift(0.3)] + c[1:]
+            lat.extend(c)
+        return lat
+
+    def test_rotate_bend_equals_tilted_bend(self):
+        from synchrotronsim import lattice as lt
+        tail = [lt.Drift(0.5), lt.Quad("Q", 0.2, 1.0), lt.Drift(0.4)]
+        A = lt.Lattice("a", [lt.Drift(0.5), lt.Rotate(math.pi / 2), lt.Bend("BV", 1.0, 0.1), lt.Rotate(-math.pi / 2)]
+                       + tail, energy_mev=3000.0, line=True)
+        B = lt.Lattice("b", [lt.Drift(0.5), lt.Bend("BV", 1.0, 0.1, tilt=math.pi / 2)] + tail, energy_mev=3000.0,
+                       line=True)
+        self.assertFalse(A.planar)
+        pa = [x for x in A.survey() if x.element.kind not in ("drift", "srot")]
+        pb = [x for x in B.survey() if x.element.kind != "drift"]
+        for x, y in zip(pa, pb):                                  # ящики магнитов — та же поза
+            np.testing.assert_allclose(x.center, y.center, atol=1e-13)
+            for q in ("yaw", "pitch", "roll"):
+                self.assertAlmostEqual(getattr(x, q), getattr(y, q), delta=1e-13)
+        ra_, rb_ = self._ring(A, 2101, nsl=40), self._ring(B, 2102, nsl=40)
+        Z = np.array([[1e-4, 2e-5, -2e-4, 1e-5, 0.0, 1e-4]])
+        za, zb = ra_.track_elements(Z), rb_.track_elements(Z)
+        np.testing.assert_allclose(za[0, 1:], zb[0, 1:], atol=1e-15)   # после обратного поворота — одинаково
+        # строка изгиба: у A — в повёрнутой (π/2) системе, у B — в исходной: x_A = y_B, y_A = −x_B
+        np.testing.assert_allclose(za[0, 0, [0, 1, 2, 3]], [zb[0, 0, 2], zb[0, 0, 3], -zb[0, 0, 0], -zb[0, 0, 1]],
+                                   atol=1e-15)
+
+    def test_ring_with_rotate_doglegs_and_roundtrip(self):
+        import ring_analysis as ra
+        from synchrotronsim import lattice as lt
+        A = self._dogleg_rot()
+        self.assertTrue(A.closure()["closed"])
+        B = _ring3d("dogleg")
+        ra_, rb_ = self._ring(A, 2103), self._ring(B, 2104)
+        np.testing.assert_allclose(ra.one_turn_matrix(ra_)[1], ra.one_turn_matrix(rb_)[1], atol=1e-9)
+        ta, tb = ra.twiss(ra_), ra.twiss(rb_)
+        inside = np.array([nm.startswith("BV") for nm in ra_.names] + [False])   # строки внутри поворота на π/2
+        np.testing.assert_allclose(ta["etay"][~inside], tb["etay"][~inside], atol=1e-9)
+        np.testing.assert_allclose(ta["etay"][inside], -tb["etax"][inside], atol=1e-9)   # x_A = y_B, y_A = −x_B
+        fr = ra_.frame_rolls()
+        self.assertEqual(int(np.count_nonzero(fr)), 4)
+        back = lt.from_machine(A.machine(2103))                  # машина → конструктор: повороты восстановлены
+        self.assertEqual(sum(1 for e in back.elements if e.kind == "srot"), 4)
+        self.assertTrue(back.closure()["closed"])
+        np.testing.assert_allclose(ra.one_turn_matrix(self._ring(back, 2105))[1], ra.one_turn_matrix(ra_)[1],
+                                   atol=1e-9)
+
+    def test_line_tail_rotation(self):
+        from synchrotronsim import lattice as lt
+        phi = 0.4
+        base = [lt.Drift(0.5), lt.Quad("QF", 0.2, 1.0), lt.Drift(0.3), lt.Bend("B", 1.0, 0.1), lt.Drift(0.5)]
+        A = lt.Lattice("a", base + [lt.Rotate(phi)], energy_mev=3000.0, line=True)
+        B = lt.Lattice("b", list(base), energy_mev=3000.0, line=True)
+        self.assertAlmostEqual(A.passport()["finish_roll"], phi, delta=1e-15)
+        ra_, rb_ = self._ring(A, 2106, nsl=40), self._ring(B, 2107, nsl=40)
+        Z = np.array([[1e-4, 2e-5, -2e-4, 1e-5, 0.0, 1e-4]])
+        za, zb = ra_.track(Z, 1)[0], rb_.track(Z, 1)[0]
+        c, s_ = math.cos(phi), math.sin(phi)                     # координаты в повёрнутой на φ системе
+        np.testing.assert_allclose(za[[0, 1, 2, 3]], [c * zb[0] + s_ * zb[2], c * zb[1] + s_ * zb[3],
+                                                      -s_ * zb[0] + c * zb[2], -s_ * zb[1] + c * zb[3]], atol=1e-15)
+        self.assertEqual(lt.from_machine(A.machine(2106)).elements[-1].kind, "srot")
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_rotate_matches_elegant(self):
+        import tempfile, shutil, ring_analysis as ra, elegant_diag as ed
+        from synchrotronsim import lattice as lt
+        txt = ("D1: DRIF, L=0.5\nQF: KQUAD, L=0.2, K1=1.0, N_KICKS=200\nR1: ROTATE, TILT=0.3\n"
+               "B1: CSBEND, L=1.0, ANGLE=0.1, E1=0, E2=0, N_KICKS=400, INTEGRATION_ORDER=4\nR2: ROTATE, TILT=-0.3\n"
+               "QD: KQUAD, L=0.2, K1=-0.8, N_KICKS=200\nR3: ROTATE, TILT=1.0\nQS: KQUAD, L=0.2, K1=0.6, N_KICKS=200\n"
+               "L: LINE=(D1, QF, D1, R1, B1, R2, D1, QD, D1, R3, QS, D1)\n")
+        os.makedirs(ed.DIAG, exist_ok=True)
+        with open(os.path.join(ed.DIAG, "ss_rot_test.lte"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(txt)
+        ed.run("ss_rot_test.ele", '&run_setup lattice="ss_rot_test.lte", use_beamline="L", p_central_mev=3000.0, '
+               'default_order=1 &end\n&matrix_output SDDS_output="ss_rot_test.mat", SDDS_output_order=1, '
+               'individual_matrices=0, &end\n&run_control &end\n&bunched_beam &end\n&track &end\n')
+        cols = [f"R{i}{j}" for i in range(1, 7) for j in range(1, 7)]
+        c = ed.columns("ss_rot_test.mat", cols)
+        Re = np.stack([c[k] for k in cols], 1).reshape(-1, 6, 6)[-1]
+        lat = lt.from_lte(os.path.join(ed.DIAG, "ss_rot_test.lte"), energy_mev=3000.0)
+        lat.line = True
+        self.assertEqual(sum(1 for e in lat.elements if e.kind == "srot"), 3)
+        Ro = ra.transfer_matrices(self._ring(lat, 2108, nsl=80))[1][-1]
+        idx = [0, 1, 2, 3, 5]
+        np.testing.assert_allclose(Ro[np.ix_(idx[:4], idx)], Re[np.ix_(idx[:4], idx)], atol=1e-7)
+
+    @unittest.skipUnless(_have("at") and _have("cpymad"), "нет pyAT / cpymad")
+    def test_export_tilts_pyat_madx(self):
+        import at, ring_analysis as ra
+        from synchrotronsim import exchange as xc
+        for lat, lid in ((_ring3d("vertical", rf=None), 2109), (self._dogleg_rot(), 2110)):
+            r = self._ring(lat, lid, nsl=40)
+            nu = ra.eigen_tunes(ra.one_turn_matrix(r)[1])[:2]
+            pl = xc.to_pyat(r, exact=False)
+            pl.disable_6d()
+            _, rd, _ = at.linopt6(pl)
+            self.assertAlmostEqual(rd.tune[0], nu[0], delta=3e-6)
+            self.assertAlmostEqual(rd.tune[1], nu[1], delta=3e-6)
+            self.assertIn("tilt=", xc.to_madx(r))
+            m = xc.madx(r)
+            try:
+                m.twiss(sequence="SSRING")
+                q = (float(m.table.summ.q1[0]) % 1, float(m.table.summ.q2[0]) % 1)
+            finally:
+                m.exit()
+            self.assertAlmostEqual(q[0], nu[0], delta=3e-5)
+            self.assertAlmostEqual(q[1], nu[1], delta=3e-5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

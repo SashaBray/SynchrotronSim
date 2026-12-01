@@ -394,6 +394,8 @@ class MachineMeta:
     # None — кольцо (start_m None — старт посередине замыкающего промежутка). В отпечатке — только если заданы.
     start_m: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
     finish_m: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+    # плоскости поворота (SROT) за последним магнитом линии: крен опорной рамки финиша, рад (None — нет)
+    finish_roll: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
 
     @property
     def is_line(self) -> bool:
@@ -474,7 +476,8 @@ class Machine:
     multipoles: Optional[MultipoleTable] = None     # мультиполи сверх mat_* (скью, высшие порядки); None/пусто — нет
     # ПРОЕКТНЫЙ крен обмоток относительно опорной рамки (TILT конструктора/.lte, рад; столбец lattice_configs `tilt`):
     # часть roll, которая поворачивает поле/плоскость изгиба по замыслу, а не ошибка установки. Строки трекинга
-    # выдаются в опорной рамке (этот крен снимается). None — нет столбца (решётки БД): отпечаток прежний.
+    # выдаются в опорной рамке (этот крен снимается). Столбец есть (пусть и нули) — машина знает опорную рамку 3D
+    # (плоскости поворота, вертикальные изгибы); None — нет столбца (решётки БД): отпечаток прежний.
     tilts: Optional[np.ndarray] = None
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
@@ -485,7 +488,7 @@ class Machine:
             t = np.asarray(self.tilts, float)
             if len(t) != len(self.instances):
                 raise ValueError(f"tilts: {len(t)} значений на {len(self.instances)} обмоток")
-            object.__setattr__(self, "tilts", None if not np.any(t) else _ro(t.copy()))
+            object.__setattr__(self, "tilts", _ro(t.copy()))      # нули — машина с опорной рамкой 3D (SROT)
         if not self.fingerprint:
             object.__setattr__(self, "fingerprint", self.compute_fingerprint())
 
