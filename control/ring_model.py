@@ -65,7 +65,7 @@ class RingModel:
         self.corr = oc.corrector_indices(self.ring)
         self.mon = oi.monitor_rows(self.ring)
         # карты имён ↔ индексов (из того же кольца, индексы те же, что в векторах/actuator-схеме)
-        _sp = bpm_map.DEFAULT_SP.get(lattice, 10)
+        _sp = bpm_map.sp_count(lattice, machine)            # СИЛА — 10; машина конструктора — суперпериоды паспорта
         self.bpm = bpm_map.BpmMap(bpm_map.from_ring(self.ring, self.mon, _sp))              # BPM: SP<nn>.BPM<mm>
         self.correctors = bpm_map.BpmMap(bpm_map.corrector_entries(self.ring, self.corr, _sp))  # корректоры: SP<nn>.COR<mm>
         self.magnets = bpm_map.BpmMap(bpm_map.magnet_entries(self.ring, _sp))               # ВСЕ элементы: SP<nn>.<dev>

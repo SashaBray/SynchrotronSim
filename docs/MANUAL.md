@@ -3156,6 +3156,44 @@ exp.to_store(store, machine=m)        # в хранилище ревизий: м
   сброс plant'а; зазоры ондуляторов — на доску. Модель контуров (отклики) — по проектной машине, как у живой машины.
 - Тест — `TestExperimentWithoutDb`.
 
+### ВЧ-резонаторы: место, доля общего ВЧ или свои параметры (гармонический резонатор)
+
+| Что | Как |
+|---|---|
+| поставить резонатор | конструктор: `lt.Cavity("RF", volt_mv=…)` в линии (точка на пути); БД — `rf_cavities.csv` (точка, нормаль, `volt_share`); добавить в машину из БД — `Lattice.from_machine` → вставить `Cavity` → `.machine()` |
+| общий ВЧ (все резонаторы) | паспорт `rf=(V, h)`; кольцо `rf=dict(volt_mv, harmonic, phase_deg, freq_hz)`; на ходу `ring.set_rf(…)`, ручки `rf.volt`, `rf.phase`, `rf.freq`; модуляция `rf_mod`; в опыте — `cavity.volt_mv/phase_deg/df_hz`, контур частоты |
+| свой резонатор | `lt.Cavity("H3", volt_mv=0.3, phase_deg=10, harmonic=60)` — свои V (МВ), φ (°), кратность (гармонический — n·h; не задано — общие): ΔE = V·sin(φ + 2πh·t/C_RF); БД — колонки `volt_mv`, `phase_deg`, `harmonic` в `rf_cavities.csv` |
+| менять на ходу | `ring.set_cavity("H3_2", volt_mv=…, phase_deg=…, harmonic=…)` (`None` — вернуть общий ВЧ), `ring.cavities()` — действующие параметры; ручки `rf.<id>.volt|phase|harmonic` (отклик, подгонка, `Experiment.setup`); команда ядра `CAV` переживает сброс и копии |
+| импорт `.lte` | RFCA на основной частоте — общий ВЧ (V = Σ VOLT, h = FREQ·C/c); RFCA на иной частоте — свой резонатор (h = FREQ·C/c, φ = PHASE, V = VOLT) |
+| аналитика | `longitudinal` (синхронная фаза, сепаратриса), `dualrf` (Хаиссински с гармоническим и пассивными), `beamloading` (фазоры, генератор, LLRF), `ibs` |
+
+Ограничения: резонатор со своими параметрами не может стоять ровно в плоскости наблюдения (ошибка с подсказкой); активная
+гармоника `RFH` кольца раскладывается только по резонаторам без своих параметров; аналитика излучения (`rad.*`, Qs в
+паспорте) и U₀ объекта управления считают по общему ВЧ. Тест — `TestCavityOwnParams` (свой с общими параметрами ≡ доле
+общего бит-в-бит, кик ≡ V·sin φ, таблица папкой ≡ документу, эталон Python ≡ ядру до 10⁻¹⁴).
+
+### Ввод в строй и ошибки на любой машине; пучок и ядро опыта (`synchrotronsim.commissioning`, `Experiment.beam/kernel`)
+
+```python
+from synchrotronsim import commissioning as cm
+tol = {"quad": dict(dx=30e-6, dy=30e-6, droll=1e-4, field=5e-4), "Q*": dict(dx=40e-6), "*": dict(dx=20e-6)}
+v = cm.random_errors(m, tol, seed=1)        # MachineVariant.random: тип → шаблон → вид → «*»; гаусс до ±cutoff·σ
+ideal = cm.ring(m); resp = cm.orbit_response(ideal)       # корректоры — kind=kicker, BPM — kind=monitor
+res = cm.correct_orbit(v.on(ideal), resp)                 # протяжка (нет орбиты) + SVD; ok, rms_before/after, thx/thy
+rows = cm.ensemble(m, tol, seeds=range(50), task=lambda r, v, res: {"nux": float(ra.twiss(r)["nux"])})
+
+exp = Experiment(…, beam={"kind": "twiss", "n": 500, "emit_x": 40e-12, "emit_y": 4e-12, "sigma_delta": 1e-3},
+                 kernel={"nsl": 8, "order": 4, "radiation": "quantum", "edge_order": 2, "apertures": None})
+```
+
+Пучок опыта (`synchrotronsim.beam.from_spec`): `gaussian` (σ по 6 координатам), `twiss` (по Твиссу; не задан —
+Твисс кольца у старта), `matched` (по модам оборота), `particles` (явные; `offset` — смещение центра, инжекция),
+`file` (openPMD). Ядро опыта: `nsl`, `order`, `nsl_dev`, `radiation` (off | mean | quantum), `edge_order`,
+`apertures`, `rf_phase_deg`. Имена элементов `SP<nn>.<тип>`: решётки БД — как прежде, машины конструктора —
+суперпериоды паспорта. Пакет: в колесо входят `control/` и модули экранов `undulators/` (тест упаковки прогоняет
+опыт с экраном, паспорт и сцену и сверяет загруженные модули). Тесты — `TestCommissioningAnyMachine`,
+`TestExperimentBeamKernel`, `TestPackaging`.
+
 ### Самописец и запись результата: папка, один файл HDF5, память, хранилище (`synchrotronsim.recorder`, `synchrotronsim.recording`)
 
 Самописец — один объект для пакетного прогона, живого сеанса и обычного цикла скрипта: ему говорят, ЗА ЧЕМ следить

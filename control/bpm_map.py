@@ -17,7 +17,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CFG = os.path.join(ROOT, "workspace", "configs")
 
-DEFAULT_SP = {26: 10, 25: 10}                                 # СИЛА — 10 суперпериодов (документировано)
+from synchrotronsim.machines import SP_NAMING as DEFAULT_SP, sp_count   # СИЛА — 10 суперпериодов (документировано)
 
 
 def from_ring(ring, mon, n_superperiods=10):

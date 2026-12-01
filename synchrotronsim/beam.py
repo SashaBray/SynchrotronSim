@@ -114,6 +114,58 @@ def twiss_gaussian(n, twiss, emit_x, emit_y, sigma_delta=0.0, sigma_t=0.0, cente
     return out
 
 
+BEAM_KINDS = ("gaussian", "twiss", "matched", "particles", "file")
+
+
+def from_spec(spec: dict, ring=None, orbit=None, seed: int = 0):
+    """Пучок опыта по описанию (Experiment.beam) → состояния ядра (n, 6) у плоскости старта:
+      {"kind": "gaussian", "n": N, "sigma": [σx, σpx, σy, σpy, σt, σδ]}            — независимые гауссы вокруг орбиты
+      {"kind": "twiss", "n": N, "emit_x": εx, "emit_y": εy, "sigma_delta": σδ, "sigma_t": σt[, "twiss": {…}]}
+                                     — по Твиссу (не задан — Твисс кольца у старта; у линии — её twiss0/периодический)
+      {"kind": "matched", "n": N, "emittances": [εx, εy(, εz)]}                     — согласованный по модам оборота
+      {"kind": "particles", "states": [[x, px, y, py, t, δ], …]}                     — явные частицы (смещения от орбиты)
+      {"kind": "file", "path": "beam.h5"}                                            — openPMD (exchange.read_openpmd)
+    orbit — центр (замкнутая орбита/вход линии; None — нули); "offset" (6 чисел) — сдвиг центра пучка (инжекция)."""
+    s = dict(spec)
+    kind = s.get("kind", "gaussian")
+    if kind not in BEAM_KINDS:
+        raise ValueError(f"пучок: kind {kind!r}; допустимы {BEAM_KINDS}")
+    c = np.zeros(6) if orbit is None else np.asarray(orbit, float).reshape(6).copy()
+    if s.get("offset") is not None:
+        c = c + np.asarray(s["offset"], float).reshape(6)
+    seed = int(s.get("seed", seed))
+    if kind == "gaussian":
+        sig = np.asarray(s.get("sigma", [0.0] * 6), float).reshape(6)
+        return c + np.random.default_rng(seed).standard_normal((int(s["n"]), 6)) * sig
+    if kind == "twiss":
+        tw = s.get("twiss")
+        if tw is None:
+            if ring is None:
+                raise ValueError("пучок twiss: задайте twiss или кольцо")
+            import ring_analysis as ra
+            t = ra.twiss(ring)
+            tw = dict(betax=float(t["betax"][-1]), alphax=float(t["alphax"][-1]), betay=float(t["betay"][-1]),
+                      alphay=float(t["alphay"][-1]), etax=float(t["etax"][-1]), etapx=float(t["etaxp"][-1]))
+        return twiss_gaussian(int(s["n"]), tw, float(s["emit_x"]), float(s["emit_y"]), float(s.get("sigma_delta", 0)),
+                              float(s.get("sigma_t", 0)), center=c, seed=seed)
+    if kind == "matched":
+        if ring is None:
+            raise ValueError("пучок matched: нужно кольцо (матрица оборота)")
+        import ring_analysis as ra
+        em = list(s["emittances"])
+        dims = 6 if len(em) == 3 else 4
+        co = ra.closed_orbit(ring, dims=dims) if orbit is None else c
+        _, M = ra.one_turn_matrix(ring, orbit=co)
+        M = M if dims == 6 else M[:4, :4]
+        return matched_gaussian(M, int(s["n"]), em, orbit=c, seed=seed)
+    if kind == "particles":
+        Z = np.asarray(s["states"], float).reshape(-1, 6)
+        return c + Z
+    from .exchange import read_openpmd
+    Z, _ = read_openpmd(s["path"], energy_mev=s.get("energy_mev"))
+    return np.asarray(Z, float) + (c if s.get("relative") else 0.0)
+
+
 def from_sdds(path, p_central_mev=None):
     """Частицы elegant (столбцы x, xp, y, yp, t, p; p — βγ) → состояния ядра. δ = p/p0 − 1, p0 — параметр pCentral
     файла (или p_central_mev); px = xp·(1+δ)/√(1+xp²+yp²) (канонический импульс при наклоне xp = dx/ds);

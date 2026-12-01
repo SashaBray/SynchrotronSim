@@ -124,6 +124,18 @@ def build_session(exp: Experiment, store=None, machine=None) -> Session:
         sensors.append(RfFrequencyLoop())                  # датчик энергии δ̂ для записи без контура ВЧ
     kw = dict(exp.plant.kwargs)
     kind = exp.plant.kind
+    KERNEL = ("nsl", "order", "nsl_dev", "radiation", "edge_order", "apertures", "rf_phase_deg")
+    bad = set(exp.kernel) - set(KERNEL)
+    if bad:
+        raise ValueError(f"kernel: неизвестные {sorted(bad)}; есть {KERNEL}")
+    if kind == "optics":                                   # квазистатика оптики: из ядра — только срезы
+        kw.update({k: v for k, v in exp.kernel.items() if k == "nsl"})
+        if exp.beam:
+            raise ValueError("пучок опыта (beam) — у plant tbt/composite; у optics частиц нет")
+    else:
+        kw.update(exp.kernel)
+        if exp.beam:
+            kw["beam"] = dict(exp.beam)
     if kind == "optics":
         from control.optics_plant import OpticsPlant
         plant = OpticsPlant(lattice=exp.lattice_id, machine=machine, **kw)
@@ -135,7 +147,10 @@ def build_session(exp: Experiment, store=None, machine=None) -> Session:
         plant = CompositePlant(lattice=exp.lattice_id,
                                tbt_observer=observer_for(sensors, serves=set(TBT_SERVES) if kw.get("rf_actuator")
                                                          else set(TBT_SERVES) - {"rf.delta"}),
-                               optics_observer=observer_for(sensors, serves=set(OPTICS_SERVES)), machine=machine,
+                               optics_observer=(observer_for(sensors, serves=set(OPTICS_SERVES))
+                                                if any(set(getattr(c, "provides", lambda: {})() or {}) & set(OPTICS_SERVES)
+                                                       for c in sensors) else None),   # без оптических контуров —
+                               machine=machine,                                        # наблюдатель по умолчанию
                                **kw)
         state = ExperimentState(plant.schema(), history=plant.history())
     else:

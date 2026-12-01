@@ -25,12 +25,12 @@ minimum-version = "0.10"
 cmake.version = ">=3.15"
 cmake.build-type = "Release"
 build-dir = "build-whl/{wheel_tag}"
-wheel.packages = ["synchrotronsim"]
+wheel.packages = ["synchrotronsim", "control"]          # control/ — объекты управления и контуры опытов
 # кэш байткода в колесо не кладём. Исключать *.pyd/*.so НЕЛЬЗЯ: wheel.exclude действует и на вывод CMake — так из
 # колеса пропадал сам собранный _engine (проверено сборкой 2026-12-01). В клоне под Linux собранных модулей нет
 # (.gitignore); у локальной сборки под Windows модуль в пакете тот же, что ставит CMake, — его перекрывает вывод CMake.
 wheel.exclude = ["**/__pycache__/**"]
 # исходный архив: код и сборка; данные, отчёты и опыты проекта — нет
 sdist.exclude = ["workspace/", "docs/", "reports/", "research_notes/", "research_log/", "legacy/", "client/",
-                 "control/", "undulators/", "elegant_run/", "build/", "build-py/", "build-whl/", "*.docx", "*.xlsx",
+                 "elegant_run/", "build/", "build-py/", "build-whl/", "*.docx", "*.xlsx",
                  "*.html", "*.png", "*.bin", "*.npz", "*.pkl"]

@@ -9866,11 +9866,57 @@ class TestPackaging(unittest.TestCase):
 
     ROOT = os.path.dirname(os.path.abspath(__file__))
 
-    def _wheel_modules(self):
+    def _wheel_modules(self, var="SS_ROOT_MODULES"):
         import re
         txt = open(os.path.join(self.ROOT, "CMakeLists.txt"), encoding="utf-8").read()
-        body = re.search(r"set\(SS_ROOT_MODULES(.*?)\)", txt, re.S).group(1)
+        body = re.search(r"set\(" + var + r"(.*?)\)", txt, re.S).group(1)
         return {t[:-3] for t in body.split() if t.endswith(".py")}
+
+    def test_wheel_covers_experiment_runtime(self):
+        """По факту: опыт с ондулятором, экраном, ПИД и самописцем (tbt, composite, optics), паспорт, сцена —
+        загруженные модули корня и undulators/ все в колесе (SS_ROOT_MODULES, SS_UND_MODULES)."""
+        import subprocess
+        code = (
+            "import os, sys, tempfile; root = sys.argv[1]; sys.path.insert(0, root); os.chdir(root)\n"
+            "import numpy as np\n"
+            "from synchrotronsim import lattice as lt, passport as pp, viz, recording\n"
+            "from synchrotronsim.experiment import Experiment, PlantSpec, LoopSpec, RunLimits\n"
+            "from synchrotronsim.simulation import Simulation\n"
+            "from synchrotronsim.run import Watch\n"
+            "import math\n"
+            "ang = 2 * math.pi / 16\n"
+            "lat = lt.Lattice('t', energy_mev=1000.0, rf=(1.0, 20))\n"
+            "for i in range(8):\n"
+            "    c = [lt.Drift(0.5), lt.Quad('QF', 0.2, 2.5), lt.Drift(0.3), lt.Bend('B', 1.0, ang), lt.Drift(0.3),\n"
+            "         lt.Quad('QD', 0.2, -2.5), lt.Drift(0.3), lt.Bend('B', 1.0, ang), lt.Drift(0.3), lt.Monitor('BPM'),\n"
+            "         lt.Drift(0.05), lt.Kicker('HC'), lt.Drift(0.15)]\n"
+            "    if i == 0:\n"
+            "        lat.undulator(0.02, 20, B0=0.8, name='U1', gap_mm=6.0); lat.add(lt.Drift(0.1)); c = c[1:]\n"
+            "    lat.extend(c)\n"
+            "lat.screen('SCR_U1', 'U1', dist_m=10.0)\n"
+            "m = lat.machine(1600); tmp = tempfile.mkdtemp()\n"
+            "for kind in ('tbt', 'composite', 'optics'):\n"
+            "    kw = dict(nsl=4, settle_turns=10, n_part=4) if kind != 'optics' else dict(nsl=4)\n"
+            "    rec = [Watch('obs.ebpm.x:rms'), Watch('screen.SCR_U1', every=1, params='quantity=flux;res=21')] "
+            "if kind == 'tbt' else []\n"
+            "    loops = [LoopSpec('fb', kind='pid_svd', sensor='ebpm.x', actuator='hkick', params=dict(ki=0.3))] "
+            "if kind == 'tbt' else []\n"
+            "    Simulation(Experiment(name='c', lattice_id=1600, plant=PlantSpec(kind, kw), loops=loops, record=rec,\n"
+            "               run=RunLimits(steps=18)), root=tmp, machine=m, progress=None).run()\n"
+            "pp.passport(lat); s = viz.Scene(lat); s.track(np.zeros((1, 6)), 1)\n"
+            "und = os.path.join(root, 'undulators')\n"
+            "def where(mo):\n"
+            "    return os.path.dirname(os.path.abspath(mo.__file__)).lower()\n"
+            "mods = [m_ for m_ in list(sys.modules.values()) if getattr(m_, '__file__', None)]\n"
+            "print('ROOT', ' '.join(sorted(os.path.basename(m_.__file__)[:-3] for m_ in mods if where(m_) == root.lower())))\n"
+            "print('UND', ' '.join(sorted(os.path.basename(m_.__file__)[:-3] for m_ in mods if where(m_) == und.lower())))\n")
+        r = subprocess.run([sys.executable, "-c", code, self.ROOT], capture_output=True, text=True, encoding="utf-8",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=1200)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        lines = {ln.split(" ", 1)[0]: set(ln.split()[1:]) for ln in r.stdout.splitlines() if ln.startswith(("ROOT", "UND"))}
+        self.assertFalse(lines["ROOT"] - self._wheel_modules(), f"модули корня вне колеса: {sorted(lines['ROOT'] - self._wheel_modules())}")
+        und = self._wheel_modules("SS_UND_MODULES")
+        self.assertFalse(lines["UND"] - und, f"модули undulators/ вне колеса: {sorted(lines['UND'] - und)}")
 
     def test_selfcheck_engine(self):
         from synchrotronsim import selfcheck
@@ -9914,7 +9960,7 @@ class TestPackaging(unittest.TestCase):
             pp = tomllib.load(f)
         self.assertEqual(pp["build-system"]["build-backend"], "scikit_build_core.build")
         self.assertTrue(any(r.startswith("nanobind") for r in pp["build-system"]["requires"]))
-        self.assertEqual(pp["tool"]["scikit-build"]["wheel"]["packages"], ["synchrotronsim"])
+        self.assertEqual(pp["tool"]["scikit-build"]["wheel"]["packages"], ["synchrotronsim", "control"])
         self.assertIn("numpy>=1.24", pp["project"]["dependencies"])
 
 
@@ -11300,6 +11346,177 @@ class TestExperimentWithoutDb(unittest.TestCase):
         e3 = st.get("experiment", ref.id, ref.rev)
         self.assertEqual(e3.setup, exp.setup)
         self.assertEqual(st.get("machine", str(e3.lattice_id), e3.machine_rev).fingerprint, m.fingerprint)
+
+
+
+class TestCavityOwnParams(unittest.TestCase):
+    """Резонатор со своими параметрами (V, φ, кратность): с теми же, что общие, ≡ доле общего ВЧ бит-в-бит; кик ≡
+    V·sin φ; set_cavity и ручка rf.<id>.volt|phase|harmonic переживают сброс и копию; таблица папкой ≡ документ
+    (сервер pipe читает колонки volt_mv/phase_deg/harmonic); .lte с RFCA на третьей гармонике → свой резонатор;
+    резонатор со своими параметрами в плоскости наблюдения — ошибка."""
+
+    def _ring(self, cavs, volt, lid, backend="ext", phase=150.0, h=20, ws=None):
+        import ring_cpp as rc
+        lat = _toy_cells(E=1000.0)
+        lat.rf = (volt, h)
+        for k, c in enumerate(cavs):
+            lat.elements.insert(1 + 26 * k, c)
+        m = lat.machine(lid)
+        kw = dict(machine=m) if ws is None else dict(lattice=lid, ws=ws)
+        r = rc.CppRing(design_mev=1000.0, nsl=8, backend=backend, apertures=None,
+                       rf=dict(volt_mv=volt, harmonic=h, phase_deg=phase), **kw)
+        self.addCleanup(r.close)
+        return r, lat
+
+    def test_own_equals_shared_kick_knob_persistence(self):
+        import math, tempfile, shutil
+        from synchrotronsim import lattice as lt
+        Z = np.array([[1e-4, 0, 0, 0, 0.01, 1e-4], [0, 0, 0, 0, -0.02, -2e-4]])
+        a, _ = self._ring([lt.Cavity("A", volt_mv=0.5), lt.Cavity("B", volt_mv=0.5)], 1.0, 1801)
+        b, latb = self._ring([lt.Cavity("A", volt_mv=0.5), lt.Cavity("B", volt_mv=0.5, phase_deg=150.0, harmonic=20)],
+                             0.5, 1802)
+        np.testing.assert_array_equal(a.track(Z, 5), b.track(Z, 5))
+        c = {x["id"]: x for x in b.cavities()}
+        self.assertTrue(c["B_2"]["own"]); self.assertFalse(c["A_1"]["own"])
+        b.set_cavity("B_2", harmonic=60, volt_mv=0.2, phase_deg=10.0)
+        t1 = b.track(Z, 5)
+        b.apply_perturb()
+        np.testing.assert_array_equal(b.track(Z, 5), t1)                       # переживает сброс
+        cl = b.clone()
+        self.addCleanup(cl.close)
+        np.testing.assert_array_equal(cl.track(Z, 5), t1)                       # и копию
+        k = b.knob("rf.B_2.volt")
+        self.assertAlmostEqual(float(k.get()[0]), 0.2, delta=1e-15)
+        k.set(0.3)
+        self.assertAlmostEqual(c and {x["id"]: x for x in b.cavities()}["B_2"]["volt_mv"], 0.3, delta=1e-15)
+        o, _ = self._ring([lt.Cavity("H", volt_mv=0.5, phase_deg=30.0, harmonic=60)], 0.0, 1803)
+        z1 = o.track(np.zeros((1, 6)), 1)
+        mc2 = 0.51099895069
+        pc = math.sqrt((math.sqrt(1000.0 ** 2 + mc2 ** 2) + 0.5 * math.sin(math.radians(30.0))) ** 2 - mc2 ** 2)
+        self.assertAlmostEqual(float(z1[0, 5]), pc / 1000.0 - 1.0, delta=1e-9)
+        tmp = tempfile.mkdtemp(prefix="ss_cav_"); self.addCleanup(shutil.rmtree, tmp, True)
+        latb.write_tables(tmp, lattice_id=1804)                                 # таблица папкой → сервер pipe
+        p, _ = self._ring([], 0.5, 1804, backend="pipe", ws=tmp + os.sep)
+        b2, _ = self._ring([lt.Cavity("A", volt_mv=0.5), lt.Cavity("B", volt_mv=0.5, phase_deg=150.0, harmonic=20)],
+                           0.5, 1805)
+        np.testing.assert_array_equal(p.track(Z, 3), b2.track(Z, 3))
+        bad = _toy_cells(E=1000.0); bad.rf = (1.0, 20)
+        bad.add(lt.Cavity("END", volt_mv=0.1, harmonic=60))                     # в самом конце — плоскость наблюдения
+        with self.assertRaises(Exception):
+            import ring_cpp as rc
+            rc.CppRing(machine=bad.machine(1806), design_mev=1000.0, nsl=8, backend="ext",
+                       rf=dict(volt_mv=1.0, harmonic=20, phase_deg=150.0), start_before_first_m=0.5)
+
+    def test_python_reference_parity(self):
+        import tempfile, shutil, ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import lattice as lt
+        lat = _toy_cells(E=1000.0); lat.rf = (0.5, 20)
+        lat.elements.insert(1, lt.Cavity("A", volt_mv=0.5))
+        lat.elements.insert(27, lt.Cavity("B", volt_mv=0.3, phase_deg=10.0, harmonic=60))
+        rf = dict(volt_mv=0.5, harmonic=20, phase_deg=150.0)
+        cx = rc.CppRing(machine=lat.machine(1820), design_mev=1000.0, nsl=5, backend="ext", apertures=None, rf=rf)
+        self.addCleanup(cx.close)
+        tmp = tempfile.mkdtemp(prefix="ss_cavpy_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(os.path.join(tmp, "workspace"), lattice_id=1820)
+        cwd = os.getcwd(); self.addCleanup(os.chdir, cwd)
+        os.chdir(tmp)                                          # эталон читает workspace/tables текущей папки
+        py = ra.Ring(lattice=1820, rf=rf, design_mev=1000.0)
+        self.assertEqual(sorted(getattr(n, "own", False) for v in py._cav_before.values() for n in v), [False, True])
+        Z = np.array([[1e-4, 0, 0, 0, 0.01, 1e-4], [0, 0, 0, 0, -0.02, -2e-4]])
+        np.testing.assert_allclose(py.track(Z, 3), cx.track(Z, 3), rtol=0, atol=1e-12)
+
+    def test_lte_harmonic_cavity(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        tmp = tempfile.mkdtemp(prefix="ss_lte_"); self.addCleanup(shutil.rmtree, tmp, True)
+        C = 8 * 4.0
+        f1 = 20 * 299792458.0 / C
+        txt = "\n".join([
+            "D1: DRIF, L=0.4", "QF: KQUAD, L=0.2, K1=2.5", "QD: KQUAD, L=0.2, K1=-2.5",
+            "B: CSBEND, L=1.0, ANGLE=0.39269908169872414", "D2: DRIF, L=0.3",
+            "RF1: RFCA, VOLT=1.0e6, FREQ=%r, PHASE=150" % f1, "RF3: RFCA, VOLT=0.3e6, FREQ=%r, PHASE=10" % (3 * f1),
+            "CELL: LINE=(D1, QF, D2, B, D2, QD, D2, B, D2)", "R: LINE=(RF1, 3*CELL, RF3, 5*CELL)", ""])
+        p = os.path.join(tmp, "x.lte")
+        with open(p, "w") as f:
+            f.write(txt)
+        lat = lt.from_lte(p, energy_mev=1000.0)
+        self.assertEqual(lat.rf, (1.0, 20))
+        h3 = [e for e in lat.elements if e.kind == "cavity" and e.cav_own]
+        self.assertEqual(len(h3), 1)
+        self.assertEqual(h3[0].harmonic, 60.0); self.assertEqual(h3[0].phase_deg, 10.0)
+        m = lat.machine(1807)
+        own = [c for c in m.cavities if c.own]
+        self.assertEqual(len(own), 1); self.assertAlmostEqual(own[0].volt_mv, 0.3, delta=1e-12)
+
+
+class TestCommissioningAnyMachine(unittest.TestCase):
+    """Ввод в строй на машине конструктора: ошибки по допускам «вид/тип → σ» (обрезанный гаусс, обмотки одной
+    позой), коррекция орбиты (SVD; протяжка, когда орбиты нет), ансамбль с task; имена SP по паспорту машины;
+    составной объект на решётке без секступолей (оптические контуры не заданы)."""
+
+    def test_random_errors_and_correction(self):
+        from synchrotronsim import commissioning as cm, response as rs
+        m = _toy_cells().machine(1810)
+        tol = {"quad": dict(dx=50e-6, dy=50e-6, droll=1e-4, field=1e-3), "Q*": dict(dx=40e-6),
+               "dipole": dict(field=1e-3)}
+        v = cm.random_errors(m, tol, seed=3, cutoff=2.0)
+        k = {str(m.elements.device_type[j]) for j in range(len(m.elements))}
+        self.assertTrue(all(abs(p[0]) <= 2.0 * 50e-6 + 1e-18 for p in v.pose))
+        self.assertEqual(len(v.instance_ids), 32)                              # 16 квадруполей + 16 изгибов
+        qd = [i for i, iid in enumerate(v.instance_ids) if str(m.elements.kind[[str(x) for x in m.elements.instance_id].index(iid)]) == "quad"]
+        self.assertTrue(all(v.pose[i, 2] == 0.0 for i in qd))                  # dz не задан
+        self.assertIn("QF", k)
+        with self.assertRaises(ValueError):
+            cm.random_errors(m, {"quad": dict(bad=1.0)}, seed=1)
+        rows = cm.ensemble(m, tol, seeds=range(4), task=lambda r, v_, res: {"n": int(r.n_mag)})
+        self.assertTrue(all(r["ok"] for r in rows))
+        self.assertTrue(all(r["rms_after"][0] < r["rms_before"][0] for r in rows))
+        self.assertEqual(rows[0]["n"], 48)
+        r = cm.ring(m)
+        self.addCleanup(r.close)
+        names = rs.Index(r).names
+        self.assertTrue(all(nm.startswith("SP01.") for nm in names))           # паспорт: 1 суперпериод
+
+    def test_composite_without_optics_loops(self):
+        import tempfile, shutil
+        from synchrotronsim.experiment import Experiment, PlantSpec, RunLimits
+        from synchrotronsim.simulation import Simulation
+        tmp = tempfile.mkdtemp(prefix="ss_comp_"); self.addCleanup(shutil.rmtree, tmp, True)
+        m = _toy_cells().machine(1811)
+        exp = Experiment(name="c", lattice_id=1811, plant=PlantSpec("composite", dict(nsl=4, settle_turns=10,
+                                                                                       n_part=4)),
+                         run=RunLimits(steps=18))
+        run = Simulation(exp, root=tmp, machine=m, progress=None).run()
+        self.assertEqual(run.status, "done")
+
+
+class TestExperimentBeamKernel(unittest.TestCase):
+    """Пучок опыта (gaussian, twiss, matched, particles со смещением инжекции) и блок настроек ядра (order,
+    edge_order, radiation, apertures) доходят до объекта управления; неизвестный ключ ядра — ошибка."""
+
+    def test_beam_and_kernel(self):
+        from synchrotronsim.experiment import Experiment, PlantSpec
+        from synchrotronsim.simulation import build_session
+        from synchrotronsim.beam import from_spec
+        m = _toy_cells().machine(1812)
+        for beam, n in (({"kind": "gaussian", "n": 50, "sigma": [1e-4, 0, 5e-5, 0, 0, 1e-3]}, 50),
+                        ({"kind": "twiss", "n": 200, "emit_x": 1e-8, "emit_y": 1e-9, "sigma_delta": 1e-3}, 200),
+                        ({"kind": "matched", "n": 100, "emittances": [1e-8, 1e-9]}, 100),
+                        ({"kind": "particles", "states": [[1e-3, 0, 0, 0, 0, 0]], "offset": [2e-3, 0, 0, 0, 0, 0]}, 1)):
+            exp = Experiment(name="b", lattice_id=1812, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=10)),
+                             beam=beam, kernel=dict(radiation="mean", edge_order=2, order=2, apertures=None))
+            S = build_session(exp, machine=m)
+            self.addCleanup(S.close)
+            self.assertEqual(S.plant._bunch0.shape, (n, 6))
+            self.assertEqual(S.plant.ring.edge_order, 2); self.assertEqual(S.plant.ring.order, 2)
+            if beam["kind"] == "particles":
+                self.assertAlmostEqual(float(S.plant._bunch0[0, 0] - S.plant.CO[0]), 3e-3, delta=1e-15)
+        Z = from_spec({"kind": "gaussian", "n": 20000, "sigma": [1e-4, 0, 0, 0, 0, 0], "seed": 1})
+        self.assertAlmostEqual(float(np.std(Z[:, 0])), 1e-4, delta=3e-6)
+        with self.assertRaises(ValueError):
+            build_session(Experiment(name="k", lattice_id=1812, plant=PlantSpec("tbt", dict(nsl=4)),
+                                     kernel=dict(foo=1)), machine=m)
+        self.assertNotIn("beam", Experiment(name="y").to_dict())
 
 
 if __name__ == "__main__":

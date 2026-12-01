@@ -59,12 +59,22 @@ endif()
 option(SS_BUILD_PYTHON "Собрать Python-расширение synchrotronsim._engine (nanobind)" OFF)
 # Модули корня проекта, которые ставятся в колесо рядом с пакетом: ядро кольца (ring_cpp и то, что он тянет —
 # ring_analysis, matrix_tracker, beam_injection, bip_matrix), аналитика (ring_matrix, ring_map, ring_response),
-# коррекция и LOCO (orbit_correct, orbit_infer, loco), Тушек, ошибки установки, модель ондулятора. Все лёгкие при
-# импорте (numpy, scipy); прочие модули корня — опыты и отчёты, в колесо не входят.
+# коррекция и LOCO (orbit_correct, orbit_infer, loco), Тушек, ошибки установки, модель ондулятора; для опытов
+# (control/) — модель возмущений (disturbance); для паспорта — facility_report и его HTML-каркас (traj_analyzer →
+# matrix_traj_export → matrix_optimizer → lte_warmstart, _common). Все лёгкие при импорте (numpy, scipy, plotly
+# лениво/по месту); прочие модули корня — опыты и отчёты, в колесо не входят. Замер по факту — TestPackaging.
 set(SS_ROOT_MODULES
     ring_cpp.py ring_analysis.py ring_matrix.py ring_map.py ring_response.py matrix_tracker.py
-    beam_injection.py bip_matrix.py orbit_correct.py orbit_infer.py loco.py touschek.py errors.py undulator_sr.py)
+    beam_injection.py bip_matrix.py orbit_correct.py orbit_infer.py loco.py touschek.py errors.py undulator_sr.py
+    disturbance.py facility_report.py traj_analyzer.py matrix_traj_export.py matrix_optimizer.py lte_warmstart.py
+    _common.py)
 list(TRANSFORM SS_ROOT_MODULES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
+# Модули undulators/ для экранов СИ опыта (control/screens, рекордеры): кладутся в site-packages/undulators — туда же,
+# куда их ищет control (папка рядом с ним); сами они ставят родительскую папку в sys.path (модули корня).
+set(SS_UND_MODULES
+    screen_analysis.py screen_spectrum.py screen_multi.py undulator_field.py bend_screen.py bend_sr.py
+    electron_source.py lattice_optics.py sr_trace.py)
+list(TRANSFORM SS_UND_MODULES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/undulators/)
 if(SS_BUILD_PYTHON)
     find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
     execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
@@ -92,6 +102,7 @@ if(SS_BUILD_PYTHON)
         # Python-файлы самого пакета кладёт scikit-build-core (wheel.packages в pyproject.toml).
         install(TARGETS _engine LIBRARY DESTINATION synchrotronsim)
         install(FILES ${SS_ROOT_MODULES} DESTINATION .)
+        install(FILES ${SS_UND_MODULES} DESTINATION undulators)
     else()
         set_target_properties(_engine PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY ${SS_ENGINE_DIR}

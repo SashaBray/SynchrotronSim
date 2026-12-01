@@ -111,6 +111,9 @@ class Experiment:
     machine_rev: str = ""          # ревизия машины (отпечаток); "" — последняя (docs/DATA_PROTOCOL.md)
     program: List[Dict[str, Any]] = field(default_factory=list)   # уставки по времени (synchrotronsim.program)
     setup: Dict[str, Any] = field(default_factory=dict)    # начальное состояние: {адрес ручки: значение} (apply_setup)
+    beam: Dict[str, Any] = field(default_factory=dict)     # пучок опыта (synchrotronsim.beam.from_spec): kind, n, …
+    kernel: Dict[str, Any] = field(default_factory=dict)   # ядро: nsl, order, nsl_dev, radiation, edge_order,
+    #                                                        apertures, rf_phase_deg — поверх аргументов plant
     machine_file: str = ""         # машина файлом .ssmachine (путь — относительно файла опыта); "" — из хранилища
 
     def __post_init__(self):
@@ -213,7 +216,7 @@ class Experiment:
     # ---- сериализация ----------------------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
         d = _jsonable(asdict(self))
-        for k in ("program", "setup", "machine_file"):   # без них — прежняя запись (и отпечаток опыта)
+        for k in ("program", "setup", "machine_file", "beam", "kernel"):   # без них — прежняя запись
             if not d.get(k):
                 d.pop(k, None)
         if (d.get("run") or {}).get("save_every") is None:
@@ -250,7 +253,8 @@ class Experiment:
                    record=[Watch(**w) for w in d.get("record") or []], run=RunLimits(**(d.get("run") or {})),
                    seed=int(d.get("seed", 1)), note=d.get("note", ""), source=d.get("source", ""),
                    machine_rev=str(d.get("machine_rev", "") or ""), program=list(d.get("program") or []),
-                   setup=dict(d.get("setup") or {}), machine_file=str(d.get("machine_file", "") or ""))
+                   setup=dict(d.get("setup") or {}), machine_file=str(d.get("machine_file", "") or ""),
+                   beam=dict(d.get("beam") or {}), kernel=dict(d.get("kernel") or {}))
 
     def to_json(self, path: str) -> str:
         with open(path, "w", encoding="utf-8") as f:

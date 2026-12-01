@@ -56,6 +56,55 @@ class MachineVariant:
 
     # ---- розыгрыш ------------------------------------------------------------------------------------
     @classmethod
+    def random(cls, machine, tolerances: dict, seed: int, cutoff: float = 2.5, note: str = "") -> "MachineVariant":
+        """Ошибки ЛЮБОЙ машины (конструктор, документ, БД) без таблиц допусков: tolerances — {селектор: {σ}}, σ —
+        dx, dy, dz (м), dyaw, dpitch, droll (рад), field (отн.). Селектор: тип устройства (QF), шаблон (Q*), вид
+        (quad, dipole, sext, …) или «*» (все, кроме датчиков и меток); у элемента берётся самый точный (тип →
+        шаблон → вид → «*»). Гаусс, обрезанный на ±cutoff·σ (перерозыгрыш). Обмотки одного магнита — одна поза."""
+        import fnmatch
+        E = machine.elements
+        rng = np.random.default_rng(int(seed))
+        keys = ("dx", "dy", "dz", "dyaw", "dpitch", "droll", "field")
+        for sel, sig in tolerances.items():
+            bad = set(sig) - set(keys)
+            if bad:
+                raise ValueError(f"допуски {sel}: неизвестные {sorted(bad)}; есть {keys}")
+
+        def spec(dev, kind):
+            if dev in tolerances:
+                return tolerances[dev]
+            pats = [p for p in tolerances if any(ch in p for ch in "*?[") and p != "*" and fnmatch.fnmatchcase(dev, p)]
+            if pats:
+                return tolerances[sorted(pats, key=len)[-1]]
+            if kind in tolerances:
+                return tolerances[kind]
+            if kind not in ("monitor", "marker") and "*" in tolerances:
+                return tolerances["*"]
+            return None
+
+        def tg(sigma):
+            if not sigma:
+                return 0.0
+            while True:
+                x = rng.standard_normal()
+                if abs(x) <= cutoff:
+                    return float(x * sigma)
+
+        ids, pose, fld = [], [], []
+        for j in range(len(E)):
+            sp = spec(str(E.device_type[j]), str(E.kind[j]))
+            if not sp:
+                continue
+            p = [tg(sp.get(k, 0.0)) for k in POSE]
+            f = tg(sp.get("field", 0.0))
+            if not any(p) and not f:
+                continue
+            for iid in machine.instances.instance_id[E.members(j)]:
+                ids.append(str(iid)); pose.append(p); fld.append(f)
+        return cls(int(machine.lattice_id), int(seed), ids, np.asarray(pose, float).reshape(-1, 6),
+                   np.asarray(fld, float), note=note, meta={"tolerances": tolerances, "cutoff": float(cutoff)})
+
+    @classmethod
     def sample(cls, lattice: int, seed: int, tol=None, cutoff: float = 2.5, girders=None, bodies=None,
                skip: Sequence[str] = (), rows=None, note: str = "") -> "MachineVariant":
         """Машина seed тем же розыгрышем, что errors.perturbed_workspace (tol — errors.load_tolerances)."""

@@ -98,6 +98,21 @@ def info_of(machine) -> dict:
     return inf
 
 
+SP_NAMING = {26: 10, 25: 10}       # имена SP<nn>.<тип>: у СИЛА — 10 суперячеек (не 40 ячеек паспорта)
+
+
+def sp_count(lattice_id, machine=None) -> int:
+    """Сколько «суперпериодов» в именах элементов SP<nn>.<тип> (кокпит, адреса, отклик): решётки БД — как прежде
+    (СИЛА — 10, прочие — 10); машины конструктора и документы с иным номером — суперпериоды паспорта (по
+    умолчанию 1: имена SP01.<тип>.<k>)."""
+    lid = int(lattice_id)
+    if lid in SP_NAMING:
+        return SP_NAMING[lid]
+    if lid in _BUILTIN or machine is None or getattr(machine, "meta", None) is None:
+        return 10
+    return max(1, int(machine.meta.superperiods))
+
+
 def groups_of(machine) -> list:
     """Жёсткие группы машины в прежнем виде `errors.load_groups`: [{group_id, lat, pivot, yaw, pitch, roll, insts}]."""
     import numpy as np

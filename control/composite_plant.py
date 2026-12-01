@@ -34,6 +34,7 @@ def _optics_model(optics, order, drift, rebuild=False):
     (optics.observer собран из них). Ключ кэша — контентный отпечаток кольца + order + дрейф → правка решётки
     инвалидирует кэш сама. Это ЕДИНСТВЕННОЕ дорогое место (десятки проходов нормальной формы), один раз."""
     fam = {"tune": list(optics.rm.dk_ids), "chroma": list(optics.rm.dk2_ids), "adts": list(optics.rm.dk3_ids)}
+    fam = {o: ids for o, ids in fam.items() if ids}               # нет семейства (решётка без секступолей) — без неё
     tag = hashlib.md5(repr((ring_fingerprint(optics.rm.ring), "optmodel", order, tuple(float(d) for d in drift),
                             fam, FD_EPS)).encode()).hexdigest()[:12]
     path = os.path.join(CACHE_DIR, f"optmodel_{tag}.pkl")

@@ -57,7 +57,8 @@ class TbtPlant:
                  dist_rho=1.0, meas_noise=0.0, settle_turns=300, seed=1, dist_seed=11, n_photon=8,
                  avg_chunks=9, resp_dims=4, sr=True, disturbance_spec=None, gap_mm=5.0, observer=None,
                  relative_orbit=False, rf_actuator=False, center_bunch=None, id_pole_nsl=None, nsl_dev=None,
-                 machine=None, rf_phase_actuator=False):
+                 machine=None, rf_phase_actuator=False, beam=None, order=4, edge_order=1, radiation=None,
+                 apertures="db", rf_phase_deg=None):
         if machine is None:                                   # машина — документ (docs/DATA_PROTOCOL.md); нет — из хранилища
             from synchrotronsim.store import open_store
             machine = open_store().machine(lattice)
@@ -101,9 +102,15 @@ class TbtPlant:
         # --- нелинейное кольцо (6D, СИ+ВЧ): динамика пучка
         from synchrotronsim.machines import info_of
         inf = info_of(machine)                                # паспорт — из документа машины
+        # настройки ядра (Experiment.kernel): порядок сектор/кик-тела, грани 2-го порядка, излучение off|mean|quantum
+        # (поверх sr), камеры (apertures.csv машины | None | массив), фаза ВЧ (по умолчанию PHASE_DEG)
+        if radiation is not None:
+            self.sr = radiation != "off"
         self.ring = ring_cpp.CppRing(lattice=lattice, sr=self.sr, machine=machine,
-            rf={"volt_mv": inf["rf"][0], "harmonic": inf["rf"][1], "phase_deg": PHASE_DEG},
-            design_mev=inf["energy_mev"], nsl=nsl, nsl_dev=nsl_dev)
+            rf={"volt_mv": inf["rf"][0], "harmonic": inf["rf"][1],
+                "phase_deg": PHASE_DEG if rf_phase_deg is None else float(rf_phase_deg)},
+            design_mev=inf["energy_mev"], nsl=nsl, nsl_dev=nsl_dev, order=int(order), edge_order=int(edge_order),
+            radiation=radiation, apertures=apertures)
         if resp_dims == 6:                                    # модель контура снята на 6D-равновесии своего кольца
             self.Hc = self._build_resp_6d("ebpm.x", "hkick")  # (дисперсия/энергия в горизонтали учтены — как LOCO)
             self.Hcy = self._build_resp_6d("ebpm.y", "vkick")
@@ -145,8 +152,12 @@ class TbtPlant:
         self._t = 0.0; self._dt = self.stride * self.TREV    # время/шаг для временных законов возмущения
         self._turn_origin = 0                                 # оборот, принятый за t = 0 часов ядра (после settle)
         rb = np.random.default_rng(seed + 4)
-        self._bunch0 = np.array([self.CO + np.array(
-            [rb.normal(0, 5e-6), 0, rb.normal(0, 5e-6), 0, 0, rb.normal(0, 1e-3)]) for _ in range(n_part)])
+        if beam:                                              # пучок опыта (synchrotronsim.beam.from_spec) вокруг CO
+            from synchrotronsim.beam import from_spec
+            self._bunch0 = np.ascontiguousarray(from_spec(beam, ring=self.ring, orbit=self.CO, seed=seed + 4))
+        else:
+            self._bunch0 = np.array([self.CO + np.array(
+                [rb.normal(0, 5e-6), 0, rb.normal(0, 5e-6), 0, 0, rb.normal(0, 1e-3)]) for _ in range(n_part)])
 
         # --- возмущение: фикс. пространственный паттерн feed-down (СКО = dist_amp), амплитуда во времени
         rp = np.random.default_rng(dist_seed)

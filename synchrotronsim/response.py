@@ -20,6 +20,7 @@
                        секторного изгиба — всё поле, у прямого мультиполя — все силы ×(1+v)); bscale — масштаб изгиба
                        полюса ондулятора (отн.).
   rf.freq (Гц) | rf.volt (МВ) | rf.phase (°)          ВЧ (кольцо с rf; отклик орбиты на частоту — dims=6)
+  rf.<cavity_id>.volt | .phase | .harmonic             один резонатор (свои параметры, CppRing.set_cavity)
   beam.delta                                           импульс частицы: орбита и оптика при δ (только dims=4)
   undulator.<und_NN>.gap (мм) | .field (отн.)          зазор / поле полюсов ондулятора (модель undulator_sr)
   design.<instance_id>.<mat_G|mat_Gv|mat_S|mat_O>      проектная сила обмотки (ячейка БД): Δk = QP·Δполе, QP — как ядро
@@ -198,7 +199,8 @@ class Index:
         self.devs = [str(d) if d else "el" for d in ring.names]
         self.kinds = [str(k or "") for k in ring.kinds]
         if n_superperiods is None:
-            n_superperiods = {26: 10, 25: 10}.get(int(getattr(ring, "lattice", 0) or 0), 10)
+            from .machines import sp_count
+            n_superperiods = sp_count(int(getattr(ring, "lattice", 0) or 0), getattr(ring, "_machine", None))
         self.n_sp = int(n_superperiods)
         self._names = None
         self._by_name = None
@@ -520,6 +522,17 @@ def _knob_from_addr(s, ring, idx, mags, sv, step, out):
                     out.append(_element_knob(nm, [j], attr, ring, sv, mags, _step(step, nm, attr, h)))
             else:
                 out.append(_element_knob(s, js, attr, ring, sv, mags, h))
+        elif area == "rf" and obj and attr in ("volt", "phase", "harmonic"):   # один резонатор (свои V, φ, h)
+            if not ring.rf:
+                raise ValueError(f"{s}: кольцо без ВЧ (make_ring(..., rf=True))")
+            cur = {c["id"]: c for c in ring.cavities()}
+            if obj not in cur:
+                raise ValueError(f"{s}: нет резонатора {obj}")
+            key = {"volt": "volt_mv", "phase": "phase_deg", "harmonic": "harmonic"}[attr]
+            v0 = float(cur[obj][key])
+            hh = _step(step, s, attr, {"volt": 1e-3, "phase": 1e-2, "harmonic": 1e-3}[attr])
+            ap = (lambda r, v, obj=obj, key=key, v0=v0: r.set_cavity(obj, **{key: v0 + v}))
+            out.append(Knob(s, ap, hh, {"volt": "МВ", "phase": "°", "harmonic": ""}[attr]))
         elif area == "rf":
             attr = obj or attr
             if attr not in RF_ATTRS:
