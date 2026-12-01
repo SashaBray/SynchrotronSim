@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Union
 from .run import Watch, _jsonable
 
 PLANT_KINDS = ("tbt", "optics", "composite")
-LOOP_KINDS = ("integral_svd", "rf_frequency", "optics_tune", "optics_chroma", "optics_adts")
+LOOP_KINDS = ("integral_svd", "rf_frequency", "optics_tune", "optics_chroma", "optics_adts", "code")
 # темп контура: "auto" — раз в окно усреднения plant'а; "cycle" — раз в управляющий цикл (run.steps_per_cycle);
 # "optics" — медленный оптический темп (run.optics_period_ticks); число — Гц модельного времени
 RATES = ("auto", "cycle", "optics")
@@ -34,7 +34,8 @@ RATES = ("auto", "cycle", "optics")
 class LoopSpec:
     """Контур управления: класс (kind), датчик, актуатор, усиление, порог SVD, уставка, темп, включён ли.
     None — значение по умолчанию класса контура (у оптических контуров датчик/актуатор/уставка зашиты в класс);
-    ref "" — явно без уставки (как пустая ячейка fb_loops)."""
+    ref "" — явно без уставки (как пустая ячейка fb_loops). kind="code" — свой класс из хранилища: code — ссылка
+    «code:<sha256>» на связку исходников (synchrotronsim.code), params — аргументы конструктора (кроме name)."""
     name: str
     kind: str = "integral_svd"
     sensor: Optional[str] = None
@@ -44,10 +45,15 @@ class LoopSpec:
     ref: Optional[str] = None
     rate: Union[str, float] = "auto"
     enabled: bool = True
+    code: Optional[str] = None
+    params: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.kind not in LOOP_KINDS:
             raise ValueError(f"контур {self.name}: вид {self.kind!r}, допустимы {LOOP_KINDS}")
+        if (self.kind == "code") != bool(self.code):
+            raise ValueError(f"контур {self.name}: code (ссылка code:<sha>) задаётся ровно у вида «code»")
+        self.params = dict(self.params or {})
         if isinstance(self.rate, str) and self.rate not in RATES:
             self.rate = float(self.rate)
 
@@ -194,7 +200,17 @@ class Experiment:
 
     # ---- сериализация ----------------------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
-        return _jsonable(asdict(self))
+        d = _jsonable(asdict(self))
+        for l in d.get("loops") or []:                   # контур без кода — прежняя запись (и отпечаток опыта)
+            if l.get("code") is None:
+                l.pop("code", None)
+            if not l.get("params"):
+                l.pop("params", None)
+        return d
+
+    def code_refs(self) -> List[str]:
+        """Связки кода, на которые ссылаются контуры опыта."""
+        return sorted({l.code for l in self.loops if l.code})
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Experiment":
@@ -246,6 +262,11 @@ class Experiment:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("experiment.json", json.dumps(self.to_dict(), ensure_ascii=False, indent=1))
             z.writestr("machine.ssd", machine_to_bytes(m, machine_id=str(m.lattice_id)))
+            if self.code_refs():                                 # исходники контуров — в пакет (воспроизводимость)
+                from . import code as _code
+                for r in self.code_refs():
+                    b = _code.get(r)
+                    z.writestr(f"code/{b.sha}.sscode", _code.sscode_bytes(b))
             z.writestr("bundle.json", json.dumps({"format": "synchrotronsim.bundle/1", "lattice_id": m.lattice_id,
                                                   "fingerprint": m.fingerprint,
                                                   "label": m.meta.label if m.meta else None},
@@ -265,12 +286,25 @@ class Experiment:
         return path
 
     @staticmethod
-    def open_bundle(path: str):
+    def open_bundle(path: str, trust_code: bool = False):
         """Пакет → (Experiment, Machine) БЕЗ распаковки таблиц: модель считает по документу машины
-        (`Simulation(exp, machine=m).run()`, кокпит `--experiment пакет.zip`). Отпечаток сверяется."""
+        (`Simulation(exp, machine=m).run()`, кокпит `--experiment пакет.zip`). Отпечаток сверяется. Исходники
+        контуров пакета (code/*.sscode) регистрируются в процессе; выполнять их можно только с trust_code=True
+        (чужой код) — иначе контур вида «code» откажет при сборке с перечнем модулей."""
         from .documents import machine_from_bytes
         with zipfile.ZipFile(path) as z:
             exp = Experiment.from_dict(json.loads(z.read("experiment.json").decode("utf-8")))
+            for n in z.namelist():
+                if n.startswith("code/") and n.endswith(".sscode"):
+                    from . import code as _code
+                    b = _code.bundle_from_sscode(z.read(n), f"{path}:{n}")
+                    if n != f"code/{b.sha}.sscode":
+                        raise RuntimeError(f"пакет {path}: {n} — содержимое с отпечатком {b.sha[:12]}")
+                    _code.register(b, trusted=trust_code)
+            missing = [r for r in exp.code_refs() if not any(n.endswith(".sscode") and r.split(":")[-1] in n
+                                                             for n in z.namelist())]
+            if missing:
+                raise RuntimeError(f"пакет {path}: нет исходников контуров {missing}")
             info = json.loads(z.read("bundle.json").decode("utf-8"))
             if "machine.ssd" not in z.namelist():
                 raise RuntimeError(f"пакет {path} старого формата (без machine.ssd) — load_bundle(путь, папка)")

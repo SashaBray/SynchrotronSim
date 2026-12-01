@@ -120,6 +120,9 @@ class WorkingCopyStore(Store):
     # ---------------------------------------------------------------------------------- чтение (протокол)
     def get(self, kind: str, id, rev: Optional[str] = None):
         id = str(id)
+        if kind == "code":                                   # связка исходников контура (synchrotronsim.code)
+            from .code import get as code_get
+            return code_get(id, self)
         if kind == "machine":
             if not rev and self.working:
                 return self._working_machine(id)                  # рабочая копия (правки видны сразу)

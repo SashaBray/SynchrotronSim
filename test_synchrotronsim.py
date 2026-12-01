@@ -10352,5 +10352,170 @@ class TestLatticeBuilder(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class TestCodeDocuments(unittest.TestCase):
+    """Логика контуров в хранилище (synchrotronsim.code): исходник + хэш, замыкание по папке контура, отпечаток не
+    зависит от переводов строк и подписи, доверие (своё — сразу, чужое — после trust), версия API, трассировка по
+    файлу кэша; контур опыта вида «code» (старые опыты — прежний отпечаток), пакет опыта несёт исходники; прогон с
+    встроенным IntegralSVD из хранилища ≡ встроенному бит-в-бит."""
+
+    LOOP = ("import numpy as np\nfrom control.controller import Controller\nfrom helpers import scale\n\n\n"
+            "class Smart(Controller):\n    def __init__(self, name='smart', k=2.0):\n"
+            "        super().__init__(name, k=k)\n\n    def update(self, t, view):\n"
+            "        return {'q': scale(self.params['k'])}\n\n    def boom(self):\n        raise ValueError('здесь')\n")
+    HELP = "def scale(k):\n    return 3.0 * k\n"
+
+    def setUp(self):
+        import tempfile, shutil
+        from synchrotronsim.store import LocalCsvStore
+        self.tmp = tempfile.mkdtemp(prefix="ss_code_"); self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = os.path.join(self.tmp, "loops"); os.makedirs(self.src)
+        with open(os.path.join(self.src, "smart.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(self.LOOP)
+        with open(os.path.join(self.src, "helpers.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(self.HELP)
+        self.store = LocalCsvStore(store_dir=os.path.join(self.tmp, "store"))
+        old = os.environ.get("SS_CODE_DIR")                  # кэш связок без хранилища — во временной папке
+        os.environ["SS_CODE_DIR"] = os.path.join(self.tmp, "default")
+        self.addCleanup(lambda: os.environ.pop("SS_CODE_DIR", None) if old is None
+                        else os.environ.__setitem__("SS_CODE_DIR", old))
+
+    def test_pack_put_load_trust(self):
+        from synchrotronsim import code
+        b = code.pack(os.path.join(self.src, "smart.py"))
+        self.assertEqual(set(b.modules), {"smart", "helpers"})                # замыкание по папке контура
+        self.assertEqual(b.entry, "smart:Smart")
+        crlf = code.CodeBundle(b.entry, {k: v.replace("\n", "\r\n") for k, v in b.modules.items()}, b.package, b.api,
+                               name="другая подпись")
+        self.assertEqual(crlf.sha, b.sha)                                      # переводы строк и подпись — не в хэше
+        ref = code.put(os.path.join(self.src, "smart.py"), self.store, name="умный")
+        self.assertEqual(ref.id, b.sha)
+        self.assertEqual(code.put(b, self.store).id, b.sha)                    # повтор — та же ревизия
+        self.assertEqual(len(code.listing(self.store)), 1)
+        self.assertEqual(str(self.store.get("code", ref.id[:12]).entry), "smart:Smart")
+        cls = code.load(ref, self.store)
+        obj = cls(k=1.5)
+        self.assertEqual(obj.update(0.0, None), {"q": 4.5})
+        self.assertNotIn("helpers", sys.modules)                               # имя вспомогательного освобождено
+        try:
+            obj.boom()
+        except ValueError as e:
+            tb = e.__traceback__
+            while tb.tb_next:
+                tb = tb.tb_next
+            self.assertIn(os.path.join("code", "modules", b.sha), tb.tb_frame.f_code.co_filename)   # файл кэша
+        # чужая связка (из файла) — не доверена, пока не trust
+        p = code.export(ref, os.path.join(self.tmp, "x.sscode"), self.store)
+        with open(p, encoding="utf-8") as f:
+            txt = f.read()
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(txt.replace("3.0 * k", "4.0 * k"))
+        with self.assertRaises(code.CodeError):                                # отпечаток в файле ≠ содержимому
+            code.import_file(p, self.store)
+        other = code.pack(os.path.join(self.src, "smart.py"), note="x")
+        other = code.CodeBundle(other.entry, dict(other.modules, helpers="def scale(k):\n    return 4.0 * k\n"),
+                                other.package, other.api)
+        r2 = code.put(other, self.store, trusted=False)
+        with self.assertRaises(code.UntrustedCodeError):
+            code.load(r2, self.store)
+        code.trust(r2, self.store)
+        self.assertEqual(code.load(r2, self.store)(k=1.0).update(0, None), {"q": 4.0})
+        bad = code.CodeBundle(b.entry, b.modules, b.package, "9.0")
+        with self.assertRaises(code.CodeError):
+            code.load(bad, trust=True)                                         # другая старшая версия API
+
+    def test_code_over_network(self):
+        """Связка через сервер хранилища: кладёт один клиент, берёт другой; доверие — у каждого своё."""
+        import secrets
+        from synchrotronsim import code
+        from synchrotronsim.store_sqlite import SqliteStore
+        from synchrotronsim.remote import StoreServer, RemoteStore
+        tok = secrets.token_urlsafe(16)
+        srv = StoreServer(SqliteStore(os.path.join(self.tmp, "srv", "store", "store.sqlite"), working=None),
+                          "127.0.0.1", 0, token=tok).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+        a = RemoteStore(srv.url, tok, working=os.path.join(self.tmp, "a"), site_name="a")
+        b = RemoteStore(srv.url, tok, working=os.path.join(self.tmp, "b"), site_name="b")
+        p = code.pack(os.path.join(self.src, "smart.py"))
+        bundle = code.CodeBundle(p.entry, dict(p.modules, helpers="def scale(k):\n    return 5.0 * k\n"), p.package,
+                                 p.api)
+        ref = code.put(bundle, a, name="сетевой")
+        self.assertTrue(code.is_trusted(ref, a))
+        self.assertFalse(code.is_trusted(ref, b))
+        self.assertEqual(code.get(ref, b).sha, ref.id)                        # байты — блоб сервера
+        self.assertEqual(code.load(ref, a)(k=1.0).update(0, None), {"q": 5.0})
+        with self.assertRaises(code.UntrustedCodeError):                       # у клиента b — не доверена
+            code.load(ref, b)
+        code.trust(ref, b)
+        self.assertEqual(code.load(ref, b)(k=2.0).update(0, None), {"q": 10.0})
+
+    def test_experiment_loop_by_code_and_bundle(self):
+        import dataclasses, json
+        from synchrotronsim import code
+        from synchrotronsim.experiment import Experiment, LoopSpec, LOOP_KINDS
+        from synchrotronsim.simulation import make_loop
+        e = Experiment.from_fb(3, smoke=True)
+        self.assertNotIn("code", json.dumps(e.to_dict()["loops"]))            # без кода — прежняя запись
+        with self.assertRaises(ValueError):
+            LoopSpec("x", kind="code")
+        b = code.pack(os.path.join(self.src, "smart.py"))
+        sha = code.register(b, trusted=True)
+        l = LoopSpec("smart", kind="code", code=f"code:{sha}", params={"k": 2.0})
+        self.assertEqual(make_loop(l).update(0, None), {"q": 6.0})
+        self.assertIn("code", LOOP_KINDS)
+        e2 = dataclasses.replace(e, loops=list(e.loops) + [l])
+        d = e2.to_dict()
+        self.assertEqual(Experiment.from_dict(d).loops[-1].params, {"k": 2.0})
+        z = os.path.join(self.tmp, "exp.zip")
+        e2.save_bundle(z)
+        import zipfile
+        with zipfile.ZipFile(z) as f:
+            self.assertIn(f"code/{sha}.sscode", f.namelist())
+        code._REGISTERED.pop(sha, None); code._TRUSTED_SESSION.discard(sha); code._LOADED.pop(sha, None)
+        ex, m = Experiment.open_bundle(z)
+        with self.assertRaises(code.UntrustedCodeError):
+            make_loop(ex.loops[-1])                                            # чужой код из пакета — не выполняем
+        Experiment.open_bundle(z, trust_code=True)
+        self.assertEqual(make_loop(ex.loops[-1]).update(0, None), {"q": 6.0})
+
+    def test_builtin_loop_from_store_equals_builtin(self):
+        import dataclasses, tempfile, shutil
+        from synchrotronsim import code
+        from synchrotronsim.experiment import Experiment, LoopSpec
+        from synchrotronsim.simulation import Simulation
+        from synchrotronsim.store import open_store
+        from control.controllers.integral_svd import IntegralSVD
+        b = code.pack(IntegralSVD)
+        self.assertEqual(set(b.modules), {"integral_svd"})                     # платформа не копируется
+        self.assertEqual(b.package, "control.controllers")
+        sha = code.register(b, trusted=True)
+        exp = Experiment.from_fb(3, smoke=True)
+        loops = []
+        for l in exp.loops:
+            if l.kind != "integral_svd":
+                loops.append(l); continue
+            p = {k: v for k, v in (("sensor", l.sensor), ("actuator_key", l.actuator), ("gain", l.gain),
+                                   ("rcond", l.rcond)) if v is not None}
+            if l.ref is not None:
+                p["ref"] = l.ref or None
+            loops.append(dataclasses.replace(l, kind="code", code=f"code:{sha}", params=p))
+        exp2 = dataclasses.replace(exp, loops=loops)
+        self.assertTrue(any(l.kind == "code" for l in exp2.loops))
+        tmp = tempfile.mkdtemp(prefix="ss_codesim_"); self.addCleanup(shutil.rmtree, tmp, True)
+        m = open_store().machine(exp.lattice_id)
+        r1 = Simulation(exp, root=tmp, legacy_fb=False, machine=m, progress=None).run()
+        r2 = Simulation(exp2, root=tmp, legacy_fb=False, machine=m, progress=None).run()
+        c1, c2 = r1.manifest["code"], r2.manifest["code"]                     # паспорт: чей код у контуров
+        svd = [n for n, l in zip([l.name for l in exp.loops], exp.loops) if l.kind == "integral_svd" and l.enabled]
+        self.assertTrue(svd)
+        for n in svd:
+            self.assertTrue(c1[n].startswith("control.controllers.integral_svd.IntegralSVD@"), c1[n])
+            self.assertEqual(c2[n], f"code:{sha}")
+        names = r1.names()
+        self.assertEqual(names, r2.names())
+        for n in names:
+            a, c = r1.series(n), r2.series(n)
+            np.testing.assert_array_equal(np.asarray(a[2], float), np.asarray(c[2], float), err_msg=n)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

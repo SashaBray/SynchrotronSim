@@ -31,6 +31,9 @@ def make_loop(l: LoopSpec):
     from control.controllers.optics_tune import TuneLoop
     from control.controllers.optics_chroma import ChromaLoop
     from control.controllers.optics_adts import AdtsLoop
+    if l.kind == "code":                                   # свой класс из хранилища (исходник + хэш)
+        from .code import load
+        return load(l.code)(name=l.name, **dict(l.params or {}))
     kw = {"name": l.name}
     for k in ("gain", "rcond"):
         if getattr(l, k) is not None:
@@ -256,6 +259,14 @@ class Runner:
         except Exception:
             return None
 
+    def _loop_code(self):
+        """Код контуров прогона {имя: code:<sha> | модуль.Класс@sha исходника} — в паспорт (воспроизводимость)."""
+        try:
+            from .code import identity
+            return {n: identity(type(s.controller)) for n, s in getattr(self.sch, "loops", {}).items()} or None
+        except Exception:                                 # паспорт не должен ронять исполнение
+            return None
+
     def _pin(self, machine):
         """Зафиксировать ревизию машины в хранилище (снимок документа) → текст ссылки или None (ошибка — в err)."""
         if machine is None:
@@ -278,6 +289,7 @@ class Runner:
             m = self._machine()
             self.run = Run.create(self.kind, config=self.experiment_snapshot() if config is None else config,
                                   machine=m, machine_ref=self._pin(m), machine_edits=list(self.design_edits) or None,
+                                  code=self._loop_code(),
                                   seed=getattr(self.experiment, "seed", None),
                                   source=self.source,
                                   note=note if note is not None else

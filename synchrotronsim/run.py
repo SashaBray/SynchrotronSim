@@ -159,7 +159,7 @@ class Run:
     @classmethod
     def create(cls, kind: str, config: Any = None, machine=None, seed=None, source: str = "", note: str = "",
                root: Optional[str] = None, run_id: Optional[str] = None, machine_ref: Optional[str] = None,
-               machine_edits: Optional[list] = None) -> "Run":
+               machine_edits: Optional[list] = None, code: Optional[dict] = None) -> "Run":
         """Новый прогон: папка, manifest (статус in_progress — прерванный прогон так и останется) и строка индекса.
         machine — synchrotronsim.model.Machine (берутся номер решётки, подпись, отпечаток) или None."""
         root = os.path.abspath(root or PROJECT_ROOT)
@@ -182,6 +182,8 @@ class Run:
                "status": "in_progress", "started": _now(), "finished": None, "seed": _jsonable(seed),
                "machine": mach, "config": _jsonable(config), "provenance": provenance(root),
                "signals": {}, "artifacts": {}}
+        if code:                                         # код контуров: code:<sha> или модуль.Класс@sha исходника
+            man["code"] = dict(code)
         run = cls(path, man, True, ws)
         run._write_manifest()
         run._index_upsert()

@@ -73,6 +73,11 @@ class SlotWriter:
         self._state.refs[name] = np.asarray(value, float)
 
 
+# Версия контракта контура (Controller/ObsContribution/Resources/SlotWriter/StateView): связки кода в хранилище
+# (synchrotronsim.code) помнят её. Старшая цифра — несовместимое изменение контракта, младшая — совместимое.
+API_VERSION = "1.0"
+
+
 class Controller:
     """Базовый контракт плагина-регулятора. Пользователь наследует и реализует update().
 

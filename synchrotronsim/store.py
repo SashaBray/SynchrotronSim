@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-KINDS = ("machine", "experiment", "run")
+KINDS = ("machine", "experiment", "run", "code")
 
 
 class StoreError(RuntimeError):
@@ -52,7 +52,7 @@ class Ref:
 
     @classmethod
     def parse(cls, s: str) -> "Ref":
-        m = re.fullmatch(r"(machine|experiment|run):([^@]+)(?:@(.+))?", str(s).strip())
+        m = re.fullmatch(r"(machine|experiment|run|code):([^@]+)(?:@(.+))?", str(s).strip())
         if not m:
             raise ValueError(f"ссылка вида «вид:id[@ревизия]», получено {s!r}")
         return cls(m.group(1), m.group(2), m.group(3) or "")
@@ -127,6 +127,9 @@ class LocalCsvStore(Store):
         if kind == "run":
             from .run import Run
             return Run.open(id, root=self.root)
+        if kind == "code":                                   # связка исходников контура (synchrotronsim.code)
+            from .code import get
+            return get(id, self)
         raise StoreError(f"неизвестный вид документа {kind!r} (есть {', '.join(KINDS)})")
 
     def _machine(self, id: str, rev: Optional[str]):
