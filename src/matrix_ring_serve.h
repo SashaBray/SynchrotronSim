@@ -899,6 +899,26 @@ struct RingModel {
         mags[j].phys.precache();
         pieces_stale = true;
     }
+    // Мультиполь произвольного порядка (команды DMN<n>/DMS<n>): транзитно ДОБАВИТЬ Δ к нормальному Kₙ / скью Jₙ
+    // (MAD-X, на единицу длины; у элемента нулевой длины — интегральный). Нормальные 1–3 и скью-1 у толстого
+    // элемента ≡ DK/DK2/DK3/−DSK (Element::addMultipole сворачивает их в k1/k2/k3/ks).
+    void dmp(int j, int n, bool skew, double dq) {
+        if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("DMN/DMS: нет магнита");
+        mags[j].phys.addMultipole(n, skew, dq);
+        pieces_stale = true;
+    }
+    // Полиномы мультиполей узлов (команда MPOLES, Ring.multipoles_flat): по узлу [N, K₀…K_{N−1}, J₀…J_{N−1}] —
+    // только несвёрнутая часть (mpK/mpJ), свёрнутая — в описании (k1, k2, k3, ks).
+    std::vector<double> multipolesFlat() const {
+        std::vector<double> out;
+        for (const Node& nd : mags) {
+            const Element& e = nd.phys;
+            out.push_back((double)e.mpK.size());
+            out.insert(out.end(), e.mpK.begin(), e.mpK.end());
+            out.insert(out.end(), e.mpJ.begin(), e.mpJ.end());
+        }
+        return out;
+    }
     void dk3(int j, double dq) {                       // нелинейный тюнер: транзитно изменить октупольную силу k3
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("DK3: нет магнита");
         mags[j].phys.k3 += dq;                         // у секторного precache обновит b3=k3·ρ
@@ -1072,6 +1092,8 @@ inline int serveRing(RingModel& R) {
                 sendText(out);
             } else if (cmd == "DESCRIBE") {              // описание узлов (текущее состояние) — см. DESCRIBE_COLS
                 sendDoubles(R.describeFlat());
+            } else if (cmd == "MPOLES") {                // полиномы мультиполей узлов — RingModel::multipolesFlat
+                sendDoubles(R.multipolesFlat());
             } else if (cmd == "PIECEMETA") {
                 std::vector<std::string> out;
                 char b[512];
@@ -1104,6 +1126,12 @@ inline int serveRing(RingModel& R) {
                 int j; double dk; is >> j >> dk; R.dk2(j, dk); sendText({});
             } else if (cmd == "DK3") {                       // транзитно изменить октупольную силу (нелин. тюнер)
                 int j; double dk; is >> j >> dk; R.dk3(j, dk); sendText({});
+            } else if ((cmd.rfind("DMN", 0) == 0 || cmd.rfind("DMS", 0) == 0) && cmd.size() > 3) {   // DMN<n>/DMS<n> j Δ
+                char* end = nullptr; long n = std::strtol(cmd.c_str() + 3, &end, 10);
+                if (*end != '\0' || n < 0) throw std::runtime_error(cmd + ": порядок — целое ≥ 0 (DMN3, DMS0…)");
+                int j; double dk; is >> j >> dk;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j Δ");
+                R.dmp(j, (int)n, cmd[2] == 'S', dk); sendText({});
             } else if (cmd == "RF") {                        // параметры ВЧ на лету (частота — актуатор энергии)
                 int on; double v, h, ph, f; is >> on >> v >> h >> ph >> f;
                 if (is.fail()) throw std::runtime_error("RF: ожидается on volt_mv harmonic phase_deg freq_hz");

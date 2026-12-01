@@ -6,10 +6,13 @@
   изгиб (m.sector)      → угол = −θ0 (у ядра θ0 < 0 для изгиба наружу, ρ = −L/θ0), края E1 = −edge1, E2 = −edge2
                           (соглашение ядра: kEdge = tan(E)·h — сверено), градиент K1, секступоль K2, октуполь K3
                           в теле; фриндж lf = FINT·FullGap (HGAP = FullGap/2);
-  прямой с полем (kick)  → мультиполь толщины L: K1 (и K1v = K1), K2, K3 (скью Ks — PolynomA[1]);
+  прямой с полем (kick)  → мультиполь толщины L: полный спектр Kₙ, Jₙ (K1v = K1);
+  элемент нулевой длины с мультиполями → тонкий мультиполь (интегральные KₙL, JₙL);
   остальное (BPM, корректор без кика) → дрейф своей длины; промежутки между гранями — дрейфы (s_in − s_out).
-Нормировка pyAT: PolynomB = [0, K1, K2/2, K3/6] (B_y + iB_x = Σ (b_n + i·a_n)(x + iy)^n). MAD-X: SBEND (angle, k1,
-k2, e1, e2, fint, hgap), QUADRUPOLE k1, SEXTUPOLE k2, OCTUPOLE k3, MULTIPOLE не нужен (толстые элементы).
+Мультиполи — конвенция MAD-X (Δpx − iΔpy = −L·Σ (Kₙ + iJₙ)(x + iy)ⁿ/n!), полный спектр — Magnet.multipole: свёрнутые
+k1/k2/k3/ks (скью-квадруполь ядра ks = −J₁) + полином. pyAT: PolynomB[n] = Kₙ/n!, PolynomA[n] = Jₙ/n!. MAD-X: SBEND
+(angle, k1, k2, e1, e2, fint, hgap), QUADRUPOLE k1, k1s, SEXTUPOLE k2, OCTUPOLE k3, тонкий — MULTIPOLE knl/ksl; прочие
+члены толстых элементов MAD-X не принимает (пишется комментарий).
 
 Интеграторы pyAT: exact=True — ExactSectorBendPass / ExactMultipolePass / ExactDriftPass (точный гамильтониан,
 как ядро), exact=False — BndMPoleSymplectic4Pass / StrMPoleSymplectic4Pass / DriftPass (разложенный).
@@ -29,9 +32,28 @@ ME_MEV = 0.51099895069
 
 
 # ---------------------------------------------------------------- список элементов
+def _spectrum(m):
+    """Полный спектр мультиполей магнита (MAD-X): (K, J) длины max(4, N) — свёрнутые k1/k2/k3/ks + полином."""
+    N = max(4, len(getattr(m, "mpK", ()) or ()))
+    if hasattr(m, "multipole"):
+        return ([float(m.multipole(n, False)) for n in range(N)], [float(m.multipole(n, True)) for n in range(N)])
+    return [0.0, float(m.k1), float(m.k2), float(m.k3)], [0.0, -float(getattr(m, "ks", 0.0)), 0.0, 0.0]
+
+
+def _polynom(K):
+    """Kₙ → PolynomB/A pyAT: Kₙ/n! (n! — как прекэш ядра)."""
+    out, fact = [], 1.0
+    for n, v in enumerate(K):
+        if n > 0:
+            fact *= float(n)
+        out.append(v / fact)
+    return out
+
+
 def element_list(ring, gap_tol=1e-9):
-    """Элементы решётки ядра по порядку с дрейфами-промежутками: список dict(type ∈ {drift, bend, mult},
-    name, L, angle, e1, e2, k1, k2, k3, ks, fint1, fint2, gap, nsl, j (индекс магнита или None))."""
+    """Элементы решётки ядра по порядку с дрейфами-промежутками: список dict(type ∈ {drift, bend, mult, thin},
+    name, L, angle, e1, e2, k1, k2, k3, ks, K, J (полный спектр MAD-X), fint1, fint2, gap, nsl, j (индекс магнита
+    или None)). ks — скью ядра (= −J₁)."""
     mags = ring.mags
     s_in, s_out = np.asarray(ring.s_in, float), np.asarray(ring.s_out, float)
     out = []
@@ -48,17 +70,21 @@ def element_list(ring, gap_tol=1e-9):
         L = float(m.Leff)
         name = f"{str(m.dev or m.kind).upper()}_{j:05d}".replace(".", "_").replace("-", "_")
         nsl = int(getattr(m, "_nsl_sector", 0) or getattr(m, "nsl", 1) or 1)
+        K, J = _spectrum(m)
         if m.sector:
             ang = -float(m.theta0)
             fg = 1.0                                                  # FullGap — условная; FINT = lf/FullGap
             out.append(dict(type="bend", name=name, L=L, angle=ang, e1=-float(m.edge1), e2=-float(m.edge2),
-                            k1=float(m.k1), k2=float(m.k2), k3=float(m.k3), ks=float(m.ks),
+                            k1=float(m.k1), k2=float(m.k2), k3=float(m.k3), ks=float(m.ks), K=K, J=J,
                             fint1=float(m.lf1) / fg, fint2=float(m.lf2) / fg, gap=fg, nsl=nsl, j=j, kind=m.kind))
-        elif m.kick_sector or any((m.k1, m.k2, m.k3, m.ks)):
+        elif L == 0.0 and getattr(m, "mp_on", False):
+            out.append(dict(type="thin", name=name, L=0.0, K=K, J=J, k1=K[1], k2=K[2], k3=K[3], ks=-J[1],
+                            nsl=1, j=j, kind=m.kind))
+        elif m.kick_sector or getattr(m, "mp_on", False) or any((m.k1, m.k2, m.k3, m.ks)):
             if m.k1v != m.k1:
                 raise ValueError(f"{name}: K1v ≠ K1 — несимметричный градиент нельзя передать мультиполем")
             out.append(dict(type="mult", name=name, L=L, k1=float(m.k1), k2=float(m.k2), k3=float(m.k3),
-                            ks=float(m.ks), nsl=nsl, j=j, kind=m.kind))
+                            ks=float(m.ks), K=K, J=J, nsl=nsl, j=j, kind=m.kind))
         else:
             out.append(dict(type="drift", name=name, L=L, j=j, kind=m.kind))
     drift(float(ring.circumference) - s_out[-1], "D_TAIL")
@@ -82,16 +108,17 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
         if e["type"] == "drift":
             els.append(at.Drift(e["name"], e["L"], PassMethod=pdr))
         elif e["type"] == "bend":
-            PB = [0.0, e["k1"], e["k2"] / 2.0, e["k3"] / 6.0]
-            PA = [0.0, e["ks"], 0.0, 0.0]
+            PB, PA = _polynom(e["K"]), _polynom(e["J"])
             el = at.Dipole(e["name"], e["L"], e["angle"], e["k1"], EntranceAngle=e["e1"], ExitAngle=e["e2"],
-                           PolynomB=PB, PolynomA=PA, MaxOrder=3, NumIntSteps=n, PassMethod=pb,
+                           PolynomB=PB, PolynomA=PA, MaxOrder=len(PB) - 1, NumIntSteps=n, PassMethod=pb,
                            FringeInt1=e["fint1"], FringeInt2=e["fint2"], FullGap=e["gap"])
             els.append(el)
+        elif e["type"] == "thin":
+            PB, PA = _polynom(e["K"]), _polynom(e["J"])
+            els.append(at.ThinMultipole(e["name"], PA, PB, MaxOrder=len(PB) - 1, PassMethod="ThinMPolePass"))
         else:
-            PB = [0.0, e["k1"], e["k2"] / 2.0, e["k3"] / 6.0]
-            PA = [0.0, e["ks"], 0.0, 0.0]
-            els.append(at.Multipole(e["name"], e["L"], PA, PB, MaxOrder=3, NumIntSteps=n, PassMethod=pm))
+            PB, PA = _polynom(e["K"]), _polynom(e["J"])
+            els.append(at.Multipole(e["name"], e["L"], PA, PB, MaxOrder=len(PB) - 1, NumIntSteps=n, PassMethod=pm))
     C = float(ring.circumference)
     if rf:
         h = float(rf["harmonic"])
@@ -115,19 +142,33 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         if e["type"] == "drift":
             s += e["L"]                                              # дрейфы MAD-X строит сам по позициям
             continue
+        if e["type"] == "thin":                                      # тонкий мультиполь: knl/ksl = KₙL/JₙL
+            knl = ", ".join(repr(float(v)) for v in e["K"]); ksl = ", ".join(repr(float(v)) for v in e["J"])
+            lines.append(f"{nm}: multipole, knl={{{knl}}}, ksl={{{ksl}}};")
+            seq_items.append(f"  {nm}, at={s!r};")
+            continue
+        K, J = e["K"], e["J"]
         if e["type"] == "bend":
             lines.append(f"{nm}: sbend, l={e['L']!r}, angle={e['angle']!r}, k1={e['k1']!r}, k2={e['k2']!r},"
                          f" e1={e['e1']!r}, e2={e['e2']!r}, fint={e['fint1']!r}, fintx={e['fint2']!r},"
                          f" hgap={0.5 * e['gap']!r};")
             if e["k3"]:
                 lines.append(f"! {nm}: октуполь в теле изгиба K3={e['k3']!r} в MAD-X не передаётся")
+            lost = [f"K{n}={K[n]!r}" for n in range(len(K)) if K[n] and n not in (1, 2, 3)]
+            lost += [f"J{n}={J[n]!r}" for n in range(len(J)) if J[n]]
+            if lost:
+                lines.append(f"! {nm}: мультиполи изгиба {', '.join(lost)} в MAD-X не передаются")
         else:
+            lost = [f"K{n}={K[n]!r}" for n in range(len(K)) if K[n] and n not in (1, 2, 3)]
+            lost += [f"J{n}={J[n]!r}" for n in range(len(J)) if J[n] and n != 1]
+            if lost:
+                lines.append(f"! {nm}: мультиполи {', '.join(lost)} толстого элемента в MAD-X не передаются")
             if e["k3"] and not (e["k1"] or e["k2"]):
                 lines.append(f"{nm}: octupole, l={e['L']!r}, k3={e['k3']!r};")
             elif e["k2"] and not e["k1"]:
                 lines.append(f"{nm}: sextupole, l={e['L']!r}, k2={e['k2']!r};")
             else:
-                lines.append(f"{nm}: quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={e['ks']!r};")
+                lines.append(f"{nm}: quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={-e['ks']!r};")   # k1s = J₁ = −ks
                 if e["k2"] or e["k3"]:
                     lines.append(f"! {nm}: K2/K3 при градиенте в квадруполе MAD-X не передаются")
         seq_items.append(f"  {nm}, at={s!r};")

@@ -80,6 +80,13 @@ std::shared_ptr<const mc::LineSpec> spec_of(const nb::dict& d) {
     L->S = col_of(d, "S", n); L->O = col_of(d, "O", n);
     L->e1 = col_of(d, "e1", n); L->e2 = col_of(d, "e2", n); L->lf1 = col_of(d, "lf1", n); L->lf2 = col_of(d, "lf2", n);
     L->nsl_box = nb::cast<std::vector<int>>(d["nsl_box"]);
+    if (d.contains("mp_ptr")) {                    // мультиполи (необязательно): CSR в единицах mat_*
+        L->mp_ptr = nb::cast<std::vector<int>>(d["mp_ptr"]);
+        if (!L->mp_ptr.empty()) {
+            const size_t m = (size_t)L->mp_ptr.back();
+            L->mp_n = col_of(d, "mp_n", m); L->mp_s = col_of(d, "mp_s", m);
+        }
+    }
     L->check();
     return L;
 }
@@ -299,6 +306,14 @@ struct Ring {
         return to_numpy(std::move(out), { n });
     }
 
+    // полиномы мультиполей узлов — RingModel::multipolesFlat (= команда MPOLES)
+    NpD multipoles_flat() {
+        std::vector<double> out;
+        { std::lock_guard<std::mutex> g(mu); out = R.multipolesFlat(); }
+        size_t n = out.size();
+        return to_numpy(std::move(out), { n });
+    }
+
     // ---- описание (как INFO / PIECEMETA сервера, но числами, без текста) ----------------------------
     nb::dict info() {
         std::lock_guard<std::mutex> g(mu);
@@ -332,6 +347,7 @@ struct Ring {
     void dsk(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.dsk(j, v); }
     void dk2(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.dk2(j, v); }
     void dk3(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.dk3(j, v); }
+    void dmp(int j, int n, bool skew, double v) { std::lock_guard<std::mutex> g(mu); R.dmp(j, n, skew, v); }
     void bscale(int j, double v) { std::lock_guard<std::mutex> g(mu); R.bscale(j, v); }
     void fse(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.fse(j, v); }
     void misalign(int j, int c, double v) { std::lock_guard<std::mutex> g(mu); R.misalign(j, c, v); }
@@ -495,6 +511,9 @@ NB_MODULE(_engine, m) {
         .def("dsk", &Ring::dsk, "j"_a, "dk"_a)
         .def("dk2", &Ring::dk2, "j"_a, "dk"_a)
         .def("dk3", &Ring::dk3, "j"_a, "dk"_a)
+        .def("dmp", &Ring::dmp, "j"_a, "n"_a, "skew"_a, "dk"_a,
+             "добавить Δ к мультиполю порядка n (MAD-X Kₙ или скью Jₙ; = команды DMN<n>/DMS<n> сервера)")
+        .def("multipoles_flat", &Ring::multipoles_flat)
         .def("bscale", &Ring::bscale, "j"_a, "f"_a)
         .def("fse", &Ring::fse, "j"_a, "v"_a, "ошибка поля секторного изгиба ×(1+v), геометрия неподвижна (FSE)")
         .def("misalign", &Ring::misalign, "j"_a, "comp"_a, "v"_a,

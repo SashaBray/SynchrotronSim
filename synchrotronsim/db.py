@@ -25,7 +25,9 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 
 from .model import (ApertureRule, BpmSpec, Cavity, DeviceType, ElementGroup, ElementTable, ErrorSigma, FieldMapRef,
-                    InstanceTable, Machine, MachineMeta, PulsedKicker, Screen)
+                    InstanceTable, Machine, MachineMeta, MultipoleTable, PulsedKicker, Screen)
+
+SKEW_COLUMNS = ("mat_Bs", "mat_Gs", "mat_Ss", "mat_Os")   # скью порядков 0..3 в lattice_configs (необязательные)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -206,7 +208,7 @@ class Repository:
     # ------------------------------------------------------------------------------------------ установка
     _MACHINE_TABLES = ("lattice_configs", "element_connectivity", "hardware_library", "element_transforms",
                        "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens",
-                       "apertures")
+                       "apertures", "multipoles")
     _machines: Dict[tuple, tuple] = {}                 # (папки, решётка) → (подпись таблиц, Machine) — на процесс
     _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
     OV_MACHINES_MAX = 2
@@ -264,7 +266,7 @@ class Repository:
             lattice_id=int(lat), instances=inst, elements=elements, devices=used,
             groups=self._groups(lat), cavities=self._cavities(lat), kickers=self._kickers(lat),
             bpms=self._bpms(lat), screens=self._screens(lat), meta=self._meta(int(lat)),
-            apertures=self._apertures(lat),
+            apertures=self._apertures(lat), multipoles=self._multipoles(lc, rows, lat),
             source=self.overlay_dir or self.tables_dir)
 
     @staticmethod
@@ -344,6 +346,37 @@ class Repository:
                                               dx=_f(t.cell(r, "dx_mm"), 0.0) * 1e-3, dy=_f(t.cell(r, "dy_mm"), 0.0) * 1e-3,
                                               note=t.cell(r, "note"))
                                  for r in t.where("lattice_id", lat)), lat)
+
+    def _multipoles(self, lc: Table, rows, lat: str) -> Optional[MultipoleTable]:
+        """Мультиполи сверх mat_*: скью-столбцы mat_Bs/Gs/Ss/Os (порядки 0..3) + таблица `multipoles`
+        (lattice_id;instance_id;order;normal;skew). По обмоткам в порядке обхода, у обмотки — столбцы, затем строки
+        таблицы в порядке файла (= readLineSpec C++); нулевые пропускаются. Нет ни одного ⇒ None."""
+        num = lambda v: 0.0 if (v or "").strip() in _MISSING else float(v.strip().replace(",", "."))
+        t = self.table("multipoles", required=False)
+        by: Dict[str, list] = {}
+        for r in t.where("lattice_id", lat):
+            so = t.cell(r, "order").strip()
+            if not so.isdigit():
+                raise ValueError(f"{t.path}: порядок «{so}» у {t.cell(r, 'instance_id')} (целое ≥ 0)")
+            by.setdefault(t.cell(r, "instance_id").strip(), []).append(
+                (int(so), num(t.cell(r, "normal")), num(t.cell(r, "skew"))))
+        cols = [c for c in SKEW_COLUMNS if lc.has(c)]
+        ids, ords, nn, ss = [], [], [], []
+        for r in rows:
+            iid = lc.cell(r, "instance_id")
+            for c in cols:
+                v = num(lc.cell(r, c))
+                if v != 0.0:
+                    ids.append(iid); ords.append(SKEW_COLUMNS.index(c)); nn.append(0.0); ss.append(v)
+            for n, a, b in by.pop(iid, ()):
+                if a != 0.0 or b != 0.0:
+                    ids.append(iid); ords.append(n); nn.append(a); ss.append(b)
+        if by:
+            raise ValueError(f"{t.path}: instance_id {sorted(by)[:5]} нет в решётке {lat}")
+        if not ids:
+            return None
+        return MultipoleTable(instance_id=np.array(ids, dtype=object), order=np.array(ords, dtype=np.int64),
+                              normal=np.array(nn, float), skew=np.array(ss, float))
 
     def _kickers(self, lat: str):
         t = self.table("pulsed_kickers", required=False)

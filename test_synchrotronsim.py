@@ -872,15 +872,17 @@ class TestLinearCorrector(unittest.TestCase):
         return lc
 
     def test_matrix_complete(self):
-        """Шесть выходов на пять обмоток, числа конечны, скошенные у main запрещены симметрией."""
+        """Шесть выходов (восемь — с октуполем после подгонки по 4-й гармонике) на пять обмоток, числа конечны,
+        скошенные у main запрещены симметрией."""
         lc = self._lc()
         K = lc.load("corrector")
-        self.assertEqual(set(K), {"B", "Bv", "G", "Gv", "S", "Sv"})
+        self.assertTrue({"B", "Bv", "G", "Gv", "S", "Sv"} <= set(K) <= {"B", "Bv", "G", "Gv", "S", "Sv", "O", "Ov"})
         for sym, row in K.items():
             self.assertEqual(set(row), {"c1", "c2", "c3", "c4", "main"}, sym)
             self.assertTrue(all(np.isfinite(v) for v in row.values()), sym)
-        for sym in ("Bv", "Gv", "Sv"):
-            self.assertEqual(K[sym]["main"], 0.0, f"{sym}: main не создаёт скошенных компонент")
+        for sym in ("Bv", "Gv", "Sv", "Ov"):
+            if sym in K:
+                self.assertEqual(K[sym]["main"], 0.0, f"{sym}: main не создаёт скошенных компонент")
 
     def test_accuracy_holds(self):
         lc = self._lc()
@@ -9910,6 +9912,292 @@ class TestPackaging(unittest.TestCase):
         self.assertTrue(any(r.startswith("nanobind") for r in pp["build-system"]["requires"]))
         self.assertEqual(pp["tool"]["scikit-build"]["wheel"]["packages"], ["synchrotronsim"])
         self.assertIn("numpy>=1.24", pp["project"]["dependencies"])
+
+
+class TestMultipoles(unittest.TestCase):
+    """Мультиполи произвольного порядка со скью (конвенция MAD-X): таблица Machine.multipoles ≡ живые команды
+    DMN/DMS (бит-в-бит), RESET снимает; кик-тело C++ ≡ Python-эталон бит-в-бит; CSV-путь сервера ≡ модель; свёртка
+    нормальных 1–3 и скью-1 в k1/k2/k3/ks; тонкий мультиполь; документ и отпечаток (без мультиполей — прежний);
+    ручки b<n>/a<n> и отклик; pyAT ≡ ядро на толстом и тонком мультиполе; знак скью в обмене (J₁ = −ks)."""
+
+    LAT = 2
+    ST = np.array([[1.5e-3, 1e-4, -8e-4, 2e-4, 0.0, 1e-3], [-2e-3, -1e-4, 1.2e-3, -1e-4, 0.0, -5e-4]], float)
+
+    @classmethod
+    def setUpClass(cls):
+        import dataclasses
+        import ring_cpp as rc
+        from synchrotronsim import db
+        from synchrotronsim.model import MultipoleTable
+        cls.M = db.open_db().machine(cls.LAT)
+        E = cls.M.elements; kinds = list(E.kind)
+        cls.jq = [i for i, k in enumerate(kinds) if k == "quad"][3]
+        cls.js = [i for i, k in enumerate(kinds) if k == "sext"][2]
+        cls.jd = [i for i, k in enumerate(kinds) if k == "dipole"][1]
+        cls.jk = [i for i, k in enumerate(kinds) if k == "quad"][5]
+        iid = lambda j: str(E.instance_id[j])
+        cls.rows = [(iid(cls.jq), 4, 20.0, 0.0), (iid(cls.jq), 1, 0.0, 5e-4), (iid(cls.jq), 0, 1e-5, -2e-5),
+                    (iid(cls.js), 2, 0.0, 0.3), (iid(cls.js), 5, 1e3, -2e3), (iid(cls.js), 3, 5.0, 3.0),
+                    (iid(cls.jd), 1, 2e-4, 0.0), (iid(cls.jd), 2, 0.0, 0.05), (iid(cls.jd), 0, 0.0, 1e-6),
+                    (iid(cls.jk), 0, 2e-7, -3e-7), (iid(cls.jk), 3, 0.0, 3.0)]
+        r = cls.rows
+        cls.T = MultipoleTable(instance_id=np.array([x[0] for x in r], dtype=object), order=np.array([x[1] for x in r]),
+                               normal=np.array([x[2] for x in r], float), skew=np.array([x[3] for x in r], float))
+        cls.M2 = dataclasses.replace(cls.M, multipoles=cls.T, fingerprint="")
+        cls.r0 = rc.CppRing(lattice=cls.LAT, machine=cls.M, backend="ext")
+        cls.r1 = rc.CppRing(lattice=cls.LAT, machine=cls.M2, backend="ext")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.r0.close(); cls.r1.close()
+
+    def _live(self):
+        cmds = []
+        for iid, n, a, b in self.rows:
+            j = int(np.nonzero(self.M.elements.instance_id == iid)[0][0])
+            if a:
+                cmds.append((j, n, False, -mt.QP * a if n == 0 else mt.QP * a))
+            if b:
+                cmds.append((j, n, True, mt.QP * b))
+        return cmds
+
+    def test_table_equals_live_and_reset(self):
+        base = self.r0.track(self.ST, 2)
+        tab = self.r1.track(self.ST, 2)
+        self.assertGreater(np.abs(tab - base).max(), 1e-6)
+        self.r0.apply_perturb(mpoles=self._live())
+        try:
+            self.assertTrue(np.array_equal(self.r0.track(self.ST, 2), tab))      # бит-в-бит
+            self.assertEqual(self.r0.fingerprint(), self.r1.fingerprint())
+        finally:
+            self.r0.apply_perturb()
+        self.assertTrue(np.array_equal(self.r0.track(self.ST, 2), base))
+
+    def test_fold_and_spectrum(self):
+        D0, D1 = self.r0.describe(), self.r1.describe()
+        QP = mt.QP
+        # нормальный 1 диполя → k1 сектора; скью-1 квада → ks = −J₁
+        self.assertEqual(D1["k1"][self.jd], D0["k1"][self.jd] + QP * 2e-4)
+        self.assertEqual(D1["ks"][self.jq], -(QP * 5e-4))
+        self.assertEqual(D1["k3"][self.js], D0["k3"][self.js] + QP * 5.0)
+        sp = self.r1.multipoles()
+        K, J = sp[self.jq]
+        self.assertAlmostEqual(K[4], QP * 20.0, delta=1e-9 * abs(QP * 20.0))
+        self.assertEqual(K[0], -QP * 1e-5)                   # нормальный «диполь» таблицы ≡ mat_B (Δpx = +QP·b·L)
+        self.assertEqual(J[0], QP * -2e-5)
+        self.assertEqual(J[1], QP * 5e-4)
+        K, J = sp[self.js]
+        self.assertEqual(J[2], QP * 0.3); self.assertEqual(K[5], QP * 1e3); self.assertEqual(J[5], QP * -2e3)
+        self.assertEqual(len(self.r0.multipoles()[self.jq][0]), 4)              # без мультиполей — только k1…k3
+
+    def test_cpp_python_kick_body_bitwise(self):
+        py = self.r1._python_ring(); mags = py.mags
+        el = np.asarray(self.r1.track_elements(self.ST))
+        for j in (self.jq, self.js, self.jk):
+            self.assertTrue(mags[j].mp_on and mags[j].kick_sector)
+            for p in range(len(self.ST)):
+                cj = np.asarray(self.r1.junction(np.asarray([el[p, j - 1]]), mags[j - 1].fr_out, mags[j].fr_in))[0]
+                out = np.asarray(mags[j].body(tuple(map(float, cj))))
+                self.assertTrue(np.array_equal(out, el[p, j]), f"элемент {j}: {np.abs(out - el[p, j]).max()}")
+        j = self.jd                                           # сектор: тождество сложения углов ядра (~1e-15)
+        cj = np.asarray(self.r1.junction(np.asarray([el[0, j - 1]]), mags[j - 1].fr_out, mags[j].fr_in))[0]
+        np.testing.assert_allclose(mags[j].body(tuple(map(float, cj))), el[0, j], atol=1e-13)
+
+    def test_thin_multipole(self):
+        """Элемент нулевой длины: интегральные Kₙ/Jₙ, Δpx = −Re S, Δpy = +Im S (S Горнером)."""
+        import matrix_tracker as m_t
+        m = object.__new__(m_t.Magnet)
+        m.Leff = m.L = 0.0; m.k1 = m.k1v = m.k2 = m.k3 = 0.0
+        m.add_multipole(2, False, 3.0, derive=False); m.add_multipole(1, False, 0.5, derive=False)
+        m.add_multipole(0, True, 1e-4, derive=False); m.add_multipole(4, True, 2e3, derive=False)
+        self.assertEqual((m.k1, m.ks), (0.0, 0.0))                              # тонкий — без свёртки
+        x, y = 1.2e-3, -0.7e-3
+        S = (0.5 * (x + 1j * y) + 3.0 / 2 * (x + 1j * y) ** 2 + 1j * 1e-4 + 1j * 2e3 / 24 * (x + 1j * y) ** 4)
+        out = m.body((x, 1e-5, y, -2e-5, 0.0, 0.0))
+        self.assertAlmostEqual(out[1], 1e-5 - S.real, delta=1e-18)
+        self.assertAlmostEqual(out[3], -2e-5 + S.imag, delta=1e-18)
+        self.assertEqual((out[0], out[2]), (x, y))
+
+    def test_documents_and_fingerprint(self):
+        import dataclasses
+        from synchrotronsim import documents
+        from synchrotronsim.model import MultipoleTable
+        self.assertIsNone(self.M.multipoles)
+        same = dataclasses.replace(self.M, multipoles=MultipoleTable.empty(), fingerprint="")
+        self.assertEqual(same.fingerprint, self.M.fingerprint)               # пусто — прежний отпечаток
+        self.assertNotEqual(self.M2.fingerprint, self.M.fingerprint)
+        env, arr = documents.machine_document(self.M)
+        self.assertFalse(any(k.startswith("multipoles.") for k in arr))
+        env, arr = documents.machine_document(self.M2)
+        back = documents.machine_from_document(env, arr)
+        self.assertEqual(back.fingerprint, self.M2.fingerprint)
+        self.assertEqual(list(back.multipoles.order), list(self.T.order))
+
+    def test_csv_path_server_equals_model(self):
+        import csv, shutil, tempfile, ring_cpp as rc
+        from synchrotronsim import db
+        ws = tempfile.mkdtemp(prefix="ss_mp_")
+        try:
+            tb = os.path.join(ws, "tables"); os.makedirs(tb)
+            src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workspace", "tables")
+            for f in os.listdir(src):
+                if f.endswith(".csv"):
+                    shutil.copyfile(os.path.join(src, f), os.path.join(tb, f))
+            E = self.M.elements
+            iq, is_ = str(E.instance_id[self.jq]), str(E.instance_id[self.js])
+            p = os.path.join(tb, "lattice_configs.csv")
+            with open(p, encoding="utf-8") as f:
+                rows = list(csv.reader(f, delimiter=";"))
+            rows[0] += ["mat_Gs", "mat_Bs"]
+            ci, cl = rows[0].index("instance_id"), rows[0].index("lattice_id")
+            for r in rows[1:]:
+                r += ["0,0004", "2e-6"] if (r[cl] == str(self.LAT) and r[ci] == iq) else ["", ""]
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                csv.writer(f, delimiter=";").writerows(rows)
+            with open(os.path.join(tb, "multipoles.csv"), "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f, delimiter=";")
+                w.writerow(["lattice_id", "instance_id", "order", "normal", "skew"])
+                w.writerows([[self.LAT, iq, 4, "20.0", ""], [self.LAT, is_, 2, "", "0.3"],
+                             [self.LAT, is_, 6, "1e4", "-2e4"], [self.LAT, iq, 1, "0", "0.0001"]])
+            Mo = db.open_db(overlay=tb).machine(self.LAT)
+            self.assertEqual(len(Mo.multipoles), 6)
+            rp = rc.CppRing(lattice=self.LAT, ws=ws + os.sep, backend="pipe")
+            rx = rc.CppRing(lattice=self.LAT, ws=ws + os.sep, backend="ext")
+            try:
+                self.assertTrue(np.array_equal(rp.track(self.ST, 2), rx.track(self.ST, 2)))
+                self.assertEqual(rp.fingerprint(), rx.fingerprint())
+                np.testing.assert_array_equal(rp.multipoles()[self.js][1], rx.multipoles()[self.js][1])
+                self.assertEqual(rx.multipoles()[self.jq][1][1], mt.QP * 0.0004 + mt.QP * 0.0001)   # столбец + таблица
+            finally:
+                rp.close(); rx.close()
+            with open(os.path.join(tb, "multipoles.csv"), "a", encoding="utf-8", newline="") as f:
+                csv.writer(f, delimiter=";").writerow([self.LAT, "999999", 3, "1", ""])
+            with self.assertRaises(ValueError):
+                db.open_db(overlay=tb).machine(self.LAT)
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
+    def test_knobs_and_response(self):
+        r = self.r0
+        k = r.knob(f"element.#{self.js}.a2")
+        self.assertEqual(k.unit, "1/м^3")
+        self.assertEqual(float(k.get()[0]), 0.0)
+        try:
+            k.set(mt.QP * 0.3)
+            self.assertEqual(float(k.get()[0]), mt.QP * 0.3)
+            ref = self.r1.multipoles()[self.js][1][2]
+            self.assertEqual(r.multipoles()[self.js][1][2], ref)
+            a1 = r.knob(f"element.#{self.jq}.a1")
+            a1.set(0.01)
+            self.assertEqual(float(r.describe()["ks"][self.jq]), -0.01)        # a1 = J₁ = −ks
+            b1 = r.knob(f"element.#{self.jq}.b1")
+            self.assertEqual(float(b1.get()[0]), float(r.describe()["k1"][self.jq]))
+        finally:
+            r.apply_perturb()
+        R = r.response([f"element.#{self.js}.a0", f"element.#{self.jq}.b0"], ["orbit.y", "orbit.x"], around="clean")
+        self.assertEqual(R.matrix.shape[1], 2)
+        self.assertTrue(np.all(np.isfinite(R.matrix)))
+
+    def test_exchange_skew_sign_and_pyat(self):
+        from synchrotronsim import exchange as xc
+        els = xc.element_list(self.r1)
+        e = next(e for e in els if e.get("j") == self.jq)
+        self.assertEqual(e["J"][1], -e["ks"])
+        self.assertIn(f"k1s={-e['ks']!r}", xc.to_madx(self.r1))
+        if not _have("at"):
+            self.skipTest("нет pyAT")
+        import at
+        r = self.r1
+        pos = {x["j"]: i for i, x in enumerate(els) if x.get("j") is not None}
+        lat = xc.to_pyat(r, exact=True); lat.disable_6d()
+        el = np.asarray(r.track_elements(self.ST))
+        for j in (self.jq, self.js, self.jk):
+            sub = at.Lattice(lat[pos[j - 1] + 1: pos[j] + 1], energy=lat.energy, periodicity=1); sub.disable_6d()
+            for p in range(len(self.ST)):
+                z = el[p, j - 1]
+                z6 = np.array([[z[0], z[1], z[2], z[3], z[5], 0.0]]).T.copy(order="F")
+                out = at.lattice_pass(sub, z6, 1)[:, 0, 0, 0]
+                np.testing.assert_allclose(out[:4], el[p, j][:4], atol=1e-12)
+
+
+class TestCorrectorModel(unittest.TestCase):
+    """Многообмоточный корректор (synchrotronsim.corrector): линейная модель linear_coupling → нормальные и скью-
+    компоненты всех порядков модели; живые ручки токов ≡ Machine с токами (одна обмотка — бит-в-бит); ток читается
+    по полю ядра и снимается RESET; обратная задача (чистый горизонтальный кик); ручка тока в отклике."""
+
+    LAT = 3
+
+    @classmethod
+    def setUpClass(cls):
+        import ring_cpp as rc
+        from synchrotronsim import db, corrector as cr
+        cls.cr = cr
+        cls.M = db.open_db().machine(cls.LAT)
+        cls.model = cr.CorrectorModel.load()
+        cls.js = [j for j in range(len(cls.M.elements)) if cr.corrector_windings(cls.M, j)]
+        cls.r = rc.CppRing(lattice=cls.LAT, machine=cls.M, backend="ext")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.r.close()
+
+    def test_model_components_and_windings(self):
+        m = self.model
+        self.assertEqual(m.windings, ("c1", "c2", "c3", "c4", "main"))
+        for c in ((0, False), (0, True), (1, False), (1, True), (2, False), (2, True)):
+            self.assertIn(c, m.components)
+        self.assertTrue(self.js)
+        self.assertEqual(set(self.cr.corrector_windings(self.M, self.js[0])), set(m.windings))
+        dq = [j for j in range(len(self.M.elements)) if str(self.M.elements.kind[j]) == "dq"]
+        if dq:
+            self.assertEqual(self.cr.corrector_windings(self.M, dq[0]), {})          # обмотки DQ — не корректор
+        f = m.fields({"main": 1.0}, 0.1)
+        self.assertEqual(f[(0, True)], 0.0)                     # main: скью закреплён нулём симметрией обмотки
+        A = m.matrix(0.1)
+        self.assertEqual(np.linalg.matrix_rank(A), 5)           # пять обмоток — пять независимых сочетаний
+        L = 0.1
+        th = 1e-4 / (mt.QP * L)
+        tg = {c: 0.0 for c in m.components}
+        tg[(0, False)] = th
+        I = m.currents(tg, leff=L)
+        got = m.fields(I, L)
+        self.assertAlmostEqual(got[(0, False)] / th, 1.0, delta=1e-3)
+        self.assertLess(abs(got[(1, False)]) * 0.01, 1e-3 * abs(th))   # квадруполь на 1 см ≪ диполя
+
+    def test_live_currents_equal_machine_and_reset(self):
+        j = self.js[0]
+        st = np.array([[1e-3, 1e-4, -5e-4, 2e-4, 0.0, 1e-3], [-1e-3, 0, 2e-4, 0, 0.0, 0.0]], float)
+        M1 = self.cr.with_currents(self.M, {j: {"c2": 0.8}}, self.model)
+        import ring_cpp as rc
+        r1 = rc.CppRing(lattice=self.LAT, machine=M1, backend="ext")
+        try:
+            base = np.asarray(self.r.track_elements(st))
+            k = self.r.knob(f"element.#{j}.I_c2")
+            self.assertEqual(float(k.get()[0]), 0.0)
+            k.set(0.8)
+            a = np.asarray(self.r.track_elements(st)); b = np.asarray(r1.track_elements(st))
+            self.assertTrue(np.array_equal(a, b, equal_nan=True))                # одна обмотка — бит-в-бит
+            self.assertAlmostEqual(float(k.get()[0]), 0.8, delta=1e-12)
+            self.assertEqual(self.r.fingerprint(), r1.fingerprint())
+            km = self.r.knob(f"element.#{j}.I_main")
+            km.set(0.25)
+            self.assertAlmostEqual(float(km.get()[0]), 0.25, delta=1e-12)
+            self.assertAlmostEqual(float(k.get()[0]), 0.8, delta=1e-12)         # МНК разделяет обмотки
+            self.assertNotEqual(np.nanmax(np.abs(a - base)), 0.0)
+        finally:
+            self.r.apply_perturb(); r1.close()
+        self.assertEqual(float(k.get()[0]), 0.0)
+        self.assertTrue(np.array_equal(np.asarray(self.r.track_elements(st)), base, equal_nan=True))
+
+    def test_current_knob_in_response(self):
+        j = self.js[0]
+        R = self.r.response([f"element.#{j}.I_main", f"element.#{j}.I_c1"],
+                            [f"trajectory.x@#{j + 2}", f"trajectory.y@#{j + 2}"], around="clean")
+        self.assertEqual(R.matrix.shape, (2, 2))
+        self.assertTrue(np.all(np.isfinite(R.matrix)))
+        self.assertGreater(abs(R.matrix[0, 0]), 0.0)            # main — горизонтальный кик
+        self.assertGreater(abs(R.matrix[1, 1]), 0.0)            # c1 — в т.ч. вертикальный
+        self.assertEqual(R.col_units, ["А", "А"])
 
 
 if __name__ == "__main__":

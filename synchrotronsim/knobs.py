@@ -13,15 +13,41 @@
 Каналы элемента — те же, что у ядра и `synchrotronsim.response`: k1 (Δk1 в обеих плоскостях — команда DK), k1v,
 ks (скью), k2, k3 — аддитивные (ядро прибавляет, ручка считает приращение от текущего значения из описания ядра);
 hkick, vkick, dx, dy, dz, dyaw, dpitch, droll, fse, bscale — «задающие» (текущее — из `CppRing.set_values`).
+Мультиполи любого порядка: b<n> — нормальный Kₙ, a<n> — скью Jₙ (конвенция MAD-X, Δpx − iΔpy = −L·Σ (Kₙ + iJₙ)(x + iy)ⁿ/n!;
+1/мⁿ⁺¹, у элемента нулевой длины — интегральные, 1/мⁿ): полный спектр (b1 ≡ k1, b2 ≡ k2, b3 ≡ k3, a1 = −ks у толстого
+элемента), аддитивные — команды DMN<n>/DMS<n> ядра.
+Ток обмотки многообмоточного корректора: I_<обмотка> (I_main, I_c1…I_c4) — ПРИРАЩЕНИЕ тока, А, от состояния при
+создании ручки; меняет сразу все компоненты обмотки по линейной модели (`synchrotronsim.corrector`). Текущее значение
+восстанавливается по полю ядра (МНК по компонентам модели), поэтому RESET и чужие ручки учитываются.
 ВЧ: rf.freq (Гц), rf.volt (МВ), rf.phase (°). Ондулятор: gap (мм, модель undulator_sr: поле полюсов ∝ K(зазор)/K(5 мм)),
 field (масштаб поля полюсов). Адреса контуров `act.quad.<сем>.dk`, `act.sext.<сем>.dk2`, `act.oct.<сем>.dk3` —
 приращение силы семейства (relative), `act.corr.NNN.hkick|vkick` — кик корректора NNN (порядок kind=kicker).
 """
 from __future__ import annotations
 
+import re
 from typing import List, Optional, Sequence
 
 import numpy as np
+
+_MP_ATTR = re.compile(r"^([ba])(\d+)$")
+_CUR_ATTR = re.compile(r"^I_(main|c\d+|I\d+)$")
+
+
+def current_attr(attr):
+    """Канал тока обмотки I_<w> → имя обмотки или None."""
+    m = _CUR_ATTR.match(str(attr))
+    return m.group(1) if m else None
+
+
+def mp_attr(attr):
+    """Канал мультиполя b<n> (нормальный Kₙ) / a<n> (скью Jₙ) → (n, skew) или None."""
+    m = _MP_ATTR.match(str(attr))
+    return (int(m.group(2)), m.group(1) == "a") if m else None
+
+
+def mp_unit(n):
+    return f"1/м^{int(n) + 1}"
 
 # канал элемента → (вид, команда ядра, столбец описания ядра или None)
 ADD_CHANNELS = {"k1": ("DK", "k1"), "k1v": ("DKV", "k1v"), "ks": ("DSK", "ks"), "k2": ("DK2", "k2"),
@@ -81,19 +107,26 @@ class ElementKnob(_Base):
     bscale). names — подписи значений."""
 
     def __init__(self, ring, attr: str, members: Sequence[int], name: str = "", names=None, relative=False):
-        if attr not in ADD_CHANNELS and attr not in SET_CHANNELS:
-            raise ValueError(f"канал {attr!r}: допустимы {', '.join(list(ADD_CHANNELS) + list(SET_CHANNELS))}")
+        self.mp = mp_attr(attr)
+        if attr not in ADD_CHANNELS and attr not in SET_CHANNELS and self.mp is None:
+            raise ValueError(f"канал {attr!r}: допустимы {', '.join(list(ADD_CHANNELS) + list(SET_CHANNELS))}, "
+                             f"b<n>/a<n> (мультиполь порядка n)")
         self.ring, self.attr = ring, attr
         self.members = np.asarray([int(j) for j in members], int)
         if not len(self.members):
             raise ValueError("ручка без элементов")
         self.name = name or f"element.{attr}"
         self.names = list(names) if names is not None else [f"#{j}" for j in self.members]
-        self.unit = UNITS[attr]
+        self.unit = mp_unit(self.mp[0]) if self.mp else UNITS[attr]
         self.relative = bool(relative)
         self._base = self._abs()
 
     def _abs(self) -> np.ndarray:
+        if self.mp is not None:                             # полный спектр ядра (свёрнутые k1/k2/k3/ks + полином)
+            n, skew = self.mp
+            sp = self.ring.multipoles()
+            return np.array([float(sp[j][1 if skew else 0][n]) if n < len(sp[j][0]) else 0.0
+                             for j in self.members], float)
         if self.attr in ADD_CHANNELS:
             col = ADD_CHANNELS[self.attr][1]
             return np.asarray(self.ring.describe()[col], float)[self.members].copy()
@@ -103,13 +136,79 @@ class ElementKnob(_Base):
 
     def _put(self, target: np.ndarray) -> None:
         t = np.asarray(target, float)
-        if self.attr in ADD_CHANNELS:
+        if self.mp is not None:
+            from ring_cpp import mp_command
+            cmd = mp_command(*self.mp)
+            d = t - self._abs()
+            cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, d) if x != 0.0]
+        elif self.attr in ADD_CHANNELS:
             cmd = ADD_CHANNELS[self.attr][0]
             d = t - self._abs()
             cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, d) if x != 0.0]
         else:
             cmd = SET_CHANNELS[self.attr][0]
             cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, t)]
+        if cmds:
+            self.ring.push_perturb(cmds)
+
+
+class CurrentKnob(_Base):
+    """Ток обмотки многообмоточного корректора у магнитов members: приращение, А (relative всегда). Пишет все
+    компоненты обмотки командами DMN/DMS; читает — по полю ядра (МНК по компонентам модели)."""
+
+    def __init__(self, ring, winding: str, members: Sequence[int], name: str = "", names=None, model=None):
+        from . import corrector as cr
+        import matrix_tracker as mt
+        self.ring, self.winding, self.attr = ring, winding, f"I_{winding}"
+        self.members = np.asarray([int(j) for j in members], int)
+        if not len(self.members):
+            raise ValueError("ручка без элементов")
+        M = ring.machine
+        for j in self.members:
+            if winding not in cr.corrector_windings(M, j):
+                raise ValueError(f"#{j} ({M.elements.device_type[j]}): нет обмотки {winding} многообмоточного корректора")
+        self.model = model or cr.CorrectorModel.load()
+        self.qp = float(mt.QP)
+        self.leff = np.array([float(M.elements.eff_length[j]) for j in self.members])
+        self.name = name or f"element.I_{winding}"
+        self.names = list(names) if names is not None else [f"#{j}" for j in self.members]
+        self.unit, self.relative = "А", True
+        self._f0 = self._fields()
+        self._base = np.zeros(len(self.members))
+
+    def _fields(self):
+        """Поле по компонентам модели (единицы mat_*) у members сейчас — из спектра ядра."""
+        sp = self.ring.multipoles()
+        out = []
+        for j in self.members:
+            K, J = sp[j]
+            row = []
+            for n, sk in self.model.components:
+                v = (J if sk else K)[n] if n < len(K) else 0.0
+                row.append((-v if (n == 0 and not sk) else v) / self.qp)
+            out.append(row)
+        return np.array(out)
+
+    def _abs(self) -> np.ndarray:
+        d = self._fields() - self._f0
+        out = []
+        for k, L in enumerate(self.leff):
+            A = self.model.matrix(L)
+            x = np.linalg.lstsq(A, d[k], rcond=None)[0]
+            out.append(float(x[self.model.windings.index(self.winding)]))
+        return np.array(out)
+
+    def get(self) -> np.ndarray:
+        return self._abs()
+
+    def _put(self, target: np.ndarray) -> None:
+        from . import corrector as cr
+        t = np.asarray(target, float)
+        d = t - self._abs()
+        cmds = []
+        for j, x, L in zip(self.members, d, self.leff):
+            if x != 0.0:
+                cmds += cr.commands(self.model, int(j), {self.winding: float(x)}, float(L), self.qp)
         if cmds:
             self.ring.push_perturb(cmds)
 
@@ -188,6 +287,9 @@ def knob(ring, spec: str, relative: Optional[bool] = None, idx=None):
         raise ValueError(f"ручка {s!r}: из act.* поддержаны act.quad.<сем>.dk, act.sext.<сем>.dk2, "
                          f"act.oct.<сем>.dk3, act.corr.NNN.hkick|vkick")
     area, obj, attr = _split_addr(s)
+    if area == "element" and current_attr(attr):          # ток обмотки корректора I_<w>
+        js, _ = idx.select(obj)
+        return CurrentKnob(ring, current_attr(attr), js, name=s, names=idx.labels(js))
     rel = bool(relative)
     if area == "element":
         js, _expand = idx.select(obj)                     # [*] и группа — одна векторная ручка по элементам

@@ -91,6 +91,22 @@ ELEMENT_ATTRS = {
     "fse": (1e-4, ""), "scale": (1e-3, ""), "bscale": (1e-3, ""),
 }
 from .knobs import ADD_CHANNELS as _ADD_CH, SET_CHANNELS as _SET_CH          # каналы ядра — одна таблица с живыми ручками
+from .knobs import mp_attr as _mp_attr, mp_unit as _mp_unit, current_attr as _current_attr
+CURRENT_STEP = 1e-2                                      # шаг тока обмотки корректора, А (линейная модель)
+
+
+def _element_attr(attr):
+    """(шаг, единицы) канала элемента: таблица ELEMENT_ATTRS или мультиполь b<n>/a<n> (MAD-X Kₙ/Jₙ). Шаг мультиполя:
+    K₀ — 1e-5 1/м (≈ кик 2e-6 рад на 0,2 м), K₁ — 1e-3, Kₙ — 10ⁿ⁻² (n ≥ 2: совпадает с k2 = 1, k3 = 10)."""
+    if attr in ELEMENT_ATTRS:
+        return ELEMENT_ATTRS[attr]
+    if _current_attr(attr):
+        return (CURRENT_STEP, "А")
+    mp = _mp_attr(attr)
+    if mp is None:
+        return None
+    n = mp[0]
+    return ((1e-5 if n == 0 else 1e-3 if n == 1 else 10.0 ** (n - 2)), _mp_unit(n))
 _ADD_CMD = {a: c for a, (c, _col) in _ADD_CH.items()}
 _MIS_CMD = {a: _SET_CH[a][0] for a in ("dx", "dy", "dz", "dyaw", "dpitch", "droll")}
 RF_ATTRS = {"freq": (1.0, "Гц"), "volt": (1e-2, "МВ"), "phase": (1e-2, "°")}
@@ -340,7 +356,30 @@ def _gap_from_scale(f, fn, lo=1.0, hi=200.0):
 
 def _element_knob(name, js, attr, ring, sv, mags, step):
     js = tuple(int(j) for j in js)
-    unit = ELEMENT_ATTRS[attr][1]
+    unit = _element_attr(attr)[1]
+    w = _current_attr(attr)
+    if w is not None:                                    # ток обмотки корректора: все компоненты по линейной модели
+        from . import corrector as cr
+        import matrix_tracker as mt
+        model = cr.CorrectorModel.load()
+        M = ring.machine
+        for j in js:
+            if w not in cr.corrector_windings(M, j):
+                raise ValueError(f"{name}: у #{j} ({M.elements.device_type[j]}) нет обмотки {w}")
+        leff = {j: float(M.elements.eff_length[j]) for j in js}
+        qp = float(mt.QP)
+
+        def apply(r, v, js=js, w=w, model=model, leff=leff, qp=qp):
+            r.push_perturb([c for j in js for c in cr.commands(model, j, {w: v}, leff[j], qp)])
+        return Knob(name, apply, step, unit)
+    mp = _mp_attr(attr)
+    if mp is not None:                                   # мультиполь b<n>/a<n>: Δ к Kₙ/Jₙ (аддитивная команда ядра)
+        from ring_cpp import mp_command
+        cmd = mp_command(*mp)
+
+        def apply(r, v, js=js, cmd=cmd):
+            r.push_perturb([(cmd, j, v) for j in js])
+        return Knob(name, apply, step, unit)
     if attr in _ADD_CMD:
         cmd = _ADD_CMD[attr]
 
@@ -396,6 +435,11 @@ def _element_knob(name, js, attr, ring, sv, mags, step):
                              ("DK3", float(m.k3 or 0.0))):
                 if val:
                     plan.append((cmd, j, val))
+            for n, (kn, jn) in enumerate(zip(getattr(m, "mpK", ()) or (), getattr(m, "mpJ", ()) or ())):
+                if kn:                                   # полином мультиполей (несвёрнутая часть) — тем же масштабом
+                    plan.append((f"DMN{n}", j, float(kn)))
+                if jn:
+                    plan.append((f"DMS{n}", j, float(jn)))
 
         def apply(r, v, plan=tuple(plan)):
             r.push_perturb([(c, j, (1.0 + b) * (1.0 + v) - 1.0) if c == "FSE" else (c, j, v * b)
@@ -406,7 +450,7 @@ def _element_knob(name, js, attr, ring, sv, mags, step):
 
 def _has_field(m):
     return any(float(getattr(m, a, 0.0) or 0.0) for a in ("k1", "k1v", "k2", "k3", "ks", "theta0")) \
-        or str(getattr(m, "kind", "") or "") not in FIELDLESS
+        or bool(getattr(m, "mp_on", False)) or str(getattr(m, "kind", "") or "") not in FIELDLESS
 
 
 def expand_knobs(ring, knobs, step=None, idx=None):
@@ -439,10 +483,12 @@ def _knob_from_addr(s, ring, idx, mags, sv, step, out):
     if True:
         area, obj, attr = _split_addr(s)
         if area == "element":
-            if attr not in ELEMENT_ATTRS:
-                raise ValueError(f"{s}: атрибут {attr!r} элемента не поддержан (допустимы {', '.join(ELEMENT_ATTRS)})")
+            ea = _element_attr(attr)
+            if ea is None:
+                raise ValueError(f"{s}: атрибут {attr!r} элемента не поддержан (допустимы {', '.join(ELEMENT_ATTRS)}, "
+                                 f"b<n>/a<n> — мультиполь порядка n)")
             js, expand = idx.select(obj)
-            h = _step(step, s, attr, ELEMENT_ATTRS[attr][0])
+            h = _step(step, s, attr, ea[0])
             if expand:
                 for j in js:
                     nm = f"element.{idx.name(j)}.{attr}"

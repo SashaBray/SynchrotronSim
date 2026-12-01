@@ -55,7 +55,7 @@ radiation = off | mean | quantum — режим излучения вместо 
 Выбор: аргумент backend= → env SS_ENGINE=ext|pipe → по умолчанию "ext", если модуль собран и timeout не задан
 (сторож убивает зависший ПРОЦЕСС — у расширения его нет), иначе "pipe".
 """
-import os, copy, math, subprocess, atexit, weakref
+import os, re, copy, math, subprocess, atexit, weakref
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -117,6 +117,46 @@ def choose_backend(backend=None, timeout=None):
 DESCRIBE_COLS = ("center:3 axis:3 uhat:3 vhat:3 entry:3 exit:3 fr_in:12 fr_out:12 Leff theta0 k1 k1v k2 k3 ks "
                  "hkick vkick edge1 edge2 kEdge1 kEdge2 psi1 psi2 rinv rad_coef isr_coef lf1 lf2 theta0_0 edge1_0 "
                  "edge2_0 sector kick same_plane_as_prev nsl nsl_box")
+
+
+_MP_RE = re.compile(r"^DM([NS])(\d+)$")
+ADDITIVE_CMDS = ("DK", "DKV", "DSK", "DK2", "DK3")              # аддитивные (прибавляют); DMN<n>/DMS<n> — тоже
+
+
+def mp_cmd(cmd):
+    """Команда мультиполя DMN<n>/DMS<n> → (n, skew) или None. Аддитивная: Δ к нормальному Kₙ / скью Jₙ (MAD-X,
+    на единицу длины; у элемента нулевой длины — интегральный)."""
+    m = _MP_RE.match(str(cmd))
+    return (int(m.group(2)), m.group(1) == "S") if m else None
+
+
+def mp_command(n, skew):
+    """(порядок, скью?) → имя команды ядра: DMN<n> | DMS<n>."""
+    if int(n) < 0:
+        raise ValueError("мультиполь: порядок должен быть ≥ 0")
+    return f"DM{'S' if skew else 'N'}{int(n)}"
+
+
+def is_additive(cmd):
+    return cmd in ADDITIVE_CMDS or mp_cmd(cmd) is not None
+
+
+def mpole_cmds(mpoles):
+    """[(j, n, skew, Δ)] → команды ядра [(DMN<n>|DMS<n>, j, Δ)]."""
+    return [(mp_command(n, sk), int(j), float(v)) for j, n, sk, v in mpoles]
+
+
+def parse_multipoles(flat, n):
+    """Плоский ответ MPOLES/Ring.multipoles_flat → [(K, J)] по узлам: несвёрнутая часть мультиполей (MAD-X Kₙ, Jₙ;
+    свёрнутые нормальные 1–3 и скью-1 — в k1/k2/k3/ks описания)."""
+    flat = np.asarray(flat, float)
+    out, c = [], 0
+    for _ in range(n):
+        m = int(flat[c]); c += 1
+        out.append((flat[c:c + m].copy(), flat[c + m:c + 2 * m].copy())); c += 2 * m
+    if c != flat.size:
+        raise RuntimeError("MPOLES: раскладка C++ и Python разошлась")
+    return out
 
 
 def parse_describe(flat, n):
@@ -343,6 +383,9 @@ class _PipeBackend:
     def describe(self):
         return parse_describe(self._doubles("DESCRIBE", None), self.n_mag)
 
+    def multipoles(self):
+        return parse_multipoles(self._doubles("MPOLES", None), self.n_mag)
+
     def fresh_copy(self, ring):
         return _PipeBackend(ring)
 
@@ -378,6 +421,10 @@ class _ExtBackend:
         c = MISALIGN.get(cmd)
         if c is not None:                                            # живое рассогласование DX…DROLL
             self.x._r.misalign(int(j), c, float(v))
+            return
+        mp = mp_cmd(cmd)
+        if mp is not None:                                           # мультиполь DMN<n>/DMS<n>
+            self.x._r.dmp(int(j), mp[0], mp[1], float(v))
             return
         getattr(self.x._r, self._CMD[cmd])(int(j), float(v))
 
@@ -445,6 +492,9 @@ class _ExtBackend:
 
     def describe(self):
         return parse_describe(self.x._r.describe_flat(), self.n_mag)
+
+    def multipoles(self):
+        return parse_multipoles(self.x._r.multipoles_flat(), self.n_mag)
 
     def fresh_copy(self, ring):
         """Новое кольцо той же конфигурации без возмущений: клон + откат к свежему (без сборки, ~30 мс)."""
@@ -795,6 +845,7 @@ class CppRing:
         import matrix_tracker as mt
         from beam_injection import PlaneMagnet
         D = self._be.describe()
+        MP = self._be.multipoles()
         n = self.n_mag
         M = self.machine
         E = M.elements
@@ -823,6 +874,8 @@ class CppRing:
             th = float(D["theta0"][j])
             m.k1, m.k1v, m.k2, m.k3 = (float(D[k][j]) for k in ("k1", "k1v", "k2", "k3"))
             m.ks, m.hkick, m.vkick = float(D["ks"][j]), float(D["hkick"][j]), float(D["vkick"][j])
+            m.mpK, m.mpJ = [float(v) for v in MP[j][0]], [float(v) for v in MP[j][1]]
+            m._mp_precache()                                # полином мультиполей (несвёрнутая часть) — как ядро
             m._bend0 = (float(D["theta0_0"][j]), float(D["edge1_0"][j]), float(D["edge2_0"][j]))
             m.kEdge1, m.kEdge2, m.rinv = float(D["kEdge1"][j]), float(D["kEdge2"][j]), float(D["rinv"][j])
             m.psi1, m.psi2 = float(D["psi1"][j]), float(D["psi2"][j])
@@ -843,8 +896,8 @@ class CppRing:
             m.xref = m.xref_in = m.xref_out = None
             if not boxed and th and any((m.k1, m.k1v, m.k2, m.k3, m.kEdge1, m.kEdge2)):
                 m.xref, m.xref_in, m.xref_out = m._ref_bow()
-            m.nonzero = any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
-                                                 m.kEdge2, m.wkfoc))
+            m.nonzero = m.mp_on or any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
+                                                            m.kEdge2, m.wkfoc))
             mags.append(m)
         r = object.__new__(ra.Ring)
         r.mags = mags
@@ -897,7 +950,7 @@ class CppRing:
         return self._copy_with("YAW", j, alpha)
 
     def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=(),
-                      **misalign):
+                      mpoles=(), **misalign):
         """Применить возмущения НА ТОМ ЖЕ сервере (RESET + KICK/VKICK/DK/DSK/DK2/DK3), без нового процесса. Для
         матрицы отклика, коррекции орбиты, BBA, коррекции связи и нелинейного тюнера. RESET пересобирает кольцо
         из ws (ошибки рассогласования СОХРАНЯЮТСЯ), затем возвращаются базовые возмущения кольца (with_*/
@@ -908,11 +961,13 @@ class CppRing:
         изгиба ×(1+v) при НЕПОДВИЖНОЙ геометрии (FSE elegant; рассогласование с энергией — synchrotronsim.ramp).
         dxs/dys/dzs/dyaws/dpitches/drolls=[(j, v)] — живое рассогласование элемента от номинала в своей рамке
         (сдвиги в м, повороты в рад; как errors.perturbed_workspace, без пересборки).
+        mpoles=[(j, n, skew, Δ)] — мультиполь любого порядка (MAD-X: Δ к Kₙ или скью Jₙ, на единицу длины; у
+        элемента нулевой длины — интегральный); нормальные 1–3 и скью-1 толстого элемента ≡ dks/dk2s/dk3s/−dsks.
         Описание mags/plane следует за ними. apply_perturb() — вернуть кольцо в исходное. Возврат self."""
         new = [(cmd, int(j), float(v)) for cmd, pairs in (("KICK", kicks), ("VKICK", vkicks), ("DK", dks),
                                                           ("DSK", dsks), ("DK2", dk2s), ("DK3", dk3s),
                                                           ("DKV", dkvs), ("BSCALE", bscales), ("FSE", fses))
-               for j, v in pairs] + _misalign_cmds(misalign)
+               for j, v in pairs] + mpole_cmds(mpoles) + _misalign_cmds(misalign)
         self._py = None
         self._transient = []                    # до RESET: при сбое описание не припишет кольцу чужих возмущений
         self._be.reset()
@@ -930,9 +985,12 @@ class CppRing:
         а не «прибавить») сюда не входят. Следующий apply_perturb, как обычно, сбрасывает все транзитные. Возврат self."""
         new = []
         for name, pairs in channels.items():
+            if name == "mpoles":                                     # [(j, n, skew, Δ)] — мультиполи любого порядка
+                new += mpole_cmds(pairs)
+                continue
             cmd = self._ADDITIVE.get(name)
             if cmd is None:
-                raise ValueError(f"add_perturb: канал {name} не аддитивный (допустимы {sorted(self._ADDITIVE)})")
+                raise ValueError(f"add_perturb: канал {name} не аддитивный (допустимы {sorted(self._ADDITIVE)}, mpoles)")
             new += [(cmd, int(j), float(v)) for j, v in pairs]
         self._push_transient(new)
         return self
@@ -969,7 +1027,7 @@ class CppRing:
         if len(tr) > 4096:
             add, last = {}, {}
             for cmd, j, v in tr:
-                if cmd in self._ADDITIVE.values():
+                if is_additive(cmd):
                     add[(cmd, j)] = add.get((cmd, j), 0.0) + v
                 else:
                     last[(cmd, j)] = v
@@ -984,7 +1042,7 @@ class CppRing:
         apply_perturb их сбросит). Аддитивные DK/DKV/DSK/DK2/DK3 прибавляют, остальные (KICK, VKICK, BSCALE, FSE,
         DX…DROLL) задают. Возврат self."""
         new = [(str(c).upper(), int(j), float(v)) for c, j, v in cmds]
-        bad = [c for c, _, _ in new if c not in self.PUSHABLE]
+        bad = [c for c, _, _ in new if c not in self.PUSHABLE and mp_cmd(c) is None]
         if bad:
             raise ValueError(f"push_perturb: команда {bad[0]} не поддержана (допустимы {', '.join(self.PUSHABLE)})")
         self._push_transient(new)
@@ -995,7 +1053,7 @@ class CppRing:
         проиграло ядро). Чего нет — номинал (кик 0, BSCALE 1, FSE 0, рассогласование 0)."""
         out = {}
         for cmd, j, v in list(self._perturb) + list(self._transient):
-            if cmd not in self._ADDITIVE.values():
+            if not is_additive(cmd):
                 out[(cmd, int(j))] = float(v)
         return out
 
@@ -1040,10 +1098,29 @@ class CppRing:
         for k in sorted(D):
             h.update(k.encode())
             h.update(np.ascontiguousarray(np.asarray(D[k], float)).tobytes())
+        MP = self._be.multipoles()
+        if any(len(K) for K, _ in MP):                   # без мультиполей — прежний отпечаток (кэши откликов те же)
+            h.update(b"MPOLES")
+            for K, J in MP:
+                h.update(np.asarray([len(K)], float).tobytes()); h.update(K.tobytes()); h.update(J.tobytes())
         h.update(repr((self.lattice, self.sr, self.isr, self.rf, repr(float(self.design_mev)), self.nsl, self.order,
                        sorted(self.nsl_dev.items()), sorted(self._kmaps), self.edge_order,
                        self.rf_cavities)).encode())
         return h.hexdigest()[:16]
+
+    def multipoles(self):
+        """Мультиполи узлов СЕЙЧАС (со всеми возмущениями): [(K, J)] — полные спектры MAD-X (свёрнутые k1/k2/k3/ks
+        + полином), массивы длины max(4, N). У элемента нулевой длины — интегральные."""
+        D = self._be.describe()
+        out = []
+        for j, (Kp, Jp) in enumerate(self._be.multipoles()):
+            N = max(4, len(Kp))
+            K = np.zeros(N); J = np.zeros(N)
+            K[:len(Kp)] += Kp; J[:len(Jp)] += Jp
+            if float(D["Leff"][j]) > 0.0:
+                K[1] += D["k1"][j]; K[2] += D["k2"][j]; K[3] += D["k3"][j]; J[1] -= D["ks"][j]
+            out.append((K, J))
+        return out
 
     def knob(self, spec, relative=None):
         """Живая ручка по адресу — synchrotronsim.knobs.knob(self, spec): get/set/add/reset векторно, без RESET."""
@@ -1086,7 +1163,8 @@ class CppRing:
         """Добавить БАЗОВОЕ возмущение на том же кольце (сразу в ядро; переживает apply_perturb и RESET): правка
         проекта на горячую — DK/DKV/DK2/DK3 (Δk = QP·Δполе). Описание магнитов (`mags`) пересоберётся."""
         cmd = str(cmd).upper()
-        if cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") and cmd not in MISALIGN:
+        if (cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") and cmd not in MISALIGN
+                and mp_cmd(cmd) is None):
             raise ValueError(f"add_base: {cmd} не базовое возмущение")
         self._perturb.append((cmd, int(j), float(v)))
         self._be.cmd(cmd, int(j), float(v))
@@ -1098,7 +1176,8 @@ class CppRing:
         новые базовые + прежние транзитные (кики коррекции сохраняются). Для ступенчатых сценариев (подъём
         секступолей при наладке), где следующий apply_perturb не должен их сбросить. Возврат self."""
         new = [(str(c).upper(), int(j), float(v)) for c, j, v in perturb]
-        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") and c not in MISALIGN]
+        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE")
+               and c not in MISALIGN and mp_cmd(c) is None]
         if bad:
             raise ValueError(f"set_base: {bad[0]} не базовое возмущение")
         tr = list(self._transient)

@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from .model import (Machine, InstanceTable, ElementTable, DeviceType, FieldMapRef, ElementGroup, Cavity, ApertureRule,
-                    PulsedKicker, BpmSpec, Screen, MachineMeta)
+                    PulsedKicker, BpmSpec, Screen, MachineMeta, MultipoleTable)
 
 MACHINE_FORMAT = "synchrotronsim.machine/1"
 _FORMAT_MAJOR = {"synchrotronsim.machine": 1}
@@ -168,6 +168,8 @@ def machine_document(m: Machine, machine_id: Optional[str] = None, parent: Optio
     dtypes: Dict[str, str] = {}
     _table_arrays("instances", m.instances, arrays, dtypes)
     _table_arrays("elements", m.elements, arrays, dtypes)
+    if m.multipoles is not None and len(m.multipoles):   # мультиполи (с 2026-12-01); нет — столбцов нет, документ прежний
+        _table_arrays("multipoles", m.multipoles, arrays, dtypes)
     content = {
         "lattice_id": int(m.lattice_id),
         "devices": {k: _enc(m.devices[k]) for k in sorted(m.devices)},
@@ -201,6 +203,8 @@ def machine_from_document(env: Dict[str, Any], arrays: Dict[str, np.ndarray], so
         screens=tuple(from_json_dc(Screen, g) for g in c.get("screens") or ()),
         meta=from_json_dc(MachineMeta, c["meta"]) if c.get("meta") else None,
         apertures=tuple(from_json_dc(ApertureRule, g) for g in c.get("apertures") or ()),
+        multipoles=(_table_from(MultipoleTable, "multipoles", arrays, dt)
+                    if "multipoles.instance_id" in arrays else None),
         source=source or f"document:{env.get('id')}@{str(env.get('rev', ''))[:12]}")
     want = env.get("fingerprint")
     if verify and want and m.fingerprint != want:

@@ -73,11 +73,15 @@ def line_spec(machine):
     n_slices = 0 («из настроек опыта») уходит как есть — ядро кольца берёт 40, как у сервера."""
     E = machine.elements
     f = lambda a: np.ascontiguousarray(a, dtype=np.float64)
-    return {"dev": [str(s) for s in E.device_type], "kind": [str(s) for s in E.kind],
-            "x": f(E.x), "y": f(E.y), "z": f(E.z), "yaw": f(E.yaw), "pitch": f(E.pitch), "roll": f(E.roll),
-            "leff": f(E.eff_length), "B": f(E.mat_B), "G": f(E.mat_G), "Gv": f(E.mat_Gv), "S": f(E.mat_S),
-            "O": f(E.mat_O), "e1": f(E.edge1), "e2": f(E.edge2), "lf1": f(E.lf1), "lf2": f(E.lf2),
-            "nsl_box": [int(v) for v in E.n_slices]}
+    d = {"dev": [str(s) for s in E.device_type], "kind": [str(s) for s in E.kind],
+         "x": f(E.x), "y": f(E.y), "z": f(E.z), "yaw": f(E.yaw), "pitch": f(E.pitch), "roll": f(E.roll),
+         "leff": f(E.eff_length), "B": f(E.mat_B), "G": f(E.mat_G), "Gv": f(E.mat_Gv), "S": f(E.mat_S),
+         "O": f(E.mat_O), "e1": f(E.edge1), "e2": f(E.edge2), "lf1": f(E.lf1), "lf2": f(E.lf2),
+         "nsl_box": [int(v) for v in E.n_slices]}
+    ptr, mn, ms = machine.element_multipoles() if hasattr(machine, "element_multipoles") else (None, None, None)
+    if ptr is not None:                                  # мультиполи сверх mat_* (CSR, единицы mat_*)
+        d["mp_ptr"] = [int(v) for v in ptr]; d["mp_n"] = f(mn); d["mp_s"] = f(ms)
+    return d
 
 
 def cavity_specs(machine):
@@ -311,10 +315,14 @@ class ExtRing:
     MISALIGN_KW = {"dxs": "DX", "dys": "DY", "dzs": "DZ", "dyaws": "DYAW", "dpitches": "DPITCH", "drolls": "DROLL"}
 
     def _apply(self, cmds):
+        from ring_cpp import mp_cmd
         for cmd, j, v in cmds:
             c = self.MISALIGN.get(cmd)
+            mp = None if c is not None else mp_cmd(cmd)
             if c is not None:
                 self._r.misalign(int(j), c, float(v))
+            elif mp is not None:                              # мультиполь DMN<n>/DMS<n> (аддитивный)
+                self._r.dmp(int(j), mp[0], mp[1], float(v))
             else:
                 getattr(self._r, self._CMD[cmd])(int(j), float(v))
 
@@ -339,20 +347,25 @@ class ExtRing:
         return self
 
     def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=(),
-                      **misalign):
+                      mpoles=(), **misalign):
         """RESET + новый набор транзитных возмущений — как CppRing.apply_perturb (ВЧ переживает RESET);
-        dxs/dys/dzs/dyaws/dpitches/drolls — живое рассогласование элементов."""
+        dxs/dys/dzs/dyaws/dpitches/drolls — живое рассогласование элементов; mpoles=[(j, n, skew, Δ)] — мультиполи."""
+        from ring_cpp import mpole_cmds
         new = [(cmd, int(j), float(v)) for cmd, pairs in (("KICK", kicks), ("VKICK", vkicks), ("DK", dks),
                                                           ("DSK", dsks), ("DK2", dk2s), ("DK3", dk3s),
                                                           ("DKV", dkvs), ("BSCALE", bscales), ("FSE", fses))
-               for j, v in pairs] + self._misalign_cmds(misalign)
+               for j, v in pairs] + mpole_cmds(mpoles) + self._misalign_cmds(misalign)
         self.reset()
         self._apply(new)
         return self
 
     def add_perturb(self, **channels):
+        from ring_cpp import mpole_cmds
         new = []
         for name, pairs in channels.items():
+            if name == "mpoles":
+                new += mpole_cmds(pairs)
+                continue
             cmd = self._ADDITIVE.get(name)
             if cmd is None:
                 raise ValueError(f"add_perturb: канал {name} не аддитивный (допустимы {sorted(self._ADDITIVE)})")

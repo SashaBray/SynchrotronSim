@@ -212,6 +212,11 @@ struct LineSpec {
     std::vector<double> x, y, z, yaw, pitch, roll, leff, B, G, Gv, S, O, e1, e2, lf1, lf2;
     std::vector<int> nsl_box;                       // n_slices box-тела из БД (≤ 0 ⇒ 40)
     std::vector<std::string> inst;                  // instance_id первой обмотки (апертуры inst:…); может быть пуст
+    // Мультиполи сверх mat_B/G/Gv/S/O (скью-столбцы mat_Bs/Gs/Ss/Os и таблица multipoles), обмотки сложены, в
+    // единицах mat_* (поле при суррогатной энергии): элемент k — порядки 0..len−1 в mp_n/mp_s[mp_ptr[k]:mp_ptr[k+1]].
+    // mp_ptr пуст ⇒ мультиполей нет ни у кого (прежние решётки бит-в-бит).
+    std::vector<int> mp_ptr;
+    std::vector<double> mp_n, mp_s;
     size_t size() const { return dev.size(); }
     void check() const {                            // все столбцы одной длины
         const size_t n = dev.size();
@@ -220,8 +225,38 @@ struct LineSpec {
                                 e2.size(), lf1.size(), lf2.size(), nsl_box.size() };
         for (size_t L : lens) if (L != n) throw std::runtime_error("LineSpec: столбцы разной длины");
         if (n == 0) throw std::runtime_error("решётка пуста");
+        if (!mp_ptr.empty()) {
+            if (mp_ptr.size() != n + 1 || mp_ptr[0] != 0 || (size_t)mp_ptr[n] != mp_n.size()
+                || mp_n.size() != mp_s.size())
+                throw std::runtime_error("LineSpec: мультиполи — mp_ptr длины n+1 от 0 до len(mp_n) = len(mp_s)");
+            for (size_t k = 0; k < n; ++k)
+                if (mp_ptr[k + 1] < mp_ptr[k]) throw std::runtime_error("LineSpec: mp_ptr не возрастает");
+        }
     }
 };
+
+// Мультиполи обмотки (instance_id) из таблицы multipoles.csv: lattice_id;instance_id;order;normal;skew — в
+// порядке файла. Нет файла ⇒ пусто. Порядок < 0 или нечисловой — ошибка (synchrotronsim.db — те же правила).
+struct MpRow { int order; double normal, skew; };
+inline std::map<std::string, std::vector<MpRow>> readMultipoleRows(const std::string& ws, int lattice) {
+    std::map<std::string, std::vector<MpRow>> out;
+    std::string path = ws + "tables/multipoles.csv";
+    { std::ifstream f(path); if (!f) return out; }
+    Table t = readTable(path);
+    int cLat = t.col("lattice_id"), cInst = t.col("instance_id"), cOrd = t.col("order"),
+        cN = t.col("normal"), cS = t.col("skew");
+    if (cLat < 0 || cInst < 0 || cOrd < 0)
+        throw std::runtime_error("multipoles.csv: нужны столбцы lattice_id;instance_id;order;normal;skew");
+    for (auto& r : t.rows) {
+        if (cell(r, cLat) != std::to_string(lattice)) continue;
+        std::string so = cell(r, cOrd);
+        char* end = nullptr; long o = std::strtol(so.c_str(), &end, 10);
+        if (so.empty() || *end != '\0' || o < 0)
+            throw std::runtime_error("multipoles.csv: порядок «" + so + "» у " + cell(r, cInst) + " (целое ≥ 0)");
+        out[cell(r, cInst)].push_back({ (int)o, cellD(r, cN), cellD(r, cS) });
+    }
+    return out;
+}
 
 // CSV → описание линии (build_line): порядок — instance_id как целое, подряд идущие строки с одинаковыми
 // СТРОКАМИ x, y, z — обмотки одного магнита (mat_* складываются).
@@ -235,6 +270,12 @@ inline LineSpec readLineSpec(const std::string& ws, int lattice) {
         cO = lc.col("mat_O"), cLeff = lc.col("eff_length"), cKind = lc.col("kind"),
         cNsl = lc.col("n_slices"), cE1 = lc.col("edge1"), cE2 = lc.col("edge2"),
         cLf1 = lc.col("lf1"), cLf2 = lc.col("lf2");             // L_f торцов (фриндж); нет столбца ⇒ 0
+    // скью-компоненты порядков 0..3 (вертикальный диполь, скью-квадруполь, -секступоль, -октуполь); нет столбца ⇒ 0
+    const int cSkew[4] = { lc.col("mat_Bs"), lc.col("mat_Gs"), lc.col("mat_Ss"), lc.col("mat_Os") };
+    auto mprows = readMultipoleRows(ws, lattice);
+    std::map<std::string, int> seen;                            // instance_id таблицы, попавшие в линию
+    bool any_mp = false;
+    std::vector<std::vector<double>> el_n, el_s;                 // по элементам: суммы обмоток по порядкам
     // индекс lattice_configs по instance_id (в пределах решётки)
     std::map<std::string, const std::vector<std::string>*> conf;
     for (auto& r : lc.rows) if (cell(r, cLat) == std::to_string(lattice)) conf[cell(r, cInst)] = &r;
@@ -257,15 +298,36 @@ inline LineSpec readLineSpec(const std::string& ws, int lattice) {
         double Gv = 0.0 + (cell(*r0, cGv).empty() ? cellD(*r0, cG) : cellD(*r0, cGv));
         double S = 0.0 + cellD(*r0, cS), O = 0.0 + cellD(*r0, cO);
         std::string kx = cell(*r0, cx), ky = cell(*r0, cy), kz = cell(*r0, cz);   // ключ со-локации (СТРОКИ)
+        // мультиполи обмотки: сначала скью-столбцы (0..3), затем строки таблицы в порядке файла; только ненулевые
+        std::vector<double> mn, ms;
+        auto addMp = [&](std::vector<double>& v, int n, double x) {
+            if (x == 0.0) return;
+            if ((int)v.size() <= n) v.resize(n + 1, 0.0);
+            v[n] += x;
+        };
+        auto windingMp = [&](const std::vector<std::string>& r, const std::string& id) {
+            for (int n = 0; n < 4; ++n) if (cSkew[n] >= 0) addMp(ms, n, cellD(r, cSkew[n]));
+            auto it = mprows.find(id);
+            if (it != mprows.end()) {
+                seen[id] = 1;
+                for (const MpRow& m : it->second) { addMp(mn, m.order, m.normal); addMp(ms, m.order, m.skew); }
+            }
+        };
+        windingMp(*r0, order[i]);
         while (i + 1 < order.size()) {                                            // суммируем со-локованные обмотки
             const auto* rn = conf[order[i + 1]];
             if (rn && cell(*rn, cx) == kx && cell(*rn, cy) == ky && cell(*rn, cz) == kz) {
                 B += cellD(*rn, cB); G += cellD(*rn, cG);
                 Gv += cell(*rn, cGv).empty() ? cellD(*rn, cG) : cellD(*rn, cGv);
                 S += cellD(*rn, cS); O += cellD(*rn, cO);
+                windingMp(*rn, order[i + 1]);
                 ++i;
             } else break;
         }
+        size_t len = std::max(mn.size(), ms.size());
+        mn.resize(len, 0.0); ms.resize(len, 0.0);
+        if (len) any_mp = true;
+        el_n.push_back(std::move(mn)); el_s.push_back(std::move(ms));
         L.dev.push_back(cell(*r0, cdev)); L.kind.push_back(cell(*r0, cKind));
         L.x.push_back(cellD(*r0, cx)); L.y.push_back(cellD(*r0, cy)); L.z.push_back(cellD(*r0, cz));
         L.yaw.push_back(cellD(*r0, cyaw)); L.pitch.push_back(cellD(*r0, cpit)); L.roll.push_back(cellD(*r0, crol));
@@ -276,7 +338,33 @@ inline LineSpec readLineSpec(const std::string& ws, int lattice) {
         L.nsl_box.push_back((int)cellD(*r0, cNsl, 40.0));
         ++i;
     }
+    for (const auto& kv : mprows)
+        if (!seen.count(kv.first))
+            throw std::runtime_error("multipoles.csv: instance_id " + kv.first + " нет в решётке " +
+                                     std::to_string(lattice));
+    if (any_mp) {
+        L.mp_ptr.assign(1, 0);
+        for (size_t k = 0; k < el_n.size(); ++k) {
+            L.mp_n.insert(L.mp_n.end(), el_n[k].begin(), el_n[k].end());
+            L.mp_s.insert(L.mp_s.end(), el_s[k].begin(), el_s[k].end());
+            L.mp_ptr.push_back((int)L.mp_n.size());
+        }
+    }
     return L;
+}
+
+// Мультиполи описания линии → элемент (единицы mat_* → MAD-X Kₙ/Jₙ): Kₙ = QP·normalₙ (n ≥ 1), K₀ = −QP·normal₀
+// (нормальный «диполь» таблицы значит то же, что mat_B: Δpx = +QP·mat·L), Jₙ = QP·skewₙ (J₀: Δpy = +QP·mat·L).
+// Порядок операций — matrix_tracker.Magnet._apply_multipoles (бит-в-бит).
+inline void applySpecMultipoles(Element& e, const LineSpec& L, size_t k) {
+    if (L.mp_ptr.empty()) return;
+    const double QP = qp();
+    const int a = L.mp_ptr[k], b = L.mp_ptr[k + 1];
+    for (int q = a; q < b; ++q) {
+        const int n = q - a;
+        if (L.mp_n[q] != 0.0) e.addMultipole(n, false, n == 0 ? -QP * L.mp_n[q] : QP * L.mp_n[q]);
+        if (L.mp_s[q] != 0.0) e.addMultipole(n, true, QP * L.mp_s[q]);
+    }
 }
 
 // ---- СБОРКА КОЛЬЦА (build_line + check_junctions) ------------------------------------------------
@@ -297,6 +385,7 @@ inline std::vector<Node> buildLineFrom(const LineSpec& L, double design_mev, boo
         int nsl_box = L.nsl_box[k];
         nd.phys = Element::make(nd.kind, Leff, L.B[k], L.G[k], L.Gv[k], L.S[k], L.O[k], L.e1[k], L.e2[k], nsl,
                                 design_mev, sr, yoshida_order, isr, nsl_box > 0 ? nsl_box : 40, L.lf1[k], L.lf2[k]);
+        applySpecMultipoles(nd.phys, L, k);
         nd.phys.edge_order = stg.edge_order;
         nd.sector = nd.phys.sector; nd.monitor = (nd.kind == "monitor");
         nd.center = { L.x[k], L.y[k], L.z[k] };

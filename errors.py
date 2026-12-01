@@ -308,7 +308,7 @@ def _write_workspace(out_dir, rows, truth, gtruth):
     with open(os.path.join(dst_tb, "lattice_configs.csv"), "w", encoding="utf-8", newline="") as f:
         csv.writer(f, delimiter=";").writerows(rows)
     for t2 in ("element_connectivity.csv", "particle_groups.csv", "rf_cavities.csv", "pulsed_kickers.csv", "kicker_timing.csv",
-               "apertures.csv"):
+               "apertures.csv", "multipoles.csv"):
         if os.path.exists(os.path.join(TB, t2)):              # rf_cavities.csv может отсутствовать — нет резонаторов
             shutil.copyfile(os.path.join(TB, t2), os.path.join(dst_tb, t2))
     with open(os.path.join(dst_tb, "errors_truth.csv"), "w", encoding="utf-8", newline="") as f:   # эталон для валидации

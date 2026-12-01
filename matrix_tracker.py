@@ -121,6 +121,59 @@ def _read(name):
     return list(csv.DictReader(open(os.path.join(TB, name), encoding="utf-8"), delimiter=";"))
 
 
+SKEW_COLUMNS = ("mat_Bs", "mat_Gs", "mat_Ss", "mat_Os")   # скью порядков 0..3 в lattice_configs (необязательные)
+
+
+def _num(v):
+    """Число ячейки CSV (пусто/«-» ⇒ 0; десятичная запятая допустима) — как cellD C++."""
+    v = (v or "").strip().strip('"')
+    if not v or v == "-":
+        return 0.0
+    try:
+        return float(v.replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def read_multipole_rows(lattice_id, path=None):
+    """multipoles.csv (lattice_id;instance_id;order;normal;skew) → {instance_id: [(n, normal, skew)…]} в порядке
+    файла; нет файла ⇒ {}. Порядок — целое ≥ 0 (как readMultipoleRows C++)."""
+    path = path or os.path.join(TB, "multipoles.csv")
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f, delimiter=";"):
+            if (r.get("lattice_id") or "").strip() != str(lattice_id):
+                continue
+            so = (r.get("order") or "").strip()
+            if not so.isdigit():
+                raise ValueError(f"multipoles.csv: порядок «{so}» у {r.get('instance_id')} (целое ≥ 0)")
+            out.setdefault((r.get("instance_id") or "").strip(), []).append(
+                (int(so), _num(r.get("normal")), _num(r.get("skew"))))
+    return out
+
+
+def winding_multipoles(insts, table=None):
+    """Суммы мультиполей обмоток магнита по порядкам (единицы mat_*): (normal[], skew[]) одной длины. Порядок
+    сложения — как readLineSpec C++: по обмоткам, у каждой — скью-столбцы 0..3, затем строки таблицы; только
+    ненулевые."""
+    mn, ms = [], []
+
+    def add(v, n, x):
+        if x != 0.0:
+            if len(v) <= n:
+                v.extend([0.0] * (n + 1 - len(v)))
+            v[n] += x
+    for r in insts:
+        for n, col in enumerate(SKEW_COLUMNS):
+            add(ms, n, _num(r.get(col)))
+        for n, a, b in (table or {}).get(r.get("instance_id", ""), ()):
+            add(mn, n, a); add(ms, n, b)
+    L = max(len(mn), len(ms))
+    return mn + [0.0] * (L - len(mn)), ms + [0.0] * (L - len(ms))
+
+
 def load_db():
     hw = _read("hardware_library.csv")
     eff = {r["device_type_id"]: float(r["eff_length"]) for r in hw}
@@ -334,8 +387,16 @@ class ParticleLost(Exception):
 class Magnet:
     is_cavity = False                                     # узел-резонатор пути опыта — beam_injection.CavityNode
     is_kicker = False                                     # узел-импульсный кикер — beam_injection.KickerNode
+    # МУЛЬТИПОЛИ (конвенция MAD-X, как Element C++): нормальные 1–3 и скью-1 толстого элемента свёрнуты в k1/k1v,
+    # k2, k3, ks (ks = −J₁); остальное — полином mpK/mpJ (Kₙ, Jₙ), прекэш mpB/mpA (÷n!), mp_on. Значения класса —
+    # для магнитов, собранных в обход __init__ (ring_cpp._ring_from_engine).
+    ks = 0.0
+    hkick = 0.0
+    vkick = 0.0
+    mpK = mpJ = mpB = mpA = ()
+    mp_on = False
 
-    def __init__(self, insts, eff, phys, coup, trans, source="physical", settings=None):
+    def __init__(self, insts, eff, phys, coup, trans, source="physical", settings=None, multipoles=None):
         r0 = insts[0]
         self.center = np.array([float(r0["x"]), float(r0["y"]), float(r0["z"])])
         self.yaw = float(r0["yaw"])
@@ -381,6 +442,74 @@ class Magnet:
         self.k1 = QP * G; self.k1v = QP * Gv; self.k2 = QP * S; self.k3 = QP * O
         self._bend0 = (self.theta0, self.edge1, self.edge2)   # база масштаба изгиба (rescale_bend, BSCALE)
         self._derive()
+        # мультиполи сверх mat_B/G/S/O: скью-столбцы и таблица multipoles (обмотки сложены) — как applySpecMultipoles
+        mn, ms = winding_multipoles(insts, multipoles)
+        if mn:
+            self._apply_multipoles(mn, ms)
+
+    def _apply_multipoles(self, mn, ms):
+        """Единицы mat_* → Kₙ/Jₙ MAD-X: Kₙ = QP·normalₙ (n ≥ 1), K₀ = −QP·normal₀ (нормальный «диполь» ≡ mat_B),
+        Jₙ = QP·skewₙ. Порядок операций — applySpecMultipoles C++."""
+        for n in range(len(mn)):
+            if mn[n] != 0.0:
+                self.add_multipole(n, False, -QP * mn[n] if n == 0 else QP * mn[n], derive=False)
+            if ms[n] != 0.0:
+                self.add_multipole(n, True, QP * ms[n], derive=False)
+        self._derive()
+
+    def add_multipole(self, n, skew, v, derive=True):
+        """Добавить Δ к Kₙ (skew=False) или Jₙ (MAD-X; на единицу длины, у Leff = 0 — интегральный) —
+        Element::addMultipole: у толстого нормальные 1–3 → k1(+k1v)/k2/k3, скью-1 → ks −= v, прочее — полином."""
+        if n < 0:
+            raise ValueError("мультиполь: порядок должен быть ≥ 0")
+        if self.Leff > 0.0 and not skew and n == 1:
+            self.k1 += v; self.k1v += v
+        elif self.Leff > 0.0 and not skew and n == 2:
+            self.k2 += v
+        elif self.Leff > 0.0 and not skew and n == 3:
+            self.k3 += v
+        elif self.Leff > 0.0 and skew and n == 1:
+            self.ks -= v
+        else:
+            K, J = list(self.mpK), list(self.mpJ)
+            if len(K) <= n:
+                K += [0.0] * (n + 1 - len(K)); J += [0.0] * (n + 1 - len(J))
+            (J if skew else K)[n] += v
+            self.mpK, self.mpJ = K, J
+        self._mp_precache()
+        if derive:
+            self._derive()
+
+    def multipole(self, n, skew=False):
+        """Полный Kₙ/Jₙ (свёрнутая часть + полином) — Element::multipole."""
+        p = (self.mpJ if skew else self.mpK)[n] if n < len(self.mpK) else 0.0
+        if self.Leff > 0.0:
+            if not skew and n in (1, 2, 3):
+                return (self.k1, self.k2, self.k3)[n - 1] + p
+            if skew and n == 1:
+                return -self.ks + p
+        return p
+
+    def _mp_precache(self):
+        """Bₙ = Kₙ/n!, Aₙ = Jₙ/n!, mp_on — Element::precache (тот же порядок операций)."""
+        B, A, on, fact = [], [], False, 1.0
+        for n in range(len(self.mpK)):
+            if n > 0:
+                fact *= float(n)
+            B.append(self.mpK[n] / fact); A.append(self.mpJ[n] / fact)
+            on = on or self.mpK[n] != 0.0 or self.mpJ[n] != 0.0
+        self.mpB, self.mpA, self.mp_on = (B, A, True) if on else ((), (), False)
+
+    def _mpoly(self, x, y):
+        """S = Σ (Bₙ + i·Aₙ)(x + iy)ⁿ Горнером — Element::mpoly (бит-в-бит)."""
+        B, A = self.mpB, self.mpA
+        N = len(B) - 1
+        re, im = B[N], A[N]
+        for n in range(N - 1, -1, -1):
+            tr = re * x - im * y + B[n]
+            im = im * x + re * y + A[n]
+            re = tr
+        return re, im
 
     def _derive(self):
         """Всё производное от угла изгиба θ0 и углов граней (краевые линзы, фриндж ψ, сектор/кик, срезы,
@@ -403,8 +532,8 @@ class Magnet:
         # фокус, верт. нет). У прямого ящика с постоянным киком изгиба R21=0 — этого члена нет. Вопрос:
         # не даёт ли его сама укладка на дугу (поворот рамки на стыках)? Тест сравнит обе геометрии.
         self.wkfoc = _rinv * _rinv if os.environ.get("SS_WEAK_FOCUS", "") == "1" else 0.0
-        self.nonzero = any(abs(v) > 0 for v in (self.theta0, self.k1, self.k1v, self.k2, self.k3,
-                                                self.kEdge, self.kEdge1, self.kEdge2, self.wkfoc))
+        self.nonzero = self.mp_on or any(abs(v) > 0 for v in (self.theta0, self.k1, self.k1v, self.k2, self.k3,
+                                                              self.kEdge, self.kEdge1, self.kEdge2, self.wkfoc))
         # ПРОГИБ ОПОРНОЙ ОРБИТЫ (сагитта). Ящик прямой, а опорная внутри изгиба идёт по дуге и отходит
         # от оси ящика на L·θ0/8. Мультиполи и края обязаны раскладываться ВДОЛЬ ОРБИТЫ (elegant делает
         # это конструктивно: CSBEND — СЕКТОР, рама гнётся вместе с опорной, x≡0 по построению), поэтому
@@ -425,7 +554,7 @@ class Magnet:
         # у kicker или dq с θ0=0) идёт этим телом; статический θ0 прямого элемента — дипольный член кика. Без
         # мультиполей θ0 (корректор) остаётся «ящиком» box-тела — так же, как body_kicker в C++.
         self.kick_sector = (SECTOR and not self.sector and self.Leff > 0
-                            and any(abs(v) > 0 for v in (self.k1, self.k1v, self.k2, self.k3)))
+                            and (self.mp_on or any(abs(v) > 0 for v in (self.k1, self.k1v, self.k2, self.k3, self.ks))))
         # РАДИАЦИОННЫЕ КОЭФ. (распределённая SR): по умолчанию 0 (излучение выключено/не изгиб).
         # Считаются по ПРОЕКТНОЙ γ на изгибающих секторных элементах при SS_SR=1 (см. _body_sector_symplectic).
         self.rad_coef = 0.0                                    # классич. потеря энергии ∝ γ³/ρ²
@@ -565,6 +694,11 @@ class Magnet:
                     break
                 ds = s * kfrac[j]                              # -- КИК поля с фактором кривизны (1+X/ρ) --
                 Fx, Fy = _csbend_fields(X, Y, b1, b2, b3, b4, h)
+                if self.ks != 0.0:                             # скью-квадруполь (= кик-тело)
+                    Fy += rho0 * self.ks * Y; Fx -= rho0 * self.ks * X
+                if self.mp_on:                                 # полином MAD-X (без поправок кривизны, как pyAT)
+                    re, im = self._mpoly(X, Y)
+                    Fy += rho0 * re; Fx += rho0 * im
                 QX += -ds * (1.0 + X / rho0) * Fy / rho0
                 QY += ds * (1.0 + X / rho0) * Fx / rho0
                 if self.rad_coef or self.isr_coef:            # -- РАДИАЦИЯ (SR): порт elegant integrate_csbend_ordn --
@@ -606,20 +740,28 @@ class Magnet:
         порядок 4 (box = 2, leapfrog) и N=5 (box = 40) ⇒ бит-в-бит с elegant (box давал ~0.13мкм/шт на квадах).
         Прямой квад фринджа не имеет (elegant EDGE1_EFFECTS=0 по умолчанию), краевых киков нет."""
         x, px, y, py, t, d = st
-        k1, k1v, k2, k3 = self.k1, self.k1v, self.k2, self.k3
+        k1, k1v, k2, k3, ks = self.k1, self.k1v, self.k2, self.k3, self.ks
         N = self._nsl_sector; ds = self.Leff / N
         dfrac, kfrac = self._yoshida_dk
         b0 = self.theta0 / self.Leff                           # статический дипольный член прямого элемента (kicker)
+        hk, vk = self.hkick / self.Leff, self.vkick / self.Leff   # кик коррекции — распределённо (как C++ body_kick)
         for _ in range(N):
             for j in range(len(dfrac)):
                 x, px, y, py, t, d = _drift((x, px, y, py, t, d), ds * dfrac[j])   # дрейф по слопу
                 if kfrac[j] == 0.0:
                     break
                 kf = ds * kfrac[j]                             # доля кика на этот подшаг × длина среза
-                px += (-k1 * x - 0.5 * k2 * (x * x - y * y) - (k3 / 6.0) * (x ** 3 - 3.0 * x * y * y)) * kf
-                py += (k1v * y + k2 * x * y + (k3 / 6.0) * (3.0 * x * x * y - y ** 3)) * kf
+                px += (-k1 * x - ks * y - 0.5 * k2 * (x * x - y * y) - (k3 / 6.0) * (x ** 3 - 3.0 * x * y * y)) * kf
+                py += (k1v * y - ks * x + k2 * x * y + (k3 / 6.0) * (3.0 * x * x * y - y ** 3)) * kf
                 if b0:                                         # θ0=0 у квадов ⇒ ветка не входит (бит-в-бит)
                     px += b0 * kf
+                if hk:
+                    px += hk * kf
+                if vk:
+                    py += vk * kf
+                if self.mp_on:                                 # полином MAD-X: Δpx = −Re S, Δpy = +Im S
+                    re, im = self._mpoly(x, y)
+                    px -= re * kf; py += im * kf
         return (x, px, y, py, t, d)
 
     def body(self, st):
@@ -629,6 +771,15 @@ class Magnet:
 
         У изгибающих элементов мультиполи и края берут u = x − xref (отклонение от ИЗОГНУТОЙ опорной),
         а не x от оси ящика — см. _ref_bow. Для неизгибающих xref=None ⇒ u≡x, поведение бит-в-бит."""
+        if self.mp_on and self.Leff == 0.0:                    # тонкий мультиполь (интегральные Kₙ, Jₙ) — body_thin
+            x, px, y, py, t, d = st
+            re, im = self._mpoly(x, y)
+            px -= re; py += im
+            if self.hkick:
+                px += self.hkick
+            if self.vkick:
+                py += self.vkick
+            return (x, px, y, py, t, d)
         if self.sector:                                        # изгиб в секторном режиме
             if _SECTOR_LINEAR:                                 # SS_SECTOR_LINEAR=1 — линейная карта (сверка/чистый диполь)
                 return self._body_sector(st)
@@ -667,6 +818,7 @@ def build_line(lattice_id, eff, phys, coup, trans, lo=None, hi=None, source="phy
     conf = {(r["lattice_id"], r["instance_id"]): r for r in _read("lattice_configs.csv")}
     conn = [r for r in _read("element_connectivity.csv") if r["lattice_id"] == str(lattice_id)]
     conn.sort(key=lambda r: int(r["instance_id"]))
+    mp = read_multipole_rows(lattice_id)                   # мультиполи сверх mat_* (нет таблицы ⇒ {})
     mags = []; i = 0
     while i < len(conn):
         r = conf[(str(lattice_id), conn[i]["instance_id"])]; group = [r]
@@ -676,7 +828,7 @@ def build_line(lattice_id, eff, phys, coup, trans, lo=None, hi=None, source="phy
                 group.append(rn); i += 1
             else:
                 break
-        mags.append(Magnet(group, eff, phys, coup, trans, source, settings=st)); i += 1
+        mags.append(Magnet(group, eff, phys, coup, trans, source, settings=st, multipoles=mp)); i += 1
     out = mags[lo:hi] if lo is not None else mags
     check_junctions(out, settings=st)               # стыки: снап совпадающих + контроль клиновых по порогу опыта
     return out

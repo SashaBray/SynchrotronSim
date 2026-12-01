@@ -31,10 +31,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 TABLE = os.path.join("workspace", "tables", "linear_coupling.csv")
 RANGE_A = {"corrector": 2.5}          # верх рабочей области, А на катушку
-SYM = {(1, 0): "B", (1, 1): "Bv", (2, 0): "G", (2, 1): "Gv", (3, 0): "S", (3, 1): "Sv"}
+SYM = {(1, 0): "B", (1, 1): "Bv", (2, 0): "G", (2, 1): "Gv", (3, 0): "S", (3, 1): "Sv", (4, 0): "O", (4, 1): "Ov"}
 ORDER_OF = {s: nc for nc, s in SYM.items()}
-UNITS = {1: "Тл·м/(А·в)", 2: "Тл/(А·в)", 3: "Тл/м/(А·в)"}
-MAT_SIGN = {1: -1.0, 2: 1.0, 3: 1.0}
+UNITS = {1: "Тл·м/(А·в)", 2: "Тл/(А·в)", 3: "Тл/м/(А·в)", 4: "Тл/м²/(А·в)"}
+MAT_SIGN = {1: -1.0, 2: 1.0, 3: 1.0, 4: 1.0}
+# Порядки подгонки: диполь…октуполь. Порядок без одиночных карт рабочей области пропускается (его строк в таблице
+# нет — модель корректора synchrotronsim.corrector считает компоненту отсутствующей, а не нулевой по измерению).
+ORDERS = (1, 2, 3, 4)
 
 
 def turns(element):
@@ -68,8 +71,10 @@ def fit(element):
     """Матрица {символ: {обмотка: интеграл на ампер-виток}} по одиночным картам рабочей области."""
     ws = sorted(turns(element))
     K, used = {}, 0
-    for n in (1, 2, 3):
+    for n in ORDERS:
         rows = [t for t in maps_in_range(element, n) if len(t[0]) == 1]
+        if not rows:
+            continue
         used = max(used, len(rows))
         for comp in (0, 1):
             cols = [w for w in ws if _allowed(element, w, comp)]
@@ -92,6 +97,8 @@ def write(element, K, n_maps, path=TABLE):
             "n_single_maps"]
     rows = list(keep)
     for sym in SYM.values():
+        if sym not in K:
+            continue
         n = ORDER_OF[sym][0]
         for w, v in K[sym].items():
             rows.append(dict(element=element, output=sym, winding=w, per_amp_turn=f"{v:.10g}",
@@ -130,7 +137,9 @@ def accuracy(element, K=None):
     Возврат {(порядок, «одиночные»|«комбинации»): (%, число карт)}."""
     K = K or load(element)
     out = {}
-    for n in (1, 2, 3):
+    for n in ORDERS:
+        if SYM[(n, 0)] not in K:
+            continue
         rows = maps_in_range(element, n)
         for group, sel in (("одиночные", [t for t in rows if len(t[0]) == 1]),
                            ("комбинации", [t for t in rows if len(t[0]) > 1])):
@@ -157,7 +166,7 @@ def main(argv=None):
     print(f"{a.element}: матрица по {n_maps} одиночным картам (токи ≤ {RANGE_A[a.element]:g} А) "
           f"-> {TABLE}")
     for (n, g), (e, k) in sorted(accuracy(a.element).items()):
-        print(f"   {'BGS'[n - 1]}  {g:11s} {e:6.2f}%   ({k} карт)")
+        print(f"   {'BGSO'[n - 1]}  {g:11s} {e:6.2f}%   ({k} карт)")
     return 0
 
 

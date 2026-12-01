@@ -379,6 +379,62 @@ class MachineMeta:
     superperiods: int
 
 
+@dataclass(frozen=True, eq=False)
+class MultipoleTable(_Columns):
+    """Мультиполи обмоток сверх mat_B/G/Gv/S/O (разреженно): скью-столбцы `lattice_configs` mat_Bs/Gs/Ss/Os
+    (порядки 0..3) и таблица `multipoles` (любой порядок, нормальная и скью). Строки — по обмоткам в порядке
+    обхода, у обмотки сначала скью-столбцы, затем строки таблицы в порядке файла (порядок сложения ядра).
+
+    Единицы — как mat_* (поле при суррогатной энергии, Тл/мⁿ; у элемента нулевой длины — интеграл, Тл/мⁿ⁻¹).
+    Конвенция MAD-X: Kₙ = QP·normal (n ≥ 1), Jₙ = QP·skew, Δpx − iΔpy = −L·Σ (Kₙ + iJₙ)(x + iy)ⁿ/n!. Нормальный
+    порядок 0 значит то же, что mat_B (Δpx = +QP·normal·L, геометрию не меняет), скью порядок 0 — вертикальный
+    кик Δpy = +QP·skew·L. Нормальные 1–3 складываются с mat_G (и mat_Gv)/mat_S/mat_O."""
+    instance_id: np.ndarray        # str — обмотка (строка lattice_configs)
+    order: np.ndarray              # int ≥ 0
+    normal: np.ndarray             # Тл/мⁿ
+    skew: np.ndarray               # Тл/мⁿ
+
+    _COLUMNS = ("instance_id", "order", "normal", "skew")
+
+    @classmethod
+    def empty(cls) -> "MultipoleTable":
+        return cls(instance_id=np.array([], dtype=object), order=np.array([], dtype=np.int64),
+                   normal=np.array([], dtype=float), skew=np.array([], dtype=float))
+
+
+def element_multipoles(instances: InstanceTable, elements: ElementTable, table: Optional[MultipoleTable]):
+    """Мультиполи по физическим магнитам (обмотки сложены) — CSR в единицах mat_*: (mp_ptr (n+1), mp_n, mp_s),
+    элемент k — порядки 0..len−1 в mp_n/mp_s[mp_ptr[k]:mp_ptr[k+1]]. Нет мультиполей ⇒ (None, None, None).
+    Порядок сложения — readLineSpec C++ (только ненулевые, обмотки по порядку, строки таблицы по порядку)."""
+    if table is None or not len(table):
+        return None, None, None
+    by_inst: Dict[str, list] = {}
+    for i, n, a, b in zip(table.instance_id, table.order, table.normal, table.skew):
+        by_inst.setdefault(str(i), []).append((int(n), float(a), float(b)))
+    known = set(str(i) for i in instances.instance_id)
+    lost = [i for i in by_inst if i not in known]
+    if lost:
+        raise ValueError(f"мультиполи: instance_id {lost[:5]} нет в решётке")
+    ptr, mn_all, ms_all = [0], [], []
+    for k in range(len(elements)):
+        mn, ms = [], []
+
+        def add(v, n, x):
+            if x != 0.0:
+                if len(v) <= n:
+                    v.extend([0.0] * (n + 1 - len(v)))
+                v[n] += x
+        for inst in instances.instance_id[elements.members(k)]:
+            for n, a, b in by_inst.get(str(inst), ()):
+                add(mn, n, a); add(ms, n, b)
+        L = max(len(mn), len(ms))
+        mn_all += mn + [0.0] * (L - len(mn)); ms_all += ms + [0.0] * (L - len(ms))
+        ptr.append(len(mn_all))
+    if not mn_all:
+        return None, None, None
+    return np.array(ptr, dtype=np.int64), np.array(mn_all, float), np.array(ms_all, float)
+
+
 # ---------------------------------------------------------------------------------------------- установка
 @dataclass(frozen=True, eq=False)
 class Machine:
@@ -394,6 +450,7 @@ class Machine:
     screens: Tuple[Screen, ...] = ()
     meta: Optional[MachineMeta] = None
     apertures: Tuple[ApertureRule, ...] = ()
+    multipoles: Optional[MultipoleTable] = None     # мультиполи сверх mat_* (скью, высшие порядки); None/пусто — нет
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
 
@@ -407,7 +464,13 @@ class Machine:
                  self.cavities, self.kickers, self.bpms, self.screens, self.meta]
         if self.apertures:                          # без камер — прежний отпечаток (ревизии хранилища те же)
             parts.append(self.apertures)
+        if self.multipoles is not None and len(self.multipoles):   # то же правило: без мультиполей — прежний
+            parts.append(("multipoles", self.multipoles))
         return fingerprint_of("Machine/1", *parts)
+
+    def element_multipoles(self):
+        """CSR мультиполей по магнитам (единицы mat_*) — `element_multipoles`; (None, None, None), если их нет."""
+        return element_multipoles(self.instances, self.elements, self.multipoles)
 
     @property
     def n_elements(self) -> int:

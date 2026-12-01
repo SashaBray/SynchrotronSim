@@ -162,6 +162,13 @@ struct Element {
     double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
     double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
     std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
+    // МУЛЬТИПОЛИ ПРОИЗВОЛЬНОГО ПОРЯДКА (конвенция MAD-X): Δpx − iΔpy = −L·Σₙ (Kₙ + i·Jₙ)(x + iy)ⁿ/n!.
+    // Нормальные 1–3 и скью-квадруполь у толстого элемента СКЛАДЫВАЮТСЯ в k1/k1v, k2, k3, ks (ks = −J₁) —
+    // их видят аналитика, описание и живые DK/DK2/DK3/DSK; сюда идёт остальное (K₀, J₀, J₂, J₃, порядки ≥ 4;
+    // у элемента нулевой длины — всё, коэффициенты интегральные: тонкий мультиполь). mpK/mpJ — Kₙ/Jₙ,
+    // mpB/mpA — ПРЕКЭШ Kₙ/n!, Jₙ/n! (PolynomB/A pyAT), mp_on — есть ненулевой член (иначе путь бит-в-бит прежний).
+    std::vector<double> mpK, mpJ, mpB, mpA;
+    bool mp_on = false;
     Yoshida ys;
 
     // Сборка из физкоэф. mat_* (B,G,Gv,S,O — суммы обмоток) + Leff + проектной энергии — как Magnet.__init__.
@@ -178,6 +185,44 @@ struct Element {
         e.lf1 = lf1; e.lf2 = lf2;
         e.setBend(QP * b * Leff, edge1, edge2, design_mev, sr, isr);
         return e;
+    }
+
+    // Добавить Δ к мультиполю порядка n (MAD-X: нормальный Kₙ или скью Jₙ, на единицу длины; у Leff = 0 —
+    // интегральный). Свёртка в k1/k2/k3/ks у толстого элемента — см. mpK; прекэш заново (флаг кик-тела).
+    // Тот же путь у сборки (buildLineFrom) и у живых команд DMN<n>/DMS<n> — matrix_tracker.Magnet.add_multipole.
+    void addMultipole(int n, bool skew, double v) {
+        if (n < 0) throw std::runtime_error("мультиполь: порядок должен быть ≥ 0");
+        if (Leff > 0.0 && !skew && n == 1) { k1 += v; k1v += v; }
+        else if (Leff > 0.0 && !skew && n == 2) k2 += v;
+        else if (Leff > 0.0 && !skew && n == 3) k3 += v;
+        else if (Leff > 0.0 && skew && n == 1) ks -= v;
+        else {
+            if ((int)mpK.size() <= n) { mpK.resize(n + 1, 0.0); mpJ.resize(n + 1, 0.0); }
+            (skew ? mpJ : mpK)[n] += v;
+        }
+        precache();
+    }
+    // Полный спектр порядка n (свёрнутые k1/k2/k3/ks + полином) — для описания и ручек.
+    double multipole(int n, bool skew) const {
+        double p = (n < (int)mpK.size()) ? (skew ? mpJ : mpK)[n] : 0.0;
+        if (Leff > 0.0) {
+            if (!skew && n == 1) return k1 + p;
+            if (!skew && n == 2) return k2 + p;
+            if (!skew && n == 3) return k3 + p;
+            if (skew && n == 1) return -ks + p;
+        }
+        return p;
+    }
+    // S = Σ (Bₙ + i·Aₙ)(x + iy)ⁿ схемой Горнера (как strthinkick pyAT); вещественная арифметика в том же
+    // порядке, что matrix_tracker._mpoly (бит-в-бит).
+    void mpoly(double x, double y, double& re, double& im) const {
+        const int N = (int)mpB.size() - 1;
+        re = mpB[N]; im = mpA[N];
+        for (int n = N - 1; n >= 0; --n) {
+            double tr = re * x - im * y + mpB[n];
+            im = im * x + re * y + mpA[n];
+            re = tr;
+        }
     }
 
     // Угол изгиба и углы граней → всё производное (1/ρ, краевые линзы, фриндж ψ, сектор/кик, прекэш, СИ).
@@ -224,7 +269,16 @@ struct Element {
     // или dq с θ0=0) идёт симплектическим кик-телом (matrix_tracker.kick_sector). Пересчёт здесь ⇒ возмущения
     // DK/DK2/DK3/DSK на элементе с нулевым полем тоже действуют (раньше флаг замерзал при сборке).
     void precache() {
-        if (!sector) kick = Leff > 0.0 && (k1 != 0.0 || k1v != 0.0 || k2 != 0.0 || k3 != 0.0 || ks != 0.0);
+        mp_on = false;
+        mpB.assign(mpK.size(), 0.0); mpA.assign(mpK.size(), 0.0);
+        double fact = 1.0;
+        for (size_t n = 0; n < mpK.size(); ++n) {                    // Bₙ = Kₙ/n!, Aₙ = Jₙ/n!
+            if (n > 0) fact *= (double)n;
+            mpB[n] = mpK[n] / fact; mpA[n] = mpJ[n] / fact;
+            if (mpK[n] != 0.0 || mpJ[n] != 0.0) mp_on = true;
+        }
+        if (!mp_on) { mpB.clear(); mpA.clear(); }
+        if (!sector) kick = Leff > 0.0 && (k1 != 0.0 || k1v != 0.0 || k2 != 0.0 || k3 != 0.0 || ks != 0.0 || mp_on);
         if (sector || kick) s_slice = Leff / nsl;
         if (sector) {
             rho0 = -Leff / theta0; h = 1.0 / rho0;                   // ρ>0 (конвенция elegant)
@@ -258,6 +312,7 @@ struct Element {
 
     // Карта действует, пока у элемента нет поля: вернули полю полюса (снят BSCALE 0) — тело снова полюс, карта ждёт.
     State body(const State& st, IsrRng* rng = nullptr) const {
+        if (mp_on && Leff == 0.0) return body_thin(st);
         if (kmap && !sector && !kick) return body_kickmap(st);
         // полевой-свободный корректор (kind=kicker) — отдельным путём дрейф–кик–дрейф: кик коррекции hkick/vkick
         // и/или статический θ0 прямого элемента (mat_B у kicker), как box-тело matrix_tracker
@@ -348,6 +403,11 @@ private:
                 if (ys.k[j] == 0.0) break;
                 double ds = s * ys.k[j];           // -- КИК поля с фактором кривизны (1+X/ρ) --
                 double Fx, Fy; csbend_fields(X, Y, b1, b2, b3, b4, h, Fx, Fy);
+                if (ks != 0.0) { Fy += rho0 * ks * Y; Fx -= rho0 * ks * X; }   // скью-квадруполь (= кик-тело)
+                if (mp_on) {                                  // полином MAD-X (без поправок кривизны, как pyAT)
+                    double re, im; mpoly(X, Y, re, im);
+                    Fy += rho0 * re; Fx += rho0 * im;
+                }
                 if (fse != 0.0) { Fx *= fs; Fy *= fs; }
                 QX += -ds * (1.0 + X / rho0) * Fy / rho0;
                 QY +=  ds * (1.0 + X / rho0) * Fx / rho0;
@@ -416,8 +476,20 @@ private:
                 if (b0 != 0.0) p.px += b0 * kf;    // θ0=0 у квадов ⇒ не входит (бит-в-бит)
                 if (hk != 0.0) p.px += hk * kf;
                 if (vk != 0.0) p.py += vk * kf;
+                if (mp_on) { double re, im; mpoly(x, y, re, im); p.px -= re * kf; p.py += im * kf; }
             }
         }
+        return p;
+    }
+
+    // Тонкий мультиполь (Leff = 0, коэффициенты интегральные): Δpx = −Re S, Δpy = +Im S (MULTIPOLE MAD-X,
+    // ThinMPolePass pyAT); поверх — кик коррекции hkick/vkick.
+    State body_thin(const State& st) const {
+        State p = st;
+        double re, im; mpoly(st.x, st.y, re, im);
+        p.px -= re; p.py += im;
+        if (hkick != 0.0) p.px += hkick;
+        if (vkick != 0.0) p.py += vkick;
         return p;
     }
 };
