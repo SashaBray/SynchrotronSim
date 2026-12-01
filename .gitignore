@@ -1,6 +1,7 @@
 # Сборка
 build/
 build-py/
+build-native/
 *.pyd
 bin/
 obj/

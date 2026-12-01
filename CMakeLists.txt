@@ -9,6 +9,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # --- OpenMP (требуется для распараллеливания по частицам) ---
 find_package(OpenMP REQUIRED)
 
+# --- Сборка под этот процессор (опыт ускорения, docs/LIBRARY_ARCHITECTURE.md §8.27) ---
+# SS_NATIVE=ON: -march=native (AVX2, FMA — компилятор сливает a·b+c в одну операцию) — быстрее, но числа
+# расходятся с Python-эталоном в последних битах; эталонная сборка (по умолчанию) — бит-в-бит.
+# SS_ENGINE_DIR — куда класть модуль расширения (по умолчанию synchrotronsim/; для пробной сборки — другая папка).
+option(SS_NATIVE "сборка под этот процессор (-march=native, FMA): быстрее, не бит-в-бит с эталоном" OFF)
+set(SS_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim" CACHE PATH "папка модуля synchrotronsim._engine")
+set(SS_ARCH_FLAGS "")
+if(SS_NATIVE AND NOT MSVC)
+    set(SS_ARCH_FLAGS -march=native)
+endif()
+
 # --- Сборка колеса (pip install . → scikit-build-core, pyproject.toml): только модуль расширения ---
 # scikit-build-core задаёт SKBUILD; исполняемые файлы (диффур, оптимизатор, сервер кольца) в колесо не входят —
 # библиотека работает через synchrotronsim._engine. Расширение тогда собирается всегда.
@@ -34,7 +45,7 @@ if(SS_BUILD_TOOLS)
         if(MSVC)
             target_compile_options(${target} PRIVATE /W4 /openmp /O2)
         else()
-            target_compile_options(${target} PRIVATE -Wall -Wextra -O3 -fopenmp)
+            target_compile_options(${target} PRIVATE -Wall -Wextra -O3 -fopenmp ${SS_ARCH_FLAGS})
         endif()
     endforeach()
 endif()
@@ -66,7 +77,7 @@ if(SS_BUILD_PYTHON)
         # зависимые DLL по PATH, а модуль должен грузиться без C:\mingw64\bin в окружении.
         # OpenMP::OpenMP_CXX тянет импорт-библиотеку libgomp.dll.a, поэтому OpenMP здесь — флагом
         # драйвера: с -static он берёт libgomp.a
-        target_compile_options(_engine PRIVATE -O3 -fopenmp)
+        target_compile_options(_engine PRIVATE -O3 -fopenmp ${SS_ARCH_FLAGS})
         target_link_options(_engine PRIVATE -fopenmp -static -static-libgcc -static-libstdc++)
     elseif(MSVC)
         target_link_libraries(_engine PRIVATE OpenMP::OpenMP_CXX)
@@ -83,8 +94,8 @@ if(SS_BUILD_PYTHON)
         install(FILES ${SS_ROOT_MODULES} DESTINATION .)
     else()
         set_target_properties(_engine PROPERTIES
-            LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim
-            LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim)
+            LIBRARY_OUTPUT_DIRECTORY ${SS_ENGINE_DIR}
+            LIBRARY_OUTPUT_DIRECTORY_RELEASE ${SS_ENGINE_DIR})
     endif()
     message(STATUS "Python-расширение: ${Python_EXECUTABLE} (nanobind ${SS_NANOBIND_CMAKE})")
 endif()
