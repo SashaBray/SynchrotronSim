@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import dataclass, field, fields
-from typing import Dict, Iterable, Optional, Tuple
+from typing import List, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 
@@ -403,6 +403,18 @@ class MachineMeta:
 
 
 @dataclass(frozen=True, eq=False)
+class ParamTable(_Columns):
+    """Параметры элементов (`element_params`: lattice_id;instance_id;key;value) — по обмоткам в порядке обхода, у
+    обмотки — в порядке файла. Ключи ядра: Bs (поле соленоида, Тл), fringe (края квадруполя 0…3), C1…C6, R11…R66,
+    T111…T666 (матричный элемент) — см. src/matrix_core.h Element::setParam."""
+    instance_id: np.ndarray        # str
+    key: np.ndarray                # str
+    value: np.ndarray              # float
+
+    _COLUMNS = ("instance_id", "key", "value")
+
+
+@dataclass(frozen=True, eq=False)
 class MultipoleTable(_Columns):
     """Мультиполи обмоток сверх mat_B/G/Gv/S/O (разреженно): скью-столбцы `lattice_configs` mat_Bs/Gs/Ss/Os
     (порядки 0..3) и таблица `multipoles` (любой порядок, нормальная и скью). Строки — по обмоткам в порядке
@@ -479,6 +491,7 @@ class Machine:
     # выдаются в опорной рамке (этот крен снимается). Столбец есть (пусть и нули) — машина знает опорную рамку 3D
     # (плоскости поворота, вертикальные изгибы); None — нет столбца (решётки БД): отпечаток прежний.
     tilts: Optional[np.ndarray] = None
+    params: Optional[ParamTable] = None              # параметры элементов (соленоид, матрица, края…); None — нет
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
 
@@ -501,7 +514,36 @@ class Machine:
             parts.append(("multipoles", self.multipoles))
         if self.tilts is not None:                  # то же правило: без проектного крена — прежний
             parts.append(("tilts", np.asarray(self.tilts, float)))
+        if self.params is not None and len(self.params):   # то же правило: без параметров элементов — прежний
+            parts.append(("params", self.params))
         return fingerprint_of("Machine/1", *parts)
+
+    def element_param_dicts(self) -> List[Dict[str, float]]:
+        """Параметры по магнитам: [{ключ: значение}] — все обмотки магнита по порядку (позже — сильнее)."""
+        n = len(self.elements)
+        out: List[Dict[str, float]] = [{} for _ in range(n)]
+        if self.params is None or not len(self.params):
+            return out
+        by: Dict[str, list] = {}
+        for iid, k, v in zip(self.params.instance_id, self.params.key, self.params.value):
+            by.setdefault(str(iid), []).append((str(k), float(v)))
+        ids = self.instances.instance_id
+        for j in range(n):
+            for iid in ids[self.elements.members(j)]:
+                for k, v in by.get(str(iid), ()):
+                    out[j][k] = v
+        return out
+
+    def element_params(self):
+        """CSR параметров по магнитам для ядра: (ptr (n+1), ключи, значения) или (None, None, None) — нет."""
+        if self.params is None or not len(self.params):
+            return None, None, None
+        ptr, keys, vals = [0], [], []
+        for d in self.element_param_dicts():
+            for k, v in d.items():
+                keys.append(k); vals.append(v)
+            ptr.append(len(keys))
+        return ptr, keys, vals
 
     def element_tilts(self) -> np.ndarray:
         """Проектный крен по магнитам (рад; по первой обмотке): строки трекинга — в опорной рамке."""

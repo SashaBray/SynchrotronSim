@@ -137,6 +137,7 @@ struct RingModel {
     std::vector<int> kick_end;                       // кикеры в плоскости наблюдения — удар в конце оборота
     RfMod rfmod;                                     // модуляция фазы/амплитуды ВЧ (RFMOD); переживает RESET
     std::map<int, std::shared_ptr<const KickMapT>> kmaps;   // кик-карты ИД по индексу магнита (KMAP); переживают RESET
+    std::map<int, std::vector<std::pair<std::string, double>>> params;   // PARAM j key v — поверх описания; переживают RESET
     std::shared_ptr<const std::vector<Aperture>> ap_spec;   // камеры от клиента (ap_set; пусто — без камер)
     bool ap_set = false;                             // false ⇒ из apertures.csv при чтении таблиц ws
     uint64_t requests = 0;
@@ -171,6 +172,9 @@ struct RingModel {
         setupEvents();
         for (auto& kv : kmaps)                      // кик-карты — поверх пересобранных магнитов
             if (kv.first >= 0 && kv.first < (int)mags.size()) mags[kv.first].phys.kmap = kv.second;
+        for (auto& kv : params)                     // параметры элементов на ходу — поверх описания
+            if (kv.first >= 0 && kv.first < (int)mags.size())
+                for (auto& p : kv.second) mags[kv.first].phys.setParam(p.first, p.second);
         buildPieces();
     }
     bool open() const { return !std::isnan(cfg.finish); }
@@ -928,6 +932,22 @@ struct RingModel {
         mags[j].phys.precache();
         pieces_stale = true;
     }
+    // PARAM j key v: параметр элемента на ходу (Bs, fringe, C/R/T…) — сразу и при каждой пересборке (RESET).
+    void setParam(int j, const std::string& key, double v) {
+        if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("PARAM: нет магнита");
+        mags[j].phys.setParam(key, v);                // ошибка ключа — до записи в переопределения
+        auto& lst = params[j];
+        bool hit = false;
+        for (auto& p : lst) if (p.first == key) { p.second = v; hit = true; }
+        if (!hit) lst.push_back({ key, v });
+        pieces_stale = true;
+    }
+    // PARAMT j key v: параметр на ходу ТРАНЗИТНО — без записи в переопределения: RESET его снимает (ручки, отклик).
+    void setParamLive(int j, const std::string& key, double v) {
+        if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("PARAMT: нет магнита");
+        mags[j].phys.setParam(key, v);
+        pieces_stale = true;
+    }
     void fse(int j, double v) {                       // ошибка поля изгиба: поле ×(1+v) при неподвижной геометрии (ЗАДАТЬ)
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("FSE: нет магнита");
         if (!mags[j].phys.sector) throw std::runtime_error("FSE: не секторный изгиб");
@@ -1205,6 +1225,14 @@ inline int serveRing(RingModel& R) {
                 if (is.fail()) throw std::runtime_error("CAV: ожидается id V φ h (nan — общие ВЧ)");
                 auto num = [](const std::string& x) { return x == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(x); };
                 R.setCavity(id, num(a), num(b), num(c)); sendText({});
+            } else if (cmd == "PARAM") {                     // параметр элемента: j key v
+                int j; std::string key; double v; is >> j >> key >> v;
+                if (is.fail()) throw std::runtime_error("PARAM: ожидается j key value");
+                R.setParam(j, key, v); sendText({});
+            } else if (cmd == "PARAMT") {                    // параметр элемента транзитно: j key v
+                int j; std::string key; double v; is >> j >> key >> v;
+                if (is.fail()) throw std::runtime_error("PARAMT: ожидается j key value");
+                R.setParamLive(j, key, v); sendText({});
             } else if (cmd == "FSE") {                       // ошибка поля изгиба при неподвижной геометрии
                 int j; double v; is >> j >> v;
                 if (is.fail()) throw std::runtime_error("FSE: ожидается j v");

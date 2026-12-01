@@ -1098,6 +1098,13 @@ NAFF против нормальной формы; APS-U — существов�
 пишет столбец tilt даже с нулями (машина «знает» опорную рамку 3D: `CppRing.tilt_aware`), хвост линии — паспорт
 `MachineMeta.finish_roll`; `CppRing.frame_rolls()` — скачки рамки (from_machine → Rotate, exchange → TILT).
 
+Новые элементы, фаза 1 (2026-12-02): параметры элементов — таблица `element_params` (key/value по обмоткам) →
+`Machine.params` (ParamTable; в отпечатке только если есть), `line_spec` pr_ptr/pr_key/pr_val и CSV readParamRows (оба
+бэкенда), `Element::setParam` в ядре; живые `PARAM` (постоянно, переживает RESET и reset_to) и `PARAMT` (транзитно —
+ручки `ParamKnob`, столбцы отклика). Тела: `body_solenoid` (точное каноническое), `body_matrix` (C + R·z + T·z·z),
+`quadFringe` (Ли-Уайтинг) в кик-теле. `ring_map` больше не считает незнакомые тела дрейфом молча: соленоид, матрица,
+края, тонкий мультиполь — свои ряды; линии (`finish`) `ring_map` по-прежнему не поддерживает.
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без

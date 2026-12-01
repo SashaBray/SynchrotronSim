@@ -159,6 +159,15 @@ struct Element {
     int    nsl_box = 40;                                  // срезов «ящика» из БД (n_slices) — для кика корректора
     int    edge_order = 1;                                // грани изгиба: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка
     std::shared_ptr<const KickMapT> kmap;                 // кик-карта ИД на элементе без поля (KMAP); пусто — нет
+    // ПАРАМЕТРЫ ЭЛЕМЕНТА (таблица element_params, живая команда PARAM; Element::setParam):
+    //   соленоид (вид solenoid): Bs — продольное поле, Тл; ks = QP·Bs = Bs/(Bρ0) (KS elegant/MAD-X), 1/м;
+    //   края квадруполя (любой элемент с K1): fringe — 1 вход, 2 выход, 3 оба (жёсткий край Ли-Уайтинга);
+    //   матричный элемент (вид matrix): C1…C6, R11…R66, T111…T666 — z′ = C + R·z + Σ T_ijk z_j z_k, путь t += Leff.
+    double sol_B = 0.0, sol_ks = 0.0;
+    bool   solenoid = false;
+    int    qfringe = 0;
+    bool   mat_on = false;
+    std::vector<double> mC, mR, mT;                       // 6, 36, 216 (mT пуст — без второго порядка)
     double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
     double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
     std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
@@ -185,6 +194,55 @@ struct Element {
         e.lf1 = lf1; e.lf2 = lf2;
         e.setBend(QP * b * Leff, edge1, edge2, design_mev, sr, isr);
         return e;
+    }
+
+    // Параметр элемента по ключу (таблица element_params / команда PARAM). Неизвестный ключ или ключ не для этого
+    // вида — ошибка (молча не теряем).
+    void setParam(const std::string& key, double v) {
+        auto idx = [&](size_t from, int n, int& out) -> bool {    // R11…R66 / T111…T666 / C1…C6: цифры 1…6
+            out = 0;
+            if (key.size() != from + (size_t)n) return false;
+            for (int i = 0; i < n; ++i) {
+                char c = key[from + i];
+                if (c < '1' || c > '6') return false;
+                out = out * 6 + (c - '1');
+            }
+            return true;
+        };
+        int k = 0;
+        if (key == "Bs") {
+            if (kind != "solenoid") throw std::runtime_error("параметр Bs — только у соленоида (вид " + kind + ")");
+            sol_B = v; sol_ks = qp() * v; solenoid = true; return;
+        }
+        if (key == "fringe") {
+            int f = (int)v;
+            if ((double)f != v || f < 0 || f > 3) throw std::runtime_error("fringe: 0, 1 (вход), 2 (выход), 3 (оба)");
+            qfringe = f; return;
+        }
+        if (key[0] == 'C' || key[0] == 'R' || key[0] == 'T') {
+            if (kind != "matrix") throw std::runtime_error("параметр " + key + " — только у матричного элемента");
+            initMatrix();
+            if (key[0] == 'C' && idx(1, 1, k)) { mC[k] = v; return; }
+            if (key[0] == 'R' && idx(1, 2, k)) {
+                int i = k / 6, j = k % 6;
+                if (j == 4 && v != (i == 4 ? 1.0 : 0.0))
+                    throw std::runtime_error("матричный элемент: R" + std::to_string(i + 1) + "5 — зависимость от "
+                                             "продольной координаты не поддержана (R55 = 1, Ri5 = 0)");
+                mR[k] = v; return;
+            }
+            if (key[0] == 'T' && idx(1, 3, k)) {
+                if (k % 6 == 4 || (k / 6) % 6 == 4)
+                    throw std::runtime_error("матричный элемент: T с продольной координатой (j или k = 5) не поддержан");
+                if (mT.empty()) mT.assign(216, 0.0);
+                mT[k] = v; return;
+            }
+        }
+        throw std::runtime_error("параметр элемента: неизвестный ключ «" + key + "» (Bs, fringe, C1…C6, R11…R66, T111…T666)");
+    }
+    void initMatrix() {
+        if (mat_on) return;
+        mat_on = true; mC.assign(6, 0.0); mR.assign(36, 0.0);
+        for (int i = 0; i < 6; ++i) mR[i * 6 + i] = 1.0;
     }
 
     // Добавить Δ к мультиполю порядка n (MAD-X: нормальный Kₙ или скью Jₙ, на единицу длины; у Leff = 0 —
@@ -312,6 +370,8 @@ struct Element {
 
     // Карта действует, пока у элемента нет поля: вернули полю полюса (снят BSCALE 0) — тело снова полюс, карта ждёт.
     State body(const State& st, IsrRng* rng = nullptr) const {
+        if (mat_on) return body_matrix(st);
+        if (solenoid) return body_solenoid(st);
         if (mp_on && Leff == 0.0) return body_thin(st);
         if (kmap && !sector && !kick) return body_kickmap(st);
         // полевой-свободный корректор (kind=kicker) — отдельным путём дрейф–кик–дрейф: кик коррекции hkick/vkick
@@ -455,10 +515,58 @@ private:
         return p;
     }
 
+    // СОЛЕНОИД — точное решение в канонических координатах (жёсткий край входит сам: канонический импульс
+    // непрерывен на границе). k = ks/2; кинетический поперечный импульс π = (px + k·y, py − k·x) вращается с
+    // частотой 2k/p_z, p_z = √((1+δ)² − π²) сохраняется; путь t += L·(1+δ)/p_z. k = 0 — дрейф.
+    State body_solenoid(const State& st) const {
+        const double k = 0.5 * sol_ks, L = Leff, P = 1.0 + st.delta;
+        if (k == 0.0) return drift(st, L);
+        double pix = st.px + k * st.y, piy = st.py - k * st.x;
+        double arg = P * P - pix * pix - piy * piy;
+        if (arg <= 0.0) throw ParticleLost("p_perp>p (solenoid)");
+        double pz = std::sqrt(arg);
+        double phi = 2.0 * k * L / pz, c = std::cos(phi), s = std::sin(phi);
+        double x = st.x + (pix * s + piy * (1.0 - c)) / (2.0 * k);
+        double y = st.y + (piy * s - pix * (1.0 - c)) / (2.0 * k);
+        double pix1 = pix * c + piy * s, piy1 = piy * c - pix * s;
+        return { x, pix1 - k * y, y, piy1 + k * x, st.t + L * P / pz, st.delta };
+    }
+
+    // МАТРИЧНЫЙ ЭЛЕМЕНТ: z′ = C + R·z + Σ T_ijk z_j z_k по (x, px, y, py, δ) — без продольной координаты (её
+    // столбцы запрещены в setParam); путь t′ = t + Leff + C5 + Σ R5j z_j + T5jk. Симплектичность — на совести
+    // задающего (как EMATRIX elegant, MATRIX MAD-X).
+    State body_matrix(const State& st) const {
+        const double z[6] = { st.x, st.px, st.y, st.py, 0.0, st.delta };
+        double o[6];
+        for (int i = 0; i < 6; ++i) {
+            double v = mC[i];
+            for (int j = 0; j < 6; ++j) if (j != 4) v += mR[i * 6 + j] * z[j];
+            if (!mT.empty())
+                for (int j = 0; j < 6; ++j) for (int q = 0; q < 6; ++q) v += mT[(i * 6 + j) * 6 + q] * z[j] * z[q];
+            o[i] = v;
+        }
+        return { o[0], o[1], o[2], o[3], st.t + Leff + o[4], o[5] };
+    }
+
+    // Край квадруполя «жёсткий» (Ли-Уайтинг; Форест «Beam Dynamics», с. 390; pyAT QuadFringePassP/N): sgn = +1 —
+    // вход, −1 — выход; u = sgn·K1/(12(1+δ)). Чисто нелинейный (3-й порядок): линейная оптика не меняется.
+    void quadFringe(State& p, double sgn) const {
+        const double u = sgn * k1 / (12.0 * (1.0 + p.delta));
+        const double x2 = p.x * p.x, y2 = p.y * p.y, xy = p.x * p.y;
+        const double gx = u * (x2 + 3.0 * y2) * p.x, gy = u * (y2 + 3.0 * x2) * p.y;
+        const double dpx = 3.0 * u * (2.0 * xy * p.py - (x2 + y2) * p.px);
+        const double dpy = 3.0 * u * (2.0 * xy * p.px - (x2 + y2) * p.py);
+        p.t -= (gy * p.py - gx * p.px) / (1.0 + p.delta);
+        p.x += gx; p.y -= gy;
+        p.px += dpx; p.py -= dpy;
+    }
+
     // Прямой мультиполь (KQUAD/KSEXT/KOCT, а также поле от формы полюсов у любого не-изгиба) —
     // matrix_tracker._body_kick_symplectic. θ0≠0 (mat_B у kicker с мультиполями) — дипольный член кика.
+    // fringe — жёсткие края квадруполя на входе/выходе (параметр элемента).
     State body_kick(const State& st) const {
         State p = st;
+        if ((qfringe & 1) && k1 != 0.0) quadFringe(p, 1.0);
         int N = nsl; double ds = s_slice;          // Leff/nsl — ПРЕКЭШ
         const double b0 = theta0 / Leff;           // статический дипольный член прямого элемента
         const double hk = hkick / Leff, vk = vkick / Leff;   // доп. кик коррекции/возмущения — распределённо
@@ -479,6 +587,7 @@ private:
                 if (mp_on) { double re, im; mpoly(x, y, re, im); p.px -= re * kf; p.py += im * kf; }
             }
         }
+        if ((qfringe & 2) && k1 != 0.0) quadFringe(p, -1.0);
         return p;
     }
 

@@ -59,6 +59,25 @@ UNITS = {"k1": "1/м²", "k1v": "1/м²", "ks": "1/м²", "k2": "1/м³", "k3": 
          "dx": "м", "dy": "м", "dz": "м", "dyaw": "рад", "dpitch": "рад", "droll": "рад", "fse": "", "bscale": "",
          "freq": "Гц", "volt": "МВ", "phase": "°", "gap": "мм", "field": ""}
 _ACT = {"quad": ("k1", "dk"), "sext": ("k2", "dk2"), "oct": ("k3", "dk3")}
+PARAM_UNITS = {"Bs": "Тл", "ksol": "1/м"}                 # параметры элементов (соленоид); матрица — R11…, C1…
+
+
+def param_attr(attr):
+    """(ключ ядра, множитель значение/ключ, единицы) ручки-параметра или None: Bs (поле соленоида), ksol = QP·Bs
+    (KS соленоида), R11…R66 / C1…C6 / T111…T666 (матричный элемент)."""
+    import re
+    if attr == "Bs":
+        return "Bs", 1.0, "Тл"
+    if attr == "ksol":
+        import matrix_tracker as mt
+        return "Bs", float(mt.QP), "1/м"
+    if re.fullmatch(r"C[1-6]|R[1-6]{2}|T[1-6]{3}", attr):
+        return attr, 1.0, ""
+    return None
+
+
+def _param_default(key):
+    return 1.0 if key[0] == "R" and key[1] == key[2] else 0.0
 
 
 class _Base:
@@ -150,6 +169,33 @@ class ElementKnob(_Base):
             cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, t)]
         if cmds:
             self.ring.push_perturb(cmds)
+
+
+class ParamKnob(_Base):
+    """Параметр элементов members (ключ ядра element_params): транзитно (PARAM:<ключ> — RESET снимает, как ручки
+    k1…): поле соленоида Bs/ksol, элементы матрицы. get/set — по ring.element_params."""
+
+    def __init__(self, ring, attr: str, members: Sequence[int], name: str = "", names=None, relative=False):
+        pa = param_attr(attr)
+        if pa is None:
+            raise ValueError(f"параметр {attr!r}: Bs, ksol, R11…R66, C1…C6, T111…T666")
+        self.ring, self.attr = ring, attr
+        self.key, self.scale, self.unit = pa
+        self.members = np.asarray([int(j) for j in members], int)
+        if not len(self.members):
+            raise ValueError("ручка без элементов")
+        self.name = name or f"element.{attr}"
+        self.names = list(names) if names is not None else [f"#{j}" for j in self.members]
+        self.relative = bool(relative)
+        self._base = self._abs()
+
+    def _abs(self) -> np.ndarray:
+        p = self.ring.element_params()
+        return np.array([self.scale * float(p[j].get(self.key, _param_default(self.key))) for j in self.members])
+
+    def _put(self, target: np.ndarray) -> None:
+        t = np.asarray(target, float)
+        self.ring.push_perturb([(f"PARAM:{self.key}", int(j), float(x) / self.scale) for j, x in zip(self.members, t)])
 
 
 class CurrentKnob(_Base):
@@ -315,6 +361,9 @@ def knob(ring, spec: str, relative: Optional[bool] = None, idx=None):
         js, _ = idx.select(obj)
         return CurrentKnob(ring, current_attr(attr), js, name=s, names=idx.labels(js))
     rel = bool(relative)
+    if area == "element" and param_attr(attr) is not None:     # параметр элемента (соленоид, матрица)
+        js, _expand = idx.select(obj)
+        return ParamKnob(ring, attr, js, name=s, names=idx.labels(js), relative=rel)
     if area == "element":
         js, _expand = idx.select(obj)                     # [*] и группа — одна векторная ручка по элементам
         return ElementKnob(ring, attr, js, name=s, names=idx.labels(js), relative=rel)

@@ -47,7 +47,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
 
-KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot")
+KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot",
+         "solenoid", "matrix")
+_MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
+_FRINGE = {False: 0, None: 0, True: 3, "entry": 1, "exit": 2, "both": 3}
 NOT_MAGNETS = ("drift", "cavity", "srot")      # не становятся магнитами Machine (srot — поворот рамки, геометрия)
 TILT_SIGN = 1.0           # roll ядра = TILT_SIGN·TILT: квадруполь с TILT = π/4 ⇒ J₁ = −K₁ (сверено с MAD-X, тест)
 
@@ -80,6 +83,9 @@ class Element:
     device: str = ""
     aperture: Optional[tuple] = None       # камера: (форма ellipse|rect|none, ax, ay[, dx, dy]) — полуоси/сдвиг, м
     group: str = ""                        # группа (ондулятор): элементы с одним group — одно устройство
+    sol_ks: float = 0.0                    # соленоид: KS = Bs/(Bρ) (elegant SOLE, MAD-X SOLENOID), 1/м
+    fringe: int = 0                        # края квадруполя (жёсткий, Ли-Уайтинг): 1 вход, 2 выход, 3 оба (True)
+    params: Dict[str, float] = dataclasses.field(default_factory=dict)   # параметры ядра как есть (матрица C/R/T…)
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -90,6 +96,15 @@ class Element:
         self.ksl = {int(n): float(v) for n, v in self.ksl.items()}
         if any(n < 0 for n in list(self.knl) + list(self.ksl)):
             raise ValueError(f"{self.name}: порядок мультиполя < 0")
+        if isinstance(self.fringe, bool) or not isinstance(self.fringe, int):
+            if self.fringe not in _FRINGE:
+                raise ValueError(f"{self.name}: fringe — 0…3, True, 'entry', 'exit' или 'both'")
+            self.fringe = _FRINGE[self.fringe]
+        if not 0 <= self.fringe <= 3:
+            raise ValueError(f"{self.name}: fringe — 0 (нет), 1 (вход), 2 (выход), 3 (оба)")
+        self.params = {str(k): float(v) for k, v in self.params.items()}
+        if self.kind == "solenoid" and not self.L > 0:
+            raise ValueError(f"{self.name}: соленоид нулевой длины")
 
     @property
     def dev(self) -> str:
@@ -110,6 +125,35 @@ def Rotate(angle: float, name: str = "SROT") -> Element:
 
 
 SRot = Rotate
+
+
+def Solenoid(name, L, ks, **kw) -> Element:
+    """Соленоид: KS = Bs/(Bρ) (elegant SOLE, MAD-X SOLENOID), 1/м. Тело ядра — точное каноническое решение
+    (жёсткий край входит сам), связывает x и y."""
+    return Element(name, "solenoid", L, sol_ks=float(ks), **kw)
+
+
+def Matrix(name, L=0.0, R=None, C=None, T=None, **kw) -> Element:
+    """Матричный элемент (EMATRIX elegant, MATRIX MAD-X): z′ = C + R·z + Σ T_ijk z_j z_k по (x, px, y, py, δ) в
+    координатах SynchrotronSim; путь +L. R — 6×6 (столбец 5 — единичный: зависимость от продольной координаты не
+    поддержана), C — 6, T — 6×6×6 (полная сумма по j, k). Симплектичность — на совести задающего."""
+    import numpy as np
+    prm = {}
+    if R is not None:
+        R = np.asarray(R, float)
+        for i in range(6):
+            for j in range(6):
+                if R[i, j] != (1.0 if i == j else 0.0):
+                    prm[f"R{i + 1}{j + 1}"] = float(R[i, j])
+    if C is not None:
+        for i, v in enumerate(np.asarray(C, float)):
+            if v:
+                prm[f"C{i + 1}"] = float(v)
+    if T is not None:
+        T = np.asarray(T, float)
+        for i, j, k in zip(*np.nonzero(T)):
+            prm[f"T{i + 1}{j + 1}{k + 1}"] = float(T[i, j, k])
+    return Element(name, "matrix", L, params=prm, **kw)
 
 
 def Bend(name, L, angle, e1=0.0, e2=0.0, k1=0.0, k2=0.0, k3=0.0, lf1=0.0, lf2=0.0, **kw) -> Element:
@@ -517,7 +561,7 @@ class Lattice:
         lc_head = ["lattice_id", "instance_id", "device_type_id", "x", "y", "z", "yaw", "pitch", "roll", "arg_val",
                    "correct_coeff", "mat_B", "mat_G", "mat_S", "mat_O", "mat_Gv", "eff_length", "kind", "n_slices",
                    "edge1", "edge2", "lf1", "lf2"]
-        lc, cn, mp, cav, devs = [], [], [], [], {}
+        lc, cn, mp, cav, devs, prm_rows = [], [], [], [], {}, []
         with_tilt = (not self.planar) or any(e.tilt for e in self.elements if e.kind not in NOT_MAGNETS)
         if with_tilt:                                   # проектный крен — отдельным столбцом (строки — в опорной рамке)
             lc_head = lc_head + ["tilt"]
@@ -578,6 +622,14 @@ class Lattice:
                        f(-e.e1), f(-e.e2), f(e.lf1), f(e.lf2)])
             if with_tilt:
                 lc[-1].append(f(TILT_SIGN * e.tilt))
+            prm = {}                                   # параметры элемента для ядра (element_params)
+            if e.kind == "solenoid":
+                prm["Bs"] = e.sol_ks / QP              # поле, Тл (как mat_*: при суррогатной энергии)
+            if e.fringe:
+                prm["fringe"] = float(e.fringe)
+            prm.update(e.params)
+            for key, v in prm.items():
+                prm_rows.append([lid, str(iid), key, f(v)])
             cn.append([lid, str(iid), e.dev, str(iid - 1) if iid > 1 else "", ""])
             for n in sorted(set(normal) | set(skew)):
                 a, b = normal.get(n, 0.0), skew.get(n, 0.0)
@@ -613,6 +665,8 @@ class Lattice:
                                              "note", "volt_mv", "phase_deg", "harmonic"], "rows": cav}
         if mp:
             out["multipoles"] = {"header": ["lattice_id", "instance_id", "order", "normal", "skew"], "rows": mp}
+        if prm_rows:
+            out["element_params"] = {"header": ["lattice_id", "instance_id", "key", "value"], "rows": prm_rows}
         groups = self._groups(iid_of, geo, lid)
         if groups:
             out["element_groups"] = {"header": ["group_id", "lattice_id", "kind", "pivot_x", "pivot_y", "pivot_z", "yaw",
@@ -844,6 +898,7 @@ class Lattice:
 
 # ---------------------------------------------------------------------------------------------- машина → решётка
 _KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", "oct": "oct",
+            "solenoid": "solenoid", "matrix": "matrix",
             "multipole": "multipole", "kicker": "kicker", "corrector": "kicker", "monitor": "monitor",
             "marker": "marker"}
 
@@ -875,6 +930,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         out: List[Element] = []
         n = len(E)
         tilts = machine.element_tilts() if getattr(machine, "tilts", None) is not None else None
+        pdicts = machine.element_param_dicts() if hasattr(machine, "element_param_dicts") else [{}] * len(E)
         jumps = ring.frame_rolls() if tilts is not None else None   # плоскости поворота: скачок перед элементом j
         gaps = [float(s_in[0])] + [float(s_in[j] - s_out[j - 1]) for j in range(1, n)] + [C - float(s_out[-1])]
         cav_at: Dict[int, list] = {}                      # промежуток g (перед элементом g; n — хвост) → резонаторы
@@ -961,6 +1017,14 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                     if v:
                         knl[k_] = knl.get(k_, 0.0) + QP * v
             kw["knl"], kw["ksl"] = knl, ksl
+            pd = pdicts[j]
+            if "fringe" in pd:
+                kw["fringe"] = int(pd["fringe"])
+            if kind == "solenoid":
+                kw = dict(L=L, device=dev, tilt=kw["tilt"], sol_ks=QP * float(pd.get("Bs", 0.0)),
+                          n_slices=kw["n_slices"])
+            elif kind == "matrix":
+                kw = dict(L=L, device=dev, params={k: v for k, v in pd.items() if _MATRIX_KEY.fullmatch(k)})
             if kind in ("monitor", "marker"):
                 kw = dict(L=L, device=dev, tilt=kw["tilt"])
             if kind != "dipole":
@@ -990,11 +1054,12 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
             "MONI": "monitor", "HMON": "monitor", "VMON": "monitor", "MONITOR": "monitor",
             "MARK": "marker", "MARKER": "marker", "WATCH": "marker",
             "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity", "ROTATE": "srot", "SROT": "srot",
+            "SOLE": "solenoid", "SOLENOID": "solenoid", "EMATRIX": "matrix",
             "DRIF": "drift", "DRIFT": "drift", "EDRIFT": "drift", "CSRDRIFT": "drift", "LSCDRIFT": "drift"}
 # переносятся (прочие ненулевые — в report): силы, углы, грани, фриндж, наклон, кики, срезы, ВЧ
 _USED = {"L", "ANGLE", "K1", "K2", "K3", "J1", "J2", "J3", "E1", "E2", "TILT", "HGAP", "FINT", "FINT1", "FINT2",
          "EDGE1_EFFECTS", "EDGE2_EFFECTS", "HKICK", "VKICK", "KICK", "N_SLICES", "N_KICKS", "KNL", "ORDER", "VOLT",
-         "FREQ", "PHASE"}
+         "FREQ", "PHASE", "KS"}
 _HARMLESS = {"INTEGRATION_ORDER", "SYNCH_RAD", "ISR", "ISR1PART", "USE_RAD_DIST", "ADD_OPENING_ANGLE", "SQRT_ORDER",
              "NONLINEAR", "EXPANSION_ORDER", "GROUP", "EDGE_ORDER", "BORE", "CHANGE_P0", "N_BINS"}
 
@@ -1058,6 +1123,8 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         L = float(p.get("L", 0.0))
         return Element(name, "drift", L) if L else None
     for k, v in p.items():
+        if kind == "matrix" and _MATRIX_KEY.fullmatch(k):
+            continue
         if k not in _USED and k not in _HARMLESS and k not in ("type", "_str") and v:
             report[f"{typ}.{k}"] += 1
     for k in (p.get("_str") or {}):
@@ -1069,6 +1136,13 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         return Element(name, "srot", 0.0, tilt=float(p.get("TILT", p.get("ANGLE", 0.0))))
     if kind == "drift":
         return Element(name, "drift", L)
+    if kind == "solenoid":
+        if not L > 0:
+            report["SOLE нулевой длины"] += 1
+            return None
+        return Element(name, "solenoid", L, sol_ks=float(p.get("KS", 0.0)), n_slices=nsl)
+    if kind == "matrix":
+        return Element(name, "matrix", L, params=_ematrix_params(p, report))
     if kind == "marker":
         return Element(name, "marker", 0.0) if keep_markers else (Element(name, "drift", L) if L else None)
     if kind == "monitor":
@@ -1104,7 +1178,55 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
                            ksl=jn, tilt=tilt, n_slices=nsl) if (k1 or k2 or k3 or jn or L) else None
         return Element(name, "dipole", L, angle=ang, e1=e1, e2=e2, k1=k1, k2=k2, k3=k3, lf1=lf1, lf2=lf2, ksl=jn,
                        tilt=tilt, n_slices=nsl, hkick=hk, vkick=vk)
+    # края KQUAD elegant (EDGE1/2_EFFECTS) — мягкие, по интегралам краевого поля (I0P, I1P, …; без них эффект 0 —
+    # сверено): это другая модель, чем жёсткий край Ли-Уайтинга (fringe=True, ≡ pyAT FringeQuadEntrance), и она не
+    # переносится; интегралы, если заданы, попадают в report как непереносимые параметры
     return Element(name, kind, L, k1=k1, k2=k2, k3=k3, ksl=jn, tilt=tilt, n_slices=nsl, hkick=hk, vkick=vk)
+
+
+def _ematrix_params(p: dict, report) -> Dict[str, float]:
+    """EMATRIX elegant → параметры матричного элемента SynchrotronSim. У elegant незаданные Rij — НУЛИ (сверено;
+    диагональ задают явно). Линейная часть (C, R) — как есть (наклоны и канонические импульсы совпадают в первом
+    порядке; 5-я — путь у обоих). Второй порядок переводится из наклонов x′, y′ в импульсы px = x′(1+δ) (при C = 0 —
+    точно во втором порядке; при C ≠ 0 — приближение, в report). Столбец продольной координаты ядро не поддерживает:
+    он ставится единичным (в report, если у elegant иначе — в т. ч. незаданный R55)."""
+    import numpy as np
+    C = np.zeros(6); R = np.zeros((6, 6)); T = np.zeros((6, 6, 6)); hasT = False
+    for k, v in p.items():
+        if not _MATRIX_KEY.fullmatch(k) or not v:
+            continue
+        if k[0] == "C":
+            C[int(k[1]) - 1] = v
+        elif k[0] == "R":
+            R[int(k[1]) - 1, int(k[2]) - 1] = v
+        else:
+            T[int(k[1]) - 1, int(k[2]) - 1, int(k[3]) - 1] = v; hasT = True
+    # наклоны → канонические импульсы во втором порядке (уже линейная R даёт члены x·δ: px = x′(1+δ))
+    Tn = T.copy()
+    for i in range(6):                                         # вход: x′ = px − px·δ
+        for j in (1, 3):
+            Tn[i, j, 5] -= R[i, j]
+    for i in (1, 3):                                           # выход: px = x′·(1 + δ_вых), δ_вых = R6·z
+        for j in range(6):
+            for q in range(6):
+                Tn[i, j, q] += R[i, j] * R[5, q]
+    if np.any(C) and np.any(Tn != T):
+        report["EMATRIX: при C ≠ 0 перевод наклонов во втором порядке приближённый"] += 1
+    T = Tn
+    if np.any(R[:, 4] != np.eye(6)[:, 4]):
+        report["EMATRIX: зависимость от продольной координаты (Ri5) — не перенесена"] += 1
+        R[:, 4] = np.eye(6)[:, 4]
+    out = {}
+    for i in range(6):
+        if C[i]:
+            out[f"C{i + 1}"] = float(C[i])
+        for j in range(6):
+            if R[i, j] != (1.0 if i == j else 0.0):
+                out[f"R{i + 1}{j + 1}"] = float(R[i, j])
+            for q in range(6):
+                if T[i, j, q] and j != 4 and q != 4:
+                    out[f"T{i + 1}{j + 1}{q + 1}"] = float(T[i, j, q])
+    return out
 
 
 def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,

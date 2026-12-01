@@ -146,6 +146,21 @@ def mpole_cmds(mpoles):
     return [(mp_command(n, sk), int(j), float(v)) for j, n, sk, v in mpoles]
 
 
+def _matrix_of(pr):
+    """Параметры матричного элемента (C1…, R11…, T111…) → (C (6,), R (6, 6), T (6, 6, 6) | None)."""
+    C = np.zeros(6); R = np.eye(6); T = None
+    for k, v in pr.items():
+        if k[0] == "C" and len(k) == 2:
+            C[int(k[1]) - 1] = v
+        elif k[0] == "R" and len(k) == 3:
+            R[int(k[1]) - 1, int(k[2]) - 1] = v
+        elif k[0] == "T" and len(k) == 4:
+            if T is None:
+                T = np.zeros((6, 6, 6))
+            T[int(k[1]) - 1, int(k[2]) - 1, int(k[3]) - 1] = v
+    return C, R, T
+
+
 def parse_multipoles(flat, n):
     """Плоский ответ MPOLES/Ring.multipoles_flat → [(K, J)] по узлам: несвёрнутая часть мультиполей (MAD-X Kₙ, Jₙ;
     свёрнутые нормальные 1–3 и скью-1 — в k1/k2/k3/ks описания)."""
@@ -267,6 +282,9 @@ class _PipeBackend:
 
     # ---- операции ---------------------------------------------------------------------------------
     def cmd(self, cmd, j, v):
+        if cmd.startswith("PARAM:"):                                 # параметр элемента транзитно (ручки, отклик)
+            self._text(f"PARAMT {int(j)} {cmd[6:]} {float(v)!r}")
+            return
         self._text(f"{cmd} {j} {v!r}")
 
     def reset(self):
@@ -284,6 +302,9 @@ class _PipeBackend:
     def cavity(self, cid, v, ph, h):
         f = lambda x: "nan" if x is None else repr(float(x))
         self._text(f"CAV {cid} {f(v)} {f(ph)} {f(h)}")
+
+    def param(self, j, key, v):
+        self._text(f"PARAM {int(j)} {key} {float(v)!r}")
 
     def finish(self, d):
         self._text("FINISH " + ("nan" if d is None else repr(float(d))))
@@ -433,6 +454,9 @@ class _ExtBackend:
         self.s_in, self.s_out, self.kinds, self.names = x.s_in, x.s_out, list(x.kinds), list(x.names)
 
     def cmd(self, cmd, j, v):
+        if cmd.startswith("PARAM:"):                                 # параметр элемента транзитно (ручки, отклик)
+            self.x._r.set_param_live(int(j), cmd[6:], float(v))
+            return
         c = MISALIGN.get(cmd)
         if c is not None:                                            # живое рассогласование DX…DROLL
             self.x._r.misalign(int(j), c, float(v))
@@ -459,6 +483,9 @@ class _ExtBackend:
         nan = float("nan")
         self.x._r.set_cavity(str(cid), nan if v is None else float(v), nan if ph is None else float(ph),
                              nan if h is None else float(h))
+
+    def param(self, j, key, v):
+        self.x._r.set_param(int(j), str(key), float(v))
 
     def finish(self, d):
         self.x._r.set_finish(float("nan") if d is None else float(d))
@@ -635,6 +662,8 @@ class CppRing:
             self._send_kickers()
         for cid, (v, ph, h) in dict(getattr(self, "_cav_over", {})).items():   # свои параметры резонаторов
             self._be.cavity(cid, v, ph, h)
+        for (j, key), v in dict(getattr(self, "_param_over", {})).items():   # параметры элементов на ходу
+            self._be.param(j, key, v)
         if any(w is not None for w in self.rf_mod):
             self._send_rf_mod()
         if not _is_db(self.apertures_spec):                          # явные камеры или None («снять») — обоим бэкендам
@@ -693,6 +722,32 @@ class CppRing:
         self._cav_over = dict(getattr(self, "_cav_over", {}), **{str(cavity_id): new})
         self._py = None
         return self
+
+    def set_param(self, j, key, value):
+        """Параметр элемента j на ходу — ключи ядра (src/matrix_core.h Element::setParam): Bs — поле соленоида, Тл;
+        fringe — края квадруполя 0…3; C1…C6, R11…R66, T111…T666 — матричный элемент. Переживает RESET и копии;
+        аналитика (ring_matrix, ring_map) видит новое значение. Возврат self."""
+        j = int(j)
+        if not 0 <= j < self.n_mag:
+            raise ValueError(f"set_param: нет магнита #{j} (магнитов {self.n_mag})")
+        self._be.param(j, str(key), float(value))
+        d = dict(getattr(self, "_param_over", {}))
+        d[(j, str(key))] = float(value)
+        self._param_over = d
+        self._py = None
+        return self
+
+    def element_params(self, j=None):
+        """Параметры элемента j (или список по всем): из машины (element_params) + заданные на ходу (set_param)."""
+        base = (self.machine.element_param_dicts() if hasattr(self.machine, "element_param_dicts")
+                else [{} for _ in range(self.n_mag)])
+        out = [dict(d) for d in base]
+        for (jj, k), v in getattr(self, "_param_over", {}).items():
+            out[jj][k] = v
+        for cmd, jj, v in list(self._perturb) + list(self._transient):   # транзитные PARAM:<ключ> (ручки, отклик)
+            if str(cmd).startswith("PARAM:"):
+                out[int(jj)][str(cmd)[6:]] = float(v)
+        return out if j is None else out[int(j)]
 
     def set_energy(self, mev):
         """Опорная энергия на ходу, МэВ (подъём энергии — synchrotronsim.ramp): СИ изгибов, удар ВЧ, β(δ) часов и
@@ -1055,6 +1110,7 @@ class CppRing:
         if len(E) != n or [str(d) or "-" for d in E.device_type] != [str(d) or "-" for d in self.names]:
             raise RuntimeError("порядок магнитов модели Machine и C++-ядра разошёлся")   # не геометрия — индексы
         nsl_default = (self.settings.n_slices if self.settings is not None else mt.Settings().n_slices)
+        prm = self.element_params()
         weak = os.environ.get("SS_WEAK_FOCUS", "") == "1"
         ydk = mt._yoshida(self.order)
         mags = []
@@ -1093,6 +1149,11 @@ class CppRing:
                 m.entry_pt, m.exit_pt = m.fr_in[0], m.fr_out[0]
             m.same_plane_as_prev = bool(D["same_plane_as_prev"][j])
             m.row_tilt = float(self.row_tilt[j])           # строки аналитики — в опорной рамке
+            pr = prm[j]                                     # параметры элемента (машина + set_param)
+            m.params = pr
+            m.qfringe = int(pr.get("fringe", 0))
+            m.sol_ks = float(mt.QP) * float(pr["Bs"]) if kind == "solenoid" and "Bs" in pr else 0.0
+            m.mat = _matrix_of(pr) if kind == "matrix" else None
             # гор. кик «ящика» (не изгиб, без поля — корректор) = его θ0 box-тела, как ra.kicked; у изгиба и
             # полевого элемента θ0 не трогается (у изгиба это кривизна h для ring_matrix), кик — в hkick/vkick
             boxed = bool(m.hkick) and not m.sector and not m.kick_sector
@@ -1101,7 +1162,7 @@ class CppRing:
             if not boxed and th and any((m.k1, m.k1v, m.k2, m.k3, m.kEdge1, m.kEdge2)):
                 m.xref, m.xref_in, m.xref_out = m._ref_bow()
             m.nonzero = m.mp_on or any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
-                                                            m.kEdge2, m.wkfoc))
+                                                            m.kEdge2, m.wkfoc)) or bool(m.sol_ks) or m.mat is not None
             mags.append(m)
         r = object.__new__(ra.Ring)
         r.mags = mags
@@ -1253,8 +1314,8 @@ class CppRing:
         """Доложить команды ядра [(cmd, j, v)] поверх текущего состояния БЕЗ RESET (транзитные: следующий
         apply_perturb их сбросит). Аддитивные DK/DKV/DSK/DK2/DK3 прибавляют, остальные (KICK, VKICK, BSCALE, FSE,
         DX…DROLL) задают. Возврат self."""
-        new = [(str(c).upper(), int(j), float(v)) for c, j, v in cmds]
-        bad = [c for c, _, _ in new if c not in self.PUSHABLE and mp_cmd(c) is None]
+        new = [(str(c) if str(c).startswith("PARAM:") else str(c).upper(), int(j), float(v)) for c, j, v in cmds]
+        bad = [c for c, _, _ in new if c not in self.PUSHABLE and mp_cmd(c) is None and not c.startswith("PARAM:")]
         if bad:
             raise ValueError(f"push_perturb: команда {bad[0]} не поддержана (допустимы {', '.join(self.PUSHABLE)})")
         self._push_transient(new)

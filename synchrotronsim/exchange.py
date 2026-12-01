@@ -77,6 +77,15 @@ def element_list(ring, gap_tol=1e-9):
         name = f"{str(m.dev or m.kind).upper()}_{j:05d}".replace(".", "_").replace("-", "_")
         nsl = int(getattr(m, "_nsl_sector", 0) or getattr(m, "nsl", 1) or 1)
         K, J = _spectrum(m)
+        if getattr(m, "sol_ks", 0.0):
+            out.append(dict(type="solenoid", name=name, L=L, ks=float(m.sol_ks), nsl=nsl, j=j, kind=m.kind,
+                            tilt=float(tilt[j])))
+            continue
+        if getattr(m, "mat", None) is not None:
+            Cm, Rm, Tm = m.mat
+            out.append(dict(type="matrix", name=name, L=L, C=np.asarray(Cm, float), R=np.asarray(Rm, float),
+                            T=None if Tm is None else np.asarray(Tm, float), j=j, kind=m.kind, tilt=float(tilt[j])))
+            continue
         if m.sector:
             ang = -float(m.theta0)
             fg = 1.0                                                  # FullGap — условная; FINT = lf/FullGap
@@ -91,7 +100,8 @@ def element_list(ring, gap_tol=1e-9):
             if m.k1v != m.k1:
                 raise ValueError(f"{name}: K1v ≠ K1 — несимметричный градиент нельзя передать мультиполем")
             out.append(dict(type="mult", name=name, L=L, k1=float(m.k1), k2=float(m.k2), k3=float(m.k3),
-                            ks=float(m.ks), K=K, J=J, nsl=nsl, j=j, kind=m.kind, tilt=float(tilt[j])))
+                            ks=float(m.ks), K=K, J=J, nsl=nsl, j=j, kind=m.kind, tilt=float(tilt[j]),
+                            fringe=int(getattr(m, "qfringe", 0) or 0)))
         else:
             out.append(dict(type="drift", name=name, L=L, j=j, kind=m.kind))
     drift(float(ring.circumference) - s_out[-1], "D_TAIL")
@@ -123,9 +133,21 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
         elif e["type"] == "thin":
             PB, PA = _polynom(e["K"]), _polynom(e["J"])
             els.append(at.ThinMultipole(e["name"], PA, PB, MaxOrder=len(PB) - 1, PassMethod="ThinMPolePass"))
+        elif e["type"] == "solenoid":                          # pyAT: K = Bs/(Bρ) = ks (сверено), линейный проход
+            els.append(at.Element(e["name"], Length=e["L"], K=e["ks"], PassMethod="SolenoidLinearPass"))
+        elif e["type"] == "matrix":                            # pyAT: (x, px, y, py, δ, ct); только линейная часть
+            P = [0, 1, 2, 3, 5, 4]
+            m66 = e["R"][np.ix_(P, P)]
+            el = at.M66(e["name"], m66=m66)
+            el.Length = e["L"]
+            els.append(el)
         else:
             PB, PA = _polynom(e["K"]), _polynom(e["J"])
-            els.append(at.Multipole(e["name"], e["L"], PA, PB, MaxOrder=len(PB) - 1, NumIntSteps=n, PassMethod=pm))
+            fr = int(e.get("fringe", 0) or 0)
+            el = at.Multipole(e["name"], e["L"], PA, PB, MaxOrder=len(PB) - 1, NumIntSteps=n, PassMethod=pm)
+            if fr:                                             # жёсткий край Ли-Уайтинга (как ядро): атрибуты AT
+                el.FringeQuadEntrance, el.FringeQuadExit = int(bool(fr & 1)), int(bool(fr & 2))
+            els.append(el)
     C = float(ring.circumference)
     if rf:
         h = float(rf["harmonic"])
@@ -158,6 +180,26 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         if e["type"] == "drift":
             s += e["L"]                                              # дрейфы MAD-X строит сам по позициям
             continue
+        if e["type"] == "solenoid":
+            lines.append(f"{nm}: solenoid, l={e['L']!r}, ks={e['ks']!r};")
+            seq_items.append(f"  {nm}, at={s!r};")
+            s += e["L"]
+            continue
+        if e["type"] == "matrix":                                    # MAD-X: t = −путь ⇒ знак 5-й строки
+            sg = np.array([1, 1, 1, 1, -1, 1.0])
+            parts = [f"l={e['L']!r}"]
+            parts += [f"kick{i + 1}={sg[i] * e['C'][i]!r}" for i in range(6) if e["C"][i]]
+            parts += [f"rm{i + 1}{j + 1}={sg[i] * sg[j] * e['R'][i, j]!r}" for i in range(6) for j in range(6)
+                      if e["R"][i, j] != (1.0 if i == j else 0.0)]
+            if e["T"] is not None:
+                parts += [f"tm{i + 1}{j + 1}{k + 1}={sg[i] * sg[j] * sg[k] * e['T'][i, j, k]!r}"
+                          for i in range(6) for j in range(6) for k in range(6) if e["T"][i, j, k]]
+            lines.append(f"{nm}: matrix, {', '.join(parts)};")
+            seq_items.append(f"  {nm}, at={s!r};")
+            s += e["L"]
+            continue
+        if e.get("fringe"):
+            lines.append(f"! {nm}: края квадруполя (жёсткие) — в толстом квадруполе MAD-X без PTC не передаются")
         if e["type"] == "thin":                                      # тонкий мультиполь: knl/ksl = KₙL/JₙL
             knl = ", ".join(repr(float(v)) for v in e["K"]); ksl = ", ".join(repr(float(v)) for v in e["J"])
             lines.append(f"{nm}: multipole, knl={{{knl}}}, ksl={{{ksl}}}{tl};")

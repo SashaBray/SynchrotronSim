@@ -97,6 +97,26 @@ def _edges(m):
     return edge(m.kEdge1, edge_kv(m, 1)), edge(m.kEdge2, edge_kv(m, 2))
 
 
+def solenoid(L, ks):
+    """Линейная матрица соленоида (δ = 0): k = ks/2, φ = 2kL; π = (px + k·y, py − k·x) вращается на φ —
+    линеаризация тела ядра body_solenoid (жёсткий край входит: канонические координаты)."""
+    k = 0.5 * float(ks)
+    R = np.eye(6)
+    if k == 0.0:
+        R[0, 1] = R[2, 3] = L
+        return R
+    c, s_ = math.cos(2 * k * L), math.sin(2 * k * L)
+    for col in range(4):
+        z = np.zeros(4); z[col] = 1.0
+        x, px, y, py = z
+        pix, piy = px + k * y, py - k * x
+        x1 = x + (pix * s_ + piy * (1 - c)) / (2 * k)
+        y1 = y + (piy * s_ - pix * (1 - c)) / (2 * k)
+        pix1, piy1 = pix * c + piy * s_, piy * c - pix * s_
+        R[:4, col] = [x1, pix1 - k * y1, y1, piy1 + k * x1]
+    return R
+
+
 def element_matrix(m):
     """(C, R) элемента решётки SynchrotronSim по его физкоэффициентам.
 
@@ -110,6 +130,12 @@ def element_matrix(m):
                            "ДО импорта matrix_tracker")
     L = float(getattr(m, "Leff", 0.0) or 0.0)
     C = np.array([0.0, 0.0, 0.0, 0.0, L, 0.0])          # путь опорной частицы (пятая координата — абсолютная)
+    mat = getattr(m, "mat", None)
+    if mat is not None:                                 # матричный элемент: линейная часть (T — нелинейность)
+        Cm, Rm, _ = mat
+        return C + np.asarray(Cm, float), np.asarray(Rm, float).copy()
+    if getattr(m, "sol_ks", 0.0):                       # соленоид (связь x–y)
+        return C, solenoid(L, m.sol_ks)
     if L <= 0 or not getattr(m, "nonzero", False):
         return C, drift(L)
     if getattr(m, "sector", False):                    # изгиб: h > 0 в рамке ядра (rho0 = −Leff/θ0)

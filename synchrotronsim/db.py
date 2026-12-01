@@ -271,7 +271,29 @@ class Repository:
             groups=self._groups(lat), cavities=self._cavities(lat), kickers=self._kickers(lat),
             bpms=self._bpms(lat), screens=self._screens(lat), meta=self._meta(int(lat)),
             apertures=self._apertures(lat), multipoles=self._multipoles(lc, rows, lat),
-            tilts=self._tilts(lc, rows), source=self.overlay_dir or self.tables_dir)
+            tilts=self._tilts(lc, rows), params=self._params(lat, rows, lc),
+            source=self.overlay_dir or self.tables_dir)
+
+    def _params(self, lat: str, rows, lc: Table):
+        """Параметры элементов (необязательная таблица `element_params`: lattice_id;instance_id;key;value): по
+        обмоткам в порядке обхода, у обмотки — в порядке файла. Нет таблицы/строк ⇒ None."""
+        from .model import ParamTable
+        t = self.table("element_params", required=False)
+        by: Dict[str, list] = {}
+        for r in t.where("lattice_id", lat):
+            by.setdefault(t.cell(r, "instance_id").strip(), []).append(
+                (t.cell(r, "key").strip(), float(t.cell(r, "value").strip().replace(",", "."))))
+        if not by:
+            return None
+        ids, keys, vals = [], [], []
+        for r in rows:
+            iid = lc.cell(r, "instance_id")
+            for k, v in by.pop(iid, ()):
+                ids.append(iid); keys.append(k); vals.append(v)
+        if by:
+            raise ValueError(f"{t.path}: instance_id {sorted(by)[:5]} нет в решётке {lat}")
+        return ParamTable(instance_id=np.array(ids, dtype=object), key=np.array(keys, dtype=object),
+                          value=np.array(vals, float))
 
     @staticmethod
     def _tilts(lc: Table, rows):

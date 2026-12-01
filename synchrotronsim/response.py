@@ -102,6 +102,10 @@ def _element_attr(attr):
     K₀ — 1e-5 1/м (≈ кик 2e-6 рад на 0,2 м), K₁ — 1e-3, Kₙ — 10ⁿ⁻² (n ≥ 2: совпадает с k2 = 1, k3 = 10)."""
     if attr in ELEMENT_ATTRS:
         return ELEMENT_ATTRS[attr]
+    from .knobs import param_attr
+    pa = param_attr(attr)
+    if pa is not None:                                    # параметр элемента: соленоид Bs/ksol, матрица R/C/T
+        return ({"Bs": 1e-4, "ksol": 1e-3}.get(attr, 1e-5), pa[2])
     if _current_attr(attr):
         return (CURRENT_STEP, "А")
     mp = _mp_attr(attr)
@@ -384,6 +388,16 @@ def _gap_from_scale(f, fn, lo=1.0, hi=200.0):
 def _element_knob(name, js, attr, ring, sv, mags, step):
     js = tuple(int(j) for j in js)
     unit = _element_attr(attr)[1]
+    from .knobs import param_attr, _param_default
+    pa = param_attr(attr)
+    if pa is not None:                                   # параметр элемента — транзитно PARAM:<ключ> (база + v)
+        key, scale, _ = pa
+        pr = ring.element_params()
+        base = {j: float(pr[j].get(key, _param_default(key))) for j in js}
+
+        def apply(r, v, js=js, key=key, scale=scale, base=base):
+            r.push_perturb([(f"PARAM:{key}", j, base[j] + v / scale) for j in js])
+        return Knob(name, apply, step, unit)
     w = _current_attr(attr)
     if w is not None:                                    # ток обмотки корректора: все компоненты по линейной модели
         from . import corrector as cr

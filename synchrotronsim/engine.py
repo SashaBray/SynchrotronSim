@@ -81,6 +81,9 @@ def line_spec(machine):
     ptr, mn, ms = machine.element_multipoles() if hasattr(machine, "element_multipoles") else (None, None, None)
     if ptr is not None:                                  # мультиполи сверх mat_* (CSR, единицы mat_*)
         d["mp_ptr"] = [int(v) for v in ptr]; d["mp_n"] = f(mn); d["mp_s"] = f(ms)
+    pp, pk, pv = machine.element_params() if hasattr(machine, "element_params") else (None, None, None)
+    if pp is not None:                                   # параметры элементов (соленоид, матрица, края…)
+        d["pr_ptr"] = [int(v) for v in pp]; d["pr_key"] = [str(k) for k in pk]; d["pr_val"] = [float(v) for v in pv]
     return d
 
 

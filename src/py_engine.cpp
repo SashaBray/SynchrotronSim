@@ -80,6 +80,11 @@ std::shared_ptr<const mc::LineSpec> spec_of(const nb::dict& d) {
     L->S = col_of(d, "S", n); L->O = col_of(d, "O", n);
     L->e1 = col_of(d, "e1", n); L->e2 = col_of(d, "e2", n); L->lf1 = col_of(d, "lf1", n); L->lf2 = col_of(d, "lf2", n);
     L->nsl_box = nb::cast<std::vector<int>>(d["nsl_box"]);
+    if (d.contains("pr_ptr")) {                    // параметры элементов (необязательно): CSR ключ/значение
+        L->pr_ptr = nb::cast<std::vector<int>>(d["pr_ptr"]);
+        L->pr_key = nb::cast<std::vector<std::string>>(d["pr_key"]);
+        L->pr_val = nb::cast<std::vector<double>>(d["pr_val"]);
+    }
     if (d.contains("mp_ptr")) {                    // мультиполи (необязательно): CSR в единицах mat_*
         L->mp_ptr = nb::cast<std::vector<int>>(d["mp_ptr"]);
         if (!L->mp_ptr.empty()) {
@@ -200,6 +205,7 @@ struct Ring {
         auto cs = R.cav_spec;                                        // параметры резонаторов (CAV) переживают RESET
         mc::RfMod rm = R.rfmod;                                     // модуляция ВЧ — как ВЧ, переживает RESET
         auto km = R.kmaps;
+        auto pm = R.params;                                         // параметры элементов (PARAM) переживают RESET
         R = s.R;
         R.requests = rq; R.cfg = cfg; R.threads = th; R.rfmod = std::move(rm);
         R.updateRf();
@@ -208,6 +214,10 @@ struct Ring {
         R.kmaps = km;                                                  // кик-карты переживают откат
         for (auto& kv : R.kmaps)
             if (kv.first >= 0 && kv.first < (int)R.mags.size()) R.mags[kv.first].phys.kmap = kv.second;
+        R.params = pm;
+        for (auto& kv : R.params)
+            if (kv.first >= 0 && kv.first < (int)R.mags.size())
+                for (auto& q : kv.second) R.mags[kv.first].phys.setParam(q.first, q.second);
         R.pieces_stale = true;
         bool fin_changed = !(std::isnan(R.cfg.finish) && std::isnan(s.R.cfg.finish)) && !(R.cfg.finish == s.R.cfg.finish);
         if (fin_changed) R.placePlanes();                            // линия/финиш (cfg) — поверх снимка
@@ -378,6 +388,12 @@ struct Ring {
     void set_cavity(const std::string& id, double v, double ph, double hc) {
         std::lock_guard<std::mutex> g(mu); R.setCavity(id, v, ph, hc);
     }
+    void set_param(int j, const std::string& key, double v) {
+        std::lock_guard<std::mutex> g(mu); R.setParam(j, key, v);
+    }
+    void set_param_live(int j, const std::string& key, double v) {
+        std::lock_guard<std::mutex> g(mu); R.setParamLive(j, key, v);
+    }
     void set_finish(double d) {
         std::lock_guard<std::mutex> g(mu); R.setFinish(d);
     }
@@ -537,6 +553,10 @@ NB_MODULE(_engine, m) {
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
         .def("set_kickmap", &Ring::set_kickmap, "j"_a, "x"_a, "y"_a, "kx"_a, "ky"_a, "kx1"_a, "ky1"_a, "nslice"_a,
              "кик-карта ИД на магните j (таблицы в рад, ny·nx); пустой x — снять")
+        .def("set_param_live", &Ring::set_param_live, "j"_a, "key"_a, "value"_a,
+             "Параметр элемента j транзитно (RESET снимает) — ручки и отклик")
+        .def("set_param", &Ring::set_param, "j"_a, "key"_a, "value"_a,
+             "Параметр элемента j на ходу (Bs, fringe, C/R/T…); переживает RESET")
         .def("set_cavity", &Ring::set_cavity, "id"_a, "volt_mv"_a, "phase_deg"_a, "harmonic"_a,
              "свои параметры резонатора id (NaN — общие ВЧ); переживает RESET")
         .def("set_finish", &Ring::set_finish, "d"_a,

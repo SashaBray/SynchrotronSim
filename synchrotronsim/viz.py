@@ -33,9 +33,9 @@ os.environ.setdefault("SS_SECTOR", "1")       # секторное тело из
 
 KIND_COLORS = {"quad": "#4e79a7", "dipole": "#e15759", "dq": "#f28e2b", "sext": "#59a14f", "oct": "#b07aa1",
                "multipole": "#76b7b2", "kicker": "#9c755f", "corrector": "#9c755f", "monitor": "#bab0ac",
-               "marker": "#d0d0d0"}
+               "marker": "#d0d0d0", "solenoid": "#edc948", "matrix": "#ff9da7"}
 KIND_SIZE = {"quad": 0.24, "dipole": 0.30, "dq": 0.30, "sext": 0.20, "oct": 0.18, "multipole": 0.18,
-             "kicker": 0.14, "corrector": 0.14, "monitor": 0.06, "marker": 0.04}
+             "kicker": 0.14, "corrector": 0.14, "monitor": 0.06, "marker": 0.04, "solenoid": 0.30, "matrix": 0.16}
 PARTICLE_COLORS = ("#d62728", "#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2")
 
 

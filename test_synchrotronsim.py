@@ -12098,5 +12098,255 @@ class TestRotatePlanes(unittest.TestCase):
             self.assertAlmostEqual(q[1], nu[1], delta=3e-5)
 
 
+def _elegant_track_line(defs, names, Z, E=3000.0, tag="ss_trk"):
+    """Частицы Z (n, 6) SynchrotronSim через линию elegant: определения defs, линия names → выход (n, 6) в
+    координатах SynchrotronSim (pCentral — самого elegant)."""
+    import elegant_diag as ed
+    os.makedirs(ed.DIAG, exist_ok=True)
+    with open(os.path.join(ed.DIAG, tag + ".lte"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
+    pc = E / ed.elegant_me(tag + ".lte", "L", E)
+    ed.write_particles(tag + "_in.sdds", ed.to_elegant(Z), e_mev=E, pc=pc)
+    ed.run(tag + ".ele", f'&run_setup lattice="{tag}.lte", use_beamline="L", p_central_mev={E!r}, '
+           f'output="{tag}.out", default_order=3 &end\n&run_control &end\n'
+           f'&sdds_beam input="{tag}_in.sdds" &end\n&track &end\n')
+    c = ed.columns(tag + ".out", ["x", "xp", "y", "yp", "t", "p", "particleID"])
+    o = np.argsort(c["particleID"])
+    pc_ = pc if pc else E / ed.ME_MEV
+    el = np.stack([c["x"][o], c["xp"][o], c["y"][o], c["yp"][o], c["t"][o], c["p"][o] / pc_ - 1.0], 1)
+    return ed.from_elegant(el)
+
+
+class TestSolenoidMatrixFringe(unittest.TestCase):
+    """Новые элементы, фаза 1: соленоид (точное каноническое тело, связь x–y), матричный элемент (C + R·z + T·z·z),
+    жёсткие края квадруполя (Ли-Уайтинг/Форест). Параметры элементов — таблица element_params (Machine.params,
+    документ, оба бэкенда), set_param на ходу; аналитика ring_matrix и ring_map; сверка с elegant и pyAT."""
+
+    def _ring(self, lat, lid, nsl=8, backend="ext"):
+        import ring_cpp as rc
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=float(lat.energy_mev), nsl=nsl, apertures=None,
+                       backend=backend)
+        self.addCleanup(r.close)
+        return r
+
+    @staticmethod
+    def _line(els, E=3000.0):
+        from synchrotronsim import lattice as lt
+        return lt.Lattice("p1", els, energy_mev=E, line=True)
+
+    def test_solenoid_exact_body_symplectic_linear(self):
+        import ring_analysis as ra, ring_matrix as rm
+        from synchrotronsim import lattice as lt
+        lat = self._line([lt.Drift(0.3), lt.Solenoid("SOL", 0.5, 1.2), lt.Drift(0.3)])
+        r = self._ring(lat, 2201, nsl=8)
+        z0 = np.array([1e-3, 2e-4, -5e-4, 1e-4, 0.0, 0.0])
+        _, M = ra.one_turn_matrix(r, orbit=z0)
+        J = np.array([[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 0, 1], [0, 0, -1, 0]], float)
+        A = M[:4, :4]
+        np.testing.assert_allclose(A.T @ J @ A, J, atol=1e-9)             # симплектично (точное тело)
+        R = ra.transfer_matrices(r)[1][-1]
+        Ran = rm.drift(0.3) @ rm.solenoid(0.5, 1.2) @ rm.drift(0.3)
+        np.testing.assert_allclose(R[:4, :4], Ran[:4, :4], atol=1e-9)    # линейная часть ≡ аналитике
+        self.assertGreater(abs(R[0, 2]), 1e-3)                            # связь x–y
+        r0 = self._ring(self._line([lt.Drift(0.3), lt.Solenoid("SOL", 0.5, 0.0), lt.Drift(0.3)]), 2202)
+        r0 = self._ring(self._line([lt.Drift(0.3), lt.Solenoid("SOL", 0.5, 0.0), lt.Drift(0.3), lt.Monitor("M")]),
+                        2209)
+        r1 = self._ring(self._line([lt.Drift(1.1), lt.Monitor("M")]), 2203)
+        Z = np.array([[1e-3, 2e-4, -5e-4, 1e-4, 0.0, 1e-3]])
+        np.testing.assert_allclose(r0.track(Z, 1), r1.track(Z, 1), atol=1e-16)   # ks = 0 — дрейф
+
+    def test_solenoid_params_live_reset_clone_backends_documents(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.documents import save_machine, load_machine
+        lat = self._line([lt.Drift(0.3), lt.Solenoid("SOL", 0.5, 1.2), lt.Drift(0.3), lt.Quad("Q", 0.2, 1.0, fringe=True),
+                          lt.Drift(0.3)])
+        t = lat.tables(2204)
+        self.assertEqual([r[2] for r in t["element_params"]["rows"]], ["Bs", "fringe"])
+        m = lat.machine(2204)
+        self.assertIsNotNone(m.params)
+        r = self._ring(lat, 2204)
+        Z = np.array([[1e-3, 2e-4, -5e-4, 1e-4, 0.0, 1e-3]])
+        z1 = r.track(Z, 1)
+        tmp = tempfile.mkdtemp(prefix="ss_p1_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(tmp, lattice_id=2204)
+        import ring_cpp as rc
+        rp = rc.CppRing(lattice=2204, ws=tmp + os.sep, design_mev=3000.0, nsl=8, apertures=None, backend="pipe",
+                        start_before_first_m=0.3, finish_m=0.3)
+        self.addCleanup(rp.close)
+        np.testing.assert_array_equal(rp.track(Z, 1), z1)                 # CSV-путь ≡ массивы
+        save_machine(m, os.path.join(tmp, "m.ssmachine"))
+        m2 = load_machine(os.path.join(tmp, "m.ssmachine"))
+        self.assertEqual(m2.fingerprint, m.fingerprint)
+        r2 = self._ring(lat, 2205)
+        r2.set_param(0, "Bs", 2.0 * r2.element_params(0)["Bs"])          # поле ×2 на ходу
+        ref = self._ring(self._line([lt.Drift(0.3), lt.Solenoid("SOL", 0.5, 2.4), lt.Drift(0.3),
+                                     lt.Quad("Q", 0.2, 1.0, fringe=True), lt.Drift(0.3)]), 2206)
+        np.testing.assert_allclose(r2.track(Z, 1), ref.track(Z, 1), atol=1e-15)
+        r2.apply_perturb()                                                # RESET — параметр остаётся
+        np.testing.assert_allclose(r2.track(Z, 1), ref.track(Z, 1), atol=1e-15)
+        np.testing.assert_allclose(r2.clone().track(Z, 1), ref.track(Z, 1), atol=1e-15)
+        with self.assertRaises(Exception):
+            r2.set_param(3, "Bs", 1.0)                                     # Bs — только у соленоида
+        back = lt.from_machine(m)
+        sol = next(e for e in back.elements if e.kind == "solenoid")
+        self.assertAlmostEqual(sol.sol_ks, 1.2, delta=1e-12)
+        self.assertEqual(next(e for e in back.elements if e.kind == "quad").fringe, 3)
+
+    def test_matrix_element_and_ematrix_import(self):
+        import tempfile, shutil, ring_analysis as ra, ring_matrix as rm, ring_map as rmap
+        from synchrotronsim import lattice as lt
+        R = np.eye(6); R[1, 0] = -0.5; R[3, 2] = 0.3; R[4, 5] = 0.01; R[0, 5] = 0.02
+        C = np.zeros(6); C[1] = 1e-5
+        T = np.zeros((6, 6, 6)); T[1, 0, 0] = 2.0
+        lat = self._line([lt.Drift(0.2), lt.Matrix("M", 0.4, R=R, C=C, T=T), lt.Drift(0.2)])
+        r = self._ring(lat, 2207)
+        z = np.array([1e-3, 0.0, 2e-3, 0.0, 0.0, 1e-3])
+        out = r.track(z[None], 1)[0]
+        zin = z.copy()
+        zin[0] += 0.2 * 0; mid = r._be.track_elements(r._states(z[None]), 0)[0, 0]   # выход матрицы
+        zd = z.copy()                                                     # вход матрицы: дрейф 0,2 при px = py = 0
+        exp = C + R @ np.r_[zd[:4], 0.0, zd[5]] + np.einsum("ijk,j,k->i", T, np.r_[zd[:4], 0, zd[5]], np.r_[zd[:4], 0, zd[5]])
+        np.testing.assert_allclose(mid[[0, 1, 2, 3, 5]], exp[[0, 1, 2, 3, 5]], atol=1e-17)
+        np.testing.assert_allclose(mid[4], zd[4] + 0.2 * (1 + 1e-3) / (1 + 1e-3) + 0.4 + exp[4], atol=1e-15)
+        r_nc = self._ring(self._line([lt.Drift(0.2), lt.Matrix("M", 0.4, R=R, T=T), lt.Drift(0.2)]), 2217)
+        Ra = ra.transfer_matrices(r_nc)[1][-1]                          # без постоянного удара C — орбита 0
+        Rb = rm.drift(0.2) @ R @ rm.drift(0.2)
+        np.testing.assert_allclose(Ra[:4, [0, 1, 2, 3, 5]], Rb[:4, [0, 1, 2, 3, 5]], atol=1e-9)
+        tmp = tempfile.mkdtemp(prefix="ss_p1_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "m.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("D: DRIF, L=0.2\nM: EMATRIX, L=0.4, R11=1, R22=1, R33=1, R44=1, R55=1, R66=1, R21=-0.5, "
+                     "R43=0.3, R16=0.02, C2=1e-5\nL: LINE=(D, M, D)\n")
+        lm = lt.from_lte(f, energy_mev=3000.0); lm.line = True
+        e = next(x for x in lm.elements if x.kind == "matrix")
+        self.assertEqual(e.params, {"C2": 1e-5, "R16": 0.02, "R21": -0.5, "R43": 0.3,   # наклоны → импульсы:
+                                    "T216": -0.5, "T436": 0.3})                          # px = x′(1+δ)
+        with self.assertRaises(Exception):                               # продольный столбец запрещён
+            self._ring(self._line([lt.Matrix("X", 0.0, R=np.eye(6) + np.eye(6, k=4) * 0.1)]), 2208)
+
+    def test_quad_fringe_formula_linear_and_pyat(self):
+        import ring_analysis as ra
+        from synchrotronsim import lattice as lt
+        k1, L = 3.0, 0.25
+        rf = self._ring(self._line([lt.Drift(0.1), lt.Quad("Q", L, k1, fringe=True), lt.Drift(0.1)]), 2210, nsl=10)
+        r0 = self._ring(self._line([lt.Drift(0.1), lt.Quad("Q", L, k1), lt.Drift(0.1)]), 2211, nsl=10)
+        np.testing.assert_allclose(ra.transfer_matrices(rf)[1][-1], ra.transfer_matrices(r0)[1][-1], atol=1e-10)
+
+        def fringe(z, sgn):                                          # Форест/Ли-Уайтинг (pyAT QuadFringePassP/N)
+            x, px, y, py, t, d = z
+            u = sgn * k1 / (12 * (1 + d))
+            x2, y2, xy = x * x, y * y, x * y
+            gx, gy = u * (x2 + 3 * y2) * x, u * (y2 + 3 * x2) * y
+            dpx = 3 * u * (2 * xy * py - (x2 + y2) * px); dpy = 3 * u * (2 * xy * px - (x2 + y2) * py)
+            return np.array([x + gx, px + dpx, y - gy, py - dpy, t - (gy * py - gx * px) / (1 + d), d])
+        z = np.array([4e-3, 1e-4, -3e-3, 2e-4, 0.0, 1e-3])
+        rq = self._ring(self._line([lt.Quad("Q", L, k1)]), 2212, nsl=10)
+        rqf = self._ring(self._line([lt.Quad("Q", L, k1, fringe=True)]), 2213, nsl=10)
+        exp = fringe(rq.track(fringe(z, 1.0)[None], 1)[0], -1.0)
+        got = rqf.track(z[None], 1)[0]
+        np.testing.assert_allclose(got[[0, 1, 2, 3, 5]], exp[[0, 1, 2, 3, 5]], atol=1e-17)
+        self.assertGreater(abs(got[1] - rq.track(z[None], 1)[0][1]), 1e-8)   # край заметен на 4 мм
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_solenoid_fringe_matrix_vs_elegant(self):
+        from synchrotronsim import lattice as lt
+        Z = np.array([[1e-3, 1e-4, -8e-4, 2e-4, 0.0, 0.0], [-7e-4, -1e-4, 5e-4, 0.0, 0.0, 1e-3],
+                      [1e-4, 0.0, 1e-4, 0.0, 0.0, -1e-3]])                      # SOLE elegant — 2-й порядок
+        defs = ["D: DRIF, L=0.3", "S: SOLE, L=0.5, KS=1.2",
+                "Q: KQUAD, L=0.25, K1=3.0, N_KICKS=400",
+                "M: EMATRIX, L=0.1, R11=1, R22=1, R33=1, R44=1, R55=1, R66=1, R21=-0.5, R43=0.3, R16=0.02"]
+        import elegant_diag as ed
+        el = _elegant_track_line(defs + ["MK: MONI"], ["D", "S", "D", "Q", "D", "M", "D", "MK"], Z)
+        lat = lt.from_lte(os.path.join(ed.DIAG, "ss_trk.lte"), energy_mev=3000.0)   # тот же .lte
+        lat.line = True
+        import ring_cpp as rc
+        r = rc.CppRing(machine=lat.machine(2214), design_mev=3000.0, nsl=400, apertures=None, backend="ext",
+                       nsl_dev=lat.nsl_dev())
+        self.addCleanup(r.close)
+        ss = r.track(Z, 1)
+        np.testing.assert_allclose(ss[:, :4], el[:, :4], atol=3e-9, rtol=0)   # SOLE elegant — до 2-го порядка
+
+    @unittest.skipUnless(_have("at"), "нет pyAT")
+    def test_export_pyat_solenoid_fringe(self):
+        import at
+        from synchrotronsim import lattice as lt, exchange as xc
+        lat = self._line([lt.Drift(0.3), lt.Solenoid("S", 0.5, 1.2), lt.Drift(0.3), lt.Quad("Q", 0.25, 3.0, fringe=True),
+                          lt.Drift(0.3)])
+        r = self._ring(lat, 2215, nsl=10)
+        import ring_analysis as ra
+        R = ra.transfer_matrices(r)[1][-1]
+        pl = xc.to_pyat(r, exact=False)
+        m44, _ = at.find_m44(pl, orbit=np.zeros(6))
+        np.testing.assert_allclose(m44, R[:4, :4], atol=1e-9)
+        q = next(e for e in pl if e.FamName.startswith("Q"))
+        self.assertEqual((q.FringeQuadEntrance, q.FringeQuadExit), (1, 1))
+        z = np.array([4e-3, 0.0, -3e-3, 0.0, 0.0, 0.0])               # нелинейный край: эффект ≡ ядру
+        r0 = self._ring(self._line([lt.Drift(0.3), lt.Solenoid("S", 0.5, 1.2), lt.Drift(0.3),
+                                    lt.Quad("Q", 0.25, 3.0), lt.Drift(0.3)]), 2218, nsl=10)
+        p0 = xc.to_pyat(r0, exact=False)
+        pat = lambda lat_: at.lattice_pass(lat_, np.array([z[0], z[1], z[2], z[3], 0.0, 0.0])[:, None].copy(),
+                                           nturns=1)[:4, 0, 0, 0]
+        d_ss = r.track(z[None], 1)[0][:4] - r0.track(z[None], 1)[0][:4]
+        d_at = pat(pl) - pat(p0)
+        np.testing.assert_allclose(d_at, d_ss, atol=3e-9)
+
+    def test_param_knobs_and_response(self):
+        import ring_analysis as ra
+        from synchrotronsim import lattice as lt, response as rs
+
+        def ring_ks(ks, lid):
+            ang = 2 * math.pi / 16
+            lat = lt.Lattice("kn", energy_mev=3000.0)
+            for i in range(8):
+                head = [lt.Solenoid("SOL", 0.4, ks), lt.Drift(0.1)] if i == 3 else [lt.Drift(0.5)]
+                lat.extend(head + [lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                                   lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.5)])
+            return self._ring(lat, lid)
+        r = ring_ks(0.3, 2219)
+        k = r.knob("element.SOL.ksol")
+        self.assertAlmostEqual(float(k.get()[0]), 0.3, delta=1e-12)
+        Z = np.array([[1e-3, 2e-4, -5e-4, 1e-4, 0.0, 1e-3]])
+        k.set(0.35)                                                   # транзитно (PARAM:Bs)
+        np.testing.assert_allclose(r.track(Z, 3), ring_ks(0.35, 2220).track(Z, 3), atol=1e-15)
+        r.apply_perturb()                                             # RESET снимает ручку
+        self.assertAlmostEqual(float(r.knob("element.SOL.ksol").get()[0]), 0.3, delta=1e-12)
+        np.testing.assert_allclose(r.track(Z, 3), ring_ks(0.3, 2221).track(Z, 3), atol=1e-15)
+        res = rs.response(r, ["element.SOL.ksol"], ["optics.nux"])
+        h = 1e-3
+        nu = []
+        for v in (0.3 + h, 0.3 - h):
+            r.knob("element.SOL.ksol").set(v)
+            nu.append(float(ra.twiss(r)["nux"]))
+            r.apply_perturb()
+        self.assertAlmostEqual(float(res.matrix[0, 0]), (nu[0] - nu[1]) / (2 * h), delta=1e-6)
+        self.assertGreater(abs(float(res.matrix[0, 0])), 1e-4)
+
+    def test_ring_map_new_bodies_match_tracking(self):
+        import ring_map as rmap, ring_analysis as ra
+        from synchrotronsim import lattice as lt
+        ang = 2 * math.pi / 16
+        lat = lt.Lattice("p1r", energy_mev=3000.0)
+        Rm = np.eye(6); Rm[0, 1] = 0.1; Rm[1, 0] = -0.3; Rm[2, 3] = 0.1; Rm[3, 2] = 0.2; Rm[0, 5] = 0.01
+        Tm = np.zeros((6, 6, 6)); Tm[1, 0, 0] = 5.0; Tm[3, 0, 2] = -3.0
+        heads = {3: [lt.Solenoid("SOL", 0.4, 0.3), lt.Drift(0.1)], 5: [lt.Drift(0.4), lt.Matrix("MX", 0.1, R=Rm, T=Tm)],
+                 6: [lt.Drift(0.5), lt.Multipole("M4", 0.0, knl={3: 30.0})]}     # вместо дрейфа той же длины
+        for i in range(8):
+            lat.extend(heads.get(i, [lt.Drift(0.5)])
+                       + [lt.Quad("QF", 0.2, 2.5, fringe=True), lt.Drift(0.3), lt.Bend("B", 1.0, ang),
+                          lt.Drift(0.3), lt.Quad("QD", 0.2, -2.5, fringe=True), lt.Drift(0.3), lt.Bend("B", 1.0, ang),
+                          lt.Drift(0.5)])
+        self.assertTrue(lat.closure()["closed"])
+        r = self._ring(lat, 2216, nsl=8)
+        m = rmap.RingMap(r, order=4, slices="ring")
+        M = m.one_turn()
+        mons = m.da.monos
+        ev = lambda a, z: sum(c * np.prod([zi ** e for zi, e in zip(z, ex)]) for c, ex in zip(a, mons))
+        z = np.array([4e-4, -1e-5, 3e-4, 2e-5, 0.0, 2e-4])
+        got = np.array([ev(M[i], z) for i in range(4)])
+        trk = r.track(z[None], 1)[0][:4]
+        np.testing.assert_allclose(got, trk, atol=1e-11)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -119,6 +119,14 @@ class DA:
     def div(self, a, b):
         return self.mul(a, self.inv(b))
 
+    def sin(self, a):
+        s0, c0 = math.sin(a[0]), math.cos(a[0])
+        return self._series(a, [(s0, c0, -s0, -c0)[k % 4] for k in range(self.N + 1)])
+
+    def cos(self, a):
+        s0, c0 = math.sin(a[0]), math.cos(a[0])
+        return self._series(a, [(c0, -s0, -c0, s0)[k % 4] for k in range(self.N + 1)])
+
     def tan(self, a):
         """tg ряда: производные tg⁽ᵏ⁾ = Pₖ(T), T = tg(a₀), P₀ = T, Pₖ₊₁ = Pₖ′·(1+T²)."""
         T = math.tan(a[0])
@@ -353,14 +361,96 @@ class RingMap:
 
     def element(self, st, m):
         da = self.da
+        if getattr(m, "mat", None) is not None:
+            return self._matrix(st, m)
+        if getattr(m, "sol_ks", 0.0):
+            return self._solenoid(st, m)
+        if getattr(m, "mp_on", False) and float(m.Leff) == 0.0:
+            return self._thin(st, m)
         if getattr(m, "sector", False):
             rinv = getattr(m, "rinv", 0.0)
             st = edge(st, m.kEdge1, da, getattr(m, "edge1", 0.0), getattr(m, "psi1", 0.0), rinv)
             st = da.compose(self._body_map(m), st)
             return edge(st, m.kEdge2, da, getattr(m, "edge2", 0.0), getattr(m, "psi2", 0.0), rinv)
         if getattr(m, "kick_sector", False):
-            return da.compose(self._body_map(m), st)
+            fr = int(getattr(m, "qfringe", 0) or 0) if m.k1 else 0
+            if fr & 1:
+                st = self._qfringe(st, m.k1, 1.0)
+            st = da.compose(self._body_map(m), st)
+            return self._qfringe(st, m.k1, -1.0) if fr & 2 else st
         return drift(da, st, float(m.Leff))
+
+    # ---- новые тела (ядро: src/matrix_core.h) ----
+    def _one_plus(self, d):
+        return self.da.const(1.0) + d
+
+    def _qfringe(self, st, k1, sgn):
+        """Жёсткий край квадруполя (Ли-Уайтинг) — Element::quadFringe."""
+        da = self.da
+        x, px, y, py, t, d = st
+        P = self._one_plus(d)
+        u = (sgn * k1 / 12.0) * da.inv(P)
+        x2, y2, xy = da.mul(x, x), da.mul(y, y), da.mul(x, y)
+        gx = da.mul(da.mul(u, x2 + 3.0 * y2), x)
+        gy = da.mul(da.mul(u, y2 + 3.0 * x2), y)
+        dpx = 3.0 * da.mul(u, 2.0 * da.mul(xy, py) - da.mul(x2 + y2, px))
+        dpy = 3.0 * da.mul(u, 2.0 * da.mul(xy, px) - da.mul(x2 + y2, py))
+        t = t - da.mul(da.mul(gy, py) - da.mul(gx, px), da.inv(P))
+        return [x + gx, px + dpx, y - gy, py - dpy, t, d]
+
+    def _solenoid(self, st, m):
+        """Точный соленоид — Element::body_solenoid."""
+        da = self.da
+        k, L = 0.5 * float(m.sol_ks), float(m.Leff)
+        x, px, y, py, t, d = st
+        P = self._one_plus(d)
+        pix, piy = px + k * y, py - k * x
+        pz = da.sqrt(da.mul(P, P) - da.mul(pix, pix) - da.mul(piy, piy))
+        ipz = da.inv(pz)
+        phi = (2.0 * k * L) * ipz
+        c, s = da.cos(phi), da.sin(phi)
+        one_c = da.const(1.0) - c
+        x1 = x + (da.mul(pix, s) + da.mul(piy, one_c)) * (1.0 / (2.0 * k))
+        y1 = y + (da.mul(piy, s) - da.mul(pix, one_c)) * (1.0 / (2.0 * k))
+        pix1 = da.mul(pix, c) + da.mul(piy, s)
+        piy1 = da.mul(piy, c) - da.mul(pix, s)
+        return [x1, pix1 - k * y1, y1, piy1 + k * x1, t + L * da.mul(P, ipz), d]
+
+    def _matrix(self, st, m):
+        """Матричный элемент — Element::body_matrix (продольная координата не входит)."""
+        da = self.da
+        Cm, Rm, Tm = m.mat
+        z = list(st)
+        out = []
+        for i in range(6):
+            v = da.const(float(Cm[i]))
+            for j in range(6):
+                if j != 4 and Rm[i, j]:
+                    v = v + float(Rm[i, j]) * z[j]
+            if Tm is not None:
+                for j in range(6):
+                    for q in range(6):
+                        if Tm[i, j, q]:
+                            v = v + float(Tm[i, j, q]) * da.mul(z[j], z[q])
+            out.append(v)
+        out[4] = z[4] + float(m.Leff) + out[4]
+        return out
+
+    def _thin(self, st, m):
+        """Тонкий мультиполь (L = 0) — Element::body_thin: Δpx = −Re S, Δpy = +Im S, S = Σ (Bₙ + iAₙ)(x + iy)ⁿ."""
+        da = self.da
+        x, px, y, py, t, d = st
+        K, J = list(getattr(m, "mpK", []) or []), list(getattr(m, "mpJ", []) or [])
+        N = max(len(K), len(J)) - 1
+        f = [math.factorial(n) for n in range(N + 1)]
+        B = [(K[n] if n < len(K) else 0.0) / f[n] for n in range(N + 1)]
+        A = [(J[n] if n < len(J) else 0.0) / f[n] for n in range(N + 1)]
+        re, im = da.const(B[N]), da.const(A[N])
+        for n in range(N - 1, -1, -1):
+            re, im = (da.mul(re, x) - da.mul(im, y) + da.const(B[n]),
+                      da.mul(im, x) + da.mul(re, y) + da.const(A[n]))
+        hk, vk = float(getattr(m, "hkick", 0.0) or 0.0), float(getattr(m, "vkick", 0.0) or 0.0)
+        return [x, px - re + da.const(hk), y, py + im + da.const(vk), t, d]
 
     def one_turn(self, state=None):
         """Ряды отображения оборота: плоскость → стык → магнит → … → стык → плоскость."""
