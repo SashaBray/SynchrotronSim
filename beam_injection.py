@@ -157,9 +157,11 @@ class CavityNode(PlaneMagnet):
     s_c — опорная дуга от старт-плоскости, share — доля напряжения."""
     is_cavity = True
 
-    def __init__(self, center, axis, cavity_id, share):
+    def __init__(self, center, axis, cavity_id, share, volt_mv=None, phase_deg=None, harmonic=None):
         super().__init__(center, axis)
         self.cavity_id = str(cavity_id); self.share = float(share); self.s_c = 0.0
+        self.volt_mv, self.phase_deg, self.harmonic = volt_mv, phase_deg, harmonic   # свои (None — общие ВЧ)
+        self.own = any(v is not None for v in (volt_mv, phase_deg, harmonic))
         self.dev = f"RF_CAVITY_{cavity_id}"; self.devs = [self.dev]
 
 
@@ -263,7 +265,8 @@ def load_cavities(lattice):
             raise ValueError(f"rf_cavities: у резонатора {r.get('cavity_id')} не задана плоскость")
         sh = _num(r.get("volt_share"))
         out.append(dict(cavity_id=r.get("cavity_id"), center=pl[0], normal=pl[1],
-                        share=(1.0 / len(mine)) if sh is None else sh))
+                        share=(1.0 / len(mine)) if sh is None else sh, volt_mv=_num(r.get("volt_mv")),
+                        phase_deg=_num(r.get("phase_deg")), harmonic=_num(r.get("harmonic"))))
     return out
 
 
@@ -431,11 +434,15 @@ def build_path(mags, start, finish=None, cavities=(), settings=None, kickers=())
     for cv in cavities:
         where = place((cv["center"], cv["normal"]))
         if where == "end":
+            if any(cv.get(k) is not None for k in ("volt_mv", "phase_deg", "harmonic")):
+                raise ValueError(f"резонатор {cv['cavity_id']} со своими параметрами стоит в плоскости наблюдения — "
+                                 f"сдвиньте его с плоскости (или старт)")
             end_share = (end_share or 0.0) + cv["share"]; continue
         if where is None or where == "begin":                # на старте разомкнутой линии = на финише прошлого
             skipped.append(cv["cavity_id"]); continue
         ins.setdefault(where[0], []).append(
-            (where[1], CavityNode(cv["center"], cv["normal"], cv["cavity_id"], cv["share"])))
+            (where[1], CavityNode(cv["center"], cv["normal"], cv["cavity_id"], cv["share"], cv.get("volt_mv"),
+                                  cv.get("phase_deg"), cv.get("harmonic"))))
     kick_begin = []; kick_end = []; kick_skipped = []
     for kk in kickers:
         where = place((kk["center"], kk["normal"]))

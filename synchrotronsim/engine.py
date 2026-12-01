@@ -85,8 +85,12 @@ def line_spec(machine):
 
 
 def cavity_specs(machine):
-    """Резонаторы установки для C++: [(id, x, y, z, nx, ny, nz, доля напряжения)]."""
-    return [(c.cavity_id, *map(float, c.point), *map(float, c.normal), float(c.volt_share)) for c in machine.cavities]
+    """Резонаторы установки для C++: [(id, x, y, z, nx, ny, nz, доля напряжения, свои V, φ, h — NaN: общие)]."""
+    nan = float("nan")
+    f = lambda v: nan if v is None else float(v)
+    return [(c.cavity_id, *map(float, c.point), *map(float, c.normal), float(c.volt_share),
+             f(getattr(c, "volt_mv", None)), f(getattr(c, "phase_deg", None)), f(getattr(c, "harmonic", None)))
+            for c in machine.cavities]
 
 
 class ExtRing:

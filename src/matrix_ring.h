@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <limits>
 
 namespace mc {
 
@@ -87,6 +88,9 @@ struct Node {
     double mis[6] = {0, 0, 0, 0, 0, 0};              // живое рассогласование в своей рамке: dx dy dz dyaw dpitch droll
     bool   cavity = false;                           // узел-резонатор пути (плоскость, кик делает трекер ВЧ)
     double cav_share = 0, s_c = 0;                   // доля напряжения, опорная дуга от старт-плоскости
+    // свои параметры резонатора: напряжение (МВ), фаза (°), кратность; NaN — общие ВЧ (V·доля, φ, h)
+    double cav_v = std::numeric_limits<double>::quiet_NaN(), cav_ph = std::numeric_limits<double>::quiet_NaN(), cav_h = std::numeric_limits<double>::quiet_NaN();
+    bool cavOwn() const { return !(std::isnan(cav_v) && std::isnan(cav_ph) && std::isnan(cav_h)); }
     bool   kicker = false; int kick_idx = -1;        // узел-импульсный кикер (индекс в Injection::kickers)
     Aperture ap;                                     // камера узла (форма 0 — нет)
     // Плоскость инжекции — тело=тождество; иначе физдвижок (Element::body сам даёт дрейф для не-sector/не-kick).
@@ -561,7 +565,9 @@ inline ExpPlanes readExpPlanes(const Table& ex, const std::vector<std::string>& 
     return p;
 }
 
-struct CavitySpec { std::string id; PlaneSpec pl; double share = 1.0; };
+struct CavitySpec { std::string id; PlaneSpec pl; double share = 1.0;
+                    double volt = std::numeric_limits<double>::quiet_NaN(), phase = std::numeric_limits<double>::quiet_NaN(), harm = std::numeric_limits<double>::quiet_NaN();   // свои V (МВ), φ (°), h; NaN — общие
+                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm)); } };
 
 // Резонаторы установки (rf_cavities.csv; нет файла ⇒ нет резонаторов). Пустой volt_share ⇒ 1/N.
 inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) {
@@ -572,6 +578,11 @@ inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) 
     static const char* const C6[6] = { "x", "y", "z", "nx", "ny", "nz" };
     Table t = readTable(ws + "tables/rf_cavities.csv");
     int ci = t.col("cavity_id"), cl = t.col("lattice_id"), cs = t.col("volt_share");
+    int cvv = t.col("volt_mv"), cvp = t.col("phase_deg"), cvh = t.col("harmonic");   // необязательные: свои V, φ, h
+    auto opt = [&](const std::vector<std::string>& r, int c) {
+        std::string v = c >= 0 ? cell(r, c) : std::string();
+        return (v.empty() || v == "-") ? std::numeric_limits<double>::quiet_NaN() : std::stod(v);
+    };
     std::vector<const std::vector<std::string>*> mine;
     for (auto& r : t.rows) if (cell(r, cl) == std::to_string(lattice)) mine.push_back(&r);
     for (auto* r : mine) {
@@ -579,6 +590,7 @@ inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) 
         if (!readPlane(t, *r, "", C6, c.pl)) throw std::runtime_error("rf_cavities: у резонатора " + c.id + " нет плоскости");
         std::string s = cell(*r, cs);
         c.share = (s.empty() || s == "-") ? 1.0 / (double)mine.size() : std::stod(s);
+        c.volt = opt(*r, cvv); c.phase = opt(*r, cvp); c.harm = opt(*r, cvh);
         out.push_back(c);
     }
     return out;
@@ -999,10 +1011,16 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
     if (rf && cav.empty()) inj.end_share = 1.0;                        // прежнее правило: ВЧ в конце пролёта
     for (auto& cv : cav) {
         double ac = 0; long hit = place(cv.pl, ac);
-        if (hit == -2) { inj.end_share = (inj.end_share < 0 ? 0.0 : inj.end_share) + cv.share; continue; }
+        if (hit == -2) {
+            if (cv.own())
+                throw std::runtime_error("резонатор " + cv.id + " со своими параметрами стоит в плоскости наблюдения — "
+                                         "сдвиньте его с плоскости (или старт)");
+            inj.end_share = (inj.end_share < 0 ? 0.0 : inj.end_share) + cv.share; continue;
+        }
         if (hit < 0) { inj.skipped.push_back(cv.id); continue; }        // вне пути или в старте разомкнутой линии
         Node nd = makePlane(cv.pl.c, cv.pl.n);
         nd.cavity = true; nd.cav_share = cv.share; nd.dev = "RF_CAVITY_" + cv.id;
+        nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm;
         ins[hit].push_back({ ac, nd });
     }
     for (auto& kp : kick) {
@@ -1099,12 +1117,29 @@ struct RfSpec {
         double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
         return std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
     }
+    // Резонатор со своими параметрами: ΔE = V_c·sin(φ_c + 2π·h_c·τ/C_RF) (NaN — общие V·доля, φ, h); модуляция ВЧ
+    // действует и на него; активная гармоника RFH — только у резонаторов без своих параметров.
+    double kickOwn(double d, double tau, const Node& c, double Tabs = 0.0) const {
+        const double PI = 3.14159265358979323846;
+        double V = std::isnan(c.cav_v) ? volt * c.cav_share : c.cav_v;
+        double ph = std::isnan(c.cav_ph) ? phase : c.cav_ph * PI / 180.0;
+        double hc = std::isnan(c.cav_h) ? h : c.cav_h;
+        if (mod.on()) {
+            double ts = Tabs / C_LIGHT;
+            ph += mod.phase.empty() ? 0.0 : mod.phase(ts) * PI / 180.0;
+            V = mod.amp.empty() ? V : V * (1.0 + mod.amp(ts));
+        }
+        double dE = V * std::sin(ph + 2.0 * PI * hc * tau / c_rf);
+        double pc = design * (1.0 + d);
+        double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
+        return std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
+    }
     void atCavity(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { s.delta = ideal_delta; return; }
         if (type != SINE) return;
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
         double tau = k.t0 + k.acc - (c.s_c / L) * c_rf;
-        s.delta = kick(s.delta, tau, c.cav_share, Tabs);
+        s.delta = c.cavOwn() ? kickOwn(s.delta, tau, c, Tabs) : kick(s.delta, tau, c.cav_share, Tabs);
     }
     void endPass(State& s, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { if (end_share > 0) s.delta = ideal_delta; return; }

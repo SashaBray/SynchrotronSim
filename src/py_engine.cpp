@@ -92,7 +92,8 @@ std::shared_ptr<const mc::LineSpec> spec_of(const nb::dict& d) {
 }
 
 // Резонаторы: [(id, x, y, z, nx, ny, nz, volt_share)] — как CavitySpec из rf_cavities.csv.
-using CavTuple = std::tuple<std::string, double, double, double, double, double, double, double>;
+using CavTuple = std::tuple<std::string, double, double, double, double, double, double, double, double, double,
+                            double>;            // id, точка, нормаль, доля, свои V (МВ), φ (°), h (NaN — общие)
 std::shared_ptr<const std::vector<mc::CavitySpec>> cavs_of(const std::vector<CavTuple>& cs) {
     auto out = std::make_shared<std::vector<mc::CavitySpec>>();
     for (const auto& c : cs) {
@@ -101,6 +102,7 @@ std::shared_ptr<const std::vector<mc::CavitySpec>> cavs_of(const std::vector<Cav
         s.pl.n = { std::get<4>(c), std::get<5>(c), std::get<6>(c) };
         if (!(mc::norm(s.pl.n) > 0)) throw std::runtime_error("резонатор " + s.id + ": нулевая нормаль");
         s.share = std::get<7>(c);
+        s.volt = std::get<8>(c); s.phase = std::get<9>(c); s.harm = std::get<10>(c);
         out->push_back(s);
     }
     return out;
@@ -195,6 +197,7 @@ struct Ring {
         uint64_t rq = R.requests; int th = R.threads;
         mc::RingConfig cfg = R.cfg;
         auto ks = R.kick_spec; auto ap = R.ap_spec; bool ap_set = R.ap_set;
+        auto cs = R.cav_spec;                                        // параметры резонаторов (CAV) переживают RESET
         mc::RfMod rm = R.rfmod;                                     // модуляция ВЧ — как ВЧ, переживает RESET
         auto km = R.kmaps;
         R = s.R;
@@ -208,7 +211,9 @@ struct Ring {
         R.pieces_stale = true;
         bool fin_changed = !(std::isnan(R.cfg.finish) && std::isnan(s.R.cfg.finish)) && !(R.cfg.finish == s.R.cfg.finish);
         if (fin_changed) R.placePlanes();                            // линия/финиш (cfg) — поверх снимка
-        if (R.kick_spec != ks || fin_changed) { R.kick_spec = ks; R.setupEvents(); }
+        bool cav_changed = R.cav_spec != cs;
+        if (cav_changed) R.cav_spec = cs;
+        if (R.kick_spec != ks || fin_changed || cav_changed) { R.kick_spec = ks; R.setupEvents(); }
         if (R.ap_spec != ap || R.ap_set != ap_set) {                // камеры, заданные после снимка, переживают RESET
             R.ap_spec = ap; R.ap_set = ap_set;
             if (ap_set) mc::applyApertures(R.mags, ap ? *ap : std::vector<mc::Aperture>());
@@ -370,6 +375,9 @@ struct Ring {
         k->x = x; k->y = y; k->kx = kx; k->ky = ky; k->kx1 = kx1; k->ky1 = ky1; k->nslice = nslice;
         R.setKickMap(j, k);
     }
+    void set_cavity(const std::string& id, double v, double ph, double hc) {
+        std::lock_guard<std::mutex> g(mu); R.setCavity(id, v, ph, hc);
+    }
     void set_finish(double d) {
         std::lock_guard<std::mutex> g(mu); R.setFinish(d);
     }
@@ -529,6 +537,8 @@ NB_MODULE(_engine, m) {
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
         .def("set_kickmap", &Ring::set_kickmap, "j"_a, "x"_a, "y"_a, "kx"_a, "ky"_a, "kx1"_a, "ky1"_a, "nslice"_a,
              "кик-карта ИД на магните j (таблицы в рад, ny·nx); пустой x — снять")
+        .def("set_cavity", &Ring::set_cavity, "id"_a, "volt_mv"_a, "phase_deg"_a, "harmonic"_a,
+             "свои параметры резонатора id (NaN — общие ВЧ); переживает RESET")
         .def("set_finish", &Ring::set_finish, "d"_a,
              "открытая линия: финиш в d м за выходом последнего магнита (nan — кольцо); переживает RESET")
         .def("set_edge_order", &Ring::set_edge_order, "k"_a,

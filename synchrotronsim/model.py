@@ -298,6 +298,14 @@ class Cavity:
     normal: Tuple[float, float, float]
     volt_share: float                       # доля
     note: str = ""
+    # свои параметры (None — общие ВЧ паспорта: V·доля, φ, h): напряжение МВ, фаза °, кратность (гармонический — n·h)
+    volt_mv: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+    phase_deg: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+    harmonic: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+
+    @property
+    def own(self) -> bool:
+        return self.volt_mv is not None or self.phase_deg is not None or self.harmonic is not None
 
 
 @dataclass(frozen=True)

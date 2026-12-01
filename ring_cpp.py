@@ -281,6 +281,10 @@ class _PipeBackend:
     def edge_order(self, k):
         self._text(f"EDGE {int(k)}")
 
+    def cavity(self, cid, v, ph, h):
+        f = lambda x: "nan" if x is None else repr(float(x))
+        self._text(f"CAV {cid} {f(v)} {f(ph)} {f(h)}")
+
     def finish(self, d):
         self._text("FINISH " + ("nan" if d is None else repr(float(d))))
 
@@ -450,6 +454,11 @@ class _ExtBackend:
 
     def edge_order(self, k):
         self.x._r.set_edge_order(int(k))
+
+    def cavity(self, cid, v, ph, h):
+        nan = float("nan")
+        self.x._r.set_cavity(str(cid), nan if v is None else float(v), nan if ph is None else float(ph),
+                             nan if h is None else float(h))
 
     def finish(self, d):
         self.x._r.set_finish(float("nan") if d is None else float(d))
@@ -624,6 +633,8 @@ class CppRing:
         self._kmaps_pending = dict(self._kmaps)                      # кик-карты — после базовых возмущений (BSCALE)
         if self.kickers:
             self._send_kickers()
+        for cid, (v, ph, h) in dict(getattr(self, "_cav_over", {})).items():   # свои параметры резонаторов
+            self._be.cavity(cid, v, ph, h)
         if any(w is not None for w in self.rf_mod):
             self._send_rf_mod()
         if not _is_db(self.apertures_spec):                          # явные камеры или None («снять») — обоим бэкендам
@@ -649,6 +660,37 @@ class CppRing:
         tables = (np.asarray(km.x, float), np.asarray(km.y, float), kx, ky, k1x, k1y)
         self._be.kickmap(int(j), tables, int(nslice))
         self._kmaps[int(j)] = (tables, int(nslice))
+        self._py = None
+        return self
+
+    def cavities(self):
+        """Резонаторы машины с ДЕЙСТВУЮЩИМИ параметрами: [{id, share, volt_mv, phase_deg, harmonic, own}] — свои
+        (set_cavity / таблица) или общие ВЧ кольца (V·доля, φ, h)."""
+        rf = self.rf or {}
+        out = []
+        for c in getattr(self.machine, "cavities", ()):
+            v, ph, h = getattr(self, "_cav_over", {}).get(c.cavity_id, (c.volt_mv, c.phase_deg, c.harmonic))
+            out.append(dict(id=c.cavity_id, share=float(c.volt_share),
+                            volt_mv=float(rf.get("volt_mv", 0.0)) * float(c.volt_share) if v is None else float(v),
+                            phase_deg=float(rf.get("phase_deg", 0.0)) if ph is None else float(ph),
+                            harmonic=float(rf.get("harmonic", 0.0)) if h is None else float(h),
+                            own=any(x is not None for x in (v, ph, h))))
+        return out
+
+    def set_cavity(self, cavity_id, volt_mv=..., phase_deg=..., harmonic=...):
+        """Свои параметры резонатора cavity_id на ходу: напряжение (МВ), фаза (°), кратность (гармонический —
+        n·h); ... — оставить как есть, None — вернуть общий ВЧ кольца. Переживает RESET и копии. Возврат self."""
+        ids = [c.cavity_id for c in getattr(self.machine, "cavities", ())]
+        if str(cavity_id) not in ids:
+            raise ValueError(f"нет резонатора {cavity_id} (есть: {', '.join(ids) or 'нет'})")
+        if not self.rf:
+            raise ValueError("set_cavity: кольцо без ВЧ (rf=None)")
+        cur = {c["id"]: c for c in self.cavities()}[str(cavity_id)]
+        m = {c.cavity_id: c for c in self.machine.cavities}[str(cavity_id)]
+        old = getattr(self, "_cav_over", {}).get(str(cavity_id), (m.volt_mv, m.phase_deg, m.harmonic))
+        new = tuple(o if x is ... else x for o, x in zip(old, (volt_mv, phase_deg, harmonic)))
+        self._be.cavity(str(cavity_id), *new)
+        self._cav_over = dict(getattr(self, "_cav_over", {}), **{str(cavity_id): new})
         self._py = None
         return self
 

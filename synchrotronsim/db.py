@@ -341,10 +341,12 @@ class Repository:
         """Пустая доля напряжения ⇒ 1/N (как C++ readCavities и beam_injection.load_cavities)."""
         t = self.table("rf_cavities", required=False)
         rows = t.where("lattice_id", lat)
+        opt = lambda r, c: _f(t.cell(r, c), None) if (t.cell(r, c) or "").strip() not in ("", "-") else None
         return tuple(Cavity(cavity_id=t.cell(r, "cavity_id"), point=_vec(t, r, ("x", "y", "z")),
                             normal=_vec(t, r, ("nx", "ny", "nz")),
                             volt_share=_f(t.cell(r, "volt_share"), 1.0 / len(rows)),
-                            note=t.cell(r, "note")) for r in rows)
+                            note=t.cell(r, "note"), volt_mv=opt(r, "volt_mv"), phase_deg=opt(r, "phase_deg"),
+                            harmonic=opt(r, "harmonic")) for r in rows)
 
     def _apertures(self, lat: str):
         """Камеры (`apertures`): мм → м; проверки — synchrotronsim.apertures.check_rules (как C++ readApertures)."""

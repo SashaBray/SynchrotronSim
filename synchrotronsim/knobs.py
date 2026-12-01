@@ -19,7 +19,7 @@ hkick, vkick, dx, dy, dz, dyaw, dpitch, droll, fse, bscale — «задающи�
 Ток обмотки многообмоточного корректора: I_<обмотка> (I_main, I_c1…I_c4) — ПРИРАЩЕНИЕ тока, А, от состояния при
 создании ручки; меняет сразу все компоненты обмотки по линейной модели (`synchrotronsim.corrector`). Текущее значение
 восстанавливается по полю ядра (МНК по компонентам модели), поэтому RESET и чужие ручки учитываются.
-ВЧ: rf.freq (Гц), rf.volt (МВ), rf.phase (°). Ондулятор: gap (мм, модель undulator_sr: поле полюсов ∝ K(зазор)/K(5 мм)),
+ВЧ: rf.freq (Гц), rf.volt (МВ), rf.phase (°); один резонатор — rf.<cavity_id>.volt|phase|harmonic (свои параметры). Ондулятор: gap (мм, модель undulator_sr: поле полюсов ∝ K(зазор)/K(5 мм)),
 field (масштаб поля полюсов). Адреса контуров `act.quad.<сем>.dk`, `act.sext.<сем>.dk2`, `act.oct.<сем>.dk3` —
 приращение силы семейства (relative), `act.corr.NNN.hkick|vkick` — кик корректора NNN (порядок kind=kicker).
 """
@@ -268,6 +268,30 @@ class UndulatorKnob(_Base):
         self.ring.push_perturb([("BSCALE", j, f) for j in self.poles])
 
 
+class CavityKnob(_Base):
+    """Резонатор: rf.<cavity_id>.volt (МВ) | .phase (°) | .harmonic — свой параметр одного резонатора (ядро CAV)."""
+
+    _ATTR = {"volt": "volt_mv", "phase": "phase_deg", "harmonic": "harmonic"}
+
+    def __init__(self, ring, cid: str, attr: str, relative=False):
+        if attr not in self._ATTR:
+            raise ValueError("ручка резонатора — volt | phase | harmonic")
+        self.ring, self.cid, self.attr = ring, str(cid), attr
+        self.name = f"rf.{cid}.{attr}"
+        self.unit = {"volt": "МВ", "phase": "°", "harmonic": ""}[attr]
+        self.names, self.relative = [self.name], bool(relative)
+        self._base = self._abs()
+
+    def _abs(self) -> np.ndarray:
+        c = {x["id"]: x for x in self.ring.cavities()}.get(self.cid)
+        if c is None:
+            raise ValueError(f"нет резонатора {self.cid}")
+        return np.array([float(c[self._ATTR[self.attr]])])
+
+    def _put(self, target: np.ndarray) -> None:
+        self.ring.set_cavity(self.cid, **{self._ATTR[self.attr]: float(np.ravel(target)[0])})
+
+
 def knob(ring, spec: str, relative: Optional[bool] = None, idx=None):
     """Ручка по адресу (см. шапку модуля). relative=None — по адресу: act.* — отклонения, прочее — абсолютные."""
     from .response import Index, _split_addr
@@ -295,6 +319,8 @@ def knob(ring, spec: str, relative: Optional[bool] = None, idx=None):
         js, _expand = idx.select(obj)                     # [*] и группа — одна векторная ручка по элементам
         return ElementKnob(ring, attr, js, name=s, names=idx.labels(js), relative=rel)
     if area == "rf":
+        if obj and attr in CavityKnob._ATTR:               # rf.<резонатор>.volt|phase|harmonic — один резонатор
+            return CavityKnob(ring, obj, attr, relative=rel)
         return RfKnob(ring, obj or attr, relative=rel)
     if area == "undulator":
         und = dict(idx.undulators())

@@ -27,6 +27,7 @@
 //   RFH n volt_mv phase_deg → OK 0 (гармонический резонатор: кратность n, напряжение, фаза; переживает RESET)
 //   KMAP j nx ny nslice has1 + двоичные x[nx] y[ny] kx ky [kx1 ky1] (ny·nx, рад) → OK 0 (кик-карта ИД; nx = 0 — снять)
 //   EDGE k → OK 0 (порядок граней изгибов: 1 — линза elegant, 2 — + TRANSPORT 2-го порядка; переживает RESET)
+//   CAV id V φ h → OK 0 (свои напряжение МВ, фаза °, кратность резонатора id; nan — общие ВЧ; переживает RESET)
 //   FINISH d → OK 0 (ОТКРЫТАЯ ЛИНИЯ: финишная плоскость в d м за выходом последнего магнита; nan — кольцо; переживает
 //     RESET). Оборот линии = старт → магниты → финиш; финиш — портал: частица выходит из него и входит в старт с
 //     теми же локальными координатами (следующий «оборот» — снова линия). Замыкающего стыка нет.
@@ -399,6 +400,32 @@ struct RingModel {
         return std::sqrt(E * E - MC2_MEV * MC2_MEV) / cfg.design_mev - 1.0;
     }
 
+    // Резонатор со своими параметрами (RfSpec::kickOwn): V_c, φ_c, h_c (NaN — общие V·доля, φ, h); без RFH.
+    double rfKickOwn(double t, double d, const Node& c, double Tabs = 0.0) const {
+        const double PI = 3.14159265358979323846;
+        double V = std::isnan(c.cav_v) ? cfg.volt_mv * c.cav_share : c.cav_v;
+        double ph = std::isnan(c.cav_ph) ? cfg.phase_deg : c.cav_ph;
+        double hc = std::isnan(c.cav_h) ? cfg.harmonic : c.cav_h;
+        if (rfmod.on()) {
+            double ts = Tabs / C_LIGHT;
+            ph += rfmod.phase.empty() ? 0.0 : rfmod.phase(ts);
+            V = rfmod.amp.empty() ? V : V * (1.0 + rfmod.amp(ts));
+        }
+        double dE = V * std::sin(ph * PI / 180.0 + 2.0 * PI * hc * t / c_rf);
+        double pc = cfg.design_mev * (1.0 + d);
+        double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
+        return std::sqrt(E * E - MC2_MEV * MC2_MEV) / cfg.design_mev - 1.0;
+    }
+    // CAV id V φ h — свои параметры резонатора id (NaN — общие ВЧ); переживает RESET. Узлы пути — заново.
+    void setCavity(const std::string& id, double v, double ph, double hc) {
+        std::vector<CavitySpec> cav = cav_spec ? *cav_spec : (spec ? std::vector<CavitySpec>() : readCavities(ws, cfg.lattice));
+        bool hit = false;
+        for (auto& c : cav) if (c.id == id) { c.volt = v; c.phase = ph; c.harm = hc; hit = true; }
+        if (!hit) throw std::runtime_error("CAV: нет резонатора " + id);
+        cav_spec = std::make_shared<const std::vector<CavitySpec>>(std::move(cav));
+        setupEvents();
+    }
+
     static bool finite(const State& s) {
         return std::isfinite(s.x) && std::isfinite(s.px) && std::isfinite(s.y) && std::isfinite(s.py)
             && std::isfinite(s.t) && std::isfinite(s.delta);
@@ -408,7 +435,7 @@ struct RingModel {
     void cavKick(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
         double tau = k.t0 + k.acc - (c.s_c / circumference) * c_rf;
-        s.delta = rfKick(tau, s.delta, c.cav_share, Tabs);
+        s.delta = c.cavOwn() ? rfKickOwn(tau, s.delta, c, Tabs) : rfKick(tau, s.delta, c.cav_share, Tabs);
     }
     // Дрейф prev → события промежутка перед mags[j] (j = n — хвост до плоскости): резонаторы (при включённом ВЧ)
     // с киками и импульсные кикеры (kc ≠ nullptr) с ударами — порядок и часы как lineTurn трекера опытов.
@@ -1173,6 +1200,11 @@ inline int serveRing(RingModel& R) {
                 std::string tok; is >> tok;
                 if (is.fail()) throw std::runtime_error("FINISH: ожидается расстояние, м (nan — кольцо)");
                 R.setFinish(tok == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(tok)); sendText({});
+            } else if (cmd == "CAV") {                       // свои параметры резонатора: id V φ h (nan — общие)
+                std::string id, a, b, c; is >> id >> a >> b >> c;
+                if (is.fail()) throw std::runtime_error("CAV: ожидается id V φ h (nan — общие ВЧ)");
+                auto num = [](const std::string& x) { return x == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(x); };
+                R.setCavity(id, num(a), num(b), num(c)); sendText({});
             } else if (cmd == "FSE") {                       // ошибка поля изгиба при неподвижной геометрии
                 int j; double v; is >> j >> v;
                 if (is.fail()) throw std::runtime_error("FSE: ожидается j v");

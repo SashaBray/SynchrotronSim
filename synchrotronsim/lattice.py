@@ -68,6 +68,9 @@ class Element:
     vkick: float = 0.0
     n_slices: int = 0                      # срезы «ящика» (0 — по настройке опыта); N_SLICES .lte — в nsl_dev()
     volt_mv: float = 0.0                   # резонатор: напряжение, МВ
+    phase_deg: Optional[float] = None      # резонатор: своя фаза, ° (None — общая ВЧ кольца)
+    harmonic: Optional[float] = None       # резонатор: своя кратность (гармонический — n·h; None — общая)
+    cav_own: bool = False                  # резонатор со своими параметрами (напряжение volt_mv — своё, не доля)
     device: str = ""
     aperture: Optional[tuple] = None       # камера: (форма ellipse|rect|none, ax, ay[, dx, dy]) — полуоси/сдвиг, м
     group: str = ""                        # группа (ондулятор): элементы с одним group — одно устройство
@@ -125,8 +128,13 @@ def Marker(name) -> Element:
     return Element(name, "marker", 0.0)
 
 
-def Cavity(name, L=0.0, volt_mv=0.0, **kw) -> Element:
-    return Element(name, "cavity", L, volt_mv=volt_mv, **kw)
+def Cavity(name, L=0.0, volt_mv=0.0, phase_deg=None, harmonic=None, own=None, **kw) -> Element:
+    """ВЧ-резонатор (точка на пути). Без phase_deg/harmonic — доля общего ВЧ кольца (напряжения паспорта),
+    пропорциональная volt_mv среди таких резонаторов. С phase_deg и/или harmonic (или own=True) — СВОИ параметры:
+    напряжение volt_mv (МВ), фаза (°; None — общая), кратность (гармонический резонатор — n·h; None — общая) —
+    ΔE = V·sin(φ + 2πh·t/C_RF), как ядро (CAV). Живая ручка — rf.<id>.volt|phase|harmonic."""
+    own = (phase_deg is not None or harmonic is not None) if own is None else bool(own)
+    return Element(name, "cavity", L, volt_mv=volt_mv, phase_deg=phase_deg, harmonic=harmonic, cav_own=own, **kw)
 
 
 UND_HARD_EDGE = 8.0 / math.pi ** 2       # L'/(λ_u/2): полюс-эквивалент «жёсткий край» (∫B и ∫B² полупериода)
@@ -390,9 +398,12 @@ class Lattice:
             if e.kind == "drift":
                 continue
             if e.kind == "cavity":
+                opt = lambda v: "" if v is None else f(v)
                 cav.append([f"{e.name}_{len(cav) + 1}", lid, f(xc), f(yc), "0.0", f(math.cos(yaw)),
-                            f(math.sin(yaw)), "0.0", "", e.name])
-                cav[-1].append(e.volt_mv)              # временно: доля считается ниже
+                            f(math.sin(yaw)), "0.0", "", e.name,
+                            f(e.volt_mv) if e.cav_own else "", opt(e.phase_deg) if e.cav_own else "",
+                            opt(e.harmonic) if e.cav_own else ""])
+                cav[-1].append((e.volt_mv, e.cav_own))  # временно: доля считается ниже (среди общих)
                 continue
             iid += 1
             iid_of[k_el] = iid
@@ -443,10 +454,14 @@ class Lattice:
             raise ValueError("в решётке нет ни одного элемента кроме дрейфов")
         for k in range(len(cn) - 1):
             cn[k][4] = cn[k + 1][1]
-        vsum = sum(r[-1] for r in cav)
+        shared = [r[-1][0] for r in cav if not r[-1][1]]
+        vsum = sum(shared)
         for r in cav:
-            v = r.pop()
-            r[8] = f(v / vsum) if vsum > 0 else f(1.0 / len(cav))
+            v, own = r.pop()
+            if own:
+                r[8] = f(0.0)                          # своё напряжение — доля общего ВЧ не нужна
+            else:
+                r[8] = f(v / vsum) if vsum > 0 else f(1.0 / max(1, len(shared)))
         hw_head = ["device_type_id", "Active", "field_type", "eff_length", "edge_ff", "nominal_arg", "correct_coeff",
                    "field_direction"]
         hw = [[d, "True", "B", f(v["L"]), "0", "-", "1.0", "1"] for d, v in devs.items()]
@@ -459,7 +474,7 @@ class Lattice:
                                       "rows": tr}}
         if cav:
             out["rf_cavities"] = {"header": ["cavity_id", "lattice_id", "x", "y", "z", "nx", "ny", "nz", "volt_share",
-                                             "note"], "rows": cav}
+                                             "note", "volt_mv", "phase_deg", "harmonic"], "rows": cav}
         if mp:
             out["multipoles"] = {"header": ["lattice_id", "instance_id", "order", "normal", "skew"], "rows": mp}
         groups = self._groups(iid_of, geo, lid)
@@ -721,7 +736,11 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             for u, c in sorted(cav_at.get(g, []), key=lambda x: x[0]):
                 if u * Lg - pos > 1e-12:
                     out.append(Drift(u * Lg - pos))
-                out.append(Cavity(c.cavity_id, 0.0, volt_mv=float(c.volt_share) * volt))
+                own = getattr(c, "own", False)
+                out.append(Cavity(c.cavity_id, 0.0, volt_mv=(float(c.volt_mv) if own and c.volt_mv is not None
+                                                             else float(c.volt_share) * volt),
+                                  phase_deg=c.phase_deg if own else None, harmonic=c.harmonic if own else None,
+                                  own=own))
                 pos = u * Lg
             if Lg - pos > 1e-12:
                 out.append(Drift(Lg - pos))
@@ -881,7 +900,9 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
     if kind == "monitor":
         return Element(name, "monitor", L)
     if kind == "cavity":
-        return Element(name, "cavity", L, volt_mv=float(p.get("VOLT", 0.0)) * 1e-6)
+        e = Element(name, "cavity", L, volt_mv=float(p.get("VOLT", 0.0)) * 1e-6)
+        e._lte_freq, e._lte_phase = float(p.get("FREQ", 0.0) or 0.0), float(p.get("PHASE", 0.0) or 0.0)
+        return e
     jn = {n: float(p[f"J{n}"]) for n in (1, 2, 3) if p.get(f"J{n}")}
     if kind == "kicker":
         h = float(p.get("HKICK", p.get("KICK", 0.0) if typ in ("HKICK", "EHKICK", "HKICKER") else 0.0))
@@ -943,8 +964,17 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
     if rf is None:
         cav = [elems[t] for t in seq if _KICKIFY.get(elems[t]["type"]) == "cavity"]
         if cav:
-            volt = sum(float(c.get("VOLT", 0.0)) for c in cav) * 1e-6
-            freq = float(cav[0].get("FREQ", 0.0))
+            freq = float(cav[0].get("FREQ", 0.0))           # основная частота — первого резонатора
+            main = [c for c in cav if float(c.get("FREQ", 0.0) or 0.0) == freq]
+            volt = sum(float(c.get("VOLT", 0.0)) for c in main) * 1e-6
             harm = int(round(freq * lat.length / 299792458.0)) if freq else 0
             lat.rf = (volt, harm)
+        for e in lat.elements:                              # резонатор на ИНОЙ частоте (гармонический) — свои
+            f_e = getattr(e, "_lte_freq", None)             # параметры: кратность FREQ·C/c, фаза PHASE, VOLT
+            if e.kind == "cavity" and f_e and cav and f_e != float(cav[0].get("FREQ", 0.0)):
+                e.cav_own = True
+                e.harmonic = float(round(f_e * lat.length / 299792458.0))
+                e.phase_deg = float(getattr(e, "_lte_phase", 0.0))
+                lat.report["RFCA на своей частоте → резонатор со своими параметрами"] = \
+                    lat.report.get("RFCA на своей частоте → резонатор со своими параметрами", 0) + 1
     return lat

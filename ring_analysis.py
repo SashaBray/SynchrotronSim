@@ -135,7 +135,20 @@ class Ring:
         x, px, y, py, t, d = st
         clk.acc = clk.acc + (t - clk.raw) / self.beta(d); clk.raw = t; clk.fired = True
         tau = clk.t0 + clk.acc - (c.s_c / self.circumference) * self.rf_circumference()
+        if getattr(c, "own", False):                             # свои параметры резонатора — как C++ kickOwn
+            return (x, px, y, py, t, self.rf_kick_own(tau, d, c))
         return (x, px, y, py, t, self.rf_kick(tau, d, c.share))
+
+    def rf_kick_own(self, t, d, c):
+        """Резонатор со своими V (МВ), φ (°), h (None — общие V·доля, φ, h): ΔE = V·sin(φ + 2πh·t/C_RF); без RFH."""
+        rf = self.rf
+        V = rf["volt_mv"] * c.share if c.volt_mv is None else float(c.volt_mv)
+        ph = rf["phase_deg"] if c.phase_deg is None else float(c.phase_deg)
+        h = rf["harmonic"] if c.harmonic is None else float(c.harmonic)
+        dE = V * math.sin(math.radians(ph) + 2 * math.pi * h * t / self.rf_circumference())
+        pc = self.design_mev * (1.0 + d)
+        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + dE
+        return math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0
 
     def _pass_cavities(self, st, prev, j, clk):
         """Дрейф prev → резонаторы промежутка перед mags[j] (j = N — хвост до плоскости) с киками."""
