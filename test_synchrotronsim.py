@@ -3355,12 +3355,16 @@ class TestClientScreenBackground(unittest.TestCase):
             self.assertEqual(calls[-1].get("quantity"), "power")
         finally:
             eng.stop()
+        import control.screens as cs                       # маршрут «мощность → карта мощности» — в control.screens
         real = EngineThread(link=None, scheduler=types.SimpleNamespace(state=st, plant=None))
+        orig = cs.compute_power
         try:
-            real._compute_power = lambda sid, mesh, pt, s: {"quantity": "power", "sid": sid, "mesh": mesh}
+            cs.compute_power = lambda sid, mesh, pt, s, machine=None, lattice=26: {"quantity": "power", "sid": sid,
+                                                                                   "mesh": mesh}
             self.assertEqual(real._compute_screen("screen.SCR_Y", {"res": 61, "quantity": "power"}, st),
                              {"quantity": "power", "sid": "SCR_Y", "mesh": 61})
         finally:
+            cs.compute_power = orig
             real.stop()
 
 
@@ -9632,6 +9636,66 @@ class TestResponse(unittest.TestCase):
         self.assertNotIn("cached", Rc.info)                # другое состояние ядра — другой отпечаток
         self.assertGreater(np.max(np.abs(Rc.matrix)), 100 * np.max(np.abs(Rn.matrix)))
         self.assertEqual(ring.set_values()[("KICK", fam[0])], 2e-4)   # кик пережил вызов
+
+
+class TestScreenVideo(unittest.TestCase):
+    """Запись экранов в прогон (control.screens): подписка `screen.<id>` в пакетном прогоне — кадр на окно,
+    артефакт с кадрами и спектрами, анимация GIF, ряды E₁/зазора; у кокпита Runner берёт готовые фоновые кадры
+    и один и тот же кадр второй раз не пишет."""
+
+    def test_simulation_records_frames_and_gif(self):
+        import tempfile, shutil, dataclasses, io
+        from PIL import Image
+        from synchrotronsim.experiment import Experiment
+        from synchrotronsim.simulation import Simulation
+        from synchrotronsim.run import Watch
+        from synchrotronsim.store import open_store
+        tmp = tempfile.mkdtemp(prefix="ss_scrvid_"); self.addCleanup(shutil.rmtree, tmp, True)
+        exp = Experiment.from_fb(3, smoke=True)
+        exp = dataclasses.replace(exp, record=list(exp.record) + [
+            Watch("screen.SCR_und_01", every=1, params="quantity=flux;res=21")])
+        exp.run.steps = 36                                   # окно 9 шагов → 4 окна → 4 кадра
+        m = open_store().machine(exp.lattice_id)
+        run = Simulation(exp, root=tmp, legacy_fb=False, machine=m, progress=None).run()
+        A = run.load_artifact("screen_SCR_und_01")
+        self.assertEqual(A["frames"].shape, (4, 21, 21))
+        self.assertTrue(np.all(np.isfinite(A["frames"])) and float(A["frames"].max()) > 0)
+        self.assertEqual(A["spectrum_flux"].shape[0], 4)
+        self.assertTrue(np.all(np.diff(A["t"]) > 0))
+        with open(os.path.join(run.path, "artifacts", "screen_SCR_und_01.gif"), "rb") as f:
+            g = f.read()
+        self.assertEqual(Image.open(io.BytesIO(g)).n_frames, 4)
+        step, t, e1 = run.series("rec.screen_SCR_und_01.e1_keV")
+        self.assertEqual(len(step), 4)
+        self.assertAlmostEqual(float(e1[0]), 7.008, delta=0.01)   # E₁ при зазоре 5 мм
+
+    def test_runner_takes_ready_frames_once(self):
+        import tempfile, shutil, io
+        from PIL import Image
+        from synchrotronsim.experiment import Experiment
+        from synchrotronsim.simulation import Runner, build_session
+        from synchrotronsim.store import open_store
+        tmp = tempfile.mkdtemp(prefix="ss_scrrun_"); self.addCleanup(shutil.rmtree, tmp, True)
+        m = open_store().machine(26)
+        S = build_session(Experiment.cockpit(lattice=26, settle_turns=20), machine=m)
+        self.addCleanup(S.close)
+        R = Runner(S.sch, run_root=tmp)
+        a = {"heatmap": [[0.0, 1.0], [2.0, 3.0]], "extent": [-1, 1, -1, 1], "gap": 5.0, "e1": 7.0, "quantity": "flux"}
+        b = dict(a, heatmap=[[1.0, 1.0], [2.0, 4.0]], gap=6.0)
+        seq = [None, a, a, dict(a, computing=True, heatmap=None), b]
+        R.screen_source = lambda addr: seq.pop(0)
+        self.assertTrue(R.watch("screen.SCR_und_01"))
+        R.set_recording(True)
+        for k in range(5):
+            R.record_tick(k)
+        run = R.run
+        R.set_recording(False)
+        A = run.load_artifact("screen_SCR_und_01")
+        self.assertEqual(list(A["step"]), [1, 4])               # пустой, повтор и «считается» — не кадры
+        self.assertEqual(list(A["gap_mm"]), [5.0, 6.0])
+        with open(os.path.join(run.path, "artifacts", "screen_SCR_und_01.gif"), "rb") as f:
+            g = f.read()
+        self.assertEqual(Image.open(io.BytesIO(g)).n_frames, 2)
 
 
 class TestPackaging(unittest.TestCase):

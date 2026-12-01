@@ -1,0 +1,282 @@
+# -*- coding: utf-8 -*-
+"""Кадр фотонного экрана и запись экранов в прогон — общий слой кокпита и пакетного прогона.
+
+Кадр (`compute_screen`) — то, что показывает окно экрана кокпита: тепловая карта (поток на E₁ или плотность
+мощности, Вт/мм²; у экрана диполя — веера по траектории), спектр в точке экрана, зазор и E₁ источника, мощность.
+Раньше эти расчёты жили в `client.engine.EngineThread` и в прогон не попадали; теперь их зовут и кокпит (в
+фоновом потоке), и запись прогона:
+  * пакетный прогон (`synchrotronsim.simulation.Simulation`) — подписка `Watch("screen.<id>", every=N,
+    params="quantity=power;res=81;point=0,0")` → рекордер `ScreenVideoRecorder` (control/recorders.py);
+  * кокпит (`Runner.record_tick`) — подписка на адрес `screen.<id>` берёт готовые фоновые кадры движка.
+В прогоне — артефакт `screen_<id>` (кадры (n, сетка, сетка), шаги, модельное время, зазор, E₁, пик, мощность,
+спектры в точке) и анимация `screen_<id>.gif` (общая шкала цвета на все кадры — изменения видны).
+"""
+from __future__ import annotations
+
+import io
+import os
+import sys
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def quantity_of(cfg) -> str:
+    """Что рисует экран: "power" (мощность, Вт/мм²) или "flux" (поток на E₁, по умолчанию)."""
+    return "power" if str((cfg or {}).get("quantity") or "").lower() == "power" else "flux"
+
+
+def parse_params(params: str) -> Dict[str, Any]:
+    """Строка подписки «quantity=power;res=81;point=1.5,0;every=2» → настройки окна экрана."""
+    out: Dict[str, Any] = {}
+    for tok in str(params or "").split(";"):
+        k, _, v = tok.partition("=")
+        k, v = k.strip(), v.strip()
+        if not k or not v:
+            continue
+        if k == "res":
+            out["res"] = int(v)
+        elif k == "point":
+            u, _, w = v.partition(",")
+            out["point"] = (float(u), float(w or 0.0))
+        elif k == "every":
+            out["every"] = max(1, int(v))
+        elif k == "fps":
+            out["fps"] = float(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _sa():
+    und = os.path.join(_ROOT, "undulators")
+    if und not in sys.path:
+        sys.path.insert(0, und)
+    import screen_analysis as sa
+    return sa
+
+
+def _lat(machine, lattice):
+    """Машина для screen_analysis: документ, а без него — номер решётки (прежний путь через таблицы)."""
+    return machine if machine is not None else int(lattice)
+
+
+def bend_context(sid: str, machine=None, lattice: int = 26):
+    """Контекст экрана, если его источник — ДИПОЛЬ (экраны у линеек SCR_DP…, замороженные mode=bend); иначе None."""
+    try:
+        sa = _sa()
+        lat = _lat(machine, lattice)
+        if not str(sid).startswith("SCR_DP") and not any(
+                r.get("screen_id") == sid and r.get("lattice_id") == str(int(lattice)) and r.get("mode") == "bend"
+                for r in sa._screen_rows(lat)):
+            return None
+        c = sa.live_context(lat, sid)
+        return c if c is not None and c["scr"].get("mode") == "bend" else None
+    except Exception:                                      # noqa: BLE001 — нет таблиц: не диполь
+        return None
+
+
+def _spectrum_dict(sp, u=None, v=None, e1=None):
+    return {"E_keV": np.asarray(sp["E_keV"], float).tolist(), "flux": np.asarray(sp["flux"], float).tolist(),
+            "u_mm": float(sp.get("u_mm", u)), "v_mm": float(sp.get("v_mm", v)),
+            "E1": float(sp.get("E1_keV", e1) if e1 is None else e1)}
+
+
+def compute_bend(sid: str, c: dict, mesh: int, pt, quantity: str, machine=None, lattice: int = 26) -> dict:
+    """Экран у диполя — по траектории электрона (точный режим, мягкий край, без стыков вееров): «мощность» —
+    Вт/мм², «поток» — на ε_c центрального модуля; спектр в точке — сплошной, с локальной ε_c. Карта статична."""
+    try:
+        sa = _sa()
+        lat = _lat(machine, lattice)
+        v = sa.bend_view(lat, sid, mesh, quantity)
+        out = {"mesh": mesh, "quantity": quantity, "kind": "bend", "ec": v["ec"], "dev": v["dev"], "D": v["D"],
+               "heatmap": np.asarray(v["S"], float).tolist(), "extent": [float(e) for e in v["extent"]]}
+        if quantity == "power":
+            out.update(peak=v["peak"], total=v["total"], und_W=0.0, bend_W=v["bend_W"], n_bend=v["n_bend"],
+                       centroid=[v["cu"], v["cv"]])
+        sp = sa.bend_spectrum(lat, sid, float(pt[0]), float(pt[1]))
+        out["spectrum"] = {"E_keV": np.asarray(sp["E_keV"], float).tolist(),
+                           "flux": np.asarray(sp["flux"], float).tolist(),
+                           "u_mm": float(pt[0]), "v_mm": float(pt[1]), "E1": v["ec"]}
+        return out
+    except Exception as e:                                 # noqa: BLE001 — экран опционален
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def compute_power(sid: str, mesh: int, pt, st, machine=None, lattice: int = 26) -> dict:
+    """Карта ПЛОТНОСТИ МОЩНОСТИ (Вт/мм², быстрый режим `screen_analysis.live_power_map`) на живых зазорах всех
+    ондуляторов + веера соседних диполей. Спектр в точке — как в режиме потока (зазор источника)."""
+    try:
+        sa = _sa()
+        import undulator_sr as sr
+        from control.recorders import ScreenRecorder
+        gaps = {gid: float(u.gap_mm) for gid, u in (getattr(st, "undulators", None) or {}).items()}
+        fp = sa.live_power_map(_lat(machine, lattice), sid, gaps, mesh)
+        if fp is None:
+            return {"error": f"карта мощности: экран {sid} не построить (источник — не ондулятор решётки {lattice})"}
+        rec = ScreenRecorder(params=sid, mesh=mesh, point=pt, machine=machine)
+        gap = float(rec._live_gap(st))
+        out = {"heatmap": np.asarray(fp["S"], float).tolist(), "extent": [float(e) for e in fp["extent"]],
+               "mesh": mesh, "quantity": "power", "gap": gap,
+               "e1": float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(gap)), 0.0)),
+               "peak": fp["peak"], "total": fp["total"], "und_W": fp["und_W"], "bend_W": fp["bend_W"],
+               "n_bend": fp["n_bend"], "centroid": [fp["cu"], fp["cv"]], "D": fp.get("D")}
+        sp = rec.point_spectrum(gap)
+        if isinstance(sp, dict):
+            out["spectrum"] = _spectrum_dict(sp)
+        return out
+    except Exception as e:                                 # noqa: BLE001 — экран опционален
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def compute_flux(sid: str, mesh: int, pt, st, machine=None) -> dict:
+    """Поток на E₁ (интерференционная картина ондулятора, ScreenRecorder) на живом зазоре источника."""
+    try:
+        from control.recorders import ScreenRecorder
+        rec = ScreenRecorder(params=sid, mesh=mesh, point=pt, machine=machine)
+        rec.sample(st, 0, None)                            # ScreenRecorder читает только доску (снимок)
+        rec.finalize(st, None)
+        art = rec.artifact()
+        if not art:
+            return {"error": "экран не дал артефакта"}
+        data = art[1]
+        heat = np.asarray(data.get("measured", data.get("ideal_end", [])), float)
+        out = {"heatmap": heat.tolist() if heat.size else None,
+               "extent": np.asarray(data.get("extent", []), float).tolist(),
+               "e1_series": np.asarray(data.get("gap_series", []), float).tolist(),
+               "mesh": mesh}
+        if "gap_end_mm" in data:
+            out["gap"] = float(np.ravel(data["gap_end_mm"])[0])
+        if "energy_end_keV" in data:
+            out["e1"] = float(np.ravel(data["energy_end_keV"])[0])
+        sp = data.get("spectrum")
+        if isinstance(sp, dict) and sp.get("E_keV") is not None:
+            out["spectrum"] = _spectrum_dict(sp)
+        out["quantity"] = "flux"
+        return out
+    except Exception as e:                                 # noqa: BLE001 — ошибку отдаём окну, не падаем
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def compute_screen(sid: str, cfg: Optional[dict], st, machine=None, lattice: int = 26) -> dict:
+    """Кадр экрана sid (как окно кокпита): cfg — {res, point, quantity}; st — доска или её снимок
+    (`snapshot_inputs`). Экран диполя — веера по траектории; иначе мощность или поток на E₁ ондулятора."""
+    cfg = dict(cfg or {})
+    mesh = int(cfg.get("res") or 121)
+    pt = cfg.get("point") or (0.0, 0.0)
+    q = quantity_of(cfg)
+    bend = bend_context(sid, machine, lattice)
+    if bend is not None:
+        return compute_bend(sid, bend, mesh, pt, q, machine, lattice)
+    if q == "power":
+        return compute_power(sid, mesh, pt, st, machine, lattice)
+    return compute_flux(sid, mesh, pt, st, machine)
+
+
+def snapshot_inputs(state):
+    """Снимок доски для расчёта экрана в фоне: живые зазоры ондуляторов и положение фотонного пятна — копии."""
+    from types import SimpleNamespace
+    obs = {k: np.array(state.observables[k], float, copy=True)
+           for k in ("photon.x", "photon.y") if state.observables.get(k) is not None}
+    und = {gid: SimpleNamespace(gap_mm=float(u.gap_mm))
+           for gid, u in (getattr(state, "undulators", None) or {}).items()}
+    return SimpleNamespace(observables=obs, undulators=und)
+
+
+# ---------------------------------------------------------------------------------------------- запись в прогон
+class ScreenFrames:
+    """Кадры одного экрана за прогон: тепловые карты, спектры в точке, зазор, E₁, мощность — и их запись в Run
+    (артефакт npz + анимация GIF)."""
+
+    def __init__(self, sid: str, cfg: Optional[dict] = None):
+        self.sid = str(sid)
+        self.cfg = dict(cfg or {})
+        self.frames: List[dict] = []
+
+    def add(self, step: int, t: float, val: Optional[dict]) -> bool:
+        """Добавить кадр (результат compute_screen); без карты или с ошибкой — не добавляется. Возврат: добавлен."""
+        if not isinstance(val, dict) or val.get("error") or val.get("heatmap") is None:
+            return False
+        heat = np.asarray(val["heatmap"], float)
+        if heat.ndim != 2 or not heat.size:
+            return False
+        sp = val.get("spectrum") or {}
+        self.frames.append({"step": int(step), "t": float(t), "I": heat.astype(np.float32),
+                            "extent": np.asarray(val.get("extent") or [np.nan] * 4, float)[:4],
+                            "gap": float(val.get("gap", np.nan) or np.nan), "e1": float(val.get("e1", val.get("ec", np.nan)) or np.nan),
+                            "peak": float(val.get("peak", np.nan) if val.get("peak") is not None else np.nan),
+                            "total": float(val.get("total", np.nan) if val.get("total") is not None else np.nan),
+                            "quantity": str(val.get("quantity", quantity_of(self.cfg))),
+                            "E": np.asarray(sp.get("E_keV", []), float), "F": np.asarray(sp.get("flux", []), float)})
+        return True
+
+    def arrays(self) -> Dict[str, np.ndarray]:
+        """Массивы для npz: кадры (n, ny, nx), шаги, время, границы, зазор, E₁, пик, мощность, спектры (дополнены NaN)."""
+        fr = self.frames
+        if not fr:
+            return {}
+        shape = fr[0]["I"].shape
+        same = [f for f in fr if f["I"].shape == shape]
+        nE = max((f["E"].size for f in same), default=0)
+        pad = lambda a: np.concatenate([a, np.full(nE - a.size, np.nan)]) if a.size < nE else a
+        out = {"frames": np.stack([f["I"] for f in same]),
+               "step": np.array([f["step"] for f in same], int), "t": np.array([f["t"] for f in same], float),
+               "extent": np.stack([f["extent"] for f in same]), "gap_mm": np.array([f["gap"] for f in same]),
+               "e1_keV": np.array([f["e1"] for f in same]), "peak": np.array([f["peak"] for f in same]),
+               "total_W": np.array([f["total"] for f in same])}
+        if nE:
+            out["spectrum_E_keV"] = np.stack([pad(f["E"]) for f in same])
+            out["spectrum_flux"] = np.stack([pad(f["F"]) for f in same])
+        return out
+
+    def gif(self, fps: float = 4.0) -> Optional[bytes]:
+        """Анимация кадров (общая шкала цвета) — байты GIF; нет matplotlib/Pillow или кадров — None."""
+        if not self.frames:
+            return None
+        try:
+            from matplotlib.figure import Figure
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from PIL import Image
+        except Exception:                                  # noqa: BLE001 — видео опционально
+            return None
+        q = self.frames[0]["quantity"]
+        vmax = max(float(np.nanmax(f["I"])) for f in self.frames) or 1.0
+        unit = "Вт/мм²" if q == "power" else "поток на E₁, отн."
+        imgs = []
+        for f in self.frames:
+            fig = Figure(figsize=(5.2, 4.2), dpi=90)
+            FigureCanvasAgg(fig)
+            ax = fig.add_subplot(111)
+            ext = f["extent"] if np.all(np.isfinite(f["extent"])) else None
+            im = ax.imshow(f["I"], origin="lower", cmap="inferno", vmin=0.0, vmax=vmax, extent=ext, aspect="auto")
+            fig.colorbar(im, ax=ax, label=unit)
+            ax.set_xlabel("u, мм"); ax.set_ylabel("v, мм")
+            bits = [f"шаг {f['step']}", f"t = {f['t'] * 1e3:.3f} мс"]
+            if np.isfinite(f["gap"]):
+                bits.append(f"зазор {f['gap']:.2f} мм")
+            if np.isfinite(f["e1"]):
+                bits.append(f"E₁ {f['e1']:.2f} кэВ")
+            ax.set_title(f"{self.sid}: " + ", ".join(bits), fontsize=8)
+            fig.tight_layout()
+            fig.canvas.draw()
+            buf = np.asarray(fig.canvas.buffer_rgba())
+            imgs.append(Image.fromarray(buf[..., :3].copy()))
+        out = io.BytesIO()
+        imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:], duration=int(1000 / max(fps, 0.1)),
+                     loop=0)
+        return out.getvalue()
+
+    def write(self, run) -> Optional[str]:
+        """Артефакт `screen_<id>` (npz) и анимация `screen_<id>.gif` в прогон run. Возврат пути npz или None."""
+        arr = self.arrays()
+        if not arr:
+            return None
+        n = len(arr["step"])
+        meta = f"экран {self.sid}: {n} кадр(ов), {self.frames[0]['quantity']}, шаги {arr['step'][0]}…{arr['step'][-1]}"
+        rel = run.artifact(f"screen_{self.sid}", arr, meta=meta)
+        g = self.gif(float(self.cfg.get("fps") or 4.0))
+        if g:
+            run.attach(f"screen_{self.sid}.gif", g, meta=f"анимация экрана {self.sid} ({n} кадров)")
+        return rel

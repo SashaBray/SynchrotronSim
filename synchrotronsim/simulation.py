@@ -181,6 +181,10 @@ class Runner:
         self.err: Optional[str] = None        # последняя ошибка записи
         self.on_finish = None                 # callable(run) после завершения прохода (None — ничего)
         self.design_edits: list = []          # правки проекта, применённые в модели (synchrotronsim.edits) → паспорт
+        # экраны (адреса screen.<id>): источник ГОТОВЫХ кадров — callable(addr) → dict кадра (кокпит: фоновый
+        # расчёт движка, модель не ждёт); None — кадр считается здесь же (control.screens.compute_screen)
+        self.screen_source = None
+        self._frames: dict = {}               # addr → [ScreenFrames, последний записанный объект кадра]
 
     # ---- шаг и проход ----
     def step(self) -> None:
@@ -269,6 +273,7 @@ class Runner:
     def begin_pass(self, config=None, note: Optional[str] = None) -> Optional[Run]:
         """Начать прогон (прежний, если был, — закрыть как stopped). config/note — для пакетного прогона."""
         self.end_pass("stopped")
+        self._frames = {}
         try:
             m = self._machine()
             self.run = Run.create(self.kind, config=self.experiment_snapshot() if config is None else config,
@@ -284,7 +289,13 @@ class Runner:
 
     def end_pass(self, status: str) -> None:
         run, self.run = self.run, None
+        frames, self._frames = self._frames, {}
         if run is not None:
+            for fr, _last in frames.values():               # экраны прохода: кадры и анимация
+                try:
+                    fr.write(run)
+                except Exception as e:                      # запись не должна ронять исполнение
+                    self.err = f"запись экрана {fr.sid}: {type(e).__name__}: {e}"
             try:
                 run.finish(status)
                 if self.on_finish is not None:            # напр. живой сеанс на вычислителе: прогон → хранилище
@@ -304,9 +315,33 @@ class Runner:
         m = {"model_time": mt, "cycle": int(step), "turn": self.turn()}
         m.update(meta or {})
         for a in sorted(self.watches):
+            if AD.kind_of(a) == "screen":
+                self._screen_tick(a, step, mt)
+                continue
             v = AD.resolve(view, a, loops=self.sch.loops, meta=m)
             if v is not None:
                 run.record(a, step, v, t=mt)
+
+    def _screen_tick(self, addr: str, step: int, t: float) -> None:
+        """Кадр экрана в проход: у кокпита — последний ГОТОВЫЙ фоновый кадр (тот же объект второй раз не пишется),
+        иначе — расчёт здесь же. Ошибка экрана не роняет запись."""
+        from control.screens import ScreenFrames, compute_screen
+        ent = self._frames.get(addr)
+        if ent is None:
+            ent = self._frames[addr] = [ScreenFrames(addr.split(".", 1)[1]), None]
+        try:
+            if self.screen_source is not None:
+                v = self.screen_source(addr)
+                if v is None or v is ent[1]:
+                    return
+            else:
+                m = self._machine()
+                v = compute_screen(ent[0].sid, {}, self.state, m,
+                                   int(getattr(m, "lattice_id", 0) or getattr(self.plant, "lattice", 26)))
+            if ent[0].add(step, t, v):
+                ent[1] = v
+        except Exception as e:                              # noqa: BLE001 — экран опционален
+            self.err = f"кадр экрана {addr}: {type(e).__name__}: {e}"
 
 
 class Simulation:
@@ -392,6 +427,11 @@ class Simulation:
             for rec in recs:
                 rows += rec.result_rows()
                 run.record_rows(rec.series_rows(), prefix=rec.prefix, t_of_step=t_win)
+                if hasattr(rec, "write_run"):                  # экран: кадры и анимация — сам
+                    rel = rec.write_run(run)
+                    if rel:
+                        self.progress(f"  экран [{rec.sid}] {len(rec.frames.frames)} кадр(ов) → {rel}")
+                    continue
                 art = rec.artifact()
                 if art:
                     run.artifact(art[0], art[1], art[2])

@@ -246,6 +246,17 @@ class Run:
                                             "arrays": {k: list(np.shape(v)) for k, v in clean.items()}}
         return rel
 
+    def attach(self, filename: str, data: bytes, meta: str = "") -> str:
+        """Готовый файл (картинка, анимация, HTML) → artifacts/<filename>; запись в manifest под тем же именем.
+        Возврат пути относительно папки прогона."""
+        self._check()
+        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in filename)
+        rel = f"artifacts/{safe}"
+        with open(os.path.join(self.path, rel), "wb") as f:
+            f.write(bytes(data))
+        self.manifest["artifacts"][filename] = {"path": rel, "meta": str(meta), "file": True, "bytes": len(data)}
+        return rel
+
     def log(self, msg: str) -> None:
         if not self.writable:
             return

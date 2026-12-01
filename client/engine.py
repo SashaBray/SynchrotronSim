@@ -71,6 +71,13 @@ class EngineThread(threading.Thread):
         from synchrotronsim.simulation import Runner
         self.run_root = run_root             # корень проекта/рабочей папки для workspace/runs (None — проект)
         self.runner = Runner(scheduler, run_root=run_root, kind="cockpit", source="cockpit")
+        self.runner.screen_source = self._screen_for_record   # кадры экранов в прогон — готовые фоновые
+
+    def _screen_for_record(self, addr: str):
+        """Для записи прогона: запустить/забрать фоновый расчёт экрана и отдать последний ГОТОВЫЙ кадр (тот же
+        объект, пока экран не пересчитан, — Runner второй раз его не пишет); модель не ждёт расчёта."""
+        self._screen_value(addr)
+        return self._screen_val.get(addr)
 
     # ---- управление из главного потока ----
     def stop(self) -> None:
@@ -442,62 +449,19 @@ class EngineThread(threading.Thread):
         return dict(val, computing=True) if isinstance(val, dict) else {"computing": True}
 
     def _screen_inputs(self):
-        """Снимок доски для расчёта экрана в фоне: только то, что читает ScreenRecorder (живые зазоры
-        ондуляторов, положение фотонного пятна) — копии, без ссылок на изменяемое состояние модели."""
-        from types import SimpleNamespace
-        obs = {k: np.array(self.state.observables[k], float, copy=True)
-               for k in ("photon.x", "photon.y") if self.state.observables.get(k) is not None}
-        und = {gid: SimpleNamespace(gap_mm=float(u.gap_mm))
-               for gid, u in (getattr(self.state, "undulators", None) or {}).items()}
-        return SimpleNamespace(observables=obs, undulators=und)
+        """Снимок доски для расчёта экрана в фоне (control.screens.snapshot_inputs): живые зазоры ондуляторов и
+        положение фотонного пятна — копии, без ссылок на изменяемое состояние модели."""
+        from control.screens import snapshot_inputs
+        return snapshot_inputs(self.state)
 
     def _compute_screen(self, addr: str, cfg: Optional[dict] = None, st=None) -> dict:
+        """Кадр экрана (control.screens.compute_screen — общий с записью прогона): поток на E₁ или мощность,
+        экран диполя — веера по траектории; спектр в точке."""
+        from control.screens import compute_screen
         sid = addr.split(".", 1)[1] if "." in addr else addr
         cfg = (self._screens.get(addr, {}) or {}) if cfg is None else cfg
         st = self.state if st is None else st
-        mesh = int(cfg.get("res") or 121)
-        pt = cfg.get("point") or (0.0, 0.0)                 # точка на экране (мм) для спектра; (0,0)=на оси
-        bend = self._bend_context(sid)
-        if bend is not None:                                # экран у диполя: веера, поток на ε_c, сплошной спектр
-            return self._compute_bend(sid, bend, mesh, pt, _quantity(cfg), st)
-        if _quantity(cfg) == "power":
-            return self._compute_power(sid, mesh, pt, st)
-        try:
-            from control.recorders import ScreenRecorder
-            rec = ScreenRecorder(params=sid, mesh=mesh, point=pt, machine=self._machine())
-            rec.sample(st, 0, None)                         # ScreenRecorder читает только доску (снимок)
-            rec.finalize(st, None)
-            art = rec.artifact()
-            if not art:
-                return {"error": "экран не дал артефакта"}
-            data = art[1]
-            heat = np.asarray(data.get("measured", data.get("ideal_end", [])), float)
-            out = {"heatmap": heat.tolist() if heat.size else None,
-                   "extent": np.asarray(data.get("extent", []), float).tolist(),
-                   "e1_series": np.asarray(data.get("gap_series", []), float).tolist(),
-                   "mesh": mesh}
-            if "gap_end_mm" in data:
-                out["gap"] = float(np.ravel(data["gap_end_mm"])[0])
-            if "energy_end_keV" in data:
-                out["e1"] = float(np.ravel(data["energy_end_keV"])[0])
-            sp = data.get("spectrum")                        # настоящий спектр (flux vs энергия) в точке
-            if isinstance(sp, dict) and sp.get("E_keV") is not None:
-                out["spectrum"] = {"E_keV": np.asarray(sp["E_keV"], float).tolist(),
-                                   "flux": np.asarray(sp["flux"], float).tolist(),
-                                   "u_mm": float(sp["u_mm"]), "v_mm": float(sp["v_mm"]),
-                                   "E1": float(sp["E1_keV"])}
-            out["quantity"] = "flux"
-            return out
-        except Exception as e:                      # экран опционален/тяжёл — ошибку отдаём окну, не падаем
-            return {"error": f"{type(e).__name__}: {e}"}
-
-    def _sa(self):
-        import os, sys
-        und = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "undulators")
-        if und not in sys.path:
-            sys.path.insert(0, und)
-        import screen_analysis as sa
-        return sa
+        return compute_screen(sid, cfg, st, self._machine(), self._lattice())
 
     def _lattice(self) -> int:
         return int(getattr(self.plant, "lattice", None) or 26)
@@ -506,83 +470,14 @@ class EngineThread(threading.Thread):
         """Документ машины plant'а (экраны и геометрия — из него, таблицы не читаются); нет — None."""
         return getattr(self.plant, "machine", None)
 
-    def _lat(self):
-        """Машина для screen_analysis: документ, а без него — номер решётки (прежний путь через таблицы)."""
-        m = self._machine()
-        return m if m is not None else self._lattice()
-
     def _bend_context(self, sid: str):
-        """Контекст живого экрана, если его источник — ДИПОЛЬ (экраны у линеек SCR_DP…, замороженные mode=bend);
-        иначе None (экран ондулятора — прежний путь)."""
-        try:
-            sa = self._sa()
-            if not str(sid).startswith("SCR_DP") and not any(
-                    r.get("screen_id") == sid and r.get("lattice_id") == str(self._lattice()) and r.get("mode") == "bend"
-                    for r in sa._screen_rows(self._lat())):
-                return None
-            c = sa.live_context(self._lat(), sid)
-            return c if c is not None and c["scr"].get("mode") == "bend" else None
-        except Exception:                                  # noqa: BLE001 — нет таблиц: не диполь
-            return None
-
-    def _compute_bend(self, sid: str, c: dict, mesh: int, pt, quantity: str, st) -> dict:
-        """Экран у диполя — по траектории электрона (точный режим, мягкий край, без стыков вееров): «мощность» —
-        Вт/мм², «поток» — на ε_c центрального модуля, ф/с/мрад²/0.1%BW; спектр в точке — сплошной, с локальной ε_c
-        участка дуги, смотрящего на точку. Карта статична (зазоры не влияют) — считается один раз на сетку."""
-        try:
-            sa = self._sa()
-            v = sa.bend_view(self._lat(), sid, mesh, quantity)        # по траектории; кэш — считается один раз
-            out = {"mesh": mesh, "quantity": quantity, "kind": "bend", "ec": v["ec"], "dev": v["dev"], "D": v["D"],
-                   "heatmap": np.asarray(v["S"], float).tolist(), "extent": [float(e) for e in v["extent"]]}
-            if quantity == "power":
-                out.update(peak=v["peak"], total=v["total"], und_W=0.0, bend_W=v["bend_W"], n_bend=v["n_bend"],
-                           centroid=[v["cu"], v["cv"]])
-            ec0 = v["ec"]
-            sp = sa.bend_spectrum(self._lat(), sid, float(pt[0]), float(pt[1]))
-            out["spectrum"] = {"E_keV": np.asarray(sp["E_keV"], float).tolist(),
-                               "flux": np.asarray(sp["flux"], float).tolist(),
-                               "u_mm": float(pt[0]), "v_mm": float(pt[1]), "E1": ec0}
-            return out
-        except Exception as e:                      # noqa: BLE001 — экран опционален
-            return {"error": f"{type(e).__name__}: {e}"}
-
-    def _compute_power(self, sid: str, mesh: int, pt, st) -> dict:
-        """Карта ПЛОТНОСТИ МОЩНОСТИ (Вт/мм², быстрый режим `screen_analysis.live_power_map`) на живых зазорах
-        всех ондуляторов + веера соседних диполей; геометрия экрана — как у сцены. Спектр в точке — тот же,
-        что в режиме потока (зазор источника)."""
-        try:
-            import os, sys
-            und = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "undulators")
-            if und not in sys.path:
-                sys.path.insert(0, und)
-            import screen_analysis as sa
-            import undulator_sr as sr
-            from control.recorders import ScreenRecorder
-            gaps = {gid: float(u.gap_mm) for gid, u in (getattr(st, "undulators", None) or {}).items()}
-            lattice = int(getattr(self.plant, "lattice", None) or 26)
-            fp = sa.live_power_map(self._lat(), sid, gaps, mesh)
-            if fp is None:
-                return {"error": f"карта мощности: экран {sid} не построить (источник — не ондулятор решётки {lattice})"}
-            rec = ScreenRecorder(params=sid, mesh=mesh, point=pt, machine=self._machine())
-            gap = float(rec._live_gap(st))
-            out = {"heatmap": np.asarray(fp["S"], float).tolist(), "extent": [float(e) for e in fp["extent"]],
-                   "mesh": mesh, "quantity": "power", "gap": gap,
-                   "e1": float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(gap)), 0.0)),
-                   "peak": fp["peak"], "total": fp["total"], "und_W": fp["und_W"], "bend_W": fp["bend_W"],
-                   "n_bend": fp["n_bend"], "centroid": [fp["cu"], fp["cv"]], "D": fp.get("D")}
-            sp = rec.point_spectrum(gap)                     # плечо — как в режиме потока (dist_m экрана)
-            if isinstance(sp, dict):
-                out["spectrum"] = {"E_keV": np.asarray(sp["E_keV"], float).tolist(),
-                                   "flux": np.asarray(sp["flux"], float).tolist(),
-                                   "u_mm": float(sp["u_mm"]), "v_mm": float(sp["v_mm"]), "E1": float(sp["E1_keV"])}
-            return out
-        except Exception as e:                      # экран опционален — ошибку отдаём окну, не падаем
-            return {"error": f"{type(e).__name__}: {e}"}
-
+        from control.screens import bend_context
+        return bend_context(sid, self._machine(), self._lattice())
 
 def _quantity(cfg) -> str:
-    """Что рисует экран: "power" (мощность, Вт/мм²) или "flux" (поток на E₁, по умолчанию — как раньше)."""
-    return "power" if str((cfg or {}).get("quantity") or "").lower() == "power" else "flux"
+    """Что рисует экран: "power" или "flux" — control.screens.quantity_of."""
+    from control.screens import quantity_of
+    return quantity_of(cfg)
 
 
 def build_session(lattice: int = 26, nsl: int = 8, settle_turns: int = 250, fofb: bool = True,

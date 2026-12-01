@@ -662,6 +662,10 @@ class ScreenWindow(SubscriberWindow):
         self.cmb.currentIndexChanged.connect(self._set_mesh)
         ctl.addWidget(self.cmb)
         ctl.addStretch(1)
+        self.btn_watch = _watch_button(self, [f"screen.{screen_id}"])   # кадры экрана → прогон (видео + спектры)
+        self.btn_watch.setToolTip("писать кадры экрана в прогон: тепловые карты, спектры в точке, зазор и E₁ — "
+                                  "артефакт и анимация GIF (запись включается на панели управления)")
+        ctl.addWidget(self.btn_watch)
         ctl.addWidget(_save_button(self.heat, f"{screen_id}_heat.png"))
         ctl.addWidget(_save_button(self.spec, f"{screen_id}_spec.png"))
 

@@ -314,6 +314,61 @@ class ScreenRecorder(Recorder):
             self.rows.append(("screen.E1_keV", int(w), e1_of(gp)))
 
 
+class ScreenVideoRecorder(Recorder):
+    """Кадры фотонного экрана по окнам прогона — «видео» тепловых карт и спектров (подписка на адрес
+    `screen.<id>`: `Watch("screen.SCR_und_01", every=4, params="quantity=power;res=81;point=0,0")`).
+
+    Кадр — `control.screens.compute_screen` (то же, что окно экрана кокпита) на живой доске; каждый every-й раз
+    (cadence final — один кадр в конце). В прогон: артефакт `screen_<id>` (кадры, шаги, время, зазор, E₁, пик,
+    мощность, спектры в точке) и анимация `screen_<id>.gif`; ряды `rec.screen_<id>.{gap_mm,e1_keV,peak,total_W}`."""
+
+    def __init__(self, params="", cadence="per_window", addr="", machine=None, mesh=121, lattice=None, **kw):
+        super().__init__(params, cadence)
+        from control.screens import ScreenFrames, parse_params
+        self.addr = str(addr)
+        self.sid = self.addr.split(".", 1)[1] if "." in self.addr else self.addr
+        cfg = parse_params(params)
+        self.every = int(cfg.pop("every", 1))
+        cfg.setdefault("res", int(mesh))
+        self.cfg = cfg
+        self.machine = machine
+        self.lattice = int(lattice if lattice is not None else
+                           (machine.lattice_id if machine is not None else 26))
+        self.frames = ScreenFrames(self.sid, cfg)
+        self.errors = []
+        self._n = 0
+        self._last_w = 0
+
+    def _frame(self, state, widx):
+        from control.screens import compute_screen
+        val = compute_screen(self.sid, self.cfg, state, self.machine, self.lattice)
+        if not self.frames.add(widx, float(getattr(state, "t", 0.0)), val):
+            self.errors.append((int(widx), (val or {}).get("error", "нет карты")))
+            return
+        f = self.frames.frames[-1]
+        for key, v in (("gap_mm", f["gap"]), ("e1_keV", f["e1"]), ("peak", f["peak"]), ("total_W", f["total"])):
+            if np.isfinite(v):
+                self.rows.append((f"screen_{self.sid}.{key}", int(widx), float(v)))
+
+    def sample(self, state, widx, plant):
+        self._last_w = int(widx)
+        if self.cadence == "final":
+            return
+        self._n += 1
+        if (self._n - 1) % self.every == 0:
+            self._frame(state, widx)
+
+    def finalize(self, state, plant):
+        if self.cadence == "final" or not self.frames.frames:
+            self._frame(state, self._last_w)
+
+    def write_run(self, run):
+        """Кадры → артефакт и анимация прогона (зовёт Simulation после finalize)."""
+        if self.errors:
+            run.log(f"экран {self.sid}: кадры без карты {self.errors[:3]}")
+        return self.frames.write(run)
+
+
 class VectorRecorder(Recorder):
     """Компоненты ВЕКТОРНОЙ наблюдаемой (tune/chroma/adts с OpticsPlant) по окнам: строки <signal>.<label>."""
 
@@ -378,7 +433,7 @@ def build(records, mesh=121, loops=None, machine=None):
     """records = list[fb_config.Record] → list рекордеров (только enabled). signal — имя рекордера из REGISTRY
     или АДРЕС единого пространства (→ WatchRecorder); прочее (нереализованное, напр. sf) — пропускаем.
     loops — Scheduler.loops (для адресов loop.*); machine — документ машины (экраны берутся из него)."""
-    from synchrotronsim.addresses import is_address
+    from synchrotronsim.addresses import is_address, kind_of, canonical
     out = []
     for r in records:
         if not r.enabled:
@@ -387,6 +442,9 @@ def build(records, mesh=121, loops=None, machine=None):
         if cls is not None:
             kw = {"machine": machine} if cls is ScreenRecorder else {}
             out.append(cls(params=r.params, cadence=r.cadence, mesh=mesh, **kw))
+        elif is_address(r.signal) and kind_of(r.signal) == "screen":       # экран — кадры (видео) и спектры
+            out.append(ScreenVideoRecorder(params=r.params, cadence=r.cadence, addr=canonical(r.signal),
+                                           machine=machine, mesh=mesh))
         elif is_address(r.signal):
             out.append(WatchRecorder(params=r.params, cadence=r.cadence, addr=r.signal, loops=loops))
     return out
