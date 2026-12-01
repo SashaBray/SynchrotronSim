@@ -88,9 +88,12 @@ def _key(ideal, sel, extra):
     return h
 
 
-def jacobians(ideal, sel, lattice, dk=1e-4, dks=1e-4, rebuild=False, cache_dir=None):
+def jacobians(ideal, sel, lattice, dk=1e-4, dks=1e-4, rebuild=False, cache_dir=None, method="fd"):
     """Якобианы на идеальной машине: Jq = ∂m/∂Δk₁ (квадруполи, DK), Js = ∂c/∂k_s (скью, DSK) и m₀, c₀.
-    Кэш workspace/results/loco_tm_exp{N}_{ключ}.pkl (ключ — машина, срезы, выборка)."""
+    method="fd" — разности (кэш workspace/results/loco_tm_exp{N}_{ключ}.pkl; ключ — машина, срезы, выборка);
+    method="analytic" — точно по касательному отображению (jacobians_analytic, без кэша: секунды)."""
+    if method == "analytic":
+        return jacobians_analytic(ideal, sel)
     path = os.path.join(cache_dir or RES, f"loco_tm_exp{lattice}_{_key(ideal, sel, (dk, dks))}.pkl")
     if os.path.exists(path) and not rebuild:
         with open(path, "rb") as f:
@@ -117,6 +120,113 @@ def jacobians(ideal, sel, lattice, dk=1e-4, dks=1e-4, rebuild=False, cache_dir=N
         pickle.dump(out, f)
     out["path"] = path
     return out
+
+
+# ============================================================================== точный якобиан (касательное отображение)
+def _quad2(k, l):
+    """2×2 толстого квадруполя силы k (x'' = −k·x) длины l."""
+    if abs(k) * l * l < 1e-12:
+        return np.array([[1.0, l], [0.0, 1.0]])
+    if k > 0:
+        w = np.sqrt(k)
+        return np.array([[np.cos(w * l), np.sin(w * l) / w], [-w * np.sin(w * l), np.cos(w * l)]])
+    w = np.sqrt(-k)
+    return np.array([[np.cosh(w * l), np.sinh(w * l) / w], [w * np.sinh(w * l), np.cosh(w * l)]])
+
+
+def _quad4(k, l):
+    B = np.zeros((4, 4))
+    B[:2, :2] = _quad2(k, l)
+    B[2:, 2:] = _quad2(-k, l)
+    return B
+
+
+def quad_generator(k, L, skew=False, skew_sign=1.0, n=8):
+    """Производная карты тела квадруполя (4×4) по силе: G = ∫₀^L B(L←s)·F'·B(s←0)ds (узлы Гаусса–Лежандра) и
+    сама карта B(L). F' — производная силовой матрицы: нормальный квадруполь Δx' = −x·ds, Δy' = +y·ds; скью-обмотка
+    Δx' = s·y·ds, Δy' = s·x·ds (s = skew_sign — знак соглашения ядра, сверяется с разностным якобианом)."""
+    xs, ws = np.polynomial.legendre.leggauss(n)
+    s = 0.5 * L * (xs + 1.0)
+    w = 0.5 * L * ws
+    Fp = np.zeros((4, 4))
+    if skew:
+        Fp[1, 2] = skew_sign; Fp[3, 0] = skew_sign
+    else:
+        Fp[1, 0] = -1.0; Fp[3, 2] = 1.0
+    G = sum(wi * _quad4(k, L - si) @ Fp @ _quad4(k, si) for si, wi in zip(s, w))
+    return G, _quad4(k, L)
+
+
+def jacobians_analytic(ideal, sel, co=None, eps=ra.FD_EPS, skew_sign=-1.0, gauss=8):
+    """Якобианы Jq = ∂m/∂k₁ и Js = ∂c/∂k_s ТОЧНО по касательному отображению — без пересчёта орбит и матриц для
+    каждой ручки: один пакет матриц переноса T_j (ra.transfer_matrices) и генераторы квадруполей.
+
+    ORM: z_b = T_b·A·S·T_k⁻¹·u, A = (I − M)⁻¹, S = I при b ≥ k (BPM после корректора), S = M при b < k.
+    Ручка q (тело с картой B_q и производной G_q) = вставка (I + ε·D) на выходе q, D = G_q·B_q⁻¹; в рамке старта
+    E = T_q⁻¹·D·T_q. Тогда ∂M = M·E, ∂T_b = [b ≥ q]·T_b·E, ∂(T_k⁻¹) = −[k ≥ q]·E·T_k⁻¹ и
+      ∂z_b = T_b·( [b ≥ q]·E·A·S·w + A·M·E·A·S·w + [b < k]·A·M·E·w − [k ≥ q]·A·S·E·w ),  w = T_k⁻¹·u.
+    Карта тела — толстый квадруполь (Leff, k1) без срезов: от интегратора ядра отличается на его ошибку (порядок
+    дискретизации). Сверка (реш. 26, nsl 8): с центральной разностью шага 10⁻³ — 2–7·10⁻⁴; односторонний разностный
+    jacobians (шаг 10⁻⁴) сам ошибается на ~0,5 % (усечение и округление матриц переноса), при шаге 10⁻⁵ — на 5 %.
+    Знак скью-обмотки ядра: Δx' = −k_s·y, Δy' = −k_s·x (skew_sign = −1, сверено). Время на реш. 26 (322 квадруполя
+    + 81 скью, 9600 строк ORM) — ~2 с против ~22 с разностного. Возврат — как у jacobians (+ method, seconds)."""
+    import time as _t
+    t0 = _t.time()
+    ideal.apply_perturb()
+    if co is None:
+        co = ra.closed_orbit(ideal, dims=4)
+    _, R, _ = ra.transfer_matrices(ideal, orbit=np.asarray(co, float), eps=eps)
+    T = R[:, :4, :4]
+    M = T[-1]
+    I4 = np.eye(4)
+    A = np.linalg.inv(I4 - M)
+    AM = A @ M
+    rows = np.asarray(sel["rows"], int)
+    Tb = T[rows]                                                       # (nb, 4, 4)
+    corr = np.asarray(sel["corr"], int)
+    nb, nc = rows.size, corr.size
+    U = np.zeros((nc, 2, 4))
+    for j, L in enumerate(sel["lengths"]):
+        U[j, 0] = (0.5 * L, 1.0, 0.0, 0.0)
+        U[j, 1] = (0.0, 0.0, 0.5 * L, 1.0)
+    Tki = np.linalg.inv(T[corr])                                       # (nc, 4, 4)
+    W = np.einsum("cij,cpj->cpi", Tki, U)                              # w = T_k⁻¹·u
+    V = np.stack([np.einsum("ij,cpj->cpi", A, W), np.einsum("ij,cpj->cpi", AM, W)], axis=2)   # A·S·w, S ∈ {I, M}
+    after = rows[:, None] >= corr[None, :]                             # (nb, nc): b ≥ k
+    sidx = np.where(after, 0, 1)                                       # индекс S
+    # m0, c0 — та же ORM (проверка согласованности с orm())
+    Zs = np.einsum("bij,bcpj->bcpi", Tb, V[np.arange(nc)[None, :], :, sidx].transpose(0, 1, 2, 3))
+    m0 = np.concatenate([Zs[:, :, 0, 0].ravel(), Zs[:, :, 1, 2].ravel()])
+    c0 = np.concatenate([Zs[:, :, 0, 2].ravel(), Zs[:, :, 1, 0].ravel()])
+    mags = ideal.mags
+
+    def column(q, skew):
+        m = mags[q]
+        L = float(getattr(m, "Leff", None) or m.L)
+        G, B = quad_generator(float(m.k1), L, skew=skew, skew_sign=skew_sign, n=gauss)
+        D = G @ np.linalg.inv(B)
+        Tq = T[q]
+        E = np.linalg.solve(Tq, D @ Tq)
+        AME = AM @ E
+        # варианты X(b, c, p) по флагам (b ≥ q), (b ≥ k)
+        EV = np.einsum("ij,cpsj->cpsi", E, V)                          # E·A·S·w
+        AMEV = np.einsum("ij,cpsj->cpsi", AME, V)                      # A·M·E·A·S·w
+        AMEW = np.einsum("ij,cpj->cpi", AME, W)                        # A·M·E·w
+        AEW = np.einsum("ij,cpj->cpi", A @ E, W)                       # A·I·E·w
+        kq = (corr >= q)[:, None, None]                                # [k ≥ q]
+        X_after = AMEV[:, :, 0] - kq * AEW                             # S = I (b ≥ k)
+        X_before = AMEV[:, :, 1] + AMEW - kq * AMEW                    # S = M (b < k): A·M·E·w и −A·M·E·w при k ≥ q
+        X = np.where(after[:, :, None, None], X_after[None], X_before[None])      # (nb, nc, 2, 4)
+        bq = (rows >= q)[:, None, None, None]
+        X = X + bq * np.where(after[:, :, None, None], EV[None, :, :, 0], EV[None, :, :, 1])
+        dZ = np.einsum("bij,bcpj->bcpi", Tb, X)
+        if skew:
+            return np.concatenate([dZ[:, :, 0, 2].ravel(), dZ[:, :, 1, 0].ravel()])
+        return np.concatenate([dZ[:, :, 0, 0].ravel(), dZ[:, :, 1, 2].ravel()])
+
+    Jq = np.stack([column(q, False) for q in sel["quads"]], axis=1) if len(sel["quads"]) else np.zeros((m0.size, 0))
+    Js = np.stack([column(q, True) for q in sel["skews"]], axis=1) if len(sel["skews"]) else np.zeros((c0.size, 0))
+    return dict(Jq=Jq, Js=Js, m0=m0, c0=c0, sel=sel, method="analytic", seconds=_t.time() - t0)
 
 
 def _gain_solver(jd, rcond):

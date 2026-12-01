@@ -23,6 +23,7 @@
 #include <tuple>
 
 #include "matrix_ring_serve.h"
+#include "ions.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -396,6 +397,52 @@ NB_MODULE(_engine, m) {
     );
 
     nb::class_<Snapshot>(m, "RingSnapshot", "Снимок живого состояния кольца (Ring.snapshot / Ring.restore)");
+
+    // ---- ионы остаточного газа (src/ions.h; эталон synchrotronsim/ions.py)
+    using Vec = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+    nb::class_<ions::IonPoint>(m, "IonPoint", "Точка взаимодействия сгустков с ионами (weak-strong, src/ions.h)")
+        .def(nb::init<>())
+        .def_rw("sx", &ions::IonPoint::sx).def_rw("sy", &ions::IonPoint::sy).def_rw("L", &ions::IonPoint::L)
+        .def_rw("gamma", &ions::IonPoint::gamma).def_rw("n_macro", &ions::IonPoint::n_macro)
+        .def_rw("clear_x", &ions::IonPoint::clear_x).def_rw("clear_y", &ions::IonPoint::clear_y)
+        .def_rw("A", &ions::IonPoint::A).def_rw("rate", &ions::IonPoint::rate)
+        .def("seed", [](ions::IonPoint& p, uint64_t s) { p.rng = ions::Rng(s); })
+        .def("set_table", [](ions::IonPoint& p, Vec gx, Vec gy, int nx, int ny, double hx, double hy) {
+            if ((size_t)nx * ny != gx.shape(0) || gx.shape(0) != gy.shape(0))
+                throw std::runtime_error("IonPoint.set_table: размер таблицы ≠ nx·ny");
+            p.nx = nx; p.ny = ny; p.hx = hx; p.hy = hy;
+            p.Gx.assign(gx.data(), gx.data() + gx.shape(0));
+            p.Gy.assign(gy.data(), gy.data() + gy.shape(0));
+        }, "Gx"_a, "Gy"_a, "nx"_a, "ny"_a, "hx"_a, "hy"_a)
+        .def("field", [](const ions::IonPoint& p, double dx, double dy) {
+            double fx, fy; p.field(dx, dy, fx, fy); return std::make_tuple(fx, fy);
+        })
+        .def("pass_bunches", [](ions::IonPoint& p, Vec t, Vec Ne, Vec xb, Vec yb) {
+            const size_t M = t.shape(0);
+            if (Ne.shape(0) != M || xb.shape(0) != M || yb.shape(0) != M)
+                throw std::runtime_error("IonPoint.pass_bunches: массивы разной длины");
+            std::vector<double> dx(M, 0.0), dy(M, 0.0);
+            {
+                nb::gil_scoped_release rel;
+                p.pass((int)M, t.data(), Ne.data(), xb.data(), yb.data(), dx.data(), dy.data());
+            }
+            return std::make_tuple(to_numpy(std::move(dx), {M}), to_numpy(std::move(dy), {M}));
+        }, "t"_a, "Ne"_a, "xb"_a, "yb"_a, "Пролёт сгустков по времени; возврат ударов по центроидам (dxp, dyp)")
+        .def("state", [](const ions::IonPoint& p) {
+            const size_t n = p.x.size();
+            std::vector<double> o(6 * n);
+            for (size_t k = 0; k < n; ++k) {
+                o[6 * k] = p.x[k]; o[6 * k + 1] = p.y[k]; o[6 * k + 2] = p.vx[k]; o[6 * k + 3] = p.vy[k];
+                o[6 * k + 4] = p.w[k]; o[6 * k + 5] = p.sp[k];
+            }
+            return to_numpy(std::move(o), {n, 6});
+        }, "Ионы: (n, 6) — x, y, vx, vy, вес, сорт")
+        .def("total_ions", &ions::IonPoint::total_ions)
+        .def("add_ion", [](ions::IonPoint& p, double x, double y, double vx, double vy, double w, int sp) {
+            p.x.push_back(x); p.y.push_back(y); p.vx.push_back(vx); p.vy.push_back(vy); p.w.push_back(w);
+            p.sp.push_back(sp);
+        }, "x"_a, "y"_a, "vx"_a, "vy"_a, "w"_a, "sp"_a, "Пробный ион (для сверок)")
+        .def("clear", &ions::IonPoint::clear);
 
     nb::class_<Ring>(m, "Ring", "Кольцо (порт ring_analysis.Ring) — то же ядро, что MatrixTracker --ring-serve")
         .def(nb::init<int, std::string, double, double, bool, bool, int, int, bool, double, double, double,

@@ -9229,5 +9229,255 @@ def _ctx_tempdir():
         shutil.rmtree(d, ignore_errors=True)
 
 
+class TestCollective(unittest.TestCase):
+    """Импеданс и вейки, сосредоточенный трекер (synchrotronsim.impedance / collective, инструмент 15): соглашения
+    Z ↔ W (частотная ≡ временная ≡ аналитика), полюса резистивной стенки, многосгустковый рост трекинга ≡ точной
+    сумме по полюсам ≡ сумме по импедансу, Хаиссински ≡ трекинг, сдвиг моды 0 ≡ фактор удара, ОС ≡ точной петле."""
+
+    @staticmethod
+    def toy(rf=True, **kw):
+        from synchrotronsim import collective as co
+        V = 8e6
+        d = dict(E=6e9, C=1110.0, h=1296, alphac=8e-5, U0=2.5e6,
+                 rf=[(V, 1, co.LumpedRing.phase_for(V, 2.5e6))] if rf else [], nux=95.22, nuy=33.31, betax=5.0,
+                 betay=5.0, tau_x=7e-3, tau_y=10e-3, tau_z=5e-3, eps_x=40e-12, eps_y=4e-12, sigma_delta=9e-4)
+        d.update(kw)
+        return co.LumpedRing(**d)
+
+    def test_conventions(self):
+        import math
+        from synchrotronsim import impedance as im
+        st = 10e-12
+        bz = im.Impedance([im.Resonator(15e3, 1.0, 20e9, "z")])
+        bx = im.Impedance([im.Resonator(0.5e6, 1.0, 15e9, "x", beta=5.0)])
+        self.assertLess(abs(im.loss_factor(bz, st) / im.loss_factor_time(bz, st) - 1), 1e-5)
+        self.assertLess(abs(im.kick_factor(bx, st, "x") / im.kick_factor_time(bx, st, "x") - 1), 1e-5)
+        rw = im.ResistiveWall(1000.0, 0.011, 5.8e7, "x", beta=5.0)
+        an = rw._A() * rw.beta * math.gamma(0.25) / (2 * math.sqrt(2 * math.pi * st))
+        self.assertLess(abs(im.kick_factor(im.Impedance([rw]), st, "x") / an - 1), 1e-4)
+        # импеданс резонатора ≡ преобразованию Фурье его вейка (поперечный: Z⊥ = j∫W⊥e^{−jωt})
+        r = im.Resonator(0.3e6, 1.0, 15e9, "x")
+        t = np.linspace(0, 2e-9, 400001)
+        Zw = 1j * np.trapezoid(r.wake(t) * np.exp(-2j * math.pi * 7e9 * t), t)
+        self.assertLess(abs(Zw / r.impedance(7e9) - 1), 1e-4)
+
+    def test_rw_poles_and_multibunch_growth(self):
+        from synchrotronsim import impedance as im, collective as co
+        ring = self.toy(rf=False, tau_x=None, tau_y=None, tau_z=None)
+        rw = im.ResistiveWall(1000.0, 0.011, 5.8e7, "y", beta=5.0)
+        imp = im.Impedance([rw])
+        P = imp.poles("y", ring.Trf, 300 * ring.T0)
+        tt = np.logspace(np.log10(ring.Trf), np.log10(300 * ring.T0), 200)
+        self.assertLess(np.max(np.abs(im.poles_wake(P, tt) / (rw.beta * rw.wake(tt)) - 1)), 5e-5)  # полюса β-взвешены
+        M = 24
+        fill = co.uniform_fill(ring.h, 0.2, ring.T0, n=M)
+        q = fill[fill > 0][0]
+        g_p = im.growth_rate(im.cb_tune_shifts_poles(P, M, ring.nuy, q / ring.E, ring.T0), ring.T0)
+        g_z = im.growth_rate(im.cb_tune_shifts_impedance(lambda f: imp.impedance(f, "y"), M, ring.nuy, q / ring.E,
+                                                         ring.T0, p_max=200000), ring.T0)
+        mu = int(np.argmax(g_p))
+        self.assertLess(abs(g_z[mu] / g_p[mu] - 1), 1e-2)                # хвост дальше 300 оборотов
+        beam = co.Beam(ring, fill, n_macro=1)
+        rng = np.random.default_rng(1)
+        beam.uy[:] = 1e-6 * rng.standard_normal(M); beam.py[:] = 1e-6 * rng.standard_normal(M)
+        trk = co.Tracker(ring, beam, imp, short_range=False, t_max=300 * ring.T0, radiation=False, longitudinal=False)
+        amp = []
+        for n in range(1500):
+            trk.step()
+            if n % 10 == 0:
+                amp.append(co.mode_amplitudes(beam.uy, beam.py, M, ring.nuy)[mu])
+        g_tr = co.growth_fit(np.arange(0, 1500, 10) * ring.T0, np.array(amp), (0.5, 1.0))
+        self.assertLess(abs(g_tr / g_p[mu] - 1), 1e-3)
+
+    def test_haissinski_and_mode0(self):
+        import math
+        from synchrotronsim import impedance as im, collective as co
+        ring = self.toy()
+        imp = im.Impedance([im.Resonator(6e3, 1.0, 20e9, "z")])
+        tau = np.linspace(-60e-12, 60e-12, 1201)
+        K = imp.bin_kernel(tau[1] - tau[0], tau.size, "z")
+        Q = 0.3e-3 * ring.T0
+        lam, Vw, info = im.haissinski(tau, ring.voltage(tau), ring.U0, ring.E, ring.eta, ring.T0, ring.sigma_delta, Q, K)
+        self.assertTrue(info["converged"])
+        m, s = im.moments(tau, lam)
+        self.assertGreater(s, 1.1 * ring.sigma_t())                     # удлинение заметно
+        cdf = np.cumsum(lam); cdf /= cdf[-1]
+        fill = np.zeros(ring.h); fill[0] = Q
+        beam = co.Beam(ring, fill, n_macro=30000, tau_sampler=lambda rng, n: np.interp(rng.random(n), cdf, tau), seed=3)
+        trk = co.Tracker(ring, beam, imp, long_range=False, window=60e-12, nb=300, transverse=False)
+        rec = []
+        for n in range(1500):
+            trk.step()
+            if n >= 300 and n % 5 == 0:
+                c = beam.centroids(); sz = beam.sizes()
+                rec.append((c[4, 0], sz[2, 0]))
+        rec = np.array(rec)
+        self.assertLess(abs(rec[:, 1].mean() / s - 1), 5e-3)
+        self.assertLess(abs(rec[:, 0].mean() - m), 0.02 * s)
+        # сдвиг моды 0 от поперечного резонатора ≡ −Q·k⊥/(4π·E/e)
+        ring0 = self.toy()
+        bx = im.Impedance([im.Resonator(0.3e6, 1.0, 15e9, "x", beta=5.0)])
+        kx = im.kick_factor(bx, ring0.sigma_t(), "x")
+        Q = 0.1e-3 * ring0.T0
+        fill = np.zeros(ring0.h); fill[0] = Q
+        beam = co.Beam(ring0, fill, n_macro=8000, seed=4)
+        beam.ux += 1e-5
+        trk = co.Tracker(ring0, beam, bx, long_range=False, window=12 * ring0.sigma_t(), nb=200, radiation=False)
+        zs = []
+        for n in range(1500):
+            trk.step()
+            c = beam.centroids(); zs.append(c[0, 0] - 1j * c[1, 0])
+        ph = np.unwrap(np.angle(np.array(zs)))
+        dnu = np.polyfit(np.arange(ph.size), ph, 1)[0] / (2 * math.pi) - ring0.nux % 1
+        self.assertLess(abs(dnu / (-Q * kx / (4 * math.pi * ring0.E)) - 1), 1e-2)
+
+    def test_feedback_exact_loop(self):
+        import math
+        from synchrotronsim import collective as co
+        ring = self.toy(rf=False, xi_y=(0.0,), tau_y=None)
+        for gain in (0.004, 0.02):
+            taps = co.BunchFeedback.design_taps(ring.nuy % 1, 5, 1)
+            fb = co.BunchFeedback("y", gain=gain, taps=taps, delay=1)
+            self.assertAlmostEqual(abs(fb.response(ring.nuy % 1) - 1j), 0.0, delta=1e-12)
+            fill = np.zeros(ring.h); fill[0] = 1e-10
+            beam = co.Beam(ring, fill, n_macro=1)
+            beam.uy[:] = 1e-6
+            trk = co.Tracker(ring, beam, None, feedback=[fb], radiation=False, longitudinal=False)
+            a = []
+            for n in range(300):
+                trk.step(); a.append(math.hypot(beam.uy[0], beam.py[0]))
+            g_tr = -co.growth_fit(np.arange(300), np.array(a), (0.3, 1.0))
+            g_ex, _ = fb.closed_loop(ring.nuy % 1, ring.betay)
+            self.assertLess(abs(g_tr / g_ex - 1), 1e-3)
+
+
+class TestIons(unittest.TestCase):
+    """Ионы остаточного газа (synchrotronsim.ions + src/ions.h): C++ ≡ эталон, таблица поля ≡ Бассетти–Эрскин,
+    баланс импульсов, частота пробного иона ≡ карте кик–дрейф, порог критической массы, сечение CO."""
+
+    def setUp(self):
+        try:
+            from synchrotronsim import _engine
+            if not hasattr(_engine, "IonPoint"):
+                self.skipTest("_engine без IonPoint — пересоберите build-py")
+        except ImportError:
+            self.skipTest("нет _engine")
+
+    def test_cross_section_and_table(self):
+        from synchrotronsim import ions as io
+        self.assertLess(abs(io.cross_section("CO", 7e3 / 0.51099895069) / 1.9e-22 - 1), 0.03)
+        sx, sy = 12e-6, 4e-6
+        p = io.make_point(sx, sy, 1.0, 11742.0, [(28.0, 0.0)])
+        rng = np.random.default_rng(1)
+        X = rng.uniform(-11, 11, 1000) * sx; Y = rng.uniform(-11, 11, 1000) * sy
+        Fx, Fy = io.be_field(X, Y, sx, sy)
+        T = np.array([p.field(x, y) for x, y in zip(X, Y)])
+        self.assertLess(np.max(np.hypot(T[:, 0] - Fx, T[:, 1] - Fy) / np.hypot(Fx, Fy)), 5e-3)
+
+    def test_cpp_matches_reference_and_momentum(self):
+        from synchrotronsim import ions as io
+        sx, sy, g = 12e-6, 4e-6, 11742.0
+        rates = io.ion_rates(io.MIXES["APS-U"], 1.0, g)
+        a = io.make_point(sx, sy, 20.0, g, rates, n_macro=2, seed=5, backend="cpp")
+        b = io.make_point(sx, sy, 20.0, g, rates, n_macro=2, seed=5, backend="py")
+        rng = np.random.default_rng(2)
+        M = 20
+        Ne = np.full(M, 4e9); xb = 1e-6 * rng.standard_normal(M); yb = 1e-6 * rng.standard_normal(M)
+        for turn in range(2):
+            t = turn * 3.7e-6 + np.arange(M) * 2.84e-9
+            ka, kb = a.pass_bunches(t, Ne, xb, yb), b.pass_bunches(t, Ne, xb, yb)
+            for u, v in zip(ka, kb):
+                self.assertLess(np.max(np.abs(np.asarray(u) - v)), 1e-12 * np.max(np.abs(v)) + 1e-30)
+        sa, sb = a.state(), b.state()
+        self.assertEqual(sa.shape, sb.shape)
+        self.assertLess(np.max(np.abs(sa - sb) / (np.abs(sb) + 1e-30)), 1e-9)
+        p = io.make_point(sx, sy, 20.0, g, [(28.0, 0.0)])
+        for k in range(100):
+            p.add_ion(3 * sx * rng.standard_normal(), 3 * sy * rng.standard_normal(), 0.0, 0.0, 1e3, 0)
+        s0 = p.state()
+        dx, dy = p.pass_bunches(np.array([0.0]), np.array([4e9]), np.array([1e-6]), np.array([-2e-6]))
+        s1 = p.state()
+        me_mp = 0.51099895069 / 938.27208816
+        lhs = np.sum(s1[:, 4] * 28.0 * (s1[:, 3] - s0[:, 3]))
+        self.assertLess(abs(lhs / (-4e9 * g * me_mp * io.C_LIGHT * dy[0]) - 1), 1e-12)
+
+    def test_ion_frequency_and_critical_mass(self):
+        import math
+        from synchrotronsim import ions as io
+        sx, sy, Ne, dt = 12e-6, 4e-6, 1e9, 2.84e-9            # CO (A = 28) захвачен: A_c ≈ 10 при 10⁹
+        p = io.make_point(sx, sy, 1.0, 11742.0, [(28.0, 0.0)])
+        p.clear_x = p.clear_y = 1.0
+        p.add_ion(0.0, 0.01 * sy, 0.0, 0.0, 1.0, 0)
+        ys = []
+        for k in range(2000):
+            p.pass_bunches(np.array([k * dt]), np.array([Ne]), np.array([0.0]), np.array([0.0]))
+            ys.append(p.state()[0, 1])
+        sp = np.abs(np.fft.rfft(np.array(ys) * np.hanning(2000), 64000))
+        f = np.fft.rfftfreq(64000, dt)[int(np.argmax(sp[1:])) + 1]
+        K = 2 * Ne * io.R_P * io.C_LIGHT / (28.0 * sy * (sx + sy))
+        f_map = math.acos(1 - K * dt / 2) / (2 * math.pi * dt)
+        self.assertLess(abs(f / f_map - 1), 2e-3)
+        # критическая масса — порог устойчивости МАЛЫХ колебаний (дальше нелинейное поле слабеет и «лёгкий» ион
+        # застревает на конечной амплитуде — нелинейный захват): 0,9·A_c — малая амплитуда растёт, 1,1·A_c — нет
+        Ne = 4e9
+        Ax, Ay = io.critical_mass(Ne, dt * io.C_LIGHT, sx, sy)
+        for fr, grows in ((0.9, True), (1.1, False)):
+            p = io.make_point(sx, sy, 1.0, 11742.0, [(fr * Ay, 0.0)])
+            p.clear_x = p.clear_y = 1.0
+            p.add_ion(0.0, 1e-3 * sy, 0.0, 0.0, 1.0, 0)
+            amp = 0.0
+            for k in range(300):
+                p.pass_bunches(np.array([k * dt]), np.array([Ne]), np.array([0.0]), np.array([0.0]))
+                amp = max(amp, abs(p.state()[0, 1]))
+            self.assertEqual(amp > 100 * 1e-3 * sy, grows, (fr, amp / (1e-3 * sy)))
+
+
+class TestLocoAnalytic(unittest.TestCase):
+    """Точный якобиан LOCO по касательному отображению (loco.jacobians_analytic) ≡ разностному (loco.jacobians)
+    до ошибки интегратора; LOCO с ним находит внесённые ошибки так же."""
+
+    def test_analytic_matches_fd(self):
+        import tempfile, shutil
+        import loco, ring_analysis as ra
+        r = TestGirdersAndBootstrap._ideal_tight(self)
+        sel = loco.setup(r, corr_step=10)
+        sel["quads"] = sel["quads"][:6]; sel["k1"] = sel["k1"][:6]; sel["skews"] = sel["skews"][:3]
+        d = tempfile.mkdtemp(prefix="ss_loco_"); self.addCleanup(shutil.rmtree, d, True)
+        fd = loco.jacobians(r, sel, 26, cache_dir=d)
+        an = loco.jacobians_analytic(r, sel)
+        self.assertLess(np.linalg.norm(an["m0"] - fd["m0"]) / np.linalg.norm(fd["m0"]), 1e-9)
+
+        def m_of(dks):
+            r.apply_perturb(dks=dks)
+            m, _ = loco.vec(loco.orm(r, ra.closed_orbit(r, dims=4), sel["corr"], sel["rows"], sel["lengths"]))
+            r.apply_perturb()
+            return m
+        dk = 1e-3                                       # центральная разность: разностный якобиан без усечения O(dk)
+        J = np.stack([(m_of([(q, dk)]) - m_of([(q, -dk)])) / (2 * dk) for q in sel["quads"]], axis=1)
+        err = np.linalg.norm(an["Jq"] - J, axis=0) / np.linalg.norm(J, axis=0)
+        self.assertLess(err.max(), 1.5e-3, err)
+        err = np.linalg.norm(an["Js"] - fd["Js"], axis=0) / np.linalg.norm(fd["Js"], axis=0)
+        self.assertLess(err.max(), 1e-2, err)
+
+    def test_loco_with_analytic_jacobian(self):
+        """LOCO с точным якобианом находит внесённые ошибки градиента так же, как с разностным."""
+        import loco, orbit_correct as oc, ring_analysis as ra
+        r = TestGirdersAndBootstrap._ideal_tight(self)
+        resp = oc.cached_response_matrix(r, 26)
+        sel = loco.setup(r, corr_step=10)
+        sel["quads"] = sel["quads"][:30]; sel["k1"] = sel["k1"][:30]; sel["skews"] = []
+        jd = loco.jacobians_analytic(r, sel)
+        inj = {sel["quads"][4]: 0.01 * sel["k1"][4], sel["quads"][11]: -0.008 * sel["k1"][11],
+               sel["quads"][23]: 0.012 * sel["k1"][23]}
+        r.set_base([("DK", j, v) for j, v in inj.items()])
+        co = ra.closed_orbit(r, dims=4)
+        z = np.zeros(len(resp["corr"]))
+        lr = loco.correct(r, resp, jd, z, z, co, iters=2, rcond_q=1e-4, skew=False)
+        got = dict(zip(sel["quads"], lr["dk"]))
+        for j, v in inj.items():
+            self.assertAlmostEqual(got[j] / v, -1.0, delta=0.05)
+        self.assertLess(lr["rel_m"][-1], 0.02 * lr["rel_m"][0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
