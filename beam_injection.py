@@ -361,7 +361,10 @@ def locate_plane(mags, center, normal):
 
 def seam_is_drift(mags):
     """Линия замкнута в кольцо: шов (выход последнего → вход первого) — прямой промежуток вдоль их осей."""
-    A = mags[-1].exit; B = mags[0].entry; AB = B - A; L = float(np.linalg.norm(AB))
+    fo = getattr(mags[-1], "fr_out", None); fi = getattr(mags[0], "fr_in", None)   # концы дуги (у изгиба ящик ≠ дуга)
+    A = np.asarray(fo[0], float) if fo is not None else mags[-1].exit
+    B = np.asarray(fi[0], float) if fi is not None else mags[0].entry
+    AB = B - A; L = float(np.linalg.norm(AB))
     if L < 1e-9:
         return True
     ax = AB / L

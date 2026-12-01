@@ -937,7 +937,7 @@ inline void locatePlane(const std::vector<Node>& mags, const PlaneSpec& pl, int&
 // Линия — кольцо: шов (выход последнего → вход первого) — прямой промежуток вдоль их осей (beam_injection.SEAM_TOL).
 inline bool seamIsDrift(const std::vector<Node>& mags) {
     const double TOL = 1e-3;
-    Vec3 A = mags.back().exit, B = mags.front().entry, AB = B - A;
+    Vec3 A = mags.back().fr_out.p, B = mags.front().fr_in.p, AB = B - A;   // концы дуги (у изгиба ящик ≠ дуга)
     double L = norm(AB);
     if (L < 1e-9) return true;
     Vec3 ax = AB * (1.0 / L);

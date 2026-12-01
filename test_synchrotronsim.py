@@ -11368,6 +11368,33 @@ class TestCavityOwnParams(unittest.TestCase):
         self.addCleanup(r.close)
         return r, lat
 
+    def test_ring_ending_with_bend_closes(self):
+        """Кольцо, последний МАГНИТ которого — изгиб (дрейф после него не элемент ядра), с резонатором: шов берётся
+        по концам дуги (fr_out/fr_in), не по точке выхода ящика — замыкается (прежде «линия не замкнута»)."""
+        import math
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        ang = 2 * math.pi / 16
+        lat = lt.Lattice("bend_last", energy_mev=3000.0, rf=(6.0, 20))
+        for i in range(8):
+            c = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                 lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.5)]
+            if i == 0:
+                c = [lt.Drift(0.25), lt.Cavity("RF", volt_mv=6.0), lt.Drift(0.25)] + c[1:]
+            lat.extend(c)
+        import tempfile, shutil
+        tmp = tempfile.mkdtemp(prefix="ss_seam_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(tmp, lattice_id=1903)                                  # сервер pipe — таблицы папкой
+        Z = np.array([[1e-4, 0, 0, 0, 0, 0]])
+        out = []
+        for kw in (dict(machine=lat.machine(1903), backend="ext"), dict(lattice=1903, ws=tmp + os.sep, backend="pipe")):
+            r = rc.CppRing(design_mev=3000.0, nsl=8, apertures=None, rf=dict(volt_mv=6.0, harmonic=20, phase_deg=150.0),
+                           **kw)
+            self.addCleanup(r.close)
+            out.append(r.track(Z, 3))
+            self.assertTrue(np.all(np.isfinite(out[-1])))
+        np.testing.assert_array_equal(out[0], out[1])
+
     def test_own_equals_shared_kick_knob_persistence(self):
         import math, tempfile, shutil
         from synchrotronsim import lattice as lt
@@ -11517,6 +11544,50 @@ class TestExperimentBeamKernel(unittest.TestCase):
             build_session(Experiment(name="k", lattice_id=1812, plant=PlantSpec("tbt", dict(nsl=4)),
                                      kernel=dict(foo=1)), machine=m)
         self.assertNotIn("beam", Experiment(name="y").to_dict())
+
+
+class TestPaperBenchmarks(unittest.TestCase):
+    """Эталоны по статьям (examples/papers, параметры FAST): демпфирование ИД (PETRA IV) — ΔU₀ на ИД по формуле
+    Видеманна; двойная ВЧ (SOLEIL II) — σδ и σt трекинга ≡ интегралы и Хаиссински, удлинение плоским потенциалом;
+    ADTS по пооборотным BPM + NAFF (LHC) ≡ нормальная форма; существование орбиты (APS-U) — доля падает с ошибками."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(ROOT, "examples", "papers"))
+        import run_all
+        cls.ra = run_all
+
+    def _check(self, name):
+        mod = self.ra.load(name)
+        r = mod.run(**mod.FAST)
+        for c in r["checks"]:
+            self.assertTrue(c["ok"], f"{name}: {c['name']}: {c['value']} против {c['reference']} ({c['rel']})")
+        return r
+
+    def test_petra4_id_damping(self):
+        r = self._check("petra4_id_damping")
+        self.assertLess(r["rows"][-1]["ex0_pm"], r["rows"][0]["ex0_pm"])
+        self.assertGreater(r["rows"][-1]["U0_mev"], r["rows"][0]["U0_mev"])
+
+    def test_double_rf(self):
+        r = self._check("double_rf_flat_potential")
+        self.assertGreater(r["cases"]["flat"]["sigma_t"], 1.5 * r["cases"]["single"]["sigma_t"])
+
+    def test_adts_tbt(self):
+        self._check("lhc_adts_tbt")
+
+    def test_orbit_existence(self):
+        r = self._check("apsu_orbit_existence")
+        self.assertEqual(r["rows"][0]["n"], 6)
+
+    def test_csv_summary(self):
+        import tempfile
+        rows = [dict(benchmark="b", name="x", value=1.5, reference=1.25, rel=0.2, ok=True, seconds=3.0)]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.csv")
+            self.ra.write_csv(rows, p)
+            with open(p, encoding="utf-8-sig") as f:
+                self.assertEqual(f.read().splitlines()[1], "b;x;1,5;1,25;0,2;да;3")
 
 
 if __name__ == "__main__":
