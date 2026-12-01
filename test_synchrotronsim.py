@@ -10200,5 +10200,157 @@ class TestCorrectorModel(unittest.TestCase):
         self.assertEqual(R.col_units, ["А", "А"])
 
 
+class TestLatticeBuilder(unittest.TestCase):
+    """Конструктор решётки (synchrotronsim.lattice): .lte Сибири ≡ решётка 2 БД (геометрия, силы, частоты); FODO
+    руками ≡ матрицы толстых линз; TILT ≡ правило MAD-X (π/4 ⇒ J₁ = −K₁); CSV-папка ≡ Machine (сервер бит-в-бит);
+    разбор .lte: вложенные линии, повторы, обращение, тонкий MULT, RFCA → резонатор и паспорт ВЧ, отчёт о
+    неперенесённом."""
+
+    LTE_SIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workspace", "lte", "configuration_v3_syberia",
+                           "s2lattice.lte")
+
+    @staticmethod
+    def _fodo(n=8, k=1.0, special=None):
+        from synchrotronsim import lattice as lt
+        qf = lt.Quad("QF", 0.3, k1=k); qd = lt.Quad("QD", 0.3, k1=-k)
+        b = lt.Bend("B", 1.0, angle=2 * math.pi / (2 * n))
+        cell = [qf, lt.Drift(0.5), b, lt.Drift(0.5), qd, lt.Drift(0.5), b, lt.Drift(0.5)]
+        els = []
+        for i in range(n):
+            els += cell
+            if special is not None and i == n // 2:
+                els += [special]
+        return lt.Lattice("FODO", els, energy_mev=1000.0)
+
+    def test_siberia_lte_equals_db(self):
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import db, lattice as lt
+        lat = lt.from_lte(self.LTE_SIB, energy_mev=3000.0, rf=(2.5, 75), superperiods=6)
+        c = lat.closure()
+        self.assertTrue(c["closed"]); self.assertEqual(lat.report, {})
+        M, Md = lat.machine(900), db.open_db().machine(2)
+        E, Ed = M.elements, Md.elements
+        mag = [j for j in range(len(E)) if str(E.kind[j]) != "monitor"]
+        self.assertEqual(len(mag), len(Ed))
+        self.assertEqual(sum(1 for k in E.kind if k == "monitor"), 24)
+        for col, tol in (("x", 1e-9), ("y", 1e-9), ("yaw", 1e-9), ("mat_B", 1e-15), ("mat_G", 1e-15),
+                         ("eff_length", 0.0), ("edge1", 0.0), ("edge2", 0.0)):
+            np.testing.assert_allclose(np.asarray(getattr(E, col), float)[mag], np.asarray(getattr(Ed, col), float),
+                                       atol=tol, rtol=0, err_msg=col)
+        self.assertEqual(M.meta.design_energy_mev, 3000.0); self.assertEqual(M.meta.rf_harmonic, 75)
+        r = rc.CppRing(machine=M, backend="ext", radiation="off", apertures=None)
+        r2 = rc.CppRing(lattice=2, backend="ext", radiation="off", apertures=None)
+        try:
+            tw, tw2 = ra.twiss(r), ra.twiss(r2)
+            self.assertAlmostEqual(r.circumference, r2.circumference, delta=1e-9)
+            self.assertAlmostEqual(tw["nux"], tw2["nux"], delta=1e-8)
+            self.assertAlmostEqual(tw["nuy"], tw2["nuy"], delta=1e-8)
+        finally:
+            r.close(); r2.close()
+
+    def test_fodo_thick_lens_and_closure(self):
+        import ring_cpp as rc, ring_analysis as ra
+        lat = self._fodo()
+        self.assertTrue(lat.closure()["closed"])
+        r = rc.CppRing(machine=lat.machine(901), backend="ext", radiation="off", apertures=None, nsl=40)
+        try:
+            tw = ra.twiss(r)
+        finally:
+            r.close()
+
+        def quad(L, K):
+            s = math.sqrt(abs(K))
+            if K > 0:
+                return np.array([[math.cos(s * L), math.sin(s * L) / s], [-s * math.sin(s * L), math.cos(s * L)]])
+            return np.array([[math.cosh(s * L), math.sinh(s * L) / s], [s * math.sinh(s * L), math.cosh(s * L)]])
+        D = lambda L: np.array([[1.0, L], [0.0, 1.0]])
+        rho = 1.0 / (2 * math.pi / 16)
+        phi = 1.0 / rho
+        Bx = np.array([[math.cos(phi), rho * math.sin(phi)], [-math.sin(phi) / rho, math.cos(phi)]])
+        tunes = []
+        for plane in (0, 1):
+            Kf, Kd = (1.0, -1.0) if plane == 0 else (-1.0, 1.0)
+            B = Bx if plane == 0 else D(1.0)
+            cell = D(0.5) @ B @ D(0.5) @ quad(0.3, Kd) @ D(0.5) @ B @ D(0.5) @ quad(0.3, Kf)
+            mu = math.acos(np.trace(cell) / 2.0)
+            tunes.append(8 * mu / (2 * math.pi))
+        self.assertAlmostEqual(tw["nux"], tunes[0], delta=1e-7)      # 40 срезов: ошибка интегратора ~N⁻⁴
+        self.assertAlmostEqual(tw["nuy"], tunes[1], delta=1e-7)
+
+    def test_tilt_is_madx_skew(self):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        st = np.array([[1e-3, 1e-4, -5e-4, 2e-4, 0.0, 0.0], [-2e-3, 0, 1e-3, -1e-4, 0, 0]], float)
+        out = []
+        for el in (lt.Quad("QT", 0.25, k1=0.7, tilt=math.pi / 4), lt.Multipole("QS", 0.25, ksl={1: -0.7})):
+            r = rc.CppRing(machine=self._fodo(special=el).machine(902), backend="ext", radiation="off",
+                           apertures=None)
+            try:
+                out.append(np.asarray(r.track(st, 1)))
+            finally:
+                r.close()
+        np.testing.assert_allclose(out[0], out[1], atol=1e-13)       # MAD-X: TILT π/4 ⇒ k1s = −k1 (= J₁)
+        if _have("cpymad"):
+            from cpymad.madx import Madx
+            m = Madx(stdout=False)
+            try:
+                m.input("beam, particle=electron, energy=1.0; qt: quadrupole, l=0.25, k1=0.7, tilt=pi/4;"
+                        "s1: sequence, l=1, refer=entry; qt, at=0.1; endsequence;")
+                m.use(sequence="s1")
+                t = m.twiss(betx=1, bety=1, rmatrix=True)
+                self.assertLess(t.re23[-1], 0.0)                       # ∂px/∂y = J₁·L < 0
+            finally:
+                m.exit()
+
+    def test_csv_folder_equals_machine_and_lte_parsing(self):
+        import tempfile, shutil, ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        d = tempfile.mkdtemp(prefix="ss_lat_")
+        try:
+            p = os.path.join(d, "t.lte")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("! проба разбора\n"
+                        "D: DRIF, L=0.5\nDS: DRIF, L=0.25\n"
+                        "QF: KQUAD, L=0.3, K1=1.0, N_SLICES=8\nQD: QUAD, L=0.3, K1=-1.0, DX=1e-4\n"
+                        "B: CSBEND, L=1.0, ANGLE=0.39269908169872414, E1=0.05, E2=0.05, HGAP=0.02, FINT=0.5\n"
+                        "MT: MULT, L=0, ORDER=2, KNL=3.0\nSK: KSEXT, L=0.1, K2=5, J1=0.01\n"
+                        "BPM: MONI\nW: WATCH, FILENAME=\"w.sdds\"\nAP: MAXAMP, X_MAX=0.01\n"
+                        "HC: HKICK, L=0.1, KICK=1e-5\nRF: RFCA, L=0, VOLT=1.0e6, FREQ=499654096.6, PHASE=180\n"
+                        "HALF: LINE=(QF, D, B, D, QD, &\n DS, BPM)\n"
+                        "CELL: LINE=(HALF, -HALF)\n"
+                        "D2: DRIF, L=0.2\nINS: LINE=(MT, SK, HC, AP, W)\n"     # вставки по 0,2 м напротив
+                        "RING: LINE=(4*CELL, INS, 4*CELL, D2, RF)\n")          # друг друга — кольцо замкнуто
+            lat = lt.from_lte(p, energy_mev=1000.0)
+            self.assertTrue(lat.closure()["closed"], lat.closure())
+            self.assertEqual(lat.report.get("MAXAMP"), 1)
+            self.assertEqual(lat.report.get("QUAD.DX"), 16)               # по позициям в линии
+            self.assertEqual(lat.nsl_dev(), {"QF": 8})
+            self.assertEqual(lat.rf[0], 1.0)
+            self.assertEqual(lat.rf[1], int(round(499654096.6 * lat.length / 299792458.0)))
+            kinds = [e.kind for e in lat.elements]
+            self.assertEqual(kinds.count("dipole"), 16)                  # 8 ячеек × 2 половины
+            M = lat.machine(903)
+            self.assertEqual(len(M.cavities), 1)
+            self.assertEqual(M.cavities[0].volt_share, 1.0)
+            mp = M.multipoles
+            j_mt = int(np.nonzero(M.instances.device_type == "MT")[0][0])
+            self.assertIn(str(M.instances.instance_id[j_mt]), set(mp.instance_id))
+            ws = os.path.join(d, "ws")
+            lat.write_tables(ws, 903)
+            st = np.array([[1e-3, 1e-4, -5e-4, 2e-4, 0.0, 1e-3]], float)
+            rx = rc.CppRing(machine=M, backend="ext", radiation="off", apertures=None)
+            rp = rc.CppRing(lattice=903, ws=ws + os.sep, backend="pipe", radiation="off", apertures=None)
+            try:
+                self.assertTrue(np.array_equal(rx.track(st, 2), rp.track(st, 2)))
+                K, J = rx.multipoles()[int(np.nonzero(M.elements.device_type == "MT")[0][0])]
+                self.assertAlmostEqual(K[2], 3.0, delta=1e-12)            # тонкий KNL порядка 2 (интегральный)
+                jk = int(np.nonzero(M.elements.device_type == "SK")[0][0])
+                self.assertAlmostEqual(rx.describe()["ks"][jk], -0.01, delta=1e-15)   # J1 KSEXT → ks = −J₁
+            finally:
+                rx.close(); rp.close()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -148,6 +148,45 @@ elegant EDGE_ORDER=2 до 4·10⁻⁹ (реш. 1, вклад второго по
 порядке. Фриндж в этой ветке берётся как ψ/(1+δ) (у elegant при EDGE_ORDER=2 — ψ·(1+δ), что расходится с
 его же первым порядком; на решётках без HGAP это не важно).
 
+### Конструктор решётки из библиотеки: `.lte` или набор элементов → `Machine` (`synchrotronsim.lattice`)
+
+Без записи в БД: решётка собирается в памяти и сразу идёт в ядро. Разбор `.lte` — свой (продолжения `&`, вложенные
+LINE, `n*ИМЯ`, `-ИМЯ`); матричные типы elegant/MAD (SBEN, QUAD, …) читаются как киковые — тело ядра всегда
+симплектическое. Таблицы строятся те же, что у БД, и разбираются тем же кодом (`MemoryRepository`), поэтому Machine
+ничем не отличается от решётки из таблиц: `.lte` Сибири даёт решётку 2 БД (геометрия до 5·10⁻¹³ м, силы — до
+округления, частоты совпадают в 8 знаках), `.lte` СИЛА-26 — частоты БД до 10⁻⁷ (полюса ИД в БД уложены иначе, на
+оптику это не влияет).
+
+```python
+from synchrotronsim import lattice as lt
+import ring_cpp
+
+lat = lt.from_lte("workspace/lte/configuration_v3_syberia/s2lattice.lte", energy_mev=3000, rf=(2.5, 75),
+                  superperiods=6)                    # line= — какая линия (по умолчанию RING/R/…/последняя)
+lat.closure()        # {'gap_m', 'angle_sum', 'turns', 'angle_err', 'length', 'closed'}: кольцо или линия
+lat.report           # что не перенесено: выброшенные типы (MAXAMP, ZLONGIT…) и параметры («QUAD.DX»: позиций)
+m = lat.machine(900) # Machine (номер решётки — любой свободный); lat.save("x.ssmachine") — документ
+ring = ring_cpp.CppRing(machine=m, nsl_dev=lat.nsl_dev())   # N_SLICES из .lte — срезами по типам
+lat.write_tables("ws_new")                           # рабочая папка CSV: CppRing(lattice=900, ws="ws_new/")
+
+# набор руками: силы — нормированные (MAD-X/elegant) при проектной энергии
+qf, qd = lt.Quad("QF", 0.3, k1=1.0), lt.Quad("QD", 0.3, k1=-1.0)
+b = lt.Bend("B", 1.0, angle=2 * math.pi / 16, e1=0.0, e2=0.0)      # lf1/lf2 — фриндж 2·HGAP·FINT
+cell = [qf, lt.Drift(0.5), b, lt.Drift(0.5), qd, lt.Drift(0.5), b, lt.Drift(0.5)]
+lat = lt.Lattice("FODO", cell * 8, energy_mev=1000, rf=(0.5, 100))
+lat.add(lt.Multipole("M4", 0.0, knl={4: 120.0}, ksl={2: 0.3}))     # мультиполи любого порядка (§3), тонкий/толстый
+lat.add(lt.Kicker("HC", 0.1, hkick=1e-5), lt.Monitor("BPM"), lt.Cavity("RF", volt_mv=0.5))
+```
+
+Элементы: `Drift`, `Bend` (сектор; `k1` — комбинированная функция, вид dq), `Quad`, `Sext`, `Oct`, `Multipole`
+(knl/ksl), `Kicker` (hkick/vkick), `Monitor`, `Marker`, `Cavity` (точка резонатора, доля напряжения ∝ volt_mv);
+у всех — `tilt` (крен вокруг оси: квадруполь с TILT = π/4 даёт J₁ = −K₁, сверено с MAD-X), `n_slices`, `device`
+(тип/семейство; по умолчанию имя). Из `.lte`: CSBEND/SBEN/RBEN (RBEN — сектор с гранями +ANGLE/2), KQUAD/QUAD/KQUSE,
+KSEXT, KOCT, MULT (KNL порядка ORDER, тонкий при L = 0), HKICK/VKICK/KICKER, MONI, MARK/WATCH (с `keep_markers=True` —
+узлы нулевой длины), RFCA (напряжение и кратность FREQ·C/c в паспорт, если rf не задан), дрейфы; J1…J3 у любого
+типа — скью. Не поддержано: изгибы с TILT (вертикальные), RPN-выражения в значениях, файлы мультиполей
+(SYSTEMATIC_MULTIPOLES) — попадают в `report`. Тест — `TestLatticeBuilder`.
+
 ### Решётки СИЛА в БД
 
 | id | источник | что это |
