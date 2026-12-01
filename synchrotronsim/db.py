@@ -271,7 +271,16 @@ class Repository:
             groups=self._groups(lat), cavities=self._cavities(lat), kickers=self._kickers(lat),
             bpms=self._bpms(lat), screens=self._screens(lat), meta=self._meta(int(lat)),
             apertures=self._apertures(lat), multipoles=self._multipoles(lc, rows, lat),
-            source=self.overlay_dir or self.tables_dir)
+            tilts=self._tilts(lc, rows), source=self.overlay_dir or self.tables_dir)
+
+    @staticmethod
+    def _tilts(lc: Table, rows):
+        """Проектный крен обмоток (необязательный столбец `tilt`, рад) или None — нет столбца / все нули."""
+        if "tilt" not in lc.header:
+            return None
+        t = np.array([_f(lc.cell(r, "tilt")) for r in rows], dtype=float)
+        t = np.where(np.isfinite(t), t, 0.0)
+        return t if np.any(t) else None
 
     @staticmethod
     def _instances(lc: Table, rows) -> InstanceTable:

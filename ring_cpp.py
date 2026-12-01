@@ -841,10 +841,75 @@ class CppRing:
 
     # turn0 — номер первого оборота от начала отсчёта часов импульсных кикеров (без кикеров не влияет)
     def track(self, states, n_turns=1, turn0=0):
-        return self._be.track(self._states(states), int(n_turns), int(turn0))
+        out = self._be.track(self._states(states), int(n_turns), int(turn0))
+        if np.any(self.row_tilt) and self.end_tilt:        # финиш линии — в опорной рамке
+            out = self._rot_xy(np.asarray(out, float), math.cos(self.end_tilt), math.sin(self.end_tilt))
+        return out
 
     def track_tbt(self, states, n_turns, limit=None, turn0=0):
         return self._be.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
+
+    # ---- строки в опорной рамке: проектный крен элемента (TILT) снимается -----------------------------------
+    @property
+    def row_tilt(self):
+        """Проектный крен магнитов, рад (Machine.element_tilts: TILT конструктора/.lte; ошибки установки сюда не
+        входят). Строки track_elements/track_bpm выдаются в ОПОРНОЙ рамке (как elegant после элемента с TILT): у
+        повёрнутого изгиба x — по-прежнему горизонталь опорной орбиты, а не ось изгиба. Нули — без поворота."""
+        t = getattr(self, "_row_tilt", None)
+        if t is None:
+            try:
+                t = np.asarray(self.machine.element_tilts(), float)
+            except Exception:
+                t = np.zeros(self.n_mag)
+            if len(t) != self.n_mag:
+                t = np.zeros(self.n_mag)
+            self._row_tilt = t
+        return t
+
+    @property
+    def end_tilt(self):
+        """Крен рамки плоскости конца ЛИНИИ (финиш ядра строится «по уровню»: u горизонтальна) относительно опорной
+        рамки, перенесённой по элементам, рад: после наклонного изгиба (TILT не кратен 90°) или пары «вертикальный,
+        затем горизонтальный» опорная рамка накатывается. Состояния на финише переводятся в опорную (как elegant).
+        У кольца — 0 (замкнутый обход возвращает опорную рамку к стартовой); без проектного крена — 0."""
+        t = getattr(self, "_end_tilt", None)
+        if t is None:
+            t = 0.0
+            if np.any(self.row_tilt) and getattr(self, "finish_m", None) is not None:
+                D = self.describe()
+                j = self.n_mag - 1
+                a, u, v = (np.asarray(D["fr_out"][j][q], float) for q in (1, 2, 3))
+                psi = float(self.row_tilt[j])
+                u_ref = math.cos(psi) * u - math.sin(psi) * v         # опорная u на выходе последнего элемента
+                F = D["finish_fr_in"] if "finish_fr_in" in D else D["plane_fr_in"]
+                ax, uf = np.asarray(F[1], float), np.asarray(F[2], float)
+                u_ref = u_ref - (u_ref @ ax) * ax
+                u_ref /= np.linalg.norm(u_ref)
+                t = math.atan2(float(np.cross(u_ref, uf) @ ax), float(u_ref @ uf))
+            self._end_tilt = t
+        return t
+
+    @staticmethod
+    def _rot_xy(Z, c, s):
+        """(x, px, y, py) рамки элемента (повёрнутой на ψ) → опорная: x' = c·x − s·y, y' = s·x + c·y."""
+        out = np.array(Z, float, copy=True)
+        for a, b in ((0, 2), (1, 3)):
+            x, y = Z[..., a], Z[..., b]
+            out[..., a] = c * x - s * y
+            out[..., b] = s * x + c * y
+        return out
+
+    def _rows_to_ref(self, Z, rows, axis=-2, sign=1.0):
+        """Состояния Z (…, |rows|, …, 6) в строках rows → опорная рамка (sign=−1 — обратно в рамку элемента)."""
+        t = self.row_tilt
+        rows = np.asarray(rows, int)
+        e = self.end_tilt if np.any(t) else 0.0
+        psi = np.array([t[r] if r < self.n_mag else e for r in rows], float) * sign
+        if not np.any(psi):
+            return Z
+        Zm = np.moveaxis(np.asarray(Z, float), axis, -2)          # (…, |rows|, 6)
+        out = self._rot_xy(Zm, np.cos(psi), np.sin(psi))
+        return np.moveaxis(out, -2, axis)
 
     def track_tbt_from(self, states, k, n_turns, limit=None, t0=0.0, turn0=0):
         """Пооборотный трек со стартом с ВЫХОДА элемента k: (n, n_turns+2, 6) — строка 0 — старт, 1 — плоскость
@@ -852,11 +917,17 @@ class CppRing:
         Для локального импульсного аксептанса: состояние из track_elements([co])[0][k] + скачок δ."""
         if not hasattr(self._be, "track_tbt_from"):
             raise NotImplementedError("track_tbt_from — только бэкенд ext (собранное расширение _engine)")
-        return self._be.track_tbt_from(self._states(states), int(k), int(n_turns),
-                                       float(limit) if limit else 0.0, float(t0), int(turn0))
+        st = self._states(states)
+        if np.any(self.row_tilt) and 0 <= int(k) < self.n_mag and self.row_tilt[int(k)]:
+            st = np.ascontiguousarray(self._rows_to_ref(st[:, None, :], [int(k)], sign=-1.0)[:, 0, :])
+        return self._be.track_tbt_from(st, int(k), int(n_turns), float(limit) if limit else 0.0, float(t0),
+                                       int(turn0))
 
     def track_elements(self, states, turn0=0):
-        return self._be.track_elements(self._states(states), int(turn0))
+        out = self._be.track_elements(self._states(states), int(turn0))
+        if np.any(self.row_tilt):                          # строки — в опорной рамке (проектный крен снят)
+            out = self._rows_to_ref(out, np.arange(self.n_mag + 1))
+        return out
 
     def track_bpm(self, states, n_turns, rows, turn0=0):
         """Пооборотные состояния в строках rows (как строки track_elements) за n_turns оборотов: (n, n_turns, |rows|, 6),
@@ -864,6 +935,8 @@ class CppRing:
         from synchrotronsim.modes import bpm_rows
         u, inv = bpm_rows(rows, self.n_mag)
         out = self._be.track_bpm(self._states(states), int(n_turns), u, int(turn0))
+        if np.any(self.row_tilt):
+            out = self._rows_to_ref(out, u)
         return out[:, :, inv, :] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else out
 
     _UPPER = [(a, b) for a in range(6) for b in range(a, 6)]
@@ -880,7 +953,16 @@ class CppRing:
         cov = np.empty(out.shape[:2] + (6, 6))
         for k, (a, b) in enumerate(self._UPPER):
             cov[..., a, b] = cov[..., b, a] = out[..., 7 + k]
-        return {"n": out[..., 0], "mean": out[..., 1:7], "cov": cov}
+        mean = out[..., 1:7]
+        if np.any(self.row_tilt):                          # опорная рамка: среднее и ковариация поворотом Q
+            rows = [u[i] for i in inv] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else list(u)
+            mean = self._rows_to_ref(mean, rows)
+            for r_i, r in enumerate(rows):
+                psi = float(self.row_tilt[r]) if r < self.n_mag else 0.0
+                if psi:
+                    Q = self._rot_xy(np.eye(6), math.cos(psi), math.sin(psi)).T   # столбцы — образы ортов
+                    cov[:, r_i] = Q @ cov[:, r_i] @ Q.T
+        return {"n": out[..., 0], "mean": mean, "cov": cov}
 
     def track_pieces(self, states):
         return self._be.track_pieces(self._states(states))
@@ -959,6 +1041,7 @@ class CppRing:
             if m.sector:
                 m.entry_pt, m.exit_pt = m.fr_in[0], m.fr_out[0]
             m.same_plane_as_prev = bool(D["same_plane_as_prev"][j])
+            m.row_tilt = float(self.row_tilt[j])           # строки аналитики — в опорной рамке
             # гор. кик «ящика» (не изгиб, без поля — корректор) = его θ0 box-тела, как ra.kicked; у изгиба и
             # полевого элемента θ0 не трогается (у изгиба это кривизна h для ring_matrix), кик — в hkick/vkick
             boxed = bool(m.hkick) and not m.sector and not m.kick_sector
@@ -977,6 +1060,7 @@ class CppRing:
         pl.fr_in = tuple(pin[q].copy() for q in range(4)); pl.fr_out = tuple(pout[q].copy() for q in range(4))
         r.plane = pl
         r.finish = pl                                             # конец оборота: кольцо — та же плоскость
+        r.end_tilt = float(self.end_tilt) if np.any(self.row_tilt) else 0.0   # финиш линии — в опорную рамку
         if getattr(self, "finish_m", None) is not None and "finish_fr_in" in D:
             fin_, fout = D["finish_fr_in"], D["finish_fr_out"]   # открытая линия — финиш ядра
             fp = PlaneMagnet(fin_[0].copy(), fin_[1].copy())

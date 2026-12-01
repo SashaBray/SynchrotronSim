@@ -170,6 +170,8 @@ def machine_document(m: Machine, machine_id: Optional[str] = None, parent: Optio
     _table_arrays("elements", m.elements, arrays, dtypes)
     if m.multipoles is not None and len(m.multipoles):   # мультиполи (с 2026-12-01); нет — столбцов нет, документ прежний
         _table_arrays("multipoles", m.multipoles, arrays, dtypes)
+    if m.tilts is not None:                           # проектный крен (с 2026-12-02); нет — столбца нет
+        arrays["tilts"] = np.asarray(m.tilts, float); dtypes["tilts"] = "float64"
     content = {
         "lattice_id": int(m.lattice_id),
         "devices": {k: _enc(m.devices[k]) for k in sorted(m.devices)},
@@ -205,6 +207,7 @@ def machine_from_document(env: Dict[str, Any], arrays: Dict[str, np.ndarray], so
         apertures=tuple(from_json_dc(ApertureRule, g) for g in c.get("apertures") or ()),
         multipoles=(_table_from(MultipoleTable, "multipoles", arrays, dt)
                     if "multipoles.instance_id" in arrays else None),
+        tilts=np.asarray(arrays["tilts"], float) if "tilts" in arrays else None,
         source=source or f"document:{env.get('id')}@{str(env.get('rev', ''))[:12]}")
     want = env.get("fingerprint")
     if verify and want and m.fingerprint != want:

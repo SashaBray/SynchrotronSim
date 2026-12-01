@@ -128,7 +128,7 @@ _TWISS = {"beta_x": ("betax", "м"), "beta_y": ("betay", "м"), "alpha_x": ("alp
           "eta_x": ("etax", "м"), "eta_xp": ("etaxp", ""), "eta_y": ("etay", "м"), "eta_yp": ("etayp", ""),
           "mu_x": ("psix", ""), "mu_y": ("psiy", "")}
 _ADTS = ("adts_xx", "adts_xy", "adts_yx", "adts_yy")
-_RAD_UNITS = {"U0": "МэВ", "taux": "с", "tauy": "с", "taudelta": "с", "ex0": "м·рад", "Sdelta0": "", "Jx": "",
+_RAD_UNITS = {"U0": "МэВ", "taux": "с", "tauy": "с", "taudelta": "с", "ex0": "м·рад", "ey0": "м·рад", "Sdelta0": "", "Jx": "",
               "Jy": "", "Js": "", "alphac": ""}
 
 
@@ -775,7 +775,8 @@ def expand_observables(ring, observables, idx=None):
     return out
 
 
-RAD_KEYS = ("I1", "I2", "I3", "I4", "I5", "U0", "Jx", "Jy", "Js", "taux", "tauy", "taudelta", "ex0", "Sdelta0",
+RAD_KEYS = ("I1", "I2", "I3", "I4", "I5", "I4y", "I5y", "U0", "Jx", "Jy", "Js", "taux", "tauy", "taudelta", "ex0", "ey0",
+            "Sdelta0",
             "alphac", "Qs", "phi_s", "Sz0")
 
 

@@ -11733,5 +11733,234 @@ class TestModels3D(unittest.TestCase):
         self.assertFalse(any("model" in x for x in g0["magnets"]))
 
 
+def _has_elegant():
+    try:
+        import elegant_diag as ed
+        ed._exe("elegant"); ed._exe("sdds2stream")
+        return True
+    except Exception:
+        return False
+
+def _ring3d(kind, E=3000.0, ncell=8, rf=(6.0, 20)):
+    """Кольцо FODO конструктора: planar | dogleg (вертикальные дог-леги вниз в ячейке 1 и вверх в 5) | vertical (все
+    изгибы TILT = π/2 — кольцо в вертикальной плоскости) | tilt45 (TILT = π/4 — плоскость под 45°)."""
+    from synchrotronsim import lattice as lt
+    ang = 2 * math.pi / (2 * ncell)
+    tilt = {"vertical": math.pi / 2, "tilt45": math.pi / 4}.get(kind, 0.0)
+    lat = lt.Lattice(kind, energy_mev=E, rf=rf)
+    for i in range(ncell):
+        c = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang, tilt=tilt),
+             lt.Drift(0.3), lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang, tilt=tilt),
+             lt.Drift(0.3), lt.Monitor("BPM"), lt.Drift(0.2)]
+        if kind == "dogleg" and i in (1, 5):
+            th = 0.04 if i == 1 else -0.04
+            c = [lt.Bend("BV1", 0.15, th, tilt=math.pi / 2), lt.Drift(0.2),
+                 lt.Bend("BV2", 0.15, -th, tilt=math.pi / 2)] + c[1:]
+        if i == 0 and rf:
+            c = [lt.Drift(0.2), lt.Cavity("RF", volt_mv=rf[0]), lt.Drift(0.3)] + c[1:]
+        lat.extend(c)
+    return lat
+
+
+class TestNonPlanarLattice(unittest.TestCase):
+    """Неплоская решётка: изгиб с TILT поворачивает плоскость изгиба (конструктор — 3D-обход, позы в соглашении
+    ядра; плоские таблицы прежние), проектный крен — столбец tilt (Machine.tilts, документ), строки трекинга и
+    аналитики — в опорной рамке (финиш линии тоже), интегралы излучения с вертикальной дисперсией ≡ Чао, матрица
+    линии ≡ elegant (CSBEND/KQUAD с TILT)."""
+
+    def _ring(self, lat, lid, nsl=8, **kw):
+        import ring_cpp as rc
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=float(lat.energy_mev), nsl=nsl, apertures=None,
+                       backend="ext", **kw)
+        self.addCleanup(r.close)
+        return r
+
+    def test_survey_closure_and_poses(self):
+        import matrix_tracker as mt
+        from synchrotronsim import lattice as lt
+        for kind in ("dogleg", "vertical", "tilt45"):
+            lat = _ring3d(kind)
+            c = lat.closure()
+            self.assertFalse(c["planar"]); self.assertTrue(c["closed"], c)
+            for ps in lat.survey():                                  # поза ящика ≡ frame(yaw, pitch, roll) ядра
+                A, U, V = mt.frame(ps.yaw, ps.pitch, ps.roll)
+                ba, bu, bv = ps.box_frame()
+                self.assertLess(max(np.abs(A - ba).max(), np.abs(U - bu).max(), np.abs(V - bv).max()), 1e-12)
+        self.assertTrue(_ring3d("planar").closure()["planar"])
+        z = [ps.center[2] for ps in _ring3d("dogleg").survey()]
+        self.assertAlmostEqual(min(z), -2 * 0.075 * 0.04 / 2 * 2 - 0.2 * math.sin(0.04), delta=2e-4)   # ступень вниз
+        bad = _ring3d("dogleg"); bad.elements = [e for e in bad.elements if e.name != "BV2" or e.angle > 0]
+        self.assertFalse(bad.closure()["closed"])                    # одна ступень — уровень не вернулся
+        line = lt.Lattice("dog", [lt.Drift(0.5), lt.Bend("BV1", 1.0, 0.1, tilt=math.pi / 2), lt.Drift(1.0),
+                                  lt.Bend("BV2", 1.0, -0.1, tilt=math.pi / 2), lt.Quad("Q", 0.2, 1.0), lt.Drift(0.5)],
+                          energy_mev=3000.0, line=True)
+        r = self._ring(line, 2001, nsl=40)
+        Z = r.track_elements(np.zeros((1, 6)))[0]
+        self.assertLess(np.abs(Z[:, :4]).max(), 1e-8)                 # частица на оси не сходит с опорной орбиты
+
+    def test_tilt_column_document_and_planar_tables(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.documents import save_machine, load_machine
+        from synchrotronsim.store import open_store
+        lat = _ring3d("dogleg")
+        t = lat.tables(2002)["lattice_configs"]
+        self.assertEqual(t["header"][-1], "tilt")
+        m = lat.machine(2002)
+        et = m.element_tilts()
+        self.assertEqual(sorted(set(np.round(et, 12))), [0.0, round(math.pi / 2, 12)])
+        tmp = tempfile.mkdtemp(prefix="ss_np_"); self.addCleanup(shutil.rmtree, tmp, True)
+        p = save_machine(m, os.path.join(tmp, "m.ssmachine")) or os.path.join(tmp, "m.ssmachine")
+        m2 = load_machine(os.path.join(tmp, "m.ssmachine"))
+        self.assertEqual(m2.fingerprint, m.fingerprint)
+        np.testing.assert_array_equal(m2.element_tilts(), et)
+        self.assertNotIn("tilt", _ring3d("planar").tables(2003)["lattice_configs"]["header"])
+        self.assertIsNone(_ring3d("planar").machine(2003).tilts)
+        self.assertIsNone(open_store().machine(26).tilts)            # решётки БД — прежние, без столбца
+        back = lt.from_machine(m)                                     # машина → конструктор: крен из tilts, 3D-обход
+        self.assertFalse(back.planar)
+        self.assertEqual(sum(1 for e in back.elements if e.tilt), 4)
+        self.assertFalse(back.report.get("наклон pitch / высота z (вне плоскости)"))
+        self.assertTrue(back.closure()["closed"])
+
+    def test_vertical_ring_is_swapped_planar(self):
+        import ring_analysis as ra
+        v = self._ring(_ring3d("vertical", rf=None), 2004, nsl=40)
+        lat_p = _ring3d("planar", rf=None)
+        for e in lat_p.elements:                                     # x ↔ y: квадруполи меняют знак
+            if e.kind == "quad":
+                e.k1 = -e.k1
+        p = self._ring(lat_p, 2005, nsl=40)
+        Mv, Mp = ra.one_turn_matrix(v)[1], ra.one_turn_matrix(p)[1]
+        P = np.eye(6)[[2, 3, 0, 1, 4, 5]]
+        np.testing.assert_allclose(Mv, P @ Mp @ P.T, atol=1e-8)
+        tv, tp = ra.twiss(v), ra.twiss(p)                             # строки — в опорной рамке
+        self.assertLess(np.abs(tv["etax"]).max(), 1e-9)
+        np.testing.assert_allclose(tv["etay"], tp["etax"], atol=1e-7)
+        np.testing.assert_allclose(tv["betay"], tp["betax"], rtol=1e-6)
+        self.assertAlmostEqual(float(tv["nuy"]), float(tp["nux"]), delta=1e-7)
+        self.assertAlmostEqual(float(tv["nux"]), float(tp["nuy"]), delta=1e-7)
+
+    def test_rows_reference_frame_bpm_and_restart(self):
+        import ring_analysis as ra
+        r = self._ring(_ring3d("dogleg", rf=None), 2006)
+        k = list(r.names).index("BV1")
+        self.assertAlmostEqual(float(r.row_tilt[k]), math.pi / 2, delta=1e-15)
+        Z0 = np.array([[2e-4, 1e-5, -1e-4, 2e-5, 0.0, 1e-4]])
+        raw = r._be.track_elements(r._states(Z0), 0)
+        ref = r.track_elements(Z0)
+        np.testing.assert_allclose(ref[0, k, [0, 1, 2, 3]], [-raw[0, k, 2], -raw[0, k, 3], raw[0, k, 0], raw[0, k, 1]],
+                                   atol=1e-18)                        # ψ = π/2: x = −y′, y = x′
+        q = next(j for j in range(k + 1, r.n_mag) if not r.row_tilt[j])
+        np.testing.assert_array_equal(ref[0, q], raw[0, q])           # неповёрнутый элемент — без изменений
+        b = r.track_bpm(Z0, 1, [k, q])
+        np.testing.assert_allclose(b[0, 0], ref[0, [k, q]], atol=1e-18)
+        two = np.vstack([Z0, -0.5 * Z0])
+        mo = r.track_bpm_moments(two, 1, [k])
+        rows2 = r.track_elements(two)[:, k, :]
+        np.testing.assert_allclose(mo["mean"][0, 0], rows2.mean(0), atol=1e-15)
+        np.testing.assert_allclose(mo["cov"][0, 0], np.cov(rows2.T, bias=True), atol=1e-15)
+        rest = r.track_tbt_from(ref[:, k, :], k, 1)                   # старт со строки повёрнутого изгиба
+        np.testing.assert_allclose(rest[0, 1], r.track(Z0, 1)[0], atol=1e-15)
+
+    def test_line_finish_reference_frame(self):
+        """Финиш линии ядро строит «по уровню»; после наклонного изгиба опорная рамка накатывается — состояния на
+        финише переводятся в опорную (end_tilt), матрица линии ≡ трекинг по элементам."""
+        import ring_analysis as ra
+        from synchrotronsim import lattice as lt
+        line = lt.Lattice("t", [lt.Drift(0.5), lt.Quad("QF", 0.2, 1.0), lt.Drift(0.3),
+                                lt.Bend("BT", 0.8, 0.12, tilt=0.3), lt.Drift(0.5)], energy_mev=3000.0, line=True)
+        r = self._ring(line, 2007, nsl=40)
+        poses, P_end, (a, u, v) = line._walk()
+        F = r.describe()["finish_fr_in"]
+        roll = math.atan2(float(np.cross(u, F[2]) @ a), float(u @ F[2]))
+        self.assertAlmostEqual(r.end_tilt, roll, delta=1e-12)
+        self.assertGreater(abs(r.end_tilt), 1e-3)
+        Z0 = np.array([[1e-4, 0, 2e-4, 0, 0, 0]])
+        np.testing.assert_allclose(r.track(Z0, 1)[0][[0, 1, 2, 3, 5]], r.track_elements(Z0)[0, -1][[0, 1, 2, 3, 5]],
+                                   atol=1e-18)                        # 5-я: у track — отклонение пути, у строк — путь
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_tilted_line_matches_elegant(self):
+        import ring_analysis as ra, elegant_diag as ed
+        from synchrotronsim import lattice as lt
+        E = 3000.0
+        spec = [("drift", 0.5, {}), ("quad", 0.2, dict(k1=1.0)), ("drift", 0.3, {}),
+                ("bend", 1.0, dict(angle=0.1, tilt=math.pi / 2)), ("drift", 0.5, {}), ("quad", 0.2, dict(k1=-1.0)),
+                ("drift", 0.3, {}), ("bend", 1.0, dict(angle=0.1)), ("drift", 0.5, {}),
+                ("bend", 0.8, dict(angle=0.12, tilt=0.3)), ("drift", 0.5, {}), ("quad", 0.2, dict(k1=0.8, tilt=0.2)),
+                ("drift", 0.4, {})]
+        els, defs = [], []
+        for i, (k, L, q) in enumerate(spec):
+            if k == "drift":
+                els.append(lt.Drift(L)); defs.append(f"E{i}: DRIF, L={L!r}")
+            elif k == "quad":
+                els.append(lt.Quad(f"Q{i}", L, q["k1"], tilt=q.get("tilt", 0.0)))
+                defs.append(f"E{i}: KQUAD, L={L!r}, K1={q['k1']!r}, TILT={q.get('tilt', 0.0)!r}, N_KICKS=200")
+            else:
+                els.append(lt.Bend(f"B{i}", L, q["angle"], tilt=q.get("tilt", 0.0)))
+                defs.append(f"E{i}: CSBEND, L={L!r}, ANGLE={q['angle']!r}, TILT={q.get('tilt', 0.0)!r}, E1=0, E2=0, "
+                            f"N_KICKS=400, INTEGRATION_ORDER=4")
+        r = self._ring(lt.Lattice("t", els, energy_mev=E, line=True), 2008, nsl=80)
+        Ro = ra.transfer_matrices(r)[1][-1]
+        os.makedirs(ed.DIAG, exist_ok=True)
+        with open(os.path.join(ed.DIAG, "ss_tilt_test.lte"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(defs) + "\nL: LINE=(" + ",".join(f"E{i}" for i in range(len(spec))) + ")\n")
+        ed.run("ss_tilt_test.ele", '&run_setup lattice="ss_tilt_test.lte", use_beamline="L", p_central_mev=%r, '
+               'default_order=1 &end\n&matrix_output SDDS_output="ss_tilt_test.mat", SDDS_output_order=1, '
+               'individual_matrices=0, &end\n&run_control &end\n&bunched_beam &end\n&track &end\n' % E)
+        cols = [f"R{i}{j}" for i in range(1, 7) for j in range(1, 7)]
+        c = ed.columns("ss_tilt_test.mat", cols)
+        Re = np.stack([c[k] for k in cols], 1).reshape(-1, 6, 6)[-1]
+        idx = [0, 1, 2, 3, 5]
+        np.testing.assert_allclose(Ro[np.ix_(idx[:4], idx)], Re[np.ix_(idx[:4], idx)], atol=1e-7)
+        self.assertGreater(Ro[2, 5], 0.1)                             # TILT = +π/2 с ANGLE > 0 — вниз, как elegant
+
+    def test_radiation_integrals_vs_chao(self):
+        import ring_analysis as ra, ring_matrix as rm
+        from synchrotronsim import response as rs
+        for kind, ey_ref in (("dogleg", None), ("vertical", None)):
+            lat = _ring3d(kind)
+            m = lat.machine(2010)
+            r = self._ring(lat, 2010)
+            rad = rm.radiation_integrals(r)
+            self.assertFalse(rad["coupled_bends"])
+            ph = 180.0 - math.degrees(math.asin(rad["U0"] / 6.0))
+            rq = rs.make_ring(m, nsl=16, radiation="mean", rf=dict(volt_mv=6.0, harmonic=20, phase_deg=ph))
+            self.addCleanup(rq.close)
+            o6 = ra.closed_orbit(rq, dims=6)
+            M, B = ra.isr_diffusion_matrix(rq, o6)
+            _, em = ra.equilibrium_moments(M, B)
+            self.assertAlmostEqual(rad["ey0"] / em[1], 1.0, delta=0.01)   # εy от вертикальной дисперсии
+            if kind == "vertical":
+                self.assertLess(rad["ex0"], 1e-30)
+                self.assertLess(em[0], 1e-15)
+        p = rm.radiation_integrals(self._ring(_ring3d("planar"), 2011))
+        t = rm.radiation_integrals(self._ring(_ring3d("tilt45"), 2012))
+        self.assertTrue(t["coupled_bends"])
+        self.assertTrue(math.isnan(t["ex0"]) and math.isnan(t["Jx"]))   # раздельных плоскостей нет — NaN, не число
+        self.assertAlmostEqual(t["U0"], p["U0"], delta=1e-12 * p["U0"])  # U0 — только от I2
+        self.assertEqual(p["ey0"], 0.0); self.assertFalse(p["coupled_bends"])
+
+    def test_lte_tilted_bend_and_scene(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt, viz
+        tmp = tempfile.mkdtemp(prefix="ss_np_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "v.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("D: DRIF, L=0.5\nQ: QUAD, L=0.2, K1=1.0\nBV: SBEN, L=1.0, ANGLE=0.1, TILT=1.5707963267948966\n"
+                     "BW: SBEN, L=1.0, ANGLE=-0.1, TILT=1.5707963267948966\nL: LINE=(D, Q, D, BV, D, BW, D)\n")
+        lat = lt.from_lte(f, energy_mev=3000.0)
+        lat.line = True
+        self.assertFalse(lat.planar)
+        sc = viz.Scene(lat)
+        sc.track(np.array([[1e-3, 0, 0, 0, 0, 0]]), turns=1)
+        P = sc.paths[0, 0]
+        self.assertLess(float(P[:, 2].min()), -0.05)                 # траектория уходит вниз и возвращается
+        j = list(sc.ring.names).index("BV")
+        np.testing.assert_allclose(P[j], sc.Drows["fr_out"][j][0] + sc.states[0, 0, j, 0] * sc.Drows["fr_out"][j][2]
+                                   + sc.states[0, 0, j, 2] * sc.Drows["fr_out"][j][3], atol=1e-12)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -168,9 +168,21 @@ def compose(first, second):
     return C2 + R2 @ C1, R2 @ R1
 
 
+def tilt_matrix(psi):
+    """Q(ψ): состояние в рамке элемента, повёрнутой на проектный крен ψ, → опорная рамка
+    (x' = c·x − s·y, y' = s·x + c·y; так же импульсы) — как ring_cpp.CppRing.track_elements."""
+    c, s_ = math.cos(psi), math.sin(psi)
+    Q = np.eye(6)
+    Q[0, 0] = Q[2, 2] = Q[1, 1] = Q[3, 3] = c
+    Q[0, 2] = Q[1, 3] = -s_
+    Q[2, 0] = Q[3, 1] = s_
+    return Q
+
+
 def line_matrices(ring):
-    """Матрицы от точки наблюдения до выхода каждого магнита и за оборот.
-    Возврат dict: C, R (n_mag+1, …), one_turn_C, one_turn_R, s."""
+    """Матрицы от точки наблюдения до выхода каждого магнита и за оборот. Строки — в опорной рамке (проектный
+    крен магнита m.row_tilt снимается, как у строк трекинга). Возврат dict: C, R (n_mag+1, …), one_turn_C,
+    one_turn_R, s."""
     mags = ring.mags
     accC = np.zeros(6); accR = np.eye(6)
     Cs = np.empty((len(mags) + 1, 6)); Rs = np.empty((len(mags) + 1, 6, 6))
@@ -179,9 +191,17 @@ def line_matrices(ring):
         accC, accR = compose((accC, accR), junction_matrix(prev, m))
         accC, accR = compose((accC, accR), element_matrix(m))
         Cs[j] = accC; Rs[j] = accR
+        psi = float(getattr(m, "row_tilt", 0.0) or 0.0)
+        if psi:
+            Q = tilt_matrix(psi)
+            Cs[j] = Q @ accC; Rs[j] = Q @ accR
         prev = m
     accC, accR = compose((accC, accR), junction_matrix(prev, ring.plane))
     Cs[-1] = accC; Rs[-1] = accR
+    et = float(getattr(ring, "end_tilt", 0.0) or 0.0)
+    if et:                                              # финиш линии «по уровню» → опорная рамка
+        Q = tilt_matrix(et)
+        Cs[-1] = Q @ accC; Rs[-1] = Q @ accR
     return dict(C=Cs, R=Rs, one_turn_C=accC, one_turn_R=accR,
                 s=np.append(ring.s_out, ring.circumference))
 
@@ -204,30 +224,42 @@ def radiation_integrals(ring, nodes=8):
         I4 = ∮ η·h·(h² + 2K₁) ds − Σ η·h²·tg(E) по граням       (краевой член)
         I5 = ∮ |h|³·H ds,  H = γη² + 2αηη′ + βη′²
 
-    Возврат dict: I1…I5, U0 (МэВ), Jx/Jy/Js, taux/tauy/taudelta (с), ex0 (м·рад), Sdelta0, alphac;
-    при rf=dict(volt_mv, harmonic) — ещё Qs, phi_s (°) и Sz0 (м)."""
+    Изгиб с проектным креном ψ (TILT) гнёт в своей плоскости: η в формулах — дисперсия вдоль оси изгиба
+    (c·ηx + s·ηy, узлы переведены в опорную рамку); I4 — в плоскость изгиба (y при |sin ψ| > |cos ψ|: I4y по ηy),
+    квантовое возбуждение — по ВСЕМ изгибам в каждой плоскости: I5x = ∮|h|³Hx, I5y = ∮|h|³Hy (горизонтальный изгиб
+    там, где ηy ≠ 0 после вертикального, возбуждает εy) — точно для ψ, кратных 90°. Наклонный изгиб (ψ не кратен 90°) связывает плоскости:
+    U0, αc, Js = 2 + (I4x + I4y)/I2, σδ остаются верными (сумма декрементов не зависит от связи), а раздельные
+    Jx, Jy, εx, εy несвязанной теории — нет: они NaN, coupled_bends = True; собственные эмиттансы и декременты
+    связанной машины — ra.equilibrium_moments (по Чао) и ra.damping_from_matrix.
+
+    Возврат dict: I1…I5 (I4, I5 — горизонталь), I4y, I5y, U0 (МэВ), Jx/Jy/Js, taux/tauy/taudelta (с),
+    ex0, ey0 (м·рад; ey0 — от вертикальных изгибов), Sdelta0, alphac, coupled_bends; при rf=dict(volt_mv, harmonic) —
+    ещё Qs, phi_s (°) и Sz0 (м)."""
     mags = ring.mags
     u_n, w_n = np.polynomial.legendre.leggauss(nodes)
     accC = np.zeros(6); accR = np.eye(6)
     prev = ring.plane
-    Rn, wn, hn, kn = [], [], [], []
-    Re, fe = [], []                                     # грани изгибов: краевой член I4
+    Rn, wn, hn, kn, pn = [], [], [], [], []
+    Re, fe, pe = [], [], []                             # грани изгибов: краевой член I4
     for m in mags:
         accC, accR = compose((accC, accR), junction_matrix(prev, m))
         L = float(getattr(m, "Leff", 0.0) or 0.0)
         th = float(getattr(m, "theta0", 0.0) or 0.0) if getattr(m, "sector", False) else 0.0   # излучают изгибы
+        psi = float(getattr(m, "row_tilt", 0.0) or 0.0)                 # проектный крен: плоскость изгиба
+        Q = tilt_matrix(psi) if psi else None
         if L > 0 and getattr(m, "nonzero", False) and th:
             h = -th / L
             e1 = _edges(m)[0]
             for uu, ww in zip(u_n, w_n):
                 t = 0.5 * (uu + 1.0) * L
-                Rn.append(sector_body(t, h, m.k1) @ e1 @ accR)
-                wn.append(0.5 * ww * L); hn.append(h); kn.append(m.k1)
+                Rb = sector_body(t, h, m.k1) @ e1 @ accR
+                Rn.append(Rb if Q is None else Q @ Rb)
+                wn.append(0.5 * ww * L); hn.append(h); kn.append(m.k1); pn.append(psi)
             if m.kEdge1:                                # −η·h·k_края на входной грани (k = tg(E)·h)
-                Re.append(accR); fe.append(h * m.kEdge1)
+                Re.append(accR if Q is None else Q @ accR); fe.append(h * m.kEdge1); pe.append(psi)
         accC, accR = compose((accC, accR), element_matrix(m))
         if L > 0 and getattr(m, "nonzero", False) and th and m.kEdge2:
-            Re.append(accR); fe.append((-th / L) * m.kEdge2)
+            Re.append(accR if Q is None else Q @ accR); fe.append((-th / L) * m.kEdge2); pe.append(psi)
         prev = m
     accC, accR = compose((accC, accR), junction_matrix(prev, ring.plane))
     if not Rn:
@@ -237,21 +269,50 @@ def radiation_integrals(ring, nodes=8):
     w = np.array(wn); h = np.array(hn); k1 = np.array(kn)
     b, a = tw["betax"][:n_n], tw["alphax"][:n_n]
     eta, etap = tw["etax"][:n_n], tw["etaxp"][:n_n]
-    i4_edge = float(np.sum(tw["etax"][n_n:n_n + n_e] * np.array(fe))) if n_e else 0.0
-    H = (1.0 + a * a) / b * eta ** 2 + 2.0 * a * eta * etap + b * etap ** 2
-    I = [float(np.sum(w * eta * h)), float(np.sum(w * h * h)), float(np.sum(w * np.abs(h) ** 3)),
-         float(np.sum(w * eta * h * (h * h + 2.0 * k1))) - i4_edge,
-         float(np.sum(w * np.abs(h) ** 3 * H))]
+    psi_n, psi_e = np.array(pn), np.array(pe)
+    tilted = bool(np.any(psi_n)) or bool(np.any(psi_e))
+    if not tilted:                                      # плоская решётка — прежние формулы (бит-в-бит)
+        i4_edge = float(np.sum(tw["etax"][n_n:n_n + n_e] * np.array(fe))) if n_e else 0.0
+        H = (1.0 + a * a) / b * eta ** 2 + 2.0 * a * eta * etap + b * etap ** 2
+        I = [float(np.sum(w * eta * h)), float(np.sum(w * h * h)), float(np.sum(w * np.abs(h) ** 3)),
+             float(np.sum(w * eta * h * (h * h + 2.0 * k1))) - i4_edge,
+             float(np.sum(w * np.abs(h) ** 3 * H))]
+        i4y = i5y = 0.0
+        coupled = False
+    else:                                               # η вдоль оси изгиба; I4, I5 — в плоскость изгиба
+        c, s_ = np.cos(psi_n), np.sin(psi_n)
+        eta_b = c * eta + s_ * tw["etay"][:n_n]
+        ye = np.abs(s_) > np.abs(c)                     # изгиб в вертикальной плоскости
+        by, ay = tw["betay"][:n_n], tw["alphay"][:n_n]
+        ey, eyp = tw["etay"][:n_n], tw["etayp"][:n_n]
+        Hx = (1.0 + a * a) / b * eta ** 2 + 2.0 * a * eta * etap + b * etap ** 2
+        Hy = (1.0 + ay * ay) / by * ey ** 2 + 2.0 * ay * ey * eyp + by * eyp ** 2
+        f4 = w * eta_b * h * (h * h + 2.0 * k1)
+        e4 = (np.cos(psi_e) * tw["etax"][n_n:n_n + n_e] + np.sin(psi_e) * tw["etay"][n_n:n_n + n_e]) * np.array(fe) \
+            if n_e else np.zeros(0)
+        e_y = np.abs(np.sin(psi_e)) > np.abs(np.cos(psi_e)) if n_e else np.zeros(0, bool)
+        I = [float(np.sum(w * eta_b * h)), float(np.sum(w * h * h)), float(np.sum(w * np.abs(h) ** 3)),
+             float(np.sum(f4[~ye])) - float(np.sum(e4[~e_y])),
+             float(np.sum(w * np.abs(h) ** 3 * Hx))]
+        i4y = float(np.sum(f4[ye])) - float(np.sum(e4[e_y]))
+        i5y = float(np.sum(w * np.abs(h) ** 3 * Hy))
+        coupled = bool(np.any(np.abs(np.sin(2.0 * psi_n)) > 1e-9))
     E_gev = ring.design_mev / 1e3
     gamma = ring.design_mev / MC2_MEV
     u0 = C_GAMMA * E_gev ** 4 * I[1] / (2 * math.pi) * 1e3          # МэВ
-    jx = 1.0 - I[3] / I[1]; jy = 1.0; js = 2.0 + I[3] / I[1]
+    jx = 1.0 - I[3] / I[1]; jy = 1.0 - i4y / I[1]; js = 2.0 + (I[3] + i4y) / I[1]
+    if coupled:                                         # раздельные плоскости связанной машины не определены
+        nan = float("nan")
+        I[3], I[4] = I[3] + i4y, nan                    # I4 — сумма (для Js), I5 — нет
+        i4y = i5y = jx = jy = nan
     t0 = ring.circumference / C_LIGHT
     out = dict(zip(("I1", "I2", "I3", "I4", "I5"), I))
+    out.update(I4y=i4y, I5y=i5y, coupled_bends=coupled)
     out.update(U0=u0, Jx=jx, Jy=jy, Jdelta=js,
                taux=2 * ring.design_mev * t0 / (jx * u0), tauy=2 * ring.design_mev * t0 / (jy * u0),
                taudelta=2 * ring.design_mev * t0 / (js * u0),
                ex0=C_Q * gamma ** 2 * I[4] / (jx * I[1]),
+               ey0=C_Q * gamma ** 2 * i5y / (jy * I[1]),
                Sdelta0=math.sqrt(C_Q * gamma ** 2 * I[2] / (js * I[1])),
                alphac=I[0] / ring.circumference)
     rf = getattr(ring, "rf", None)

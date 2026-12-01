@@ -21,9 +21,14 @@ K1 > 0 фокусирует по x, края E1/E2 — как в .lte; муль�
 mat_G = K1/QP, mat_S = K2/QP, mat_O = K3/QP, грани edge = −E, фриндж lf = 2·HGAP·FINT (`matrix_tracker.lte_fringe_lengths`),
 мультиполи — таблица multipoles. Энергия влияет только на излучение и паспорт: силы нормированы.
 
-ГЕОМЕТРИЯ — обход линии от (0, 0) по оси X опорной орбитой (`step`, та же формула, что `lte_to_lattice.step`):
-центр «ящика» прямого элемента — середина, у изгиба — середина дуги, yaw — касательная там. Дрейфы в Machine не
-входят (промежутки между гранями ядро считает само). Изгибы с TILT ≠ 0 (вертикальные) пока не поддержаны.
+ГЕОМЕТРИЯ — обход линии от (0, 0, 0) по оси X опорной орбитой: центр «ящика» прямого элемента — середина, у
+изгиба — середина дуги, ось ящика — касательная там. Плоская решётка (ни один изгиб не повёрнут) — формулой `step`
+(та же, что `lte_to_lattice.step`; таблицы прежние до бита). Изгиб с TILT ≠ 0 поворачивает плоскость изгиба вокруг
+оси пучка (TILT = π/2 — вертикальный: при положительном ANGLE — вниз, как поворот на TILT вправо-изгиба), и обход идёт
+в 3D: рамка (ось, поперечная, верх) переносится по дугам, поза ящика каждого элемента — x, y, z, yaw, pitch, roll в
+соглашении ядра (`matrix_tracker.frame`: yaw вокруг вертикали, pitch вокруг поперечной — положительный опускает ось,
+roll вокруг оси; roll включает TILT элемента). `survey()` — позы (`Pose`), `closure()` — зазор и невязка поворота
+рамки. Дрейфы в Machine не входят (промежутки между гранями ядро считает само).
 
 СБОРКА — `Lattice.tables()` строит таблицы БД (lattice_configs, element_connectivity, hardware_library,
 element_transforms, rf_cavities, multipoles) и разбирает их `MemoryRepository` — Machine та же, что дала бы БД с
@@ -266,6 +271,63 @@ def _screen_frame(n, roll=0.0):
     return u, v
 
 
+@dataclasses.dataclass
+class Pose:
+    """Поза элемента на опорной орбите (`Lattice.survey`): центр ящика, опорная рамка там (без крена элемента) и
+    углы установки ящика в соглашении ядра (с креном TILT). planar — плоская решётка (прежняя формула step)."""
+    element: "Element"
+    s: float
+    center: "object"                 # (3,) м
+    axis: "object"                   # опорная рамка в центре: вдоль пучка, поперёк, верх
+    uhat: "object"
+    vhat: "object"
+    yaw: float
+    pitch: float
+    roll: float
+    planar: bool = True
+
+    @property
+    def L(self) -> float:
+        return float(self.element.L)
+
+    @property
+    def angle(self) -> float:
+        return float(self.element.angle)
+
+    def box_frame(self):
+        """Рамка ящика элемента (ось, uhat, vhat) — опорная, повёрнутая креном TILT вокруг оси."""
+        psi = TILT_SIGN * float(self.element.tilt)
+        return self.axis, _rotv(self.uhat, self.axis, psi), _rotv(self.vhat, self.axis, psi)
+
+
+def pose_angles(axis, uhat, vhat=None):
+    """Рамка (ось, uhat[, vhat]) → (yaw, pitch, roll) соглашения ядра `matrix_tracker.frame`: yaw вокруг вертикали,
+    pitch вокруг повёрнутой поперечной (положительный — ось вниз), roll вокруг оси."""
+    import numpy as np
+    a = np.asarray(axis, float); u = np.asarray(uhat, float)
+    yaw = math.atan2(a[1], a[0])
+    pitch = math.atan2(-a[2], math.hypot(a[0], a[1]))
+    u1 = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+    roll = math.atan2(float(np.cross(u1, u) @ a), float(u1 @ u))
+    return yaw, pitch, roll
+
+
+def _frame_err(yaw, pitch, roll, a, u, v):
+    """|frame(yaw, pitch, roll) − (a, u, v)| — самопроверка разложения позы."""
+    import numpy as np
+    import matrix_tracker as mt
+    A, U, V = mt.frame(yaw, pitch, roll)
+    return float(max(np.abs(A - a).max(), np.abs(U - u).max(), np.abs(V - v).max()))
+
+
+def _orthonormal(a, u):
+    import numpy as np
+    a = a / np.linalg.norm(a)
+    u = u - (u @ a) * a
+    u = u / np.linalg.norm(u)
+    return a, u, np.cross(a, u)
+
+
 # ---------------------------------------------------------------------------------------------- геометрия
 def step(x, y, theta, L, angle):
     """Один элемент вдоль опорной орбиты: (центр x, y, yaw центра, x, y, θ после) — формула
@@ -347,29 +409,77 @@ class Lattice:
         return float(sum(e.L for e in self.elements))
 
     # ---- геометрия --------------------------------------------------------------------------------------
-    def survey(self):
-        """[(элемент, s_вход, центр x, центр y, yaw центра)] по опорной орбите от (0, 0) вдоль X."""
-        x = y = th = s = 0.0
-        out = []
+    @property
+    def planar(self) -> bool:
+        """Плоская решётка: ни один изгиб не повёрнут (TILT = 0) — геометрия прежней формулой step."""
+        return not any(e.angle and e.tilt for e in self.elements)
+
+    def survey(self) -> List[Pose]:
+        """Позы элементов по опорной орбите от (0, 0, 0) вдоль X (см. шапку модуля)."""
+        return self._walk()[0]
+
+    def _walk(self):
+        """(позы, точка конца, рамка конца (ось, поперечная, верх))."""
+        import numpy as np
+        out: List[Pose] = []
+        if self.planar:
+            x = y = th = s = 0.0
+            up = np.array([0.0, 0.0, 1.0])
+            for e in self.elements:
+                xc, yc, yaw, x, y, th = step(x, y, th, e.L, e.angle)
+                a = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+                out.append(Pose(e, s, np.array([xc, yc, 0.0]), a, np.cross(up, a), up, yaw, 0.0,
+                                TILT_SIGN * e.tilt, True))
+                s += e.L
+            a = np.array([math.cos(th), math.sin(th), 0.0])
+            return out, np.array([x, y, 0.0]), (a, np.cross(up, a), up)
+        P = np.zeros(3)
+        a, u, v = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+        s = 0.0
         for e in self.elements:
-            if e.angle and e.tilt:
-                raise NotImplementedError(f"{e.name}: изгиб с TILT (вертикальный/наклонный) пока не поддержан")
-            xc, yc, yaw, x, y, th = step(x, y, th, e.L, e.angle)
-            out.append((e, s, xc, yc, yaw))
-            s += e.L
-        return out
+            psi = TILT_SIGN * float(e.tilt)
+            L, th = float(e.L), float(e.angle)
+            if th and L > 0:                                    # изгиб в своей (повёрнутой на TILT) плоскости
+                ue, ve = _rotv(u, a, psi), _rotv(v, a, psi)
+                rho = L / th
+                Pm = P + rho * (math.sin(th / 2) * a - (1.0 - math.cos(th / 2)) * ue)
+                am, um, vm = (_rotv(w, ve, -th / 2) for w in (a, u, v))
+                P = P + rho * (math.sin(th) * a - (1.0 - math.cos(th)) * ue)
+                a, u, v = _orthonormal(_rotv(a, ve, -th), _rotv(u, ve, -th))
+                am, um, vm = _orthonormal(am, um)
+            else:
+                Pm = P + 0.5 * L * a
+                am, um, vm = a, u, v
+                P = P + L * a
+            ba, bu, bv = am, _rotv(um, am, psi), _rotv(vm, am, psi)
+            yaw, pitch, roll = pose_angles(ba, bu)
+            err = _frame_err(yaw, pitch, roll, ba, bu, bv)
+            if err > 1e-9:
+                raise RuntimeError(f"{e.name}: поза ящика не раскладывается в yaw/pitch/roll ({err:.3g})")
+            out.append(Pose(e, s, Pm, am, um, vm, yaw, pitch, roll, False))
+            s += L
+        return out, P, (a, u, v)
 
     def closure(self) -> dict:
         """Замкнутость кольца: зазор конца и начала (м), Σ угла (рад, доля 2π), невязка угла (рад), closed —
-        зазор < 1 мкм и невязка угла < 1 мкрад (кольцо), иначе линия (портал)."""
-        x = y = th = 0.0
-        for e in self.elements:
-            _, _, _, x, y, th = step(x, y, th, e.L, e.angle)
+        зазор < 1 мкм и невязка угла < 1 мкрад (кольцо), иначе линия (портал). У неплоской решётки невязка угла —
+        угол поворота рамки конца относительно рамки начала (ось, поперечная, верх)."""
         tot = sum(e.angle for e in self.elements)
         turns = round(tot / (2 * math.pi))
-        dth = tot - 2 * math.pi * turns
-        gap = math.hypot(x, y)
-        return dict(gap_m=gap, angle_sum=tot, turns=turns, angle_err=dth, length=self.length,
+        if self.planar:
+            x = y = th = 0.0
+            for e in self.elements:
+                _, _, _, x, y, th = step(x, y, th, e.L, e.angle)
+            dth = tot - 2 * math.pi * turns
+            gap = math.hypot(x, y)
+        else:
+            import numpy as np
+            _, P, (a, u, v) = self._walk()
+            R = np.column_stack([a, u, v])                    # конец в координатах начала (начало — единичная)
+            w = 0.5 * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+            dth = math.atan2(float(np.linalg.norm(w)), 0.5 * (float(np.trace(R)) - 1.0))
+            gap = float(np.linalg.norm(P))
+        return dict(gap_m=gap, angle_sum=tot, turns=turns, angle_err=dth, length=self.length, planar=self.planar,
                     closed=bool(turns != 0 and gap < 1e-6 and abs(dth) < 1e-6))
 
     def nsl_dev(self) -> Dict[str, int]:
@@ -391,23 +501,29 @@ class Lattice:
                    "correct_coeff", "mat_B", "mat_G", "mat_S", "mat_O", "mat_Gv", "eff_length", "kind", "n_slices",
                    "edge1", "edge2", "lf1", "lf2"]
         lc, cn, mp, cav, devs = [], [], [], [], {}
+        with_tilt = any(e.tilt for e in self.elements if e.kind not in ("drift", "cavity"))
+        if with_tilt:                                   # проектный крен — отдельным столбцом (строки — в опорной рамке)
+            lc_head = lc_head + ["tilt"]
         iid = 0
         iid_of: Dict[int, int] = {}                     # индекс элемента в self.elements → instance_id
-        geo: Dict[int, tuple] = {}                      # индекс → (центр x, y, yaw, L, угол)
-        for k_el, (e, s0, xc, yc, yaw) in enumerate(self.survey()):
+        geo: Dict[int, Pose] = {}                       # индекс → поза
+        for k_el, ps in enumerate(self.survey()):
+            e = ps.element
+            xc, yc, yaw = float(ps.center[0]), float(ps.center[1]), ps.yaw
             if e.kind == "drift":
                 continue
             if e.kind == "cavity":
                 opt = lambda v: "" if v is None else f(v)
-                cav.append([f"{e.name}_{len(cav) + 1}", lid, f(xc), f(yc), "0.0", f(math.cos(yaw)),
-                            f(math.sin(yaw)), "0.0", "", e.name,
+                pos = ([f(xc), f(yc), "0.0", f(math.cos(yaw)), f(math.sin(yaw)), "0.0"] if ps.planar else
+                       [*(f(c) for c in ps.center), *(f(c) for c in ps.axis)])
+                cav.append([f"{e.name}_{len(cav) + 1}", lid, *pos, "", e.name,
                             f(e.volt_mv) if e.cav_own else "", opt(e.phase_deg) if e.cav_own else "",
                             opt(e.harmonic) if e.cav_own else ""])
                 cav[-1].append((e.volt_mv, e.cav_own))  # временно: доля считается ниже (среди общих)
                 continue
             iid += 1
             iid_of[k_el] = iid
-            geo[k_el] = (xc, yc, yaw, float(e.L), float(e.angle))
+            geo[k_el] = ps
             L = float(e.L)
             matB = matG = matS = matO = 0.0
             matGv = ""
@@ -439,9 +555,12 @@ class Lattice:
                 if v:
                     skew[n] = skew.get(n, 0.0) + v / QP
             kind = "dq" if (e.kind == "dipole" and e.k1) else e.kind     # dq — изгиб с градиентом (как в БД)
-            lc.append([lid, str(iid), e.dev, f(xc), f(yc), "0.0", f(yaw), "0.0", f(TILT_SIGN * e.tilt), "-", "1.0",
+            zc, pitch = ("0.0", "0.0") if ps.planar else (f(ps.center[2]), f(ps.pitch))
+            lc.append([lid, str(iid), e.dev, f(xc), f(yc), zc, f(yaw), pitch, f(ps.roll), "-", "1.0",
                        f(matB), f(matG), f(matS), f(matO), matGv, f(L), kind, str(int(e.n_slices or 0)),
                        f(-e.e1), f(-e.e2), f(e.lf1), f(e.lf2)])
+            if with_tilt:
+                lc[-1].append(f(TILT_SIGN * e.tilt))
             cn.append([lid, str(iid), e.dev, str(iid - 1) if iid > 1 else "", ""])
             for n in sorted(set(normal) | set(skew)):
                 a, b = normal.get(n, 0.0), skew.get(n, 0.0)
@@ -523,15 +642,27 @@ class Lattice:
             gid = gname if gname.startswith("und_") else f"und_{n_und:02d}"
             ends = []
             for k, sgn in ((ks[0], -1), (ks[-1], +1)):
-                xc, yc, yaw, L, ang = geo[k]
-                ends.append(np.array([xc + sgn * 0.5 * L * math.cos(yaw), yc + sgn * 0.5 * L * math.sin(yaw), 0.0]))
+                ps = geo[k]
+                xc, yc, yaw, L = float(ps.center[0]), float(ps.center[1]), ps.yaw, ps.L
+                if ps.planar:
+                    ends.append(np.array([xc + sgn * 0.5 * L * math.cos(yaw), yc + sgn * 0.5 * L * math.sin(yaw),
+                                          0.0]))
+                else:
+                    ends.append(np.asarray(ps.center, float) + sgn * 0.5 * L * np.asarray(ps.axis, float))
             piv = 0.5 * (ends[0] + ends[1])
             d = ends[1] - ends[0]
-            yaw_g = math.atan2(d[1], d[0])
-            row = [gid, lid, "undulator", repr(float(piv[0])), repr(float(piv[1])), repr(0.0), repr(yaw_g), "0", "0",
-                   "|".join(str(iid_of[k]) for k in ks)]
-            out.append(dict(gid=gid, name=gname, row=row, pivot=piv,
-                            axis=np.array([math.cos(yaw_g), math.sin(yaw_g), 0.0])))
+            if geo[ks[0]].planar:
+                yaw_g = math.atan2(d[1], d[0])
+                row = [gid, lid, "undulator", repr(float(piv[0])), repr(float(piv[1])), repr(0.0), repr(yaw_g), "0",
+                       "0", "|".join(str(iid_of[k]) for k in ks)]
+                ax = np.array([math.cos(yaw_g), math.sin(yaw_g), 0.0])
+                uh, vh = np.cross(np.array([0.0, 0.0, 1.0]), ax), np.array([0.0, 0.0, 1.0])
+            else:
+                ax, uh, vh = _orthonormal(d, np.asarray(geo[ks[0]].uhat, float))
+                yaw_g, pitch_g, roll_g = pose_angles(ax, uh)
+                row = [gid, lid, "undulator", *(repr(float(c)) for c in piv), repr(yaw_g), repr(pitch_g),
+                       repr(roll_g), "|".join(str(iid_of[k]) for k in ks)]
+            out.append(dict(gid=gid, name=gname, row=row, pivot=piv, axis=ax, uhat=uh, vhat=vh))
         return out
 
     def _screen_row(self, sc, groups, iid_of, geo, lid):
@@ -543,8 +674,9 @@ class Lattice:
             if g is None:
                 raise ValueError(f"экран {sc.name}: нет ондулятора {sc.source!r} (есть: "
                                  f"{', '.join(g['gid'] + '/' + g['name'] for g in groups) or 'нет'})")
-            axis = g["axis"]; uhat = np.cross(up, axis)
-            d = _rotv(_rotv(axis, up, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
+            axis = g["axis"]; uhat = np.cross(up, axis) if g["vhat"][2] == 1.0 else g["uhat"]
+            vup = up if g["vhat"][2] == 1.0 else g["vhat"]
+            d = _rotv(_rotv(axis, vup, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
             C = g["pivot"] + sc.dist_m * d
             src, skind, extract = g["gid"], "undulator", 0.0
         else:
@@ -552,19 +684,25 @@ class Lattice:
                   and (e.name == sc.source or str(iid_of[k]) == str(sc.source))]
             if not ks:
                 raise ValueError(f"экран {sc.name}: нет изгиба {sc.source!r} (имя элемента или instance_id)")
-            xc, yc, yaw, L, ang = geo[ks[0]]
+            ps = geo[ks[0]]
+            xc, yc, yaw, L, ang = float(ps.center[0]), float(ps.center[1]), ps.yaw, ps.L, ps.angle
             th0 = -ang                                     # знак изгиба ядра (θ0 < 0 при изгибе влево)
             rho = L / th0
-            axis = np.array([math.cos(yaw), math.sin(yaw), 0.0]); uhat = np.cross(up, axis)
-            O = np.array([xc, yc, 0.0]) + rho * uhat
+            if ps.planar:
+                axis = np.array([math.cos(yaw), math.sin(yaw), 0.0]); uhat = np.cross(up, axis)
+                C0, vb = np.array([xc, yc, 0.0]), up
+            else:                                          # плоскость изгиба — своя (TILT): ось вращения — vhat ящика
+                axis, uhat, vb = (np.asarray(x, float) for x in ps.box_frame())
+                C0 = np.asarray(ps.center, float)
+            O = C0 + rho * uhat
             phi = abs(th0) / 2.0 if sc.extract_mrad is None else sc.extract_mrad * 1e-3
             if not (-1e-9 <= phi <= abs(th0) + 1e-9):
                 raise ValueError(f"экран {sc.name}: угол отбора {phi * 1e3:.3f} мрад вне дуги {abs(th0) * 1e3:.3f}")
             alpha = -th0 / 2.0 + math.copysign(phi, th0)
-            Pp = O + _rotv(np.array([xc, yc, 0.0]) - O, up, alpha)
-            t = _rotv(axis, up, alpha)
-            ut = np.cross(up, t); ut /= np.linalg.norm(ut)
-            d = _rotv(_rotv(t, up, sc.los_h_mrad * 1e-3), ut, sc.los_v_mrad * 1e-3)
+            Pp = O + _rotv(C0 - O, vb, alpha)
+            t = _rotv(axis, vb, alpha)
+            ut = np.cross(vb, t); ut /= np.linalg.norm(ut)
+            d = _rotv(_rotv(t, vb, sc.los_h_mrad * 1e-3), ut, sc.los_v_mrad * 1e-3)
             C = Pp + sc.dist_m * d
             src, skind, extract = str(iid_of[ks[0]]), "bend", phi * 1e3
         n0 = -d / np.linalg.norm(d)
@@ -690,8 +828,10 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
     (K = QP·поле, угол изгиба = −QP·mat_B·L, грани −edge, фриндж, крен roll = TILT, мультиполи и скью — knl/ksl),
     дрейфы — по расстояниям ядра (s_in/s_out: ровно та геометрия, что трекается), резонаторы — в своих промежутках
     (доля напряжения × напряжение паспорта), паспорт (энергия, ВЧ, суперпериоды, линия). Обмотки одного магнита —
-    один элемент с суммарным полем. Что не переносится (наклоны pitch/yaw вне плоскости, смещения с опорной орбиты,
-    вертикальные изгибы) — в report. Обратно: lat.machine() / lat.save(…) / lat.write_tables(…)."""
+    один элемент с суммарным полем. Неплоская машина с проектным креном (`Machine.tilts`, конструктор/.lte) —
+    крен из него, геометрия 3D восстанавливается обходом. Что не переносится (наклоны pitch вне плоскости без
+    проектного крена — ошибки установки, смещения с опорной орбиты) — в report. Обратно: lat.machine() / lat.save(…) /
+    lat.write_tables(…)."""
     import numpy as np
     import matrix_tracker as mt
     import ring_cpp
@@ -709,6 +849,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         report = collections.Counter()
         out: List[Element] = []
         n = len(E)
+        tilts = machine.element_tilts() if getattr(machine, "tilts", None) is not None else None
         gaps = [float(s_in[0])] + [float(s_in[j] - s_out[j - 1]) for j in range(1, n)] + [C - float(s_out[-1])]
         cav_at: Dict[int, list] = {}                      # промежуток g (перед элементом g; n — хвост) → резонаторы
         volt = float(inf["rf"][0])
@@ -756,11 +897,12 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 kind = "multipole"
                 report[f"вид {kind0} → multipole"] += 1
             L = float(E.eff_length[j])
-            if abs(float(E.pitch[j])) > 1e-12 or abs(float(E.z[j])) > 1e-9:
+            if tilts is None and (abs(float(E.pitch[j])) > 1e-12 or abs(float(E.z[j])) > 1e-9):
                 report["наклон pitch / высота z (вне плоскости)"] += 1
             matB, matG, matGv = float(E.mat_B[j]), float(E.mat_G[j]), float(E.mat_Gv[j])
             mn, ms = mp_of(mpn, j), mp_of(mps, j)
-            kw = dict(L=L, tilt=float(E.roll[j]) / TILT_SIGN, n_slices=int(E.n_slices[j]), device=dev,
+            tilt = float(E.roll[j] if tilts is None else tilts[j]) / TILT_SIGN
+            kw = dict(L=L, tilt=tilt, n_slices=int(E.n_slices[j]), device=dev,
                       lf1=float(E.lf1[j]), lf2=float(E.lf2[j]), e1=-float(E.edge1[j]), e2=-float(E.edge2[j]))
             knl, ksl = {}, {}
             for k_, v in enumerate(mn):

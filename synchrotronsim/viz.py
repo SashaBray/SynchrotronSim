@@ -108,6 +108,23 @@ def element_boxes(D, kinds, min_len=0.02, arc_seg=8, rows=None, sizes=None):
     return {k: (np.vstack(v), np.asarray(qd, int)) for k, (v, qd) in out.items() if v}
 
 
+def row_frames(D, tilt=None):
+    """Описание ядра с рамками входа/выхода в ОПОРНОЙ рамке строк (проектный крен ψ магнита снят: u = c·u′ − s·v′,
+    v = s·u′ + c·v′) — в них заданы координаты строк track_elements. Без крена — то же описание."""
+    if tilt is None or not np.any(tilt):
+        return D
+    t = np.asarray(tilt, float)
+    out = dict(D)
+    for key in ("fr_in", "fr_out"):
+        F = np.array(D[key], float, copy=True)
+        c, s_ = np.cos(t)[:, None], np.sin(t)[:, None]
+        U, V = F[:, 2].copy(), F[:, 3].copy()
+        F[:, 2] = c * U - s_ * V
+        F[:, 3] = s_ * U + c * V
+        out[key] = F
+    return out
+
+
 def global_points(states_rows, D, plane_frame=None):
     """Состояния (…, n_mag[+1], 6) в строках track_elements → глобальные XYZ: строка j — рамка выхода магнита j,
     строка n_mag (если есть) — плоскость конца оборота plane_frame (4, 3)."""
@@ -130,7 +147,8 @@ class Scene:
                  html_tri_cap: int = 400_000, **ring_kw):
         from .models3d import as_model_set
         self.ring = as_ring(ring, **ring_kw)
-        self.D = self.ring.describe()
+        self.D = self.ring.describe()                         # рамки ящиков (тела элементов, 3D-модели)
+        self.Drows = row_frames(self.D, getattr(self.ring, "row_tilt", None))   # рамки строк (траектории)
         self.kinds = [str(k or "") for k in self.ring.kinds]
         self.names = [str(n or "") for n in self.ring.names]
         self.scale = float(scale)
@@ -241,13 +259,13 @@ class Scene:
         sc = self.states.copy()
         sc[..., 0] *= self.scale
         sc[..., 2] *= self.scale
-        return global_points(sc, self.D)
+        return global_points(sc, self.Drows)
 
     def _particle_path(self, p, arc_pts=6):
         """Путь частицы p: старт → (вход, [дуга], выход) каждого элемента → … по оборотам. Вход — выход прошлого
         элемента, продолженный дрейфом по px/py (стык ядра — тот же дрейф); внутри изгиба отклонение
         интерполируется линейно от входа к выходу (только для рисунка). Возврат (XYZ (m, 3), подписи)."""
-        D, k = self.D, self.scale
+        D, k = self.Drows, self.scale
         fin, fout = np.asarray(D["fr_in"], float), np.asarray(D["fr_out"], float)
         s_in, s_out = np.asarray(self.ring.s_in, float), np.asarray(self.ring.s_out, float)
         L = np.asarray(D["Leff"], float)

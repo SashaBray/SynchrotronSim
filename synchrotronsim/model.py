@@ -472,11 +472,20 @@ class Machine:
     meta: Optional[MachineMeta] = None
     apertures: Tuple[ApertureRule, ...] = ()
     multipoles: Optional[MultipoleTable] = None     # мультиполи сверх mat_* (скью, высшие порядки); None/пусто — нет
+    # ПРОЕКТНЫЙ крен обмоток относительно опорной рамки (TILT конструктора/.lte, рад; столбец lattice_configs `tilt`):
+    # часть roll, которая поворачивает поле/плоскость изгиба по замыслу, а не ошибка установки. Строки трекинга
+    # выдаются в опорной рамке (этот крен снимается). None — нет столбца (решётки БД): отпечаток прежний.
+    tilts: Optional[np.ndarray] = None
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
 
     def __post_init__(self):
         object.__setattr__(self, "devices", dict(self.devices))
+        if self.tilts is not None:
+            t = np.asarray(self.tilts, float)
+            if len(t) != len(self.instances):
+                raise ValueError(f"tilts: {len(t)} значений на {len(self.instances)} обмоток")
+            object.__setattr__(self, "tilts", None if not np.any(t) else _ro(t.copy()))
         if not self.fingerprint:
             object.__setattr__(self, "fingerprint", self.compute_fingerprint())
 
@@ -487,7 +496,17 @@ class Machine:
             parts.append(self.apertures)
         if self.multipoles is not None and len(self.multipoles):   # то же правило: без мультиполей — прежний
             parts.append(("multipoles", self.multipoles))
+        if self.tilts is not None:                  # то же правило: без проектного крена — прежний
+            parts.append(("tilts", np.asarray(self.tilts, float)))
         return fingerprint_of("Machine/1", *parts)
+
+    def element_tilts(self) -> np.ndarray:
+        """Проектный крен по магнитам (рад; по первой обмотке): строки трекинга — в опорной рамке."""
+        n = len(self.elements)
+        if self.tilts is None:
+            return np.zeros(n)
+        t = np.asarray(self.tilts, float)
+        return np.array([t[self.elements.members(j).start] for j in range(n)], float)
 
     def element_multipoles(self):
         """CSR мультиполей по магнитам (единицы mat_*) — `element_multipoles`; (None, None, None), если их нет."""
