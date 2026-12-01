@@ -933,8 +933,11 @@ MSVC — не подключён.
   то же методом кольца. Ручки и наблюдаемые — адреса в духе `synchrotronsim.addresses` (`element.<сел>.<атр>`,
   `rf.*`, `beam.delta`, `undulator.*`, `design.*`; `orbit.*`, `obs.ebpm.*`, `optics.*`, `coupling.*`, `rdt.*`,
   `rad.*`, `beam.emit_*`) или свои `Knob`/`Observable`. Один механизм вместо россыпи построителей
-  (`orbit_correct`, LOCO, `coupling_correct`, `first_turn`, `regulator`, `control/response.py`) — их перевод на него
-  отдельным шагом.
+  (`orbit_correct`, LOCO, `coupling_correct`, `first_turn`, `regulator`, `control/response.py`). **Переведены
+  2026-12-01:** `orbit_correct.response_matrix`/`threading_response` (аналитика; прежняя односторонняя разность
+  несла 0,27 % квадратичной части) + наблюдаемая `trajectory.*`. Остаются своими: LOCO (сам аналитический),
+  `coupling_correct` (нормировка RDT, крен BPM), `first_turn` (два оборота, дрожание ввода), `regulator`
+  (отчёты), `control/response.py` (кокпит, сверка бит-в-бит).
 - Ядро: живое рассогласование элементов — команды `DX DY DZ DYAW DPITCH DROLL` («задать» от номинала в рамке
   элемента, как `errors.py`; узел хранит номинальный ящик `center_0/axis_0/uhat_0/vhat_0` и `mis[6]`). Без
   пересборки, ≡ кольцу из таблиц с той же ошибкой до округления; снимок/откат ext копирует его вместе с узлами.

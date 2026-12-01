@@ -143,6 +143,7 @@ class Observable:
     orbit: Optional[Tuple[np.ndarray, int]] = None
     key: Optional[str] = None
     builtin: bool = False
+    traj: Optional[Tuple[np.ndarray, int]] = None       # (строки, компонента) — траектория первого прохода
 
 
 # ============================================================================== кольцо
@@ -538,6 +539,28 @@ class Ctx:
         return self._get("orbit", lambda: np.asarray(self.ring.track_elements([self.co])[0], float))
 
     @property
+    def traj_start(self):
+        """Начальное состояние траектории первого прохода у плоскости: opts["trajectory_start"] или нули (δ оценки)."""
+        s = np.zeros(6) if self.opts.get("trajectory_start") is None else np.asarray(self.opts["trajectory_start"], float)
+        s = np.array(s, float); s[5] = s[5] + self.delta
+        return s
+
+    @property
+    def trajectory(self):
+        """Траектория ОДНОГО прохода от traj_start (без замыкания) в строках track_elements: (n_mag + 1, 6)."""
+        return self._get("traj", lambda: np.asarray(self.ring.track_elements([self.traj_start])[0], float))
+
+    @property
+    def R_traj(self):
+        """Матрицы переноса вдоль траектории первого прохода (для аналитического причинного отклика)."""
+        def f():
+            import ring_analysis as ra
+            _, R, tr = ra.transfer_matrices(self.ring, self.delta, orbit=self.traj_start)
+            self._c.setdefault("traj", np.asarray(tr, float))
+            return R
+        return self._get("R_traj", f)
+
+    @property
     def R(self):
         """Матрицы переноса от плоскости до выходов элементов вокруг орбиты: (n_mag + 1, 6, 6)."""
         def f():
@@ -690,6 +713,13 @@ def _obs_from_addr(s, idx, out):
             r = _obs_rows(idx, sel)
             out.append(Observable(s, (lambda ctx, r=r, c=c: ctx.orbit[r, c]), unit, idx.labels(r),
                                   orbit=(r, c) if c < 4 else None))
+        elif area == "trajectory":
+            if attr not in _ORBIT:
+                raise ValueError(f"{s}: компонента траектории — {', '.join(_ORBIT)}")
+            c, unit = _ORBIT[attr]
+            r = _obs_rows(idx, sel)
+            out.append(Observable(s, (lambda ctx, r=r, c=c: ctx.trajectory[r, c]), unit, idx.labels(r),
+                                  traj=(r, c) if c < 4 else None))
         elif area == "optics":
             if attr in _TWISS:
                 key, unit = _TWISS[attr]
@@ -887,12 +917,13 @@ def _offsets(method, check):
 def _analytic_orbit(ctx, knob, O):
     """Отклик наблюдаемых-орбит на кик элементов без поля по матрицам переноса (как loco.orm): кик θ в центре
     элемента k даёт на его выходе (L/2·θ, θ); замкнутая орбита z_k = (I − O_k)⁻¹·u, O_k — оборот с выхода k."""
-    R = np.asarray(ctx.R, float)
-    T = R[:, :4, :4]
-    M = T[-1]
-    I4 = np.eye(4)
     plane, elems = knob.kick
     out = {}
+    if any(o.orbit is not None for o in O):                # замкнутая орбита — только если она нужна
+        R = np.asarray(ctx.R, float)
+        T = R[:, :4, :4]
+        M = T[-1]
+        I4 = np.eye(4)
     for o in O:
         if o.orbit is None:
             continue
@@ -911,6 +942,20 @@ def _analytic_orbit(ctx, knob, O):
             z[before] = np.einsum("bij,j->bi", Tb[before], wb)
             Z += z[:, c]
         out[o.name] = Z
+    if any(o.traj is not None for o in O):                 # траектория первого прохода: причинный отклик
+        Tt = np.asarray(ctx.R_traj, float)[:, :4, :4]
+        for o in O:
+            if o.traj is None:
+                continue
+            rows, c = o.traj
+            rows = np.asarray(rows, int)
+            Z = np.zeros(len(rows))
+            for k, L in elems:
+                u = np.array([0.5 * L, 1.0, 0.0, 0.0]) if plane == "x" else np.array([0.0, 0.0, 0.5 * L, 1.0])
+                w = np.linalg.inv(Tt[k]) @ u                 # кик на выходе k → эквивалент у плоскости
+                after = rows >= k
+                Z[after] += np.einsum("bij,j->bi", Tt[rows[after]], w)[:, c]
+            out[o.name] = Z
     return out
 
 
@@ -963,16 +1008,18 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
         # ---- база
         ctx0 = Ctx(ring, delta, dims, None, opts)
         base_vals = [np.asarray(o.fn(ctx0)) for o in O]
-        co0 = np.array(ctx0.co)
+        needs_co = any(not (o.traj is not None and o.orbit is None) for o in O) or any(k.context for k in K)
+        co0 = np.array(ctx0.co) if needs_co else None    # траектории первого прохода орбита не нужна
         rows, units, blocks = _layout(O, base_vals)
         f0 = _flatten(base_vals)
-        need_R = method == "analytic" and dims == 4 and any(k.kick for k in K) and any(o.orbit is not None for o in O)
+        need_R = method == "analytic" and dims == 4 and any(k.kick for k in K) and any(
+            o.orbit is not None or o.traj is not None for o in O)
         analytic_cols = {}
         if need_R:
             for k in K:
                 if k.kick:
                     analytic_cols[k.name] = _analytic_orbit(ctx0, k, O)
-        all_orbit = all(o.orbit is not None for o in O)
+        all_orbit = all(o.orbit is not None or o.traj is not None for o in O)
         offs = _offsets(method, check)
         tasks = []                                             # (столбец, ручка, смещения)
         for j, k in enumerate(K):
@@ -1031,7 +1078,8 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
                     if o.name in analytic_cols[k.name]:
                         Rm[blocks[o.name], j] = analytic_cols[k.name][o.name]
         info = dict(seconds=time.time() - t0, workers=nw, dims=dims, delta=float(delta), evaluations=sum(len(t[2]) for t in tasks),
-                    analytic=sorted(analytic_cols), fingerprint=ring.fingerprint(), co=co0.tolist())
+                    analytic=sorted(analytic_cols), fingerprint=ring.fingerprint(),
+                    co=None if co0 is None else co0.tolist())
         res = Response(Rm, rows, [k.name for k in K], blocks, units, [k.unit for k in K], f0,
                        np.array([k.step for k in K], float), method, around,
                        None if np.all(np.isnan(nonlin)) else nonlin, info)

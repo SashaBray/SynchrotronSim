@@ -53,12 +53,36 @@ def _orbit(ring, bpm):
     return co, orb
 
 
-def response_matrix(ideal, corr=None, bpm=None, theta=1e-5):
+def _analytic(ideal, corr, rows, kind):
+    """Отклик орбиты (kind="orbit") или траектории первого прохода из нуля (kind="trajectory") на кики корректоров —
+    synchrotronsim.response, метод analytic (по матрицам переноса; точно, без разностного шага): (Rx, Ry)."""
+    from synchrotronsim import response as rs
+    rows = np.asarray(rows, int)
+    knobs = [f"element.#{int(c)}.hkick" for c in corr] + [f"element.#{int(c)}.vkick" for c in corr]
+    key = "traj" if kind == "trajectory" else "orbit"
+    val = (lambda ctx, comp: ctx.trajectory[rows, comp]) if kind == "trajectory" else         (lambda ctx, comp: ctx.orbit[rows, comp])
+    obs = [rs.Observable(f"{kind}.{a}", (lambda ctx, comp=comp: val(ctx, comp)), "м", **{key: (rows, comp)})
+           for a, comp in (("x", 0), ("y", 2))]
+    # кики элементов без поля — аналитика; у элемента с полем (квадруполь как корректор) — центральная разность
+    R = rs.response(ideal, knobs, obs, method="analytic", around="clean", dims=4)
+    n = len(corr)
+    return R.block(f"{kind}.x")[:, :n], R.block(f"{kind}.y")[:, n:]
+
+
+def response_matrix(ideal, corr=None, bpm=None, theta=1e-5, method="analytic"):
     """Матрицы отклика на ИДЕАЛЬНОЙ решётке: Rx, Ry [м/рад] размера (BPM × корректоры).
-    ideal мутируется (apply_perturb: RESET + единичный кик), в конце сбрасывается. bpm — индексы строк
-    в выводе track_elements (по умолчанию ВСЕ строки 0..n_mag: выходы всех магнитов + плоскость)."""
+    method="analytic" (по умолчанию, с 2026-12-01) — точная производная по матрицам переноса
+    (synchrotronsim.response); "fd" — прежняя односторонняя разность с шагом theta (несёт квадратичную часть
+    отклика: ≈0,4 % при 10⁻⁵ рад на реш. 26). ideal возвращается в чистое состояние. bpm — индексы строк в выводе
+    track_elements (по умолчанию ВСЕ строки 0..n_mag: выходы всех магнитов + плоскость)."""
     corr = corrector_indices(ideal) if corr is None else corr
     bpm = np.arange(ideal.n_mag + 1) if bpm is None else np.asarray(bpm)
+    if method == "analytic":
+        Rx, Ry = _analytic(ideal, list(corr), bpm, "orbit")
+        ideal.apply_perturb()
+        return dict(corr=list(corr), bpm=bpm, Rx=Rx, Ry=Ry, method="analytic")
+    if method != "fd":
+        raise ValueError("method: analytic | fd")
     ideal.apply_perturb()                                       # чистая решётка, без киков
     co0, base = _orbit(ideal, bpm)
     if co0 is None:
@@ -87,14 +111,21 @@ def response_matrix(ideal, corr=None, bpm=None, theta=1e-5):
         if ry is not None:
             Ry[:, j] = ry
     ideal.apply_perturb()                                       # вернуть в исходное состояние
-    return dict(corr=list(corr), bpm=bpm, Rx=Rx, Ry=Ry)
+    return dict(corr=list(corr), bpm=bpm, Rx=Rx, Ry=Ry, method="fd")
 
 
-def threading_response(ideal, corr, bpm, theta=1e-5):
+def threading_response(ideal, corr, bpm, theta=1e-5, method="analytic"):
     """Траекторные (причинные) матрицы отклика Tx, Ty [м/рад]: смещение ОДНООБОРОТНОЙ траектории
     частицы из 0 в точках наблюдения от единичного кика корректора. В отличие от замкнутой орбиты, кик
     влияет лишь на BPM НИЖЕ по ходу (без обхода кольца) — этим и пользуется протяжка (threading), когда
-    замкнутой орбиты ещё нет. ideal мутируется и в конце сбрасывается."""
+    замкнутой орбиты ещё нет. method="analytic" — по матрицам вдоль траектории (synchrotronsim.response),
+    "fd" — прежняя разность с шагом theta. ideal в конце сбрасывается."""
+    if method == "analytic":
+        Tx, Ty = _analytic(ideal, list(corr), bpm, "trajectory")
+        ideal.apply_perturb()
+        return Tx, Ty
+    if method != "fd":
+        raise ValueError("method: analytic | fd")
     ideal.apply_perturb()
     base = ideal.track_elements([np.zeros(6)])[0]
     bx0, by0 = base[bpm, 0], base[bpm, 2]
@@ -120,7 +151,8 @@ def cached_response_matrix(ideal, lattice, theta=1e-5, rebuild=False):
     """Матрица отклика с кэшем на диске (workspace/results/orbit_resp_exp{lattice}_nsl{nsl}.pkl).
     Кэш свой на каждое число срезов nsl (отклик слегка зависит от точности интегратора). Инвалидируется,
     если сменились геометрия (n_mag/периметр), число корректоров или раскладка строк (bpm = все строки
-    track_elements 0..n_mag, метка rows) — считается заново (≈2-3 мин)."""
+    track_elements 0..n_mag, метка rows) или способ (с 2026-12-01 — аналитика synchrotronsim.response вместо
+    односторонней разности; θ не используется) — считается заново (секунды)."""
     from orbit_infer import ROWS_TAG
     nsl = int(getattr(ideal, "nsl", 40))
     path = os.path.join(RESP_DIR, f"orbit_resp_exp{int(lattice)}_nsl{nsl}.pkl")
@@ -131,7 +163,8 @@ def cached_response_matrix(ideal, lattice, theta=1e-5, rebuild=False):
                 r = pickle.load(f)
             if (r.get("n_mag") == ideal.n_mag and abs(r.get("circ", -1) - ideal.circumference) < 1e-6
                     and r.get("corr") == list(corr) and r.get("nsl") == nsl and "Tx" in r
-                    and r.get("rows") == ROWS_TAG and np.array_equal(r.get("bpm"), np.arange(ideal.n_mag + 1))):
+                    and r.get("rows") == ROWS_TAG and np.array_equal(r.get("bpm"), np.arange(ideal.n_mag + 1))
+                    and r.get("method") == "analytic"):         # прежний кэш (односторонняя разность) — пересчитать
                 return r
         except Exception:
             pass
