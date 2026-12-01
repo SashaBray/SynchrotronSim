@@ -1396,7 +1396,7 @@ START_ON = ("fofb_x", "fofb_y", "tune", "chroma")  # контуры, включ�
 
 
 def load_experiment_doc(spec):
-    """Опыт и (если есть) документ машины: Experiment | путь к JSON | пакет .zip (`Experiment.save_bundle` — опыт
+    """Опыт и (если есть) документ машины: Experiment | путь к JSON или TOML | пакет .zip (`Experiment.save_bundle` — опыт
     + документ машины, модель считает без БД) | «fb:N» — опыт ОС из таблиц fb_*. → (Experiment, Machine | None)."""
     from synchrotronsim.experiment import Experiment
     if isinstance(spec, Experiment):
@@ -1406,7 +1406,7 @@ def load_experiment_doc(spec):
         return Experiment.from_fb(int(s[3:])), None
     if s.lower().endswith(".zip"):
         return Experiment.open_bundle(s)
-    return Experiment.from_json(s), None
+    return Experiment.from_file(s), None
 
 
 def load_experiment(spec):

@@ -161,8 +161,8 @@ class WorkingCopyStore(Store):
         if not rev:
             rev = self.head("experiment", id)
             if rev is None:
-                if os.path.exists(id) and id.endswith(".json"):
-                    return Experiment.from_json(id)
+                if os.path.exists(id) and id.lower().endswith((".json", ".toml")):
+                    return Experiment.from_file(id)
                 raise StoreError(f"нет опыта {id!r} (ни fb:N, ни ревизий в хранилище, ни файла)")
         return Experiment.from_dict(self.experiment_content(id, rev))
 

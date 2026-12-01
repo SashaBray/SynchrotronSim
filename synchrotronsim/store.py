@@ -167,8 +167,8 @@ class LocalCsvStore(Store):
             head = os.path.join(d, "HEAD")
             if os.path.exists(head):
                 rev = _read_text(head)
-            elif os.path.exists(id) and id.endswith(".json"):          # путь к JSON-опыту
-                return Experiment.from_json(id)
+            elif os.path.exists(id) and id.lower().endswith((".json", ".toml")):   # путь к опыту файлом
+                return Experiment.from_file(id)
             else:
                 raise StoreError(f"нет опыта {id!r} (ни fb:N, ни ревизий в {d}, ни файла)")
         path = self._find_rev(d, rev, ".json")

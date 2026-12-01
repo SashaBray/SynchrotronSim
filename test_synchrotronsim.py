@@ -10550,5 +10550,34 @@ class TestPassportTableAndOrder(unittest.TestCase):
         self.assertEqual(db.open_db().machine(2).meta.label, base.meta.label)
 
 
+class TestExperimentToml(unittest.TestCase):
+    """Текстовая форма опыта (synchrotronsim.textform, Experiment.to_toml/from_file): без потерь для опытов ОС и
+    кокпита (None в аргументах plant'а — служебным _none, float/inf точно), короткий опыт руками — умолчания полей."""
+
+    def test_roundtrip_and_hand_written(self):
+        import tempfile, shutil, math
+        from synchrotronsim.experiment import Experiment, LoopSpec
+        from synchrotronsim import textform
+        for e in (Experiment.from_fb(3), Experiment.from_fb(2), Experiment.cockpit(optics=True, rf=True, n_part=4)):
+            self.assertEqual(Experiment.from_toml(e.to_toml()).to_dict(), e.to_dict(), e.name)
+        e = Experiment.from_fb(3)
+        self.assertIsNone(e.plant.kwargs["center_bunch"])
+        self.assertIn('_none = ["center_bunch"]', e.to_toml())
+        d = {"a": 0.1 + 0.2, "b": float("inf"), "s": 'кавычка " и \\ слэш\nстрока', "t": {"x": None, "y": [1, 2]}}
+        back = textform.loads(textform.dumps(d, keep_none=("t",)))
+        self.assertEqual(back["a"], 0.1 + 0.2); self.assertTrue(math.isinf(back["b"]))
+        self.assertEqual(back["s"], d["s"]); self.assertEqual(back["t"], {"x": None, "y": [1, 2]})
+        tmp = tempfile.mkdtemp(prefix="ss_toml_"); self.addCleanup(shutil.rmtree, tmp, True)
+        p = os.path.join(tmp, "my.toml")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('name = "проба"\nlattice_id = 2\n\n[plant]\nkind = "optics"\n\n'
+                    '[[loops]]\nname = "tune"\nkind = "optics_tune"\nrate = "optics"\n\n[run]\nsteps = 10\n')
+        h = Experiment.from_file(p)
+        self.assertEqual((h.name, h.lattice_id, h.plant.kind, h.run.steps, h.run.steps_per_cycle),
+                         ("проба", 2, "optics", 10, 9))
+        self.assertEqual(h.loops, [LoopSpec("tune", kind="optics_tune", rate="optics")])
+        self.assertEqual(Experiment.from_file(h.to_toml(os.path.join(tmp, "h.toml"))).to_dict(), h.to_dict())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

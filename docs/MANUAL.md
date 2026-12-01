@@ -2975,7 +2975,30 @@ exp, m = Experiment.open_bundle("exp3.zip")       # → опыт и машина
 ```
 
 `Experiment.cockpit(...)` — опыт живого кокпита (параметры прежнего `build_session`; обратное —
-`exp.cockpit_params()`). Сборка у всех входов одна — `synchrotronsim.simulation.build_session(exp)`: `mode4_run`
+`exp.cockpit_params()`).
+
+**Текстовая форма опыта (TOML — наш ответ на `.ele`).** `exp.to_toml("exp3.toml")` пишет опыт текстом, который
+удобно читать и править руками; `Experiment.from_file("exp3.toml")` (и кокпит `--experiment exp3.toml`, хранилище
+по пути к файлу) читает обратно без потерь (числа точно, None в аргументах plant'а — служебным `_none`).
+Неуказанный ключ — умолчание поля, поэтому короткий опыт пишется в несколько строк:
+
+```toml
+name = "тюн Сибири"
+lattice_id = 2
+
+[plant]
+kind = "optics"
+
+[[loops]]
+name = "tune"
+kind = "optics_tune"
+rate = "optics"
+
+[run]
+steps = 200
+```
+
+Сборка у всех входов одна — `synchrotronsim.simulation.build_session(exp)`: `mode4_run`
 (через `Simulation`) и кокпит строят модель ею (`client.engine.build_session` оставлен обёрткой для старого
 кода). Исполнитель шагов тоже один — `synchrotronsim.simulation.Runner` (шаг, рестарт прохода, лимит оборотов,
 `Watch` → `Run`): на нём и `Simulation.run`, и поток кокпита `EngineThread`. Параметры конструктора plant'а лежат в опыте дословно

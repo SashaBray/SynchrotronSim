@@ -7,6 +7,7 @@
     exp = Experiment.cockpit(lattice=26, optics=True)  # живой кокпит (те же параметры, что раньше в build_session)
     exp.record.append(Watch("obs.ebpm.x:rms"))         # что записывать
     exp.to_json("my_exp.json"); Experiment.from_json("my_exp.json")
+    exp.to_toml("my_exp.toml"); Experiment.from_file("my_exp.toml")   # текстовая форма — писать руками (как .ele)
     exp.save_bundle("sila26_exp3.zip")                 # опыт + таблицы его машины одним файлом (для Colab/статьи)
 
 Параметры конструктора plant'а хранятся ДОСЛОВНО (`plant.kwargs`): опыт воспроизводит прежнюю сборку бит-в-бит,
@@ -238,6 +239,38 @@ class Experiment:
     def from_json(cls, path: str) -> "Experiment":
         with open(path, encoding="utf-8") as f:
             return cls.from_dict(json.load(f))
+
+    TOML_HEADER = ("Опыт SynchrotronSim — текстовая форма (synchrotronsim.textform; читается Experiment.from_file).\n"
+                   "Поля — как Experiment.to_dict: lattice_id — решётка, [plant] — объект управления (tbt | optics |\n"
+                   "composite) и его аргументы [plant.kwargs], [[loops]] — контуры (kind, sensor, actuator, gain, rcond,\n"
+                   "ref, rate: auto | cycle | optics | Гц; kind = \"code\" — свой класс: code = \"code:<sha>\", params),\n"
+                   "[[record]] — подписка на запись (addr, cadence, every, store, recorder, params), [run] — лимиты.\n"
+                   "Не указанный ключ — значение по умолчанию; _none = [...] — ключи со значением None.")
+
+    def to_toml(self, path: Optional[str] = None) -> str:
+        """Текстовая форма TOML (без потерь: from_toml(to_toml()) ≡ опыт). path — записать в файл и вернуть путь,
+        иначе — вернуть текст."""
+        from .textform import dumps
+        text = dumps(self.to_dict(), header=self.TOML_HEADER, keep_none=("plant.kwargs", "noise", "drive_profile"))
+        if path is None:
+            return text
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        return path
+
+    @classmethod
+    def from_toml(cls, path_or_text: str) -> "Experiment":
+        from .textform import loads
+        s = str(path_or_text)
+        if "\n" not in s and os.path.exists(s):
+            with open(s, encoding="utf-8") as f:
+                s = f.read()
+        return cls.from_dict(loads(s))
+
+    @classmethod
+    def from_file(cls, path: str) -> "Experiment":
+        """Опыт из файла по расширению: .toml — текстовая форма, иначе JSON."""
+        return cls.from_toml(path) if str(path).lower().endswith(".toml") else cls.from_json(path)
 
     # ---- пакет опыта: опыт + таблицы его машины ----------------------------------------------------
     BUNDLE_TABLES = ("lattice_configs", "element_connectivity", "element_groups", "rf_cavities", "pulsed_kickers",
