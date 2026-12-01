@@ -90,8 +90,13 @@ class _Hasher:
         elif hasattr(o, "__dataclass_fields__"):
             self.str(type(o).__name__)
             for f in fields(o):
-                if f.metadata.get("fingerprint", True):
-                    self.str(f.name); self.obj(getattr(o, f.name))
+                fp = f.metadata.get("fingerprint", True)
+                if fp is False:
+                    continue
+                v = getattr(o, f.name)
+                if fp == "nondefault" and v == f.default:      # новое необязательное поле: по умолчанию — прежний отпечаток
+                    continue
+                self.str(f.name); self.obj(v)
         else:
             raise TypeError(f"отпечаток: неподдержанный тип {type(o).__name__}")
 
@@ -377,6 +382,14 @@ class MachineMeta:
     rf_volt_mv: float
     rf_harmonic: int
     superperiods: int
+    # ОТКРЫТАЯ ЛИНИЯ (порталы): старт в start_m перед первым магнитом, финиш в finish_m за последним (м). finish_m
+    # None — кольцо (start_m None — старт посередине замыкающего промежутка). В отпечатке — только если заданы.
+    start_m: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+    finish_m: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+
+    @property
+    def is_line(self) -> bool:
+        return self.finish_m is not None
 
 
 @dataclass(frozen=True, eq=False)

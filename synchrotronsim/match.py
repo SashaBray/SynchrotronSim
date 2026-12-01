@@ -75,6 +75,7 @@ def match(ring, knobs: Sequence[Union[str, Any]], targets: Dict[str, Any], weigh
     units: Dict[str, str] = {}
     hist: List[Tuple[int, float, float]] = []
     res_norm, vals, it = np.inf, {}, 0
+    halved = 0                                                      # половинок шага на прошлой итерации
     for it in range(1, max_iter + 1):
         R = response(ring, knobs, obs, method=method, step=step, around="current")
         names = list(R.cols)
@@ -97,7 +98,7 @@ def match(ring, knobs: Sequence[Union[str, Any]], targets: Dict[str, Any], weigh
         if res_norm <= tol:
             hist.append((it, res_norm, 0.0))
             return MatchResult(True, deltas, vals, res_norm, it, hist, names, units)
-        if len(hist) >= 2 and res_norm > 0.5 * hist[-2][1]:            # за две итерации не убыла вдвое — шум
+        if len(hist) >= 2 and res_norm > 0.5 * hist[-2][1] and not halved:   # полные шаги, а не убыла вдвое — шум
             hist.append((it, res_norm, 0.0))
             return MatchResult(False, deltas, vals, res_norm, it, hist, names, units, stalled=True)
         A = R.matrix * np.concatenate(rows_w)[:, None]
@@ -110,22 +111,34 @@ def match(ring, knobs: Sequence[Union[str, Any]], targets: Dict[str, Any], weigh
         if not np.any(du):
             hist.append((it, res_norm, 0.0))
             break
-        for _ in range(8):                                          # шаг; машина неустойчива — откат и половина
+        # шаг с поиском по линии: невязка не убыла (перешагнули нелинейность) или машина неустойчива — откат и половина
+        halved, finite_seen, accepted = 0, False, False
+        for _ in range(12):
             K = {k.name: k for k in expand_knobs(ring, knobs, step)}     # ручки около ТЕКУЩЕГО состояния
             for i, n in enumerate(names):
                 if du[i]:
                     K[n].apply(ring, float(du[i]))
             try:
-                values(ring, obs)
-                break
+                v = values(ring, obs)
+                new = float(np.linalg.norm(np.concatenate(
+                    [(np.broadcast_to(tgt[k], v[k].shape) - v[k]) * w[k] for k in obs])))
             except (RuntimeError, ValueError, FloatingPointError):
-                K = {k.name: k for k in expand_knobs(ring, knobs, step)}
-                for i, n in enumerate(names):
-                    if du[i]:
-                        K[n].apply(ring, -float(du[i]))
-                du = du / 2.0
-        else:
-            raise RuntimeError("подгонка: любой шаг к цели делает машину неустойчивой — смягчите цели или пределы")
+                new = np.inf
+            finite_seen = finite_seen or np.isfinite(new)
+            if np.isfinite(new) and new < res_norm:
+                accepted = True
+                break
+            K = {k.name: k for k in expand_knobs(ring, knobs, step)}
+            for i, n in enumerate(names):
+                if du[i]:
+                    K[n].apply(ring, -float(du[i]))
+            du = du / 2.0
+            halved += 1
+        if not accepted:
+            if not finite_seen:
+                raise RuntimeError("подгонка: любой шаг к цели делает машину неустойчивой — смягчите цели или пределы")
+            hist.append((it, res_norm, 0.0))                        # ни один шаг не уменьшает невязку — пол/минимум
+            return MatchResult(False, deltas, vals, res_norm, it, hist, names, units, stalled=True)
         for i, n in enumerate(names):
             deltas[n] += float(du[i])
         hist.append((it, res_norm, float(np.linalg.norm(du))))

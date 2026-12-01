@@ -206,7 +206,9 @@ struct Ring {
         for (auto& kv : R.kmaps)
             if (kv.first >= 0 && kv.first < (int)R.mags.size()) R.mags[kv.first].phys.kmap = kv.second;
         R.pieces_stale = true;
-        if (R.kick_spec != ks) { R.kick_spec = ks; R.setupEvents(); }
+        bool fin_changed = !(std::isnan(R.cfg.finish) && std::isnan(s.R.cfg.finish)) && !(R.cfg.finish == s.R.cfg.finish);
+        if (fin_changed) R.placePlanes();                            // линия/финиш (cfg) — поверх снимка
+        if (R.kick_spec != ks || fin_changed) { R.kick_spec = ks; R.setupEvents(); }
         if (R.ap_spec != ap || R.ap_set != ap_set) {                // камеры, заданные после снимка, переживают RESET
             R.ap_spec = ap; R.ap_set = ap_set;
             if (ap_set) mc::applyApertures(R.mags, ap ? *ap : std::vector<mc::Aperture>());
@@ -368,6 +370,9 @@ struct Ring {
         k->x = x; k->y = y; k->kx = kx; k->ky = ky; k->kx1 = kx1; k->ky1 = ky1; k->nslice = nslice;
         R.setKickMap(j, k);
     }
+    void set_finish(double d) {
+        std::lock_guard<std::mutex> g(mu); R.setFinish(d);
+    }
     void set_edge_order(int k) {
         std::lock_guard<std::mutex> g(mu); R.setEdgeOrder(k);
     }
@@ -524,6 +529,8 @@ NB_MODULE(_engine, m) {
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)
         .def("set_kickmap", &Ring::set_kickmap, "j"_a, "x"_a, "y"_a, "kx"_a, "ky"_a, "kx1"_a, "ky1"_a, "nslice"_a,
              "кик-карта ИД на магните j (таблицы в рад, ny·nx); пустой x — снять")
+        .def("set_finish", &Ring::set_finish, "d"_a,
+             "открытая линия: финиш в d м за выходом последнего магнита (nan — кольцо); переживает RESET")
         .def("set_edge_order", &Ring::set_edge_order, "k"_a,
              "порядок граней изгибов: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка")
         .def("set_energy", &Ring::set_energy, "mev"_a,

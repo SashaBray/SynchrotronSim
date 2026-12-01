@@ -95,16 +95,21 @@ class ExtRing:
     def __init__(self, lattice=1, start_before_first_m=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, nsl_dev=None,
                  machine=None, source="db", _ring=None, radiation=None, kickers=None, apertures="db",
-                 rf_mod=None):
+                 rf_mod=None, finish_m=None):
         """source="db" (по умолчанию) — решётка из модели `Machine` (`synchrotronsim.db`, ws ⇒ overlay):
         C++ получает массивы и не читает диск ни при сборке, ни при RESET; machine= — готовая Machine.
         source="csv" — C++ сам читает таблицы ws (как сервер; для сверок).
         radiation — off | mean | quantum (вместо флагов sr/isr); kickers — импульсные кикеры опыта
         (beam_injection.load_kickers), переживают RESET. apertures — камеры: "db" (по умолчанию) — apertures.csv
-        (source="csv" — читает C++, иначе synchrotronsim.apertures по модели); None — без камер; массив (n, 5)."""
+        (source="csv" — читает C++, иначе synchrotronsim.apertures по модели); None — без камер; массив (n, 5).
+        finish_m — ОТКРЫТАЯ ЛИНИЯ: финиш в finish_m за выходом последнего магнита (портал; нужен и
+        start_before_first_m); None — кольцо."""
         dn, do = _default_slices()
         self.lattice = int(machine.lattice_id if machine is not None else lattice)
         self.lead = start_before_first_m
+        self.finish_m = None if finish_m is None else float(finish_m)
+        if self.finish_m is not None and self.lead is None:
+            raise ValueError("открытая линия (finish_m): задайте и start_before_first_m — расстояние до первого магнита")
         sr, isr = radiation_flags(radiation, sr, isr)
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
         self.kickers = list(kickers or [])
@@ -136,6 +141,8 @@ class ExtRing:
                                     lattice=self.lattice, **common)
         else:
             raise ValueError(f"ExtRing: source = db | csv, не {source!r}")
+        if self.finish_m is not None:                                # открытая линия — до снимка свежего кольца
+            self._r.set_finish(self.finish_m)
         self._fresh = self._r.snapshot()                             # свежее кольцо: RESET = откат к нему (мс)
         if self.rf and float(self.rf.get("freq_hz") or 0.0) > 0:     # как CppRing: частота — командой после сборки
             self._send_rf()

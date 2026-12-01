@@ -298,6 +298,9 @@ inline LineSpec readLineSpec(const std::string& ws, int lattice) {
         double Gv = 0.0 + (cell(*r0, cGv).empty() ? cellD(*r0, cG) : cellD(*r0, cGv));
         double S = 0.0 + cellD(*r0, cS), O = 0.0 + cellD(*r0, cO);
         std::string kx = cell(*r0, cx), ky = cell(*r0, cy), kz = cell(*r0, cz);   // ключ со-локации (СТРОКИ)
+        // обмотки одного магнита: та же точка и совместимый вид (пустой kind — как у соседа); разные непустые виды
+        // в одной точке (BPM и корректор нулевой длины подряд) — разные магниты
+        std::string kk = cell(*r0, cKind);
         // мультиполи обмотки: сначала скью-столбцы (0..3), затем строки таблицы в порядке файла; только ненулевые
         std::vector<double> mn, ms;
         auto addMp = [&](std::vector<double>& v, int n, double x) {
@@ -316,7 +319,10 @@ inline LineSpec readLineSpec(const std::string& ws, int lattice) {
         windingMp(*r0, order[i]);
         while (i + 1 < order.size()) {                                            // суммируем со-локованные обмотки
             const auto* rn = conf[order[i + 1]];
-            if (rn && cell(*rn, cx) == kx && cell(*rn, cy) == ky && cell(*rn, cz) == kz) {
+            const std::string kn = rn ? cell(*rn, cKind) : std::string();
+            if (rn && cell(*rn, cx) == kx && cell(*rn, cy) == ky && cell(*rn, cz) == kz
+                && (kn.empty() || kk.empty() || kn == kk)) {
+                if (kk.empty()) kk = kn;
                 B += cellD(*rn, cB); G += cellD(*rn, cG);
                 Gv += cell(*rn, cGv).empty() ? cellD(*rn, cG) : cellD(*rn, cGv);
                 S += cellD(*rn, cS); O += cellD(*rn, cO);

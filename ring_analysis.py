@@ -67,7 +67,7 @@ class Ring:
     C_LIGHT = 299792458.0
 
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
-                 design_mev=6000.0):
+                 design_mev=6000.0, finish_m=None):
         eff, phys, coup, trans = mt.load_db()
         env = {"SS_SR": "1" if (sr or isr) else "", "SS_ISR": "1" if isr else "", "SS_DESIGN_MEV": str(design_mev)}
         saved = {k: os.environ.get(k) for k in env}
@@ -86,6 +86,11 @@ class Ring:
         gap = float((m0.fr_in[0] - m1.fr_out[0]) @ m1.fr_out[1])
         d0 = gap / 2.0 if start_before_first_m is None else float(start_before_first_m)
         self.plane = PlaneMagnet(m0.fr_in[0] - d0 * m0.fr_in[1], m0.fr_in[1])
+        # конец оборота: кольцо — та же плоскость; открытая линия — финиш в finish_m за последним магнитом (портал)
+        if finish_m is not None and start_before_first_m is None:
+            raise ValueError("открытая линия: задайте start_before_first_m (расстояние от старта до первого магнита)")
+        self.finish = (self.plane if finish_m is None
+                       else PlaneMagnet(m1.fr_out[0] + float(finish_m) * m1.fr_out[1], m1.fr_out[1]))
         self.lattice = lattice
         s = d0; s_in = []; s_out = []
         for j, m in enumerate(self.mags):
@@ -93,12 +98,20 @@ class Ring:
                 s += float((m.fr_in[0] - self.mags[j - 1].fr_out[0]) @ self.mags[j - 1].fr_out[1])
             s_in.append(s); s += m.L; s_out.append(s)
         self.s_in = np.array(s_in); self.s_out = np.array(s_out)
-        self.circumference = s + float((self.plane.fr_in[0] - m1.fr_out[0]) @ m1.fr_out[1])
+        self.circumference = s + float((self.finish.fr_in[0] - m1.fr_out[0]) @ m1.fr_out[1])
         self.names = [m.dev for m in self.mags]
         self.kinds = [m.kind for m in self.mags]
         self._cav_before = {}; self._cav_tail = []; self._end_share = None; self.rf_cavities = ()
         if rf is not None:
             self._setup_cavities()
+
+    def _end(self):
+        """Плоскость конца оборота: у кольца — плоскость наблюдения, у открытой линии — финиш (портал)."""
+        return getattr(self, "finish", None) or self.plane
+
+    @property
+    def is_line(self):
+        return getattr(self, "finish", None) is not None and self.finish is not self.plane
 
     def _setup_cavities(self):
         """Резонаторы установки на кольце — те же правила, что beam_injection.build_path (старт = плоскость)."""
@@ -145,7 +158,7 @@ class Ring:
                 cur, prev = self._pass_cavities(cur, prev, j, clk)
                 cur = mt.modified_drift(cur, prev, m); cur = m.body(cur); prev = m
             cur, prev = self._pass_cavities(cur, prev, len(mags), clk)
-            x, px, y, py, t, d = mt.modified_drift(cur, prev, self.plane)
+            x, px, y, py, t, d = mt.modified_drift(cur, prev, self._end())
             if clk.fired:
                 t = t0 + (clk.acc + (t - clk.raw) / self.beta(d)) - self.rf_circumference()
             else:
@@ -156,7 +169,7 @@ class Ring:
         st = mt.modified_drift(tuple(st), self.plane, mags[0]); st = mags[0].body(st)
         for j in range(1, len(mags)):
             st = mt.modified_drift(st, mags[j - 1], mags[j]); st = mags[j].body(st)
-        x, px, y, py, t, d = mt.modified_drift(st, mags[-1], self.plane)
+        x, px, y, py, t, d = mt.modified_drift(st, mags[-1], self._end())
         # запаздывание от часов ВЧ, м: за оборот часы уходят на C_RF (без ВЧ/без частоты — ровно периметр)
         t = t0 + (t - t0) / self.beta(d) - (self.rf_circumference() if self.rf else self.circumference)
         if self.rf:
@@ -211,7 +224,7 @@ class Ring:
                         cur, prev = self._pass_cavities(cur, prev, j, clk)
                         cur = mt.modified_drift(cur, prev, m); cur = m.body(cur); prev = m; out[p, j] = cur
                     cur, prev = self._pass_cavities(cur, prev, n, clk)
-                    out[p, n] = mt.modified_drift(cur, prev, self.plane)
+                    out[p, n] = mt.modified_drift(cur, prev, self._end())
                 except (mt.ParticleLost, ValueError, OverflowError):
                     pass
                 continue
@@ -220,7 +233,7 @@ class Ring:
                 out[p, 0] = st
                 for j in range(1, n):
                     st = mt.modified_drift(st, mags[j - 1], mags[j]); st = mags[j].body(st); out[p, j] = st
-                out[p, n] = mt.modified_drift(st, mags[-1], self.plane)
+                out[p, n] = mt.modified_drift(st, mags[-1], self._end())
             except (mt.ParticleLost, ValueError, OverflowError):
                 pass
         return out
@@ -268,6 +281,25 @@ def _require_deterministic(ring, what):
                          f"кольце с radiation='mean' (то же СИ без квантового шума)")
 
 
+def is_line(ring) -> bool:
+    """Открытая линия (порталы): у CppRing/ExtRing задан finish_m; у Python-эталона финиш — не плоскость старта."""
+    if getattr(ring, "finish_m", None) is not None:
+        return True
+    fin = getattr(ring, "finish", None)
+    return fin is not None and fin is not getattr(ring, "plane", None)
+
+
+TWISS0_KEYS = ("beta_x", "alpha_x", "beta_y", "alpha_y", "eta_x", "eta_xp", "eta_y", "eta_yp")
+
+
+def line_start(ring, delta=0.0, dims=4):
+    """Начальное состояние линии (6): ring.orbit0 (вход пучка у стартового портала) или нули; δ — delta."""
+    z = np.zeros(6) if getattr(ring, "orbit0", None) is None else np.array(np.asarray(ring.orbit0, float)[:6], float)
+    if dims == 4:
+        z[4], z[5] = 0.0, delta
+    return z
+
+
 def closed_orbit(ring, delta=0.0, tol=1e-13, eps=1e-8, max_iter=10, dims=4, floor=CO_FLOOR, z0=None):
     """Замкнутая орбита: Ньютон по T(z)−z, якобиан — разностями.
     dims=4 — поперечная (x,px,y,py) при заданном δ (без ВЧ); dims=6 — неподвижная точка 6D (с ВЧ и излучением:
@@ -281,6 +313,8 @@ def closed_orbit(ring, delta=0.0, tol=1e-13, eps=1e-8, max_iter=10, dims=4, floo
     z0 — тёплый старт (прежняя орбита близкой машины, первые dims компонент): Ньютон сходится за 1–2 итерации.
     None — старт с нуля, как прежде."""
     _require_deterministic(ring, "closed_orbit")
+    if is_line(ring):                                   # у линии нет замкнутой орбиты: опорная — вход пучка
+        return line_start(ring, delta, dims)
     if z0 is None:
         z = np.zeros(dims)
         if dims == 6:
@@ -375,9 +409,50 @@ def twiss_from_matrices(R, s, circumference):
     return out
 
 
-def twiss(ring, delta=0.0, orbit=None, eps=FD_EPS):
+def twiss_from_initial(R, s, twiss0):
+    """β, α, ψ, η вдоль ЛИНИИ от заданных у старта twiss0 = {beta_x, alpha_x, beta_y, alpha_y[, eta_x, eta_xp,
+    eta_y, eta_yp]} по накопленным матрицам R (последняя — до финиша). Плоскости не связаны; ν — набег/2π."""
+    t0 = dict(twiss0 or {})
+    miss = [k for k in TWISS0_KEYS[:4] if k not in t0]
+    if miss:
+        raise ValueError(f"Твисс линии: задайте у старта {', '.join(miss)} (ring.twiss0 или twiss0=)")
+    out = dict(s=np.asarray(s), M=R[-1])
+    for pl, i in (("x", 0), ("y", 2)):
+        b0, a0 = float(t0[f"beta_{pl}"]), float(t0[f"alpha_{pl}"])
+        if not b0 > 0:
+            raise ValueError(f"Твисс линии: beta_{pl} у старта должна быть > 0")
+        r11 = R[:, i, i]; r12 = R[:, i, i + 1]; r21 = R[:, i + 1, i]; r22 = R[:, i + 1, i + 1]
+        u = r11 * b0 - r12 * a0; v = r21 * b0 - r22 * a0
+        out[f"beta{pl}"] = (u * u + r12 * r12) / b0
+        out[f"alpha{pl}"] = -(u * v + r12 * r22) / b0
+        ph = np.unwrap(np.arctan2(r12, u))
+        out[f"psi{pl}"] = ph
+        out[f"nu{pl}"] = ph[-1] / (2 * np.pi)
+    D0 = np.array([float(t0.get(k, 0.0)) for k in TWISS0_KEYS[4:]])
+    D = np.einsum("nij,j->ni", R[:, :4, :4], D0) + R[:, :4, 5]
+    out["etax"], out["etaxp"], out["etay"], out["etayp"] = D[:, 0], D[:, 1], D[:, 2], D[:, 3]
+    out["alphac"] = float("nan")                         # уплотнение орбит — свойство кольца
+    out["twiss0"] = t0
+    return out
+
+
+def optics_from_matrices(ring, R):
+    """Твисс по матрицам R: кольцо — периодический (twiss_from_matrices), линия — от ring.twiss0."""
+    s = np.append(ring.s_out, ring.circumference)
+    if is_line(ring):
+        return twiss_from_initial(R, s, getattr(ring, "twiss0", None))
+    return twiss_from_matrices(R, s, ring.circumference)
+
+
+def twiss(ring, delta=0.0, orbit=None, eps=FD_EPS, twiss0=None):
+    """Функции Твисса в строках track_elements (последняя — плоскость конца оборота). Кольцо — периодические;
+    открытая линия — от начальных twiss0 (или ring.twiss0), «орбита» — вход пучка (ring.orbit0 или нули)."""
     orbit, R, orb_s = transfer_matrices(ring, delta, orbit, eps=eps)
-    tw = twiss_from_matrices(R, np.append(ring.s_out, ring.circumference), ring.circumference)
+    if twiss0 is not None or is_line(ring):
+        tw = twiss_from_initial(R, np.append(ring.s_out, ring.circumference),
+                                twiss0 if twiss0 is not None else getattr(ring, "twiss0", None))
+    else:
+        tw = twiss_from_matrices(R, np.append(ring.s_out, ring.circumference), ring.circumference)
     tw.update(orbit=orb_s, closed_orbit=orbit, delta=delta, R=R)
     return tw
 

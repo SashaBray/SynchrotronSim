@@ -168,8 +168,8 @@ def parse_describe(flat, n):
         cols.append((name, int(w or 1)))
     width = sum(w for _, w in cols)
     flat = np.asarray(flat, float)
-    if flat.size != n * width + 24:
-        raise RuntimeError(f"DESCRIBE: {flat.size} чисел, ожидалось {n}×{width}+24 — раскладка C++ и Python разошлась")
+    if flat.size not in (n * width + 24, n * width + 48):
+        raise RuntimeError(f"DESCRIBE: {flat.size} чисел, ожидалось {n}×{width}+48 — раскладка C++ и Python разошлась")
     rows = flat[: n * width].reshape(n, width)
     out, c = {}, 0
     for name, w in cols:
@@ -177,7 +177,10 @@ def parse_describe(flat, n):
         out[name] = a.reshape(n, 4, 3) if w == 12 else (a if w > 1 else a[:, 0].copy())
         c += w
     out["plane_fr_in"] = flat[n * width:n * width + 12].reshape(4, 3)
-    out["plane_fr_out"] = flat[n * width + 12:].reshape(4, 3)
+    out["plane_fr_out"] = flat[n * width + 12:n * width + 24].reshape(4, 3)
+    if flat.size == n * width + 48:                     # конец оборота (у кольца = плоскость, у линии — финиш)
+        out["finish_fr_in"] = flat[n * width + 24:n * width + 36].reshape(4, 3)
+        out["finish_fr_out"] = flat[n * width + 36:].reshape(4, 3)
     return out
 
 
@@ -207,9 +210,13 @@ class _PipeBackend:
         if not head or head[0] != "READY":
             raise RuntimeError(f"сервер кольца не поднялся: {' '.join(head)}")
         self.n_mag, self.circumference, self.n_pieces = int(head[1]), float(head[2]), int(head[3])
+        if getattr(ring, "finish_m", None) is not None:             # открытая линия (порталы)
+            self._text("FINISH " + repr(float(ring.finish_m)))
         info = self._text("INFO")
         self.s_in = np.array([float(l.split()[1]) for l in info])
         self.s_out = np.array([float(l.split()[2]) for l in info])
+        if getattr(ring, "finish_m", None) is not None:
+            self.circumference = float(self.s_out[-1]) + float(ring.finish_m)
         self.kinds = [l.split()[4] if l.split()[4] != "-" else "" for l in info]
         self.names = [l.split()[5] for l in info]
 
@@ -273,6 +280,9 @@ class _PipeBackend:
 
     def edge_order(self, k):
         self._text(f"EDGE {int(k)}")
+
+    def finish(self, d):
+        self._text("FINISH " + ("nan" if d is None else repr(float(d))))
 
     def energy(self, mev):
         self._text(f"ENERGY {float(mev)!r}")
@@ -411,7 +421,8 @@ class _ExtBackend:
             lattice=ring.lattice, start_before_first_m=ring.lead, sr=ring.sr, isr=ring.isr,
             rf=dict(ring.rf) if ring.rf else None, design_mev=ring.design_mev, nsl=ring.nsl, order=ring.order,
             seed=ring.seed, ws=ring.ws, nsl_dev=dict(ring.nsl_dev), machine=ring.machine,
-            apertures="db" if _is_db(ring.apertures_spec) else None)     # явные камеры шлёт CppRing._start
+            apertures="db" if _is_db(ring.apertures_spec) else None,     # явные камеры шлёт CppRing._start
+            finish_m=getattr(ring, "finish_m", None))
         # кикеры шлёт CppRing._start (общий путь обоих бэкендов и копий)
         x = self.x
         self.n_mag, self.circumference, self.n_pieces = x.n_mag, x.circumference, x.n_pieces
@@ -439,6 +450,9 @@ class _ExtBackend:
 
     def edge_order(self, k):
         self.x._r.set_edge_order(int(k))
+
+    def finish(self, d):
+        self.x._r.set_finish(float("nan") if d is None else float(d))
 
     def energy(self, mev):
         self.x.set_energy(float(mev))
@@ -515,7 +529,7 @@ class CppRing:
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, timeout=None, nsl_dev=None,
                  backend=None, machine=None, radiation=None, kickers=None, apertures="db", rf_mod=None,
-                 edge_order=1):
+                 edge_order=1, finish_m=None, twiss0=None, orbit0=None):
         self.backend = choose_backend(backend, timeout)   # "ext" (в процессе) | "pipe" (сервер) — см. шапку
         dn, do = _default_slices()
         # машина (synchrotronsim.model.Machine): готовый документ — ядро ext строится из него, таблиц не читает;
@@ -524,7 +538,21 @@ class CppRing:
             raise ValueError("CppRing: бэкенд pipe (сервер) читает таблицы сам; машина из документа — только ext")
         self.lattice = int(machine.lattice_id) if machine is not None else int(lattice)
         self._machine = machine
+        # открытая линия (порталы): старт в start_before_first_m перед первым магнитом, финиш в finish_m за последним;
+        # не заданы — из паспорта машины (MachineMeta.start_m/finish_m, конструктор решётки), иначе кольцо
+        meta = getattr(machine, "meta", None) if machine is not None else None
+        if start_before_first_m is None and meta is not None and getattr(meta, "start_m", None) is not None:
+            start_before_first_m = float(meta.start_m)
+        if finish_m is None and meta is not None and getattr(meta, "finish_m", None) is not None:
+            finish_m = float(meta.finish_m)
+        if finish_m is not None and start_before_first_m is None:
+            raise ValueError("открытая линия (finish_m): задайте и start_before_first_m — расстояние до первого магнита")
         self.lead = start_before_first_m
+        self.finish_m = None if finish_m is None else float(finish_m)
+        # линия: начальные функции Твисса {beta_x, alpha_x, beta_y, alpha_y[, eta_x, eta_xp, eta_y, eta_yp]} и вход
+        # пучка (6 координат у старта) — опорные для оптики/откликов вместо периодического решения кольца
+        self.twiss0 = dict(twiss0) if twiss0 else None
+        self.orbit0 = None if orbit0 is None else np.array(orbit0, float).reshape(6)
         from synchrotronsim.modes import radiation_flags
         sr, isr = radiation_flags(radiation, sr, isr)                # radiation=off|mean|quantum — вместо флагов
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
@@ -906,6 +934,13 @@ class CppRing:
         pl.uhat, pl.vhat = pin[2].copy(), pin[3].copy()           # рамка плоскости — ровно ядра
         pl.fr_in = tuple(pin[q].copy() for q in range(4)); pl.fr_out = tuple(pout[q].copy() for q in range(4))
         r.plane = pl
+        r.finish = pl                                             # конец оборота: кольцо — та же плоскость
+        if getattr(self, "finish_m", None) is not None and "finish_fr_in" in D:
+            fin_, fout = D["finish_fr_in"], D["finish_fr_out"]   # открытая линия — финиш ядра
+            fp = PlaneMagnet(fin_[0].copy(), fin_[1].copy())
+            fp.uhat, fp.vhat = fin_[2].copy(), fin_[3].copy()
+            fp.fr_in = tuple(fin_[q].copy() for q in range(4)); fp.fr_out = tuple(fout[q].copy() for q in range(4))
+            r.finish = fp
         r.sr, r.isr, r.rf, r.design_mev = False, False, None, float(self.design_mev)
         r.lattice = self.lattice
         r.s_in, r.s_out = np.array(self.s_in, float), np.array(self.s_out, float)

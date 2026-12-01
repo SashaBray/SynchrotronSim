@@ -288,14 +288,20 @@ class Repository:
 
     @staticmethod
     def _elements(lc: Table, rows, inst: InstanceTable, devices: Dict[str, DeviceType]) -> ElementTable:
-        """Склейка обмоток: подряд идущие строки с ОДИНАКОВЫМИ СТРОКАМИ x, y, z (как build_line и C++).
-        Числа — теми же операциями и в том же порядке, что matrix_tracker.Magnet (бит-в-бит)."""
+        """Склейка обмоток: подряд идущие строки с ОДИНАКОВЫМИ СТРОКАМИ x, y, z и совместимым видом (пустой kind —
+        как у соседа; разные непустые — разные магниты: BPM и корректор нулевой длины в одной точке) — как build_line
+        и C++. Числа — теми же операциями и в том же порядке, что matrix_tracker.Magnet (бит-в-бит)."""
         c = lc.cell
         cols = {k: [] for k in ElementTable._COLUMNS}
         n = len(rows); i = 0
         while i < n:
             r0 = rows[i]; key = (c(r0, "x"), c(r0, "y"), c(r0, "z")); j = i + 1
+            kk = (c(r0, "kind") or "").strip()
             while j < n and (c(rows[j], "x"), c(rows[j], "y"), c(rows[j], "z")) == key:
+                kn = (c(rows[j], "kind") or "").strip()
+                if kn and kk and kn != kk:
+                    break
+                kk = kk or kn
                 j += 1
             dev = c(r0, "device_type_id"); dt = devices.get(dev)
             B = G = Gv = S = O = 0.0
@@ -445,8 +451,10 @@ def _meta_from_info(inf) -> Optional[MachineMeta]:
     if not inf:
         return None
     volt, harm = inf["rf"]
+    opt = lambda k: None if inf.get(k) in (None, "") else float(inf[k])
     return MachineMeta(label=inf["label"], design_energy_mev=float(inf["energy_mev"]),
-                       rf_volt_mv=float(volt), rf_harmonic=int(harm), superperiods=int(inf["superperiods"]))
+                       rf_volt_mv=float(volt), rf_harmonic=int(harm), superperiods=int(inf["superperiods"]),
+                       start_m=opt("start_m"), finish_m=opt("finish_m"))
 
 
 class MemoryRepository(Repository):

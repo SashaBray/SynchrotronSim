@@ -822,9 +822,13 @@ def build_line(lattice_id, eff, phys, coup, trans, lo=None, hi=None, source="phy
     mags = []; i = 0
     while i < len(conn):
         r = conf[(str(lattice_id), conn[i]["instance_id"])]; group = [r]
+        kk = (r.get("kind") or "").strip()
         while i + 1 < len(conn):
             rn = conf[(str(lattice_id), conn[i + 1]["instance_id"])]
-            if (rn["x"], rn["y"], rn["z"]) == (r["x"], r["y"], r["z"]):
+            kn = (rn.get("kind") or "").strip()
+            # обмотки одного магнита: та же точка и совместимый вид (разные непустые kind — разные магниты)
+            if (rn["x"], rn["y"], rn["z"]) == (r["x"], r["y"], r["z"]) and (not kn or not kk or kn == kk):
+                kk = kk or kn
                 group.append(rn); i += 1
             else:
                 break

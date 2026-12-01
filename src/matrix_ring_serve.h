@@ -27,6 +27,9 @@
 //   RFH n volt_mv phase_deg → OK 0 (гармонический резонатор: кратность n, напряжение, фаза; переживает RESET)
 //   KMAP j nx ny nslice has1 + двоичные x[nx] y[ny] kx ky [kx1 ky1] (ny·nx, рад) → OK 0 (кик-карта ИД; nx = 0 — снять)
 //   EDGE k → OK 0 (порядок граней изгибов: 1 — линза elegant, 2 — + TRANSPORT 2-го порядка; переживает RESET)
+//   FINISH d → OK 0 (ОТКРЫТАЯ ЛИНИЯ: финишная плоскость в d м за выходом последнего магнита; nan — кольцо; переживает
+//     RESET). Оборот линии = старт → магниты → финиш; финиш — портал: частица выходит из него и входит в старт с
+//     теми же локальными координатами (следующий «оборот» — снова линия). Замыкающего стыка нет.
 //   FSE j v → OK 0 (ошибка поля секторного изгиба: поле и краевые линзы ×(1+v), рамки и грани неподвижны — FSE elegant)
 //   ENERGY E → OK 0 (опорная энергия, МэВ, на ходу: СИ изгибов, удар ВЧ, β часов; подъём энергии; переживает RESET)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
@@ -82,6 +85,8 @@ namespace mc {
 struct RingConfig {
     int lattice = 1;
     double lead = std::numeric_limits<double>::quiet_NaN();   // NaN ⇒ половина замыкающего промежутка
+    double finish = std::numeric_limits<double>::quiet_NaN(); // NaN ⇒ кольцо; иначе открытая линия: финиш в finish м
+                                                              //   за выходом последнего магнита (портал)
     double design_mev = 6000.0;
     bool sr = false, isr = false;
     int nsl = SECTOR_NSLICES, order = 4;
@@ -116,6 +121,7 @@ struct RingModel {
     std::shared_ptr<const std::vector<CavitySpec>> cav_spec;
     std::vector<Node> mags;
     Node plane;
+    Node fin;                                        // плоскость конца оборота: у кольца = plane, у линии — финиш
     std::vector<double> s_in, s_out;
     double circumference = 0.0;
     double c_rf = 0.0;                               // длина ВЧ-оборота: периметр или h·c/f_RF (setRf)
@@ -159,22 +165,43 @@ struct RingModel {
         }
         if (mags.empty()) throw std::runtime_error("решётка пуста");
         applyApertures(mags, ap_set ? (ap_spec ? *ap_spec : std::vector<Aperture>()) : csv_ap);
+        placePlanes();
+        updateRf();
+        setupEvents();
+        for (auto& kv : kmaps)                      // кик-карты — поверх пересобранных магнитов
+            if (kv.first >= 0 && kv.first < (int)mags.size()) mags[kv.first].phys.kmap = kv.second;
+        buildPieces();
+    }
+    bool open() const { return !std::isnan(cfg.finish); }
+    // Плоскости старта и конца оборота, s и длина оборота — по текущим рамкам магнитов и cfg.lead/cfg.finish.
+    // Кольцо: старт в lead м перед первым магнитом (NaN — половина замыкающего промежутка), конец = старт.
+    // Линия: конец — финиш в finish м за выходом последнего магнита по его оси; длина оборота — длина линии.
+    void placePlanes() {
         const Node& m0 = mags.front(); const Node& m1 = mags.back();
         double gap = dot(m0.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
+        if (open() && std::isnan(cfg.lead))
+            throw std::runtime_error("открытая линия: задайте старт (lead — расстояние от старта до первого магнита)");
         double d0 = std::isnan(cfg.lead) ? gap / 2.0 : cfg.lead;
         plane = makePlane(m0.fr_in.p - m0.fr_in.axis * d0, m0.fr_in.axis);
+        fin = open() ? makePlane(m1.fr_out.p + m1.fr_out.axis * cfg.finish, m1.fr_out.axis) : plane;
         s_in.clear(); s_out.clear();
         double s = d0;
         for (size_t j = 0; j < mags.size(); ++j) {
             if (j) s += dot(mags[j].fr_in.p - mags[j - 1].fr_out.p, mags[j - 1].fr_out.axis);
             s_in.push_back(s); s += mags[j].phys.Leff; s_out.push_back(s);
         }
-        circumference = s + dot(plane.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
+        circumference = s + dot(fin.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
+    }
+    // FINISH d: открытая линия (финиш в d м за последним магнитом) или кольцо (NaN). Живёт в cfg ⇒ переживает
+    // RESET. Ставить сразу после сборки — плоскости ложатся по текущим рамкам магнитов.
+    void setFinish(double d) {
+        if (!std::isnan(d) && !(d >= 0.0)) throw std::runtime_error("FINISH: расстояние до финиша ≥ 0 (nan — кольцо)");
+        double old = cfg.finish;
+        cfg.finish = d;
+        try { placePlanes(); } catch (...) { cfg.finish = old; placePlanes(); throw; }
         updateRf();
         setupEvents();
-        for (auto& kv : kmaps)                      // кик-карты — поверх пересобранных магнитов
-            if (kv.first >= 0 && kv.first < (int)mags.size()) mags[kv.first].phys.kmap = kv.second;
-        buildPieces();
+        pieces_stale = true;
     }
     // KMAP: кик-карта на магните j (элемент без поля: дрейф, корректор, полюс ИД после BSCALE 0); пусто — снять.
     void setKickMap(int j, std::shared_ptr<const KickMapT> k) {
@@ -202,7 +229,8 @@ struct RingModel {
         std::vector<CavitySpec> cav = cav_spec ? *cav_spec : (spec ? std::vector<CavitySpec>() : readCavities(ws, cfg.lattice));
         std::vector<KickerPulse> kk = kick_spec ? *kick_spec : std::vector<KickerPulse>();
         if (cav.empty() && kk.empty()) return;
-        ExpPlanes ep; ep.start.c = plane.center; ep.start.n = plane.axis; ep.has_finish = false;
+        ExpPlanes ep; ep.start.c = plane.center; ep.start.n = plane.axis; ep.has_finish = open();
+        if (open()) { ep.finish.c = fin.center; ep.finish.n = fin.axis; }
         Injection path = buildPath(mags, ep, cav, Settings(), true, kk);
         if (!path.kick_skipped.empty() || !path.kick_begin.empty())
             throw std::runtime_error("кикер " + (path.kick_skipped.empty() ? std::string("?") : path.kick_skipped[0])
@@ -341,6 +369,7 @@ struct RingModel {
             out.insert(out.end(), std::begin(s), std::end(s));
         }
         fr(plane.fr_in); fr(plane.fr_out);
+        fr(fin.fr_in); fr(fin.fr_out);                   // конец оборота (у кольца = плоскость)
         return out;
     }
 
@@ -452,7 +481,7 @@ struct RingModel {
                 }
                 if (L) L->elem = n;
                 passEvents(s, prev, mags.size(), k, kp);
-                s = modified_drift(s, *prev, plane.fr_in, false);
+                s = modified_drift(s, *prev, fin.fr_in, false);
                 if (kp) kickEnd(s, kc, T);
                 if (rec) rec->at(n, s);
                 endTurn(s, t0, k, kp ? *T : 0.0);
@@ -479,7 +508,7 @@ struct RingModel {
                 if (rec) rec->at(j, s);
             }
             if (L) L->elem = n;
-            s = modified_drift(s, mags.back().fr_out, plane.fr_in, false);
+            s = modified_drift(s, mags.back().fr_out, fin.fr_in, false);
             if (rec) rec->at(n, s);
             s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
             if (cfg.rf) s.delta = rfKick(s.t, s.delta);
@@ -521,7 +550,7 @@ struct RingModel {
                 }
                 if (L) L->elem = (long)mags.size();
                 passEvents(s, prev, mags.size(), kc, kp);
-                s = modified_drift(s, *prev, plane.fr_in, false);
+                s = modified_drift(s, *prev, fin.fr_in, false);
                 if (kp) kickEnd(s, kk, T);
                 endTurn(s, t0, kc, kp ? *T : 0.0);
             } else {
@@ -533,7 +562,7 @@ struct RingModel {
                     checkAperture(mags[j], s, 2, L, (long)j);
                 }
                 if (L) L->elem = (long)mags.size();
-                s = modified_drift(s, *prev, plane.fr_in, false);
+                s = modified_drift(s, *prev, fin.fr_in, false);
                 s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);
                 if (cfg.rf) s.delta = rfKick(s.t, s.delta);
             }
@@ -775,7 +804,7 @@ struct RingModel {
                     }
                     if (ok) {
                         passEvents(s, prev, n, k, kp);
-                        State e = modified_drift(s, *prev, plane.fr_in, false);
+                        State e = modified_drift(s, *prev, fin.fr_in, false);
                         if (kp) kickEnd(e, kc, &T);                // кикер в плоскости — в строке плоскости
                         if (finite(e)) put(n, e);
                     }
@@ -799,7 +828,7 @@ struct RingModel {
                     if (ok) put(j, s);
                 }
                 if (ok) {
-                    State e = modified_drift(s, mags.back().fr_out, plane.fr_in, false);
+                    State e = modified_drift(s, mags.back().fr_out, fin.fr_in, false);
                     if (finite(e)) put(n, e);
                 }
             } catch (const ParticleLost&) {}
@@ -1140,6 +1169,10 @@ inline int serveRing(RingModel& R) {
                 int k; is >> k;
                 if (is.fail()) throw std::runtime_error("EDGE: ожидается порядок 1 или 2");
                 R.setEdgeOrder(k); sendText({});
+            } else if (cmd == "FINISH") {                    // открытая линия: финиш в d м за последним магнитом
+                std::string tok; is >> tok;
+                if (is.fail()) throw std::runtime_error("FINISH: ожидается расстояние, м (nan — кольцо)");
+                R.setFinish(tok == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(tok)); sendText({});
             } else if (cmd == "FSE") {                       // ошибка поля изгиба при неподвижной геометрии
                 int j; double v; is >> j >> v;
                 if (is.fail()) throw std::runtime_error("FSE: ожидается j v");

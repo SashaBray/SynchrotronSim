@@ -257,6 +257,9 @@ def radiation_integrals(ring, nodes=8):
     rf = getattr(ring, "rf", None)
     if rf:
         volt = float(rf["volt_mv"]); harm = float(rf["harmonic"])
+        if not (volt > u0 > 0 and harm > 0):                        # ВЧ не покрывает потери (или её нет):
+            out.update(Qs=float("nan"), phi_s=float("nan"), Sz0=float("nan"), rf_below_U0=True)
+            return out                                              #   синхронной фазы и сепаратрисы нет
         phi_s = math.pi - math.asin(u0 / volt)                      # выше перехода: синхронная фаза тупая
         qs = math.sqrt(harm * out["alphac"] * volt * abs(math.cos(phi_s)) / (2 * math.pi * ring.design_mev))
         out.update(Qs=qs, phi_s=math.degrees(phi_s),

@@ -30,7 +30,8 @@
   SP01.und_QF1A  имя элемента в адресном пространстве (SP<nn>.<dev>[.<k>], как в кокпите и control.bpm_map);
   und_QF1A       все элементы этого типа устройства — для ручки ОДНА общая (семейство на одном питании);
   fam:und_DL1A   семейство (тип без номера среза); kind:sext — все элементы вида; inst:<id> — по instance_id;
-  und_SF*        шаблон по типу устройства (fnmatch); all — все строки;
+  und_SF*        шаблон по типу устройства (fnmatch); all — все строки; group:<id> — жёсткая группа машины
+                 (element_groups); QF,QD,#12 — объединение селекторов через запятую;
   …[*]           раскрыть в отдельные ручки по элементам: element.und_QF1A[*].k1 → по столбцу на элемент.
 
 Наблюдаемая (блок строк):
@@ -254,12 +255,28 @@ class Index:
             raise ValueError(f"нет элемента с instance_id={iid}")
         return d[str(iid)]
 
+    def group(self, gid):
+        """Элементы жёсткой группы машины (таблица element_groups: group_id → instance_ids)."""
+        for g in getattr(self.ring.machine, "groups", ()):
+            if str(g.group_id) == str(gid):
+                return sorted({self.element_of_instance(i) for i in g.instance_ids})
+        raise ValueError(f"нет группы {gid!r} (element_groups машины)")
+
     def select(self, sel, rows=False):
-        """Селектор → (индексы, раскрыть ли по элементам). rows=True — допускаются строки plane (n_mag) и all."""
+        """Селектор → (индексы, раскрыть ли по элементам). rows=True — допускаются строки plane (n_mag) и all.
+        Объединение — через запятую: «QF,QD,#12» (порядок первого появления, без повторов)."""
         s = str(sel).strip()
         expand = s.endswith("[*]")
         if expand:
             s = s[:-3]
+        if "," in s:
+            idx = []
+            for part in s.split(","):
+                if part.strip():
+                    for j in self.select(part.strip(), rows=rows)[0]:
+                        if j not in idx:
+                            idx.append(j)
+            return idx, expand
         if s.startswith("#"):
             idx = [int(s[1:])]
         elif s.startswith("kind:"):
@@ -269,6 +286,8 @@ class Index:
             idx = [j for j, d in enumerate(self.devs) if _family(d) == f or d == f]
         elif s.startswith("inst:"):
             idx = [self.element_of_instance(s[5:])]
+        elif s.startswith("group:"):
+            idx = self.group(s[6:])
         elif s == "all":
             idx = list(range(self.n + 1 if rows else self.n))
         elif s == "plane":
@@ -286,7 +305,7 @@ class Index:
             raise ValueError(f"селектор {sel!r}: нет элемента #{bad[0]} (элементов {self.n})")
         if not idx:
             raise ValueError(f"селектор {sel!r}: элементов нет (тип устройства, имя SP<nn>.<dev>, #индекс, "
-                             f"fam:, kind:, inst:, шаблон)")
+                             f"fam:, kind:, inst:, group:, шаблон, список через запятую)")
         return idx, expand
 
     def undulators(self):
@@ -330,16 +349,22 @@ def _undulator_sr():
     return undulator_sr
 
 
+def _gap_ref():
+    """Зазор, при котором полюса собраны (BSCALE 1): опорный зазор модели ондулятора (undulator_sr.P.gap_ref;
+    у ондуляторов СИЛА — GAP_REF_MM = 5 мм; ондулятор конструктора ставит свой — lattice.undulator_model)."""
+    return float(getattr(_undulator_sr().P, "gap_ref", GAP_REF_MM))
+
+
 def _gap_scale_fn():
     sr = _undulator_sr()
-    k_ref = float(sr.K_of_B0(sr.B0_of_gap(GAP_REF_MM)))
+    k_ref = float(sr.K_of_B0(sr.B0_of_gap(_gap_ref())))
     return lambda g: float(sr.K_of_B0(sr.B0_of_gap(float(g)))) / k_ref
 
 
 def _gap_from_scale(f, fn, lo=1.0, hi=200.0):
     """Зазор с масштабом поля f (поле падает с зазором) — бисекция."""
     if abs(f - 1.0) < 1e-12:
-        return GAP_REF_MM
+        return _gap_ref()
     flo, fhi = fn(lo), fn(hi)
     if not (min(flo, fhi) <= f <= max(flo, fhi)):
         raise ValueError(f"масштаб поля полюсов {f} вне модели зазора [{lo}, {hi}] мм")
@@ -621,8 +646,7 @@ class Ctx:
         """β, α, ψ, η (несвязанные блоки), ν (полные), alphac — ra.twiss_from_matrices."""
         def f():
             import ring_analysis as ra
-            r = self.ring
-            return ra.twiss_from_matrices(self.R, np.append(r.s_out, r.circumference), r.circumference)
+            return ra.optics_from_matrices(self.ring, self.R)          # линия — от ring.twiss0
         return self._get("twiss", f)
 
     def _no_rf(self, what):

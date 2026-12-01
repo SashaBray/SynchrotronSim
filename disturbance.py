@@ -2,6 +2,8 @@
 """Модель возмущений во времени для динамики стабилизации (SOFB/FOFB) — задаётся таблицей БД.
 
 Каждая компонента = (имя, мишень, КАНАЛ, форма, корреляция, амплитуда, частота, фаза):
+  МИШЕНЬ (target): all | вид элемента (quad, sext…) | любой селектор элементов (target_mask): один элемент — #12,
+    SP03.QF или inst:<id>; группа — тип устройства QF, шаблон QF*, group:<id> (element_groups), список «QF,QD,#5».
   КАНАЛ (quantity):
     position           — поперечные позиции магнитов (dx,dy) [м]; вызывающий код вносит feed-down киком.
     field:b1/k1/k2/k3  — РЯБЬ ПОЛЯ (имитация тока): ΔK = amplitude(отн.)·K_номин·осц. b1→kicks (изгиб),
@@ -42,6 +44,27 @@ def load_spec(path=None):
         d.update({k: float(r[k]) for k in _NUM})
         out.append(d)
     return out
+
+
+def target_mask(ring, target, kinds=None):
+    """Мишень компоненты возмущения → булева маска магнитов. «all» — все; имя вида элемента (quad, sext, dipole,
+    corrector, monitor…) — все этого вида (как раньше); иначе — селектор элементов модуля отклика: тип устройства
+    (QF), шаблон (QF*), #индекс, имя SP<nn>.<dev>, kind:, fam:, inst:<instance_id>, group:<id> (element_groups),
+    объединение через запятую (QF,QD,#12). Пустая мишень — ошибка (шум не должен молча пропасть)."""
+    n = int(ring.n_mag)
+    t = str(target or "").strip()
+    if t in ("", "all"):
+        return np.ones(n, bool)
+    kinds = np.array(ring.kinds) if kinds is None else np.asarray(kinds)
+    if t in set(kinds.tolist()):
+        return kinds == t
+    from synchrotronsim.response import Index
+    idx, _ = Index(ring).select(t)
+    m = np.zeros(n, bool)
+    m[[j for j in idx if 0 <= j < n]] = True
+    if not m.any():
+        raise ValueError(f"мишень шума {target!r}: ни одного магнита")
+    return m
 
 
 def girder_groups(ring, max_gap=0.6):
@@ -89,7 +112,7 @@ class Disturbance:
                                       v=(rng.normal(0, c["amplitude"], 1) if c["form"] == "walk" else None),
                                       rng=rng))
                 continue
-            tgt = np.ones(self.n, bool) if c["target"] == "all" else (kinds == c["target"])
+            tgt = target_mask(ring, c["target"], kinds)
             # пространственный паттерн (RMS=1 на мишени)
             if c["correlation"] == "girder":
                 p = rng.standard_normal(ng)[gid]

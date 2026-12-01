@@ -24,8 +24,9 @@ _BUILTIN = {
              x_probe_mm=30.0, y_probe_mm=20.0, d_probe_pct=12.0, loss_m=0.05),
 }
 COLUMNS = ("lattice_id", "label", "energy_mev", "rf_volt_mv", "rf_harmonic", "superperiods", "x_probe_mm",
-           "y_probe_mm", "d_probe_pct", "loss_m")
-_PROBES = ("x_probe_mm", "y_probe_mm", "d_probe_pct", "loss_m")
+           "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m")
+_PROBES = ("x_probe_mm", "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m")   # необязательные числа
+# start_m/finish_m — открытая линия (порталы): старт перед первым магнитом, финиш за последним, м; пусто — кольцо
 
 
 def info_from_row(get) -> dict:
@@ -89,6 +90,10 @@ def info_of(machine) -> dict:
     inf = dict(LATTICE_INFO.get(int(machine.lattice_id), {}))
     inf.update(label=meta.label, energy_mev=float(meta.design_energy_mev),
                rf=(float(meta.rf_volt_mv), int(meta.rf_harmonic)), superperiods=int(meta.superperiods))
+    for k in ("start_m", "finish_m"):                     # открытая линия — из паспорта документа
+        v = getattr(meta, k, None)
+        if v is not None:
+            inf[k] = float(v)
     inf["_id"] = int(machine.lattice_id)
     return inf
 
