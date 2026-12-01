@@ -306,21 +306,46 @@ class ExtRing:
             "DK2": "dk2", "DK3": "dk3", "BSCALE": "bscale", "FSE": "fse"}
     _ADDITIVE = {"dks": "DK", "dkvs": "DKV", "dsks": "DSK", "dk2s": "DK2", "dk3s": "DK3"}
 
+    # живое рассогласование элемента: команда → номер компоненты ядра (dx dy dz dyaw dpitch droll)
+    MISALIGN = {"DX": 0, "DY": 1, "DZ": 2, "DYAW": 3, "DPITCH": 4, "DROLL": 5}
+    MISALIGN_KW = {"dxs": "DX", "dys": "DY", "dzs": "DZ", "dyaws": "DYAW", "dpitches": "DPITCH", "drolls": "DROLL"}
+
     def _apply(self, cmds):
         for cmd, j, v in cmds:
-            getattr(self._r, self._CMD[cmd])(int(j), float(v))
+            c = self.MISALIGN.get(cmd)
+            if c is not None:
+                self._r.misalign(int(j), c, float(v))
+            else:
+                getattr(self._r, self._CMD[cmd])(int(j), float(v))
+
+    def _misalign_cmds(self, channels):
+        out = []
+        for name, pairs in channels.items():
+            cmd = self.MISALIGN_KW.get(name)
+            if cmd is None:
+                raise ValueError(f"рассогласование: канал {name} неизвестен (допустимы {sorted(self.MISALIGN_KW)})")
+            out += [(cmd, int(j), float(v)) for j, v in pairs]
+        return out
+
+    def set_misalign(self, **channels):
+        """Живое рассогласование поверх текущего БЕЗ RESET: dxs/dys/dzs/dyaws/dpitches/drolls=[(j, v)] — «задать»
+        компоненту от номинала в своей рамке элемента (как errors.py). Возврат self."""
+        self._apply(self._misalign_cmds(channels))
+        return self
 
     def reset(self):
         """RESET: магниты свежего кольца (откат к снимку после сборки, без пересборки), ВЧ — текущий."""
         self._r.reset_to(self._fresh)
         return self
 
-    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=()):
-        """RESET + новый набор транзитных возмущений — как CppRing.apply_perturb (ВЧ переживает RESET)."""
+    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=(),
+                      **misalign):
+        """RESET + новый набор транзитных возмущений — как CppRing.apply_perturb (ВЧ переживает RESET);
+        dxs/dys/dzs/dyaws/dpitches/drolls — живое рассогласование элементов."""
         new = [(cmd, int(j), float(v)) for cmd, pairs in (("KICK", kicks), ("VKICK", vkicks), ("DK", dks),
                                                           ("DSK", dsks), ("DK2", dk2s), ("DK3", dk3s),
                                                           ("DKV", dkvs), ("BSCALE", bscales), ("FSE", fses))
-               for j, v in pairs]
+               for j, v in pairs] + self._misalign_cmds(misalign)
         self.reset()
         self._apply(new)
         return self

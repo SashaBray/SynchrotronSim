@@ -329,6 +329,7 @@ struct Ring {
     void dk3(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.dk3(j, v); }
     void bscale(int j, double v) { std::lock_guard<std::mutex> g(mu); R.bscale(j, v); }
     void fse(int j, double v)    { std::lock_guard<std::mutex> g(mu); R.fse(j, v); }
+    void misalign(int j, int c, double v) { std::lock_guard<std::mutex> g(mu); R.misalign(j, c, v); }
     void set_nsl(const std::vector<int>& idx, int n) {
         std::lock_guard<std::mutex> g(mu);
         for (int j : idx) R.setNsl(j, n);
@@ -488,6 +489,9 @@ NB_MODULE(_engine, m) {
         .def("dk3", &Ring::dk3, "j"_a, "dk"_a)
         .def("bscale", &Ring::bscale, "j"_a, "f"_a)
         .def("fse", &Ring::fse, "j"_a, "v"_a, "ошибка поля секторного изгиба ×(1+v), геометрия неподвижна (FSE)")
+        .def("misalign", &Ring::misalign, "j"_a, "comp"_a, "v"_a,
+             "живое рассогласование элемента j: comp 0..5 = dx dy dz dyaw dpitch droll — ЗАДАТЬ (от номинала, в своей "
+             "рамке, как errors.py)")
         .def("set_nsl", &Ring::set_nsl, "indices"_a, "n"_a,
              "срезы сектор/кик-тела у элементов (на лету, как nsl_dev при сборке)")
         .def("set_rf", &Ring::set_rf, "on"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "freq_hz"_a)

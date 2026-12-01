@@ -160,3 +160,9 @@ workspace/tables/runs.csv
 workspace/tables/fb_results.csv
 workspace/tables/fb_artifacts.csv
 workspace/store/
+
+# Сборка колеса (pip install . → scikit-build-core) и модуль расширения под Linux/macOS
+build-whl/
+dist/
+*.egg-info/
+synchrotronsim/_engine*.so

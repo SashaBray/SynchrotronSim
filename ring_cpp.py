@@ -63,6 +63,21 @@ EXE = os.path.join(ROOT, "build", "MatrixTracker.exe")
 MC2_MEV = 0.51099895069
 _LIVE = weakref.WeakSet()
 BACKENDS = ("ext", "pipe")
+# Живое рассогласование элемента (команды ядра DX…DROLL): «задать» компоненту от номинала в своей рамке элемента
+# (как errors.perturbed_workspace) — канал apply_perturb/set_misalign → номер компоненты ядра.
+MISALIGN = {"DX": 0, "DY": 1, "DZ": 2, "DYAW": 3, "DPITCH": 4, "DROLL": 5}
+MISALIGN_KW = {"dxs": "DX", "dys": "DY", "dzs": "DZ", "dyaws": "DYAW", "dpitches": "DPITCH", "drolls": "DROLL"}
+
+
+def _misalign_cmds(channels):
+    """{dxs: [(j, v)], …} → [(команда, j, v)]; неизвестный канал — ValueError."""
+    out = []
+    for name, pairs in channels.items():
+        cmd = MISALIGN_KW.get(name)
+        if cmd is None:
+            raise ValueError(f"рассогласование: канал {name} неизвестен (допустимы {sorted(MISALIGN_KW)})")
+        out += [(cmd, int(j), float(v)) for j, v in pairs]
+    return out
 
 
 # Срезы для ЛИНЕЙНОЙ ОПТИКИ (тюны, β, η) — как паспорт facility_report. Дефолт 5 (ниже) — конвенция паритета
@@ -355,6 +370,10 @@ class _ExtBackend:
         self.s_in, self.s_out, self.kinds, self.names = x.s_in, x.s_out, list(x.kinds), list(x.names)
 
     def cmd(self, cmd, j, v):
+        c = MISALIGN.get(cmd)
+        if c is not None:                                            # живое рассогласование DX…DROLL
+            self.x._r.misalign(int(j), c, float(v))
+            return
         getattr(self.x._r, self._CMD[cmd])(int(j), float(v))
 
     def reset(self):
@@ -853,7 +872,8 @@ class CppRing:
         """Кольцо с магнитом j, повёрнутым на α вокруг вертикали входа (ring_analysis.yaw_element)."""
         return self._copy_with("YAW", j, alpha)
 
-    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=()):
+    def apply_perturb(self, kicks=(), vkicks=(), dks=(), dsks=(), dk2s=(), dk3s=(), dkvs=(), bscales=(), fses=(),
+                      **misalign):
         """Применить возмущения НА ТОМ ЖЕ сервере (RESET + KICK/VKICK/DK/DSK/DK2/DK3), без нового процесса. Для
         матрицы отклика, коррекции орбиты, BBA, коррекции связи и нелинейного тюнера. RESET пересобирает кольцо
         из ws (ошибки рассогласования СОХРАНЯЮТСЯ), затем возвращаются базовые возмущения кольца (with_*/
@@ -862,11 +882,13 @@ class CppRing:
         тюнер ν(δ)); dkvs=[(j,dk1v)] — ТОЛЬКО вертикальный градиент; bscales=[(j,f)] — масштаб изгиба полюса
         (угол и грани = f × исходные, рамки заново: живой зазор ондулятора); fses=[(j, v)] — ошибка поля секторного
         изгиба ×(1+v) при НЕПОДВИЖНОЙ геометрии (FSE elegant; рассогласование с энергией — synchrotronsim.ramp).
+        dxs/dys/dzs/dyaws/dpitches/drolls=[(j, v)] — живое рассогласование элемента от номинала в своей рамке
+        (сдвиги в м, повороты в рад; как errors.perturbed_workspace, без пересборки).
         Описание mags/plane следует за ними. apply_perturb() — вернуть кольцо в исходное. Возврат self."""
         new = [(cmd, int(j), float(v)) for cmd, pairs in (("KICK", kicks), ("VKICK", vkicks), ("DK", dks),
                                                           ("DSK", dsks), ("DK2", dk2s), ("DK3", dk3s),
                                                           ("DKV", dkvs), ("BSCALE", bscales), ("FSE", fses))
-               for j, v in pairs]
+               for j, v in pairs] + _misalign_cmds(misalign)
         self._py = None
         self._transient = []                    # до RESET: при сбое описание не припишет кольцу чужих возмущений
         self._be.reset()
@@ -899,6 +921,12 @@ class CppRing:
                              + [("VKICK", int(j), float(v)) for j, v in vkicks])
         return self
 
+    def set_misalign(self, **channels):
+        """Живое рассогласование элементов поверх текущих БЕЗ RESET: dxs/dys/dzs/dyaws/dpitches/drolls=[(j, v)] —
+        «задаёт» компоненту от номинала (0 — номинал), в своей рамке элемента (как errors.py). Возврат self."""
+        self._push_transient(_misalign_cmds(channels))
+        return self
+
     def set_bend_scale(self, pairs=()):
         """Масштаб изгиба полюсов BSCALE j f (угол и грани = f × исходные, рамки заново) поверх текущих БЕЗ
         RESET: «задаёт», а не прибавляет (f=1 — исходный полюс). Живой зазор ондулятора: поле полюсов ∝ K,
@@ -923,6 +951,74 @@ class CppRing:
                     last[(cmd, j)] = v
             tr = [(c, j, v) for (c, j), v in last.items()] + [(c, j, v) for (c, j), v in add.items()]
         self._transient = tr
+
+    # ---- живое состояние: доложить, снять снимок, откатить (synchrotronsim.response) ----------------------
+    PUSHABLE = ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") + tuple(MISALIGN)
+
+    def push_perturb(self, cmds):
+        """Доложить команды ядра [(cmd, j, v)] поверх текущего состояния БЕЗ RESET (транзитные: следующий
+        apply_perturb их сбросит). Аддитивные DK/DKV/DSK/DK2/DK3 прибавляют, остальные (KICK, VKICK, BSCALE, FSE,
+        DX…DROLL) задают. Возврат self."""
+        new = [(str(c).upper(), int(j), float(v)) for c, j, v in cmds]
+        bad = [c for c, _, _ in new if c not in self.PUSHABLE]
+        if bad:
+            raise ValueError(f"push_perturb: команда {bad[0]} не поддержана (допустимы {', '.join(self.PUSHABLE)})")
+        self._push_transient(new)
+        return self
+
+    def set_values(self):
+        """Текущие значения «задающих» команд {(cmd, j): v} — последнее из базовых, затем транзитных (как их
+        проиграло ядро). Чего нет — номинал (кик 0, BSCALE 1, FSE 0, рассогласование 0)."""
+        out = {}
+        for cmd, j, v in list(self._perturb) + list(self._transient):
+            if cmd not in self._ADDITIVE.values():
+                out[(cmd, int(j))] = float(v)
+        return out
+
+    def save_state(self):
+        """Снимок живого состояния для отката без пересборки: базовые и транзитные возмущения, ВЧ, энергия."""
+        return dict(base=list(self._perturb), transient=list(self._transient),
+                    rf=dict(self.rf) if self.rf else None, mev=float(self.design_mev))
+
+    def restore_state(self, st):
+        """Откат к снимку save_state(): RESET (у ext — откат к свежему кольцу, миллисекунды) + базовые + транзитные;
+        ВЧ и энергия — как в снимке. Возврат self."""
+        if float(self.design_mev) != float(st["mev"]):
+            self.set_energy(st["mev"])
+        rf = st["rf"]
+        if rf is not None and rf != (dict(self.rf) if self.rf else None):
+            harm_was = float((self.rf or {}).get("harm_n") or 0.0) > 0
+            self.rf = dict(rf)                                       # заменить целиком (set_rf сливает со старым)
+            self._send_rf()
+            if harm_was or float(self.rf.get("harm_n") or 0.0) > 0:
+                self._send_rf_harm()
+        self._py = None
+        self._transient = []
+        self._perturb = list(st["base"])
+        self._be.reset()
+        self._replay(self._perturb)
+        self._replay(st["transient"])
+        self._transient = list(st["transient"])
+        return self
+
+    def fingerprint(self):
+        """Отпечаток ТЕКУЩЕГО состояния ядра: описание всех узлов (геометрия, силы, кики, грани — со всеми
+        возмущениями), ВЧ, энергия, излучение, срезы, кик-карты. Ключ кэшей, зависящих от состояния."""
+        import hashlib
+        D = self._be.describe()
+        h = hashlib.md5()
+        for k in sorted(D):
+            h.update(k.encode())
+            h.update(np.ascontiguousarray(np.asarray(D[k], float)).tobytes())
+        h.update(repr((self.lattice, self.sr, self.isr, self.rf, repr(float(self.design_mev)), self.nsl, self.order,
+                       sorted(self.nsl_dev.items()), sorted(self._kmaps), self.edge_order,
+                       self.rf_cavities)).encode())
+        return h.hexdigest()[:16]
+
+    def response(self, knobs, observables, **kw):
+        """Матрица отклика наблюдаемых на ручки — synchrotronsim.response.response(self, knobs, observables, **kw)."""
+        from synchrotronsim.response import response
+        return response(self, knobs, observables, **kw)
 
     def perturbed(self, kicks=(), yaws=(), vkicks=()):
         """Кольцо с несколькими возмущениями сразу: kicks=[(j, θ)] (гор.), vkicks=[(j, θ)] (верт.),
@@ -955,7 +1051,7 @@ class CppRing:
         """Добавить БАЗОВОЕ возмущение на том же кольце (сразу в ядро; переживает apply_perturb и RESET): правка
         проекта на горячую — DK/DKV/DK2/DK3 (Δk = QP·Δполе). Описание магнитов (`mags`) пересоберётся."""
         cmd = str(cmd).upper()
-        if cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3"):
+        if cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3") and cmd not in MISALIGN:
             raise ValueError(f"add_base: {cmd} не базовое возмущение")
         self._perturb.append((cmd, int(j), float(v)))
         self._be.cmd(cmd, int(j), float(v))
@@ -967,7 +1063,7 @@ class CppRing:
         новые базовые + прежние транзитные (кики коррекции сохраняются). Для ступенчатых сценариев (подъём
         секступолей при наладке), где следующий apply_perturb не должен их сбросить. Возврат self."""
         new = [(str(c).upper(), int(j), float(v)) for c, j, v in perturb]
-        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE")]
+        bad = [c for c, _, _ in new if c not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") and c not in MISALIGN]
         if bad:
             raise ValueError(f"set_base: {bad[0]} не базовое возмущение")
         tr = list(self._transient)

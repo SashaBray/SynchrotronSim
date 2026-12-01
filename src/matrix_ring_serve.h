@@ -835,6 +835,24 @@ struct RingModel {
         mags[j].phys.precache();
         pieces_stale = true;
     }
+    // Живое рассогласование: comp 0..5 = dx dy dz dyaw dpitch droll — ЗАДАТЬ компоненту (от номинала, в своей рамке
+    // элемента, как errors.py), геометрия и рамки заново; признак «та же плоскость» у стыков j и j+1 — как при сборке.
+    // Периметр, s и места резонаторов остаются номинальными (меняется только путь по сдвинутым рамкам).
+    void misalign(int j, int comp, double v) {
+        if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("DX…DROLL: нет магнита");
+        if (comp < 0 || comp > 5) throw std::runtime_error("DX…DROLL: компонента 0..5");
+        Node& nd = mags[j];
+        nd.mis[comp] = v;
+        applyMisalign(nd);
+        Settings stg;
+        for (int k = std::max(1, j); k <= std::min(j + 1, (int)mags.size() - 1); ++k) {
+            Vec3 nA = mags[k - 1].axis, nB = mags[k].axis, pA = mags[k - 1].exit, pB = mags[k].entry;
+            double gap = std::fabs(dot(nB, pA - pB));
+            double s = norm(cross(nA, nB));
+            mags[k].same_plane_as_prev = (s < stg.plane_parallel_tol) && (gap < stg.plane_same_tol_m);
+        }
+        pieces_stale = true;
+    }
     void yaw(int j, double alpha) {                  // ring_analysis.yaw_element: поворот рамок вокруг v входа
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("YAW: нет магнита");
         Node& m = mags[j];
@@ -990,6 +1008,11 @@ inline int serveRing(RingModel& R) {
                 int j; double th; is >> j >> th; R.vkick(j, th); sendText({});
             } else if (cmd == "YAW") {
                 int j; double a; is >> j >> a; R.yaw(j, a); sendText({});
+            } else if (cmd == "DX" || cmd == "DY" || cmd == "DZ" || cmd == "DYAW" || cmd == "DPITCH" || cmd == "DROLL") {
+                int j; double v; is >> j >> v;                // живое рассогласование элемента (задать компоненту)
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v");
+                int c = cmd == "DX" ? 0 : cmd == "DY" ? 1 : cmd == "DZ" ? 2 : cmd == "DYAW" ? 3 : cmd == "DPITCH" ? 4 : 5;
+                R.misalign(j, c, v); sendText({});
             } else if (cmd == "DK") {                        // транзитно изменить градиент квадруполя (для BBA)
                 int j; double dk; is >> j >> dk; R.dk(j, dk); sendText({});
             } else if (cmd == "DKV") {                       // только вертикальный градиент (фокус ИД от зазора)

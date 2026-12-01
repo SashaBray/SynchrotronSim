@@ -226,3 +226,37 @@ def save_machine(m: Machine, path: str, **kw) -> str:
 def load_machine(path: str, verify: bool = True) -> Machine:
     with open(path, "rb") as f:
         return machine_from_bytes(f.read(), source=f"document:{path}", verify=verify)
+
+
+def main(argv=None):
+    """Выгрузка машины из хранилища в файл-документ (для блокнотов, Colab, другой машины):
+
+        python -m synchrotronsim.documents export 26 sila26.ssmachine [--rev <ревизия>]
+        python -m synchrotronsim.documents info sila26.ssmachine
+    """
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m synchrotronsim.documents", description=main.__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("export", help="машина хранилища → файл-документ")
+    e.add_argument("machine", help="номер решётки (id машины в хранилище)")
+    e.add_argument("out", help="путь файла (.ssmachine)")
+    e.add_argument("--rev", default=None, help="ревизия хранилища (по умолчанию — текущая)")
+    i = sub.add_parser("info", help="что в файле-документе")
+    i.add_argument("path")
+    a = ap.parse_args(argv)
+    if a.cmd == "export":
+        from .store import open_store
+        m = open_store().machine(a.machine, rev=a.rev)
+        save_machine(m, a.out)
+        import os
+        print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → {a.out} "
+              f"({os.path.getsize(a.out) / 1e6:.2f} МБ)")
+    else:
+        m = load_machine(a.path)
+        print(f"машина {m.lattice_id}: {len(m.elements)} элементов, обмоток {len(m.instances)}, "
+              f"отпечаток {m.fingerprint[:12]}… (сверен), источник {m.source}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

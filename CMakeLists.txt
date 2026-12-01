@@ -9,22 +9,35 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # --- OpenMP (требуется для распараллеливания по частицам) ---
 find_package(OpenMP REQUIRED)
 
+# --- Сборка колеса (pip install . → scikit-build-core, pyproject.toml): только модуль расширения ---
+# scikit-build-core задаёт SKBUILD; исполняемые файлы (диффур, оптимизатор, сервер кольца) в колесо не входят —
+# библиотека работает через synchrotronsim._engine. Расширение тогда собирается всегда.
+if(DEFINED SKBUILD)
+    message(STATUS "Сборка колеса (scikit-build-core, SKBUILD=${SKBUILD}): только synchrotronsim._engine")
+    set(SS_BUILD_PYTHON ON CACHE BOOL "" FORCE)
+    set(SS_BUILD_TOOLS OFF)
+else()
+    set(SS_BUILD_TOOLS ON)
+endif()
+
 # --- Бинарники ---
 # Все реализации в *.h, поэтому здесь только .cpp с main().
-add_executable(SynchrotronTracker   src/main.cpp)
-add_executable(SynchrotronOptimizer src/optimizer.cpp)
-add_executable(MatrixTracker        src/matrix_tracker_main.cpp)   # матричное ядро (matrix_core.h)
+if(SS_BUILD_TOOLS)
+    add_executable(SynchrotronTracker   src/main.cpp)
+    add_executable(SynchrotronOptimizer src/optimizer.cpp)
+    add_executable(MatrixTracker        src/matrix_tracker_main.cpp)   # матричное ядро (matrix_core.h)
 
-foreach(target SynchrotronTracker SynchrotronOptimizer MatrixTracker)
-    target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries     (${target} PUBLIC OpenMP::OpenMP_CXX)
+    foreach(target SynchrotronTracker SynchrotronOptimizer MatrixTracker)
+        target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries     (${target} PUBLIC OpenMP::OpenMP_CXX)
 
-    if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /openmp /O2)
-    else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra -O3 -fopenmp)
-    endif()
-endforeach()
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /W4 /openmp /O2)
+        else()
+            target_compile_options(${target} PRIVATE -Wall -Wextra -O3 -fopenmp)
+        endif()
+    endforeach()
+endif()
 
 # --- Python-расширение synchrotronsim._engine (nanobind), шаг 0 docs/LIBRARY_ARCHITECTURE.md ---
 # Отдельная папка сборки, чтобы не трогать кэш build/:
@@ -33,6 +46,14 @@ endforeach()
 #   cmake --build build-py --target _engine
 # Модуль кладётся прямо в пакет synchrotronsim/ (импорт без установки).
 option(SS_BUILD_PYTHON "Собрать Python-расширение synchrotronsim._engine (nanobind)" OFF)
+# Модули корня проекта, которые ставятся в колесо рядом с пакетом: ядро кольца (ring_cpp и то, что он тянет —
+# ring_analysis, matrix_tracker, beam_injection, bip_matrix), аналитика (ring_matrix, ring_map, ring_response),
+# коррекция и LOCO (orbit_correct, orbit_infer, loco), Тушек, ошибки установки, модель ондулятора. Все лёгкие при
+# импорте (numpy, scipy); прочие модули корня — опыты и отчёты, в колесо не входят.
+set(SS_ROOT_MODULES
+    ring_cpp.py ring_analysis.py ring_matrix.py ring_map.py ring_response.py matrix_tracker.py
+    beam_injection.py bip_matrix.py orbit_correct.py orbit_infer.py loco.py touschek.py errors.py undulator_sr.py)
+list(TRANSFORM SS_ROOT_MODULES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
 if(SS_BUILD_PYTHON)
     find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
     execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
@@ -54,14 +75,24 @@ if(SS_BUILD_PYTHON)
         target_link_libraries(_engine PRIVATE OpenMP::OpenMP_CXX)
         target_compile_options(_engine PRIVATE -O3 -fopenmp)
     endif()
-    set_target_properties(_engine PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim)
+    if(DEFINED SKBUILD)
+        # колесо: модуль — в пакет synchrotronsim/ колеса; рядом, на верхний уровень site-packages, — модули
+        # корня проекта, на которых стоит библиотека (ring_cpp.CppRing и аналитика; замер импортов 2026-12-01).
+        # Python-файлы самого пакета кладёт scikit-build-core (wheel.packages в pyproject.toml).
+        install(TARGETS _engine LIBRARY DESTINATION synchrotronsim)
+        install(FILES ${SS_ROOT_MODULES} DESTINATION .)
+    else()
+        set_target_properties(_engine PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim
+            LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/synchrotronsim)
+    endif()
     message(STATUS "Python-расширение: ${Python_EXECUTABLE} (nanobind ${SS_NANOBIND_CMAKE})")
 endif()
 
 message(STATUS "OpenMP found: ${OpenMP_CXX_FOUND}")
-message(STATUS "Targets: SynchrotronTracker, SynchrotronOptimizer")
+if(SS_BUILD_TOOLS)
+    message(STATUS "Targets: SynchrotronTracker, SynchrotronOptimizer, MatrixTracker")
+endif()
 
 # workspace/ остаётся в корне проекта; .exe находит его сам через
 # findWorkspace() (см. src/main.cpp / src/optimizer.cpp).

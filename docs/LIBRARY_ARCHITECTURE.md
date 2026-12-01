@@ -911,6 +911,34 @@ MSVC — не подключён.
   CuPy (`cupyx.scipy.signal` есть fftconvolve/lfilter) — замена пространства имён массивов; не делался и не
   проверялся. Опыты — `collective_check.py`, `ions_check.py`, отчёт `collective_report.py`.
 
+### 8.22 Матрицы отклика как базовый инструмент библиотеки (2026-12-01)
+
+- `synchrotronsim.response`: `response(ring, knobs, observables, method, around, dims, step, cache)` → `Response`
+  (матрица, подписи, блоки, единицы, база, нелинейность; `pinv`/`solve`/`to_csv`); `CppRing.response(...)` —
+  то же методом кольца. Ручки и наблюдаемые — адреса в духе `synchrotronsim.addresses` (`element.<сел>.<атр>`,
+  `rf.*`, `beam.delta`, `undulator.*`, `design.*`; `orbit.*`, `obs.ebpm.*`, `optics.*`, `coupling.*`, `rdt.*`,
+  `rad.*`, `beam.emit_*`) или свои `Knob`/`Observable`. Один механизм вместо россыпи построителей
+  (`orbit_correct`, LOCO, `coupling_correct`, `first_turn`, `regulator`, `control/response.py`) — их перевод на него
+  отдельным шагом.
+- Ядро: живое рассогласование элементов — команды `DX DY DZ DYAW DPITCH DROLL` («задать» от номинала в рамке
+  элемента, как `errors.py`; узел хранит номинальный ящик `center_0/axis_0/uhat_0/vhat_0` и `mis[6]`). Без
+  пересборки, ≡ кольцу из таблиц с той же ошибкой до округления; снимок/откат ext копирует его вместе с узлами.
+- `CppRing`: `push_perturb` (доложить без RESET), `set_values` (текущие значения «задающих» команд),
+  `save_state`/`restore_state` (откат живого состояния: базовые и транзитные возмущения, ВЧ, энергия),
+  `fingerprint` (отпечаток по описанию ядра — ключ кэшей, зависящих от состояния, а не от номера решётки).
+
+### 8.23 Шаг 7, часть 1: установка пакетом, Linux и Colab (2026-12-01)
+
+- `pyproject.toml` (scikit-build-core + nanobind): `pip install .` собирает `_engine` на месте; при `SKBUILD`
+  `CMakeLists.txt` строит только модуль расширения и ставит его в `synchrotronsim/`, рядом — модули корня из
+  `SS_ROOT_MODULES` (ядро кольца и аналитика; замер импортов, тест `TestPackaging`). Перенос модулей корня в пакет
+  не делался: на `ring_cpp`/`matrix_tracker` десятки импортёров.
+- Машина — файлом-документом (`python -m synchrotronsim.documents export|info`), без таблиц `workspace`.
+- `synchrotronsim.selfcheck`: ядро без данных (линия FODO из описания прямо в `_engine.Ring` против матриц толстых
+  линз, OpenMP-пакет ≡ по одной) и кольцо из документа (частоты, отклики).
+- `notebooks/colab_quickstart.ipynb`. Осталось: проверить сборку на Linux (CI или WSL), колёса manylinux через
+  cibuildwheel (Colab ставит без компиляции), открытие репозитория.
+
 ## 9. Открытые вопросы
 
 1. **Хранение рядов:** `npz` + JSON (без зависимостей, рекомендую) или сразу HDF5/Parquet.
@@ -921,3 +949,5 @@ MSVC — не подключён.
 5. ~~Публичность кода для Colab и статей.~~ **Решено 2026-11-24:** пока библиотека только для себя, код
    откроется позже. До открытия — локальная установка `pip install -e .`; колёса, cibuildwheel и
    пример-блокнот для Colab (шаг 7) — после открытия репозитория. Архитектура от этого не меняется.
+   **2026-12-01:** `pyproject.toml`, документ машины файлом, `selfcheck` и блокнот сделаны (§8.23) — закрытый
+   репозиторий Colab клонирует по токену; колёса cibuildwheel — по-прежнему после открытия.

@@ -83,6 +83,8 @@ struct Node {
     Vec3   center, axis, uhat, vhat, entry, exit;   // «ящик» (для стыков)
     Frame  fr_in, fr_out;                            // рамки стыковки (у сектора — криволинейные)
     double theta0_0 = 0, edge1_0 = 0, edge2_0 = 0;   // исходные угол/грани изгиба (база BSCALE — живой зазор ИД)
+    Vec3   center_0, axis_0, uhat_0, vhat_0;         // номинальный «ящик» (база живых сдвигов/поворотов DX…DROLL)
+    double mis[6] = {0, 0, 0, 0, 0, 0};              // живое рассогласование в своей рамке: dx dy dz dyaw dpitch droll
     bool   cavity = false;                           // узел-резонатор пути (плоскость, кик делает трекер ВЧ)
     double cav_share = 0, s_c = 0;                   // доля напряжения, опорная дуга от старт-плоскости
     bool   kicker = false; int kick_idx = -1;        // узел-импульсный кикер (индекс в Injection::kickers)
@@ -185,6 +187,23 @@ inline void setFrames(Node& nd) {
     }
 }
 
+// Живое рассогласование элемента (DX/DY/DZ/DYAW/DPITCH/DROLL): от НОМИНАЛЬНОГО ящика, в его собственной рамке —
+// ровно как errors.perturbed_workspace: центр += dx·u + dy·v + dz·ось; повороты вокруг центра — рыскание вокруг v,
+// тангаж вокруг u, крен вокруг оси (в этом порядке, каждый — вокруг уже повёрнутой тройки); рамки заново.
+// Кольцо с живым рассогласованием ≡ собранному из таблиц с той же ошибкой (до округления углов установки).
+inline void applyMisalign(Node& nd) {
+    const double* d = nd.mis;
+    Vec3 a = nd.axis_0, u = nd.uhat_0, v = nd.vhat_0;
+    nd.center = nd.center_0 + u * d[0] + v * d[1] + a * d[2];
+    if (d[3]) { Vec3 a2 = rot(a, v, d[3]), u2 = rot(u, v, d[3]); a = a2; u = u2; }
+    if (d[4]) { Vec3 a2 = rot(a, u, d[4]), v2 = rot(v, u, d[4]); a = a2; v = v2; }
+    if (d[5]) { Vec3 u2 = rot(u, a, d[5]), v2 = rot(v, a, d[5]); u = u2; v = v2; }
+    nd.axis = a; nd.uhat = u; nd.vhat = v;
+    nd.entry = nd.center - a * (0.5 * nd.phys.Leff);
+    nd.exit  = nd.center + a * (0.5 * nd.phys.Leff);
+    setFrames(nd);
+}
+
 // ---- ОПИСАНИЕ ЛИНИИ: магниты в порядке пучка, обмотки уже сложены ------------------------------------
 // Два поставщика: readLineSpec (CSV таблиц БД — как всегда) и Python-модель Machine.elements (модуль
 // расширения, шаг 2 docs/LIBRARY_ARCHITECTURE.md). Сборка узлов buildLineFrom — одна для обоих.
@@ -285,6 +304,7 @@ inline std::vector<Node> buildLineFrom(const LineSpec& L, double design_mev, boo
         nd.entry = nd.center - nd.axis * (0.5 * Leff);
         nd.exit  = nd.center + nd.axis * (0.5 * Leff);
         nd.theta0_0 = nd.phys.theta0; nd.edge1_0 = nd.phys.edge1; nd.edge2_0 = nd.phys.edge2;
+        nd.center_0 = nd.center; nd.axis_0 = nd.axis; nd.uhat_0 = nd.uhat; nd.vhat_0 = nd.vhat;
         setFrames(nd);
         mags.push_back(nd);
     }

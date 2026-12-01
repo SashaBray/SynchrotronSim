@@ -9479,5 +9479,218 @@ class TestLocoAnalytic(unittest.TestCase):
         self.assertLess(lr["rel_m"][-1], 0.02 * lr["rel_m"][0])
 
 
+class TestResponse(unittest.TestCase):
+    """synchrotronsim.response: живое рассогласование ядра ≡ пересборке; отклик орбиты ≡ аналитике (матрицы
+    переноса); параллельно ≡ последовательно бит-в-бит; кольцо после вызова — прежнее; дисперсия, feed-down сдвига
+    квадруполя, частоты и хроматизм ≡ формулам первого порядка; проектная сила ≡ k1/Bρ; селекторы, кэш, around."""
+
+    @classmethod
+    def setUpClass(cls):
+        from synchrotronsim import response as rs
+        cls.rs = rs
+        cls.ring = rs.make_ring(26)
+        cls.idx = rs.Index(cls.ring)
+
+    def test_misalign_live_equals_rebuild(self):
+        import copy
+        import errors
+        import ring_analysis as ra
+        r0 = self.ring
+        m = r0.machine
+        kinds = list(m.elements.kind)
+        js = [next(i for i, k in enumerate(kinds) if k == want and i > 50) for want in ("quad", "sext", "dipole", "dq")]
+        D = dict(dx=50e-6, dy=-30e-6, dz=1e-4, dyaw=2e-5, dpitch=-1e-5, droll=3e-4)
+        m2 = copy.deepcopy(m)
+        E2 = m2.elements
+        for j in js:                                       # ссылка — та же ошибка в таблице (как errors.py) + сборка
+            axis, uhat, vhat = (np.asarray(v, float) for v in mt.frame(float(E2.yaw[j]), float(E2.pitch[j]),
+                                                                       float(E2.roll[j])))
+            sh = D["dx"] * uhat + D["dy"] * vhat + D["dz"] * axis
+            E2.x[j] += sh[0]; E2.y[j] += sh[1]; E2.z[j] += sh[2]
+            ax, uu, vv = axis, uhat, vhat
+            ax, uu = errors._rotate(ax, vv, D["dyaw"]), errors._rotate(uu, vv, D["dyaw"])
+            ax, vv = errors._rotate(ax, uu, D["dpitch"]), errors._rotate(vv, uu, D["dpitch"])
+            uu, vv = errors._rotate(uu, ax, D["droll"]), errors._rotate(vv, ax, D["droll"])
+            E2.yaw[j], E2.pitch[j], E2.roll[j] = errors._angles_from_frame(ax, uu)
+        ref = self.rs.make_ring(m2)
+        live = r0.clone()
+        self.addCleanup(live.close); self.addCleanup(ref.close)
+        live.apply_perturb(dxs=[(j, D["dx"]) for j in js], dys=[(j, D["dy"]) for j in js],
+                           dzs=[(j, D["dz"]) for j in js], dyaws=[(j, D["dyaw"]) for j in js],
+                           dpitches=[(j, D["dpitch"]) for j in js], drolls=[(j, D["droll"]) for j in js])
+        co = ra.closed_orbit(live)
+        p = co + np.array([1e-4, 0, -5e-5, 0, 0, 1e-3])
+        self.assertLess(np.max(np.abs(live.track_elements([p])[0] - ref.track_elements([p])[0])[:, :4]), 1e-12)
+        self.assertLess(np.max(np.abs(co - ra.closed_orbit(ref))), 1e-10)
+        self.assertGreater(np.max(np.abs(co[:4])), 1e-6)   # рассогласование заметно двигает орбиту
+        self.assertEqual(live.set_values()[("DROLL", js[0])], D["droll"])
+        live.apply_perturb()                               # снять — номинал бит-в-бит
+        self.assertTrue(np.array_equal(live.track_elements([p])[0], r0.track_elements([p])[0]))
+
+    def test_orbit_analytic_parallel_restore(self):
+        ring = self.ring
+        kick = [j for j, k in enumerate(ring.kinds) if k == "kicker"][:4]
+        knobs = [f"element.#{j}.hkick" for j in kick] + [f"element.#{kick[0]}.vkick"]
+        p = np.array([1e-4, 0, -5e-5, 0, 0, 1e-3])
+        before = ring.track_elements([p])[0]
+        Rc = self.rs.response(ring, knobs, ["obs.ebpm.x", "obs.ebpm.y"], workers=3)
+        Ra = self.rs.response(ring, knobs, ["obs.ebpm.x", "obs.ebpm.y"], method="analytic")
+        Rs = self.rs.response(ring, knobs, ["obs.ebpm.x", "obs.ebpm.y"], workers=1)
+        self.assertTrue(np.array_equal(Rc.matrix, Rs.matrix))                 # параллельно ≡ последовательно
+        sc = np.max(np.abs(Ra.matrix))
+        self.assertLess(np.max(np.abs(Rc.matrix - Ra.matrix)) / sc, 3e-5)    # центральная: h² + шум орбиты
+        R4 = self.rs.response(ring, knobs, ["obs.ebpm.x", "obs.ebpm.y"], method="fd4", step=1e-5)
+        self.assertLess(np.max(np.abs(R4.matrix - Ra.matrix)) / sc, 3e-6)    # 4-й порядок: только шум
+        self.assertEqual(Ra.info["evaluations"], 0)                           # все столбцы — аналитика
+        self.assertEqual(Rc.matrix.shape, (2 * len(self.idx.monitors()), len(knobs)))
+        self.assertTrue(np.array_equal(ring.track_elements([p])[0], before))   # кольцо — прежнее
+        self.assertTrue(Rc.rows[0].startswith("obs.ebpm.x@SP01."))
+        u = Rc.solve(Rc.matrix[:, 1] * 2e-6)                                   # МНК находит ручку
+        self.assertAlmostEqual(u[1], 2e-6, delta=1e-9)
+
+    def test_dispersion_feeddown_design(self):
+        import ring_analysis as ra
+        ring = self.ring
+        tw = ra.twiss(ring)
+        mon = self.idx.monitors()
+        Rd = self.rs.response(ring, ["beam.delta"], ["orbit.x@BPM"])
+        eta = tw["etax"][mon]
+        self.assertLess(np.max(np.abs(Rd.matrix[:, 0] - eta)) / np.max(np.abs(eta)), 1e-5)
+        q = self.idx.select("und_QF1A")[0][3]
+        m = ring.mags[q]
+        Rs = self.rs.response(ring, [f"element.#{q}.dx", f"element.#{q}.hkick"], ["obs.ebpm.x"], method="fd4",
+                              step=1e-5)
+        k1l = float(m.k1) * float(m.L)                     # сдвиг на dx ≡ кик K1L·dx (feed-down)
+        np.testing.assert_allclose(Rs.matrix[:, 0], k1l * Rs.matrix[:, 1], rtol=0, atol=2e-5 * np.max(np.abs(Rs.matrix[:, 0])))
+        iid = str(ring.machine.elements.instance_id[q])
+        # проектная сила — ячейка БД на суррогатной энергии: ядро собирает k1 = QP·mat_G (QP ≈ −84,9, не 1/Bρ
+        # проектной энергии). Сверка с самим ядром: кольцо из машины с изменённой ячейкой mat_G
+        import copy
+        qp = float(mt.QP)
+        m2 = copy.deepcopy(ring.machine)
+        m2.elements.mat_G[q] += 1e-5
+        m2.elements.mat_Gv[q] += 1e-5
+        r2 = self.rs.make_ring(m2); self.addCleanup(r2.close)
+        self.assertAlmostEqual(float(r2.mags[q].k1) - float(m.k1), qp * 1e-5, delta=1e-12)
+        Rg = self.rs.response(ring, [f"design.{iid}.mat_G", f"element.#{q}.k1"], ["optics.nux", "optics.nuy"],
+                              step={f"design.{iid}.mat_G": 1e-3 / abs(qp), "k1": 1e-3})   # те же точки Δk = ±10⁻³
+        np.testing.assert_allclose(Rg.matrix[:, 0], qp * Rg.matrix[:, 1], rtol=1e-9)
+
+    def test_tunes_chroma_first_order(self):
+        import math
+        from synchrotronsim import rdt
+        ring = self.ring
+        R = self.rs.response(ring, ["element.und_QF1A.k1", "element.und_QD2A.k1", "element.und_SF2A.k2"],
+                             ["optics.nux", "optics.nuy", "optics.xi_x", "optics.xi_y"])
+        opt = rdt.node_optics(ring, nodes=8)
+
+        def s(fam, f):
+            js = set(self.idx.select(fam)[0])
+            mk = np.array([e in js for e in opt["elem"]])
+            return float(np.sum(f(mk) * opt["w"][mk]))
+        for c, fam in enumerate(("und_QF1A", "und_QD2A")):      # Δν = ±Σβ·Δk1·L/4π
+            self.assertAlmostEqual(R.matrix[0, c] / (s(fam, lambda mk: opt["betax"][mk]) / (4 * math.pi)), 1, delta=2e-4)
+            self.assertAlmostEqual(R.matrix[1, c] / (-s(fam, lambda mk: opt["betay"][mk]) / (4 * math.pi)), 1, delta=2e-4)
+        xi_x = s("und_SF2A", lambda mk: opt["etax"][mk] * opt["betax"][mk]) / (4 * math.pi)
+        xi_y = -s("und_SF2A", lambda mk: opt["etax"][mk] * opt["betay"][mk]) / (4 * math.pi)
+        self.assertAlmostEqual(R.matrix[2, 2] / xi_x, 1, delta=2e-3)          # Δξ = ±Σηβ·Δk2·L/4π
+        self.assertAlmostEqual(R.matrix[3, 2] / xi_y, 1, delta=2e-3)
+        self.assertEqual(R.nonlinearity.shape, (4, 3))
+
+    def test_selectors_cache_around(self):
+        import tempfile, shutil
+        rs, ring, idx = self.rs, self.ring, self.idx
+        from control import bpm_map
+        self.assertEqual(idx.names, [e["name"] for e in bpm_map.magnet_entries(ring, bpm_map.DEFAULT_SP[26])])
+        fam = idx.select("und_QF1A")[0]
+        names = rs.expand(ring, "element.und_QF1A[*].k1")
+        self.assertEqual(len(names), len(fam))
+        self.assertEqual(idx.select(names[2][len("element."):-len(".k1")])[0], [fam[2]])
+        self.assertEqual(idx.select(f"#{fam[0]}")[0], [fam[0]])
+        self.assertEqual(sorted(idx.select("fam:und_DL1A")[0]),
+                         sorted(j for j, d in enumerate(idx.devs) if d.startswith("und_DL1A_")))
+        self.assertEqual(idx.select("kind:monitor")[0], list(idx.monitors()))
+        self.assertEqual(idx.select("und_SF*")[0], [j for j, d in enumerate(idx.devs) if d.startswith("und_SF")])
+        iid = str(ring.machine.elements.instance_id[fam[0]])
+        self.assertEqual(idx.select(f"inst:{iid}")[0], [fam[0]])
+        with self.assertRaises(ValueError):
+            rs.response(ring, ["element.und_QF1A.k9"], ["optics.nux"])
+        with self.assertRaises(ValueError):
+            rs.response(ring, ["element.und_QF1A.k1", "element.und_QF1A.k1"], ["optics.nux"])
+        with self.assertRaises(ValueError):
+            rs.response(ring, ["rf.freq"], ["optics.nux"])                     # кольцо без ВЧ
+        d = tempfile.mkdtemp(prefix="ss_resp_"); self.addCleanup(shutil.rmtree, d, True)
+        old = rs.CACHE_DIR; rs.CACHE_DIR = d; self.addCleanup(setattr, rs, "CACHE_DIR", old)
+        knob = f"element.#{fam[0]}.k1"
+        R1 = rs.response(ring, [knob], ["obs.ebpm.x"], cache=True)
+        R2 = rs.response(ring, [knob], ["obs.ebpm.x"], cache=True)
+        self.assertIn("cached", R2.info); self.assertTrue(np.array_equal(R1.matrix, R2.matrix))
+        ring.set_kicks(kicks=[(fam[0], 2e-4)])             # орбита в квадруполе — отклик на k1 есть только около неё
+        self.addCleanup(ring.apply_perturb)
+        Rc = rs.response(ring, [knob], ["obs.ebpm.x"], around="current", cache=True)
+        Rn = rs.response(ring, [knob], ["obs.ebpm.x"], around="clean")
+        self.assertNotIn("cached", Rc.info)                # другое состояние ядра — другой отпечаток
+        self.assertGreater(np.max(np.abs(Rc.matrix)), 100 * np.max(np.abs(Rn.matrix)))
+        self.assertEqual(ring.set_values()[("KICK", fam[0])], 2e-4)   # кик пережил вызов
+
+
+class TestPackaging(unittest.TestCase):
+    """Установка пакетом (pip install . → scikit-build-core, Linux/Colab): самопроверка ядра без данных, список
+    модулей корня в колесе покрывает импорты библиотеки, документ машины выгружается и читается, pyproject.toml цел."""
+
+    ROOT = os.path.dirname(os.path.abspath(__file__))
+
+    def _wheel_modules(self):
+        import re
+        txt = open(os.path.join(self.ROOT, "CMakeLists.txt"), encoding="utf-8").read()
+        body = re.search(r"set\(SS_ROOT_MODULES(.*?)\)", txt, re.S).group(1)
+        return {t[:-3] for t in body.split() if t.endswith(".py")}
+
+    def test_selfcheck_engine(self):
+        from synchrotronsim import selfcheck
+        out = selfcheck.check_engine(verbose=False)
+        self.assertLess(out["fodo_vs_matrices"], 1e-6)
+        self.assertTrue(out["openmp_bitwise"])
+
+    def test_wheel_module_list_covers_imports(self):
+        import subprocess
+        mods = self._wheel_modules()
+        for mname in mods:
+            self.assertTrue(os.path.exists(os.path.join(self.ROOT, mname + ".py")), mname)
+        code = ("import os, sys; root = sys.argv[1]; sys.path.insert(0, root)\n"
+                "import synchrotronsim, synchrotronsim.response, synchrotronsim.selfcheck, synchrotronsim.documents\n"
+                "import synchrotronsim.rdt, synchrotronsim.coupling, synchrotronsim.spectral, synchrotronsim.drivers\n"
+                "import ring_cpp, ring_analysis, ring_matrix, ring_map, ring_response, loco, touschek, errors, undulator_sr\n"
+                "print(' '.join(sorted(os.path.basename(m.__file__)[:-3] for m in list(sys.modules.values())\n"
+                "      if getattr(m, '__file__', None) and os.path.dirname(os.path.abspath(m.__file__)) == root)))")
+        r = subprocess.run([sys.executable, "-c", code, self.ROOT], capture_output=True, text=True, encoding="utf-8",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        loaded = set(r.stdout.split())
+        self.assertFalse(loaded - mods, f"модули корня вне колеса (SS_ROOT_MODULES): {sorted(loaded - mods)}")
+
+    def test_machine_document_cli(self):
+        import tempfile, shutil, io, contextlib
+        from synchrotronsim import documents
+        from synchrotronsim.store import open_store
+        d = tempfile.mkdtemp(prefix="ss_doc_"); self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "m26.ssmachine")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(documents.main(["export", "26", p]), 0)
+            self.assertEqual(documents.main(["info", p]), 0)
+        m = documents.load_machine(p)
+        self.assertEqual(m.fingerprint, open_store().machine(26).fingerprint)
+        self.assertTrue(str(m.source).startswith("document:"))
+
+    def test_pyproject(self):
+        import tomllib
+        with open(os.path.join(self.ROOT, "pyproject.toml"), "rb") as f:
+            pp = tomllib.load(f)
+        self.assertEqual(pp["build-system"]["build-backend"], "scikit_build_core.build")
+        self.assertTrue(any(r.startswith("nanobind") for r in pp["build-system"]["requires"]))
+        self.assertEqual(pp["tool"]["scikit-build"]["wheel"]["packages"], ["synchrotronsim"])
+        self.assertIn("numpy>=1.24", pp["project"]["dependencies"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
