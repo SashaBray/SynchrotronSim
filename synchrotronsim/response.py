@@ -90,8 +90,9 @@ ELEMENT_ATTRS = {
     "dyaw": (1e-4, "рад"), "dpitch": (1e-4, "рад"), "droll": (1e-3, "рад"),
     "fse": (1e-4, ""), "scale": (1e-3, ""), "bscale": (1e-3, ""),
 }
-_ADD_CMD = {"k1": "DK", "k1v": "DKV", "ks": "DSK", "k2": "DK2", "k3": "DK3"}
-_MIS_CMD = {"dx": "DX", "dy": "DY", "dz": "DZ", "dyaw": "DYAW", "dpitch": "DPITCH", "droll": "DROLL"}
+from .knobs import ADD_CHANNELS as _ADD_CH, SET_CHANNELS as _SET_CH          # каналы ядра — одна таблица с живыми ручками
+_ADD_CMD = {a: c for a, (c, _col) in _ADD_CH.items()}
+_MIS_CMD = {a: _SET_CH[a][0] for a in ("dx", "dy", "dz", "dyaw", "dpitch", "droll")}
 RF_ATTRS = {"freq": (1.0, "Гц"), "volt": (1e-2, "МВ"), "phase": (1e-2, "°")}
 UND_ATTRS = {"gap": (1e-2, "мм"), "field": (1e-4, "")}
 # Проектные силы БД заданы на суррогатной энергии трекинга (γ ≈ 7, память energy-convention-surrogate-gamma): ядро

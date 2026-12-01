@@ -9638,6 +9638,71 @@ class TestResponse(unittest.TestCase):
         self.assertEqual(ring.set_values()[("KICK", fam[0])], 2e-4)   # кик пережил вызов
 
 
+class TestKnobs(unittest.TestCase):
+    """Живые ручки `ring.knob(...)` (synchrotronsim.knobs, §4.4): get/set/add/reset векторно, без пересборки;
+    аддитивные каналы считают приращение от описания ядра, «задающие» — от set_values; поза ≡ apply_perturb."""
+
+    @classmethod
+    def setUpClass(cls):
+        from synchrotronsim import response as rs
+        cls.rs = rs
+        cls.ring = rs.make_ring(26)
+
+    def tearDown(self):
+        self.ring.apply_perturb()
+
+    def test_element_k1_vector_and_family(self):
+        import time as _t
+        r = self.ring
+        k = r.knob("element.und_QF1A[*].k1")
+        base = k.get().copy()
+        self.assertEqual(len(k), len(self.rs.Index(r).select("und_QF1A")[0]))
+        t = base * (1 + 1e-3 * np.arange(len(k)) / len(k))
+        k.set(t)
+        np.testing.assert_allclose(r.describe()["k1"][k.members], t, rtol=1e-15)
+        k.add(2e-3)
+        np.testing.assert_allclose(k.get(), t + 2e-3, rtol=1e-15)
+        k.reset()
+        np.testing.assert_allclose(k.get(), base, rtol=1e-15)
+        fam = r.knob("act.quad.und_QF1A.dk")                     # адрес контура: приращение семейства
+        self.assertTrue(fam.relative)
+        fam.set(1e-3)
+        np.testing.assert_allclose(r.describe()["k1"][fam.members] - base, 1e-3, rtol=1e-9)
+        r.apply_perturb()                                        # чистое кольцо — эталон киков ниже с RESET
+        c = r.knob("element.kind:kicker.hkick")                  # все корректоры — вектор киков
+        v = np.linspace(-1e-5, 1e-5, len(c))
+        t0 = _t.perf_counter(); c.set(v); dt = _t.perf_counter() - t0
+        np.testing.assert_array_equal(c.get(), v)
+        self.assertLess(dt, 0.5, f"{len(c)} киков — {dt:.3f} с")
+        ref = r.clone(); self.addCleanup(ref.close)
+        ref.apply_perturb(kicks=list(zip(c.members.tolist(), v.tolist())))
+        p = np.array([1e-4, 0, -5e-5, 0, 0, 1e-3])
+        np.testing.assert_array_equal(r.track_elements([p])[0], ref.track_elements([p])[0])
+        self.assertEqual(r.knob("act.corr.003.vkick").members.tolist(), [c.members[3]])
+
+    def test_pose_rf_undulator(self):
+        r = self.ring
+        q = self.rs.Index(r).select("und_QD2A")[0][:3]
+        k = r.knob(f"element.#{q[0]}.droll")
+        k.set(2e-4)
+        ref = r.clone(); self.addCleanup(ref.close)
+        ref.apply_perturb(drolls=[(q[0], 2e-4)])
+        p = np.array([1e-4, 0, -5e-5, 0, 0, 1e-3])
+        np.testing.assert_array_equal(r.track_elements([p])[0], ref.track_elements([p])[0])
+        self.assertEqual(k.get()[0], 2e-4)
+        g = r.knob("undulator.und_01.gap")
+        self.assertAlmostEqual(float(g.get()[0]), 5.0, delta=1e-9)
+        g.set(8.0)
+        self.assertAlmostEqual(float(g.get()[0]), 8.0, delta=1e-6)
+        self.assertLess(r.set_values()[("BSCALE", g.poles[0])], 1.0)    # шире зазор — слабее поле
+        rr = self.rs.make_ring(26, rf=True); self.addCleanup(rr.close)
+        f = rr.knob("rf.freq", relative=True)
+        f.set(10.0)
+        self.assertAlmostEqual(rr.rf_frequency() - f._base[0], 10.0, delta=1e-6)
+        with self.assertRaises(ValueError):
+            r.knob("rf.freq")                                    # кольцо без ВЧ
+
+
 class TestScreenVideo(unittest.TestCase):
     """Запись экранов в прогон (control.screens): подписка `screen.<id>` в пакетном прогоне — кадр на окно,
     артефакт с кадрами и спектрами, анимация GIF, ряды E₁/зазора; у кокпита Runner берёт готовые фоновые кадры

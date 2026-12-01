@@ -1001,6 +1001,12 @@ class CppRing:
         self._transient = list(st["transient"])
         return self
 
+    def describe(self):
+        """Описание узлов ядра в ТЕКУЩЕМ состоянии (со всеми возмущениями): {столбец: массив} — DESCRIBE_COLS
+        (центры, оси, рамки, Leff, θ0, k1, k1v, k2, k3, ks, hkick, vkick, грани, флаги…). Один вызов ядра, без
+        сборки Python-описания кольца (`mags`) — для живых ручек (synchrotronsim.knobs)."""
+        return self._be.describe()
+
     def fingerprint(self):
         """Отпечаток ТЕКУЩЕГО состояния ядра: описание всех узлов (геометрия, силы, кики, грани — со всеми
         возмущениями), ВЧ, энергия, излучение, срезы, кик-карты. Ключ кэшей, зависящих от состояния."""
@@ -1014,6 +1020,11 @@ class CppRing:
                        sorted(self.nsl_dev.items()), sorted(self._kmaps), self.edge_order,
                        self.rf_cavities)).encode())
         return h.hexdigest()[:16]
+
+    def knob(self, spec, relative=None):
+        """Живая ручка по адресу — synchrotronsim.knobs.knob(self, spec): get/set/add/reset векторно, без RESET."""
+        from synchrotronsim.knobs import knob
+        return knob(self, spec, relative=relative)
 
     def response(self, knobs, observables, **kw):
         """Матрица отклика наблюдаемых на ручки — synchrotronsim.response.response(self, knobs, observables, **kw)."""

@@ -2607,6 +2607,23 @@ rs.expand(ring, "element.und_QF1A[*].k1")        # какие столбцы п�
 Прежний построитель `control/response.py` (контуры кокпита, `RingModel`) остаётся; новый — общий инструмент
 библиотеки, на него можно переводить `orbit_correct`, LOCO, `coupling_correct`, первый оборот.
 
+**Живые ручки `ring.knob(...)`** (`synchrotronsim.knobs`, 2026-12-01). Адрес разрешается в ручку один раз; значения
+ставятся векторно, на месте, без пересборки (транзитные команды ядра — следующий `apply_perturb` их сбросит):
+
+```python
+k = ring.knob("element.und_QF1A[*].k1")     # вектор по элементам (адреса и селекторы — как у response)
+k.get(); k.set(v); k.add(dv); k.reset()      # скаляр ставится всем; reset — к значениям при создании
+c = ring.knob("element.kind:kicker.hkick")   # все корректоры: 120 киков одним вызовом — миллисекунды
+ring.knob("rf.freq"); ring.knob("undulator.und_01.gap"); ring.knob("element.#55.droll")
+ring.knob("act.quad.und_QF1A.dk")            # адрес контура: приращение силы семейства (relative)
+```
+
+Аддитивные каналы (k1, k1v, ks, k2, k3) ставят приращение к текущей силе из описания ядра (`CppRing.describe()` —
+один вызов, без сборки Python-описания кольца); «задающие» (кики, поза dx…droll, fse, bscale) — значение. Кики
+вектором ≡ `apply_perturb(kicks=…)` бит-в-бит; поза ≡ `apply_perturb(drolls=…)`; зазор ондулятора ставится и
+читается (обратная модель K(зазор)). Матрицы отклика берут каналы из той же таблицы (`knobs.ADD_CHANNELS`,
+`SET_CHANNELS`). Контуры кокпита (`control`) пока применяют актуаторы своим кодом — по тем же каналам ядра.
+
 ### Linux и Google Colab: установка пакетом с C++-ядром (`pyproject.toml`, `synchrotronsim.selfcheck`)
 
 Библиотека ставится как пакет, C++-ядро `synchrotronsim._engine` собирается на месте из исходников (Linux — gcc

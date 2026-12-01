@@ -338,6 +338,10 @@ r2 = ring.clone()                       # копия для параллельн
 - Адрес `element.QF1A_03.k1` или `act.quad.QF1A.dk` переводится в дескриптор ручки один раз, при подписке.
 - Ручки — единственный путь, которым живое состояние доски попадает в движок. `Arbiter.combine` →
   `Limits.apply` → `knob.set`.
+- **Сделано 2026-12-01:** `synchrotronsim.knobs` + `CppRing.knob(addr)` — `ElementKnob` (все каналы, включая позу
+  DX…DROLL в ядре), `RfKnob`, `UndulatorKnob`; адреса `element.<сел>.<атр>`, `rf.*`, `undulator.*`, `act.quad|sext|
+  oct.<сем>.dk*`, `act.corr.NNN.*`; `CppRing.describe()` — силы из ядра одним вызовом. Не сделано: перевод
+  plant'ов `control` на `knob.set` (они ставят те же команды ядра своим кодом).
 
 ### 4.5 Пакетные вызовы, мониторы, время внутри движка
 
