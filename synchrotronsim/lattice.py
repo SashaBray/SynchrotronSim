@@ -316,6 +316,44 @@ class Lattice:
                                label=f"lattice:{self.name}:{h[:16]}")
         return rep.machine(int(lattice_id))
 
+    def magnets(self) -> List[Element]:
+        """Элементы, ставшие магнитами Machine (без дрейфов и резонаторов): индекс j — номер элемента ядра."""
+        return [e for e in self.elements if e.kind not in ("drift", "cavity")]
+
+    def apply_match(self, result, deltas: Optional[Dict[str, float]] = None) -> "Lattice":
+        """Перенести найденные подгонкой (`synchrotronsim.match`) приращения в элементы решётки. Ручки —
+        `element.<тип>.<атр>` (все элементы типа) или `element.#j.<атр>` (магнит j); атрибуты: k1, k2, k3, b<n>/a<n>
+        (мультиполь MAD-X), hkick, vkick. Приращения — в тех же нормированных единицах, что силы элементов.
+        Элементы одного типа — общие объекты в списке (cell * n), поэтому меняются вместе, как семейство."""
+        import re as _re
+        d = dict(deltas if deltas is not None else result.deltas)
+        mags = self.magnets()
+        for name, dv in d.items():
+            m = _re.fullmatch(r"element\.(.+)\.([A-Za-z_]\w*)", name)
+            if not m:
+                raise ValueError(f"ручка {name}: в решётку переносятся только element.<тип|#j>.<атр>")
+            sel, attr = m.group(1), m.group(2)
+            if sel.startswith("#"):
+                targets = [mags[int(sel[1:])]]
+            else:
+                targets = list({id(e): e for e in mags if e.dev == sel}.values())
+                if not targets:
+                    raise ValueError(f"ручка {name}: элементов типа {sel} в решётке нет")
+            for e in targets:
+                mp = _re.fullmatch(r"([ba])(\d+)", attr)
+                if attr in ("k1", "k2", "k3", "hkick", "vkick"):
+                    setattr(e, attr, getattr(e, attr) + float(dv))
+                elif mp:
+                    n = int(mp.group(2))
+                    if mp.group(1) == "b" and n in (1, 2, 3) and e.L > 0:
+                        setattr(e, f"k{n}", getattr(e, f"k{n}") + float(dv))
+                    else:
+                        tab = e.knl if mp.group(1) == "b" else e.ksl
+                        tab[n] = tab.get(n, 0.0) + float(dv)
+                else:
+                    raise ValueError(f"ручка {name}: атрибут {attr} в решётку не переносится")
+        return self
+
     def save(self, path: str, lattice_id: int = 900, **kw) -> str:
         """Документ машины `.ssmachine` (synchrotronsim.documents) — для Colab/Linux и хранилища ревизий."""
         from .documents import save_machine

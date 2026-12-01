@@ -10579,5 +10579,50 @@ class TestExperimentToml(unittest.TestCase):
         self.assertEqual(Experiment.from_file(h.to_toml(os.path.join(tmp, "h.toml"))).to_dict(), h.to_dict())
 
 
+class TestMatch(unittest.TestCase):
+    """Подгонка решётки (synchrotronsim.match): частоты FODO из конструктора — до 1e-10 за несколько итераций;
+    частоты и хроматизм вместе (секступоли на орбите-невязке интегратора сдвигают частоты — потому вместе);
+    остановка на шумовом полу хроматизма; пределы ручек; перенос в решётку ≡ живому кольцу."""
+
+    @staticmethod
+    def _fodo():
+        from synchrotronsim import lattice as lt
+        qf = lt.Quad("QF", 0.3, k1=1.0); qd = lt.Quad("QD", 0.3, k1=-1.0)
+        sf = lt.Sext("SF", 0.1, k2=0.0); sd = lt.Sext("SD", 0.1, k2=0.0)
+        b = lt.Bend("B", 1.0, angle=2 * math.pi / 32)
+        cell = [qf, lt.Drift(0.2), sf, lt.Drift(0.2), b, lt.Drift(0.5), qd, lt.Drift(0.2), sd, lt.Drift(0.2), b,
+                lt.Drift(0.5)]
+        return lt.Lattice("FODO", cell * 16, energy_mev=1000.0), qf, sf
+
+    def test_tunes_chroma_apply_and_limits(self):
+        import ring_cpp as rc
+        from synchrotronsim import match
+        lat, qf, sf = self._fodo()
+        r = rc.CppRing(machine=lat.machine(930), backend="ext", radiation="off", apertures=None)
+        self.addCleanup(r.close)
+        res = match.match(r, ["element.QF.k1", "element.QD.k1"], {"optics.nux": 4.30, "optics.nuy": 4.20})
+        self.assertTrue(res.converged, res.summary())
+        self.assertLessEqual(res.iterations, 10)
+        both = match.match(r, ["element.QF.k1", "element.QD.k1", "element.SF.k2", "element.SD.k2"],
+                           {"optics.nux": 4.30, "optics.nuy": 4.20, "optics.xi_x": 0.5, "optics.xi_y": 0.5})
+        self.assertTrue(both.converged or both.stalled, both.summary())
+        v = match.values(r, ["optics.nux", "optics.nuy", "optics.xi_x", "optics.xi_y"])
+        self.assertAlmostEqual(float(v["optics.nux"][0]), 4.30, delta=1e-7)
+        self.assertAlmostEqual(float(v["optics.xi_x"][0]), 0.5, delta=1e-5)
+        k1_0 = qf.k1
+        lat.apply_match(res).apply_match(both)
+        self.assertAlmostEqual(qf.k1, k1_0 + res.deltas["element.QF.k1"] + both.deltas["element.QF.k1"], delta=1e-15)
+        r2 = rc.CppRing(machine=lat.machine(931), backend="ext", radiation="off", apertures=None)
+        self.addCleanup(r2.close)
+        D, D2 = r.describe(), r2.describe()
+        np.testing.assert_allclose(D2["k1"], D["k1"], atol=1e-13)            # решётка ≡ живому кольцу
+        np.testing.assert_allclose(D2["k2"], D["k2"], atol=1e-12)
+        r.apply_perturb()                                                  # подгонка — транзитно: RESET снимает
+        lim = match.match(r, ["element.QF.k1", "element.QD.k1"], {"optics.nux": 4.30, "optics.nuy": 4.20},
+                          limits={"element.QF.k1": (-0.05, 0.05)})
+        self.assertLessEqual(abs(lim.deltas["element.QF.k1"]), 0.05 + 1e-15)
+        self.assertFalse(lim.converged)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
