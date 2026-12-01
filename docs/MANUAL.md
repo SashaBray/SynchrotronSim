@@ -278,8 +278,12 @@ db2 = ss.open_db(overlay=ws_dir)       # ws_dir — папка errors.perturbed_
 Магниты `m.elements` совпадают с `matrix_tracker.build_line` бит-в-бит (склейка обмоток по совпадающим
 строкам x, y, z; фолбэки L_eff/kind/n_slices на тип; `mat_Gv` пусто ⇒ `mat_G`); `n_slices = 0` — «из
 настроек опыта». В модели СИ (экраны мм/мрад → м/рад, `rot_*_deg` → рад, `field_pct` → доля); `arg_val` «-»
-и пустые ячейки — NaN. Паспорт установки (`m.meta`: энергия, ВЧ, суперпериоды) — из
-`synchrotronsim/machines.py` (бывший `facility_report.LATTICE_INFO`; правьте там). Тест — `TestDataModel`.
+и пустые ячейки — NaN. Паспорт установки (`m.meta`: энергия, ВЧ, суперпериоды) — из таблицы
+`workspace/tables/machines.csv` (`lattice_id;label;energy_mev;rf_volt_mv;rf_harmonic;superperiods;x_probe_mm;
+y_probe_mm;d_probe_pct;loss_m`, учитывает overlay; правьте там — у решётки 27 строки пока нет), иначе встроенные
+значения `synchrotronsim/machines.py` (чистая копия репозитория без таблицы). Порядок обхода — `instance_id` как
+целое; `prev_instance_id`/`next_instance_id` связности, если заданы, обязаны с ним совпадать — иначе загрузка
+отказывает. Тесты — `TestDataModel`, `TestPassportTableAndOrder`.
 
 ### Мультиполи любого порядка и скью-компоненты (`multipoles.csv`, столбцы `mat_Bs/Gs/Ss/Os`)
 

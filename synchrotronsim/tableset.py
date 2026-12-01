@@ -93,7 +93,7 @@ def lattices_in(folder: str) -> List[int]:
 
 
 def machine_slice(folder: str, lattice_id) -> Dict[str, Any]:
-    """Срез машины из рабочей копии: строки её решётки во всех таблицах машины (+ паспорт из machines.py)."""
+    """Срез машины из рабочей копии: строки её решётки во всех таблицах машины (+ паспорт: machines.csv, иначе machines.py)."""
     from .machines import LATTICE_INFO
     tb = tables_dir(folder)
     lat = str(int(lattice_id))
@@ -110,7 +110,8 @@ def machine_slice(folder: str, lattice_id) -> Dict[str, Any]:
                                                             and r[i] == lat]}
     if not tables.get("lattice_configs", {}).get("rows"):
         raise KeyError(f"решётки {lat} нет в {tb}")
-    info = LATTICE_INFO.get(int(lat))
+    from .machines import load_table
+    info = load_table(os.path.join(tb, "machines.csv")).get(int(lat)) or LATTICE_INFO.get(int(lat))   # таблица главнее
     return {"format": SLICE_FORMAT, "kind": "machine", "id": lat, "tables": tables,
             "passport": {k: (list(v) if isinstance(v, tuple) else v) for k, v in info.items()} if info else None}
 

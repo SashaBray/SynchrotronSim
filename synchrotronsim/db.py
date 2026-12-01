@@ -208,7 +208,7 @@ class Repository:
     # ------------------------------------------------------------------------------------------ установка
     _MACHINE_TABLES = ("lattice_configs", "element_connectivity", "hardware_library", "element_transforms",
                        "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens",
-                       "apertures", "multipoles")
+                       "apertures", "multipoles", "machines")
     _machines: Dict[tuple, tuple] = {}                 # (папки, решётка) → (подпись таблиц, Machine) — на процесс
     _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
     OV_MACHINES_MAX = 2
@@ -251,8 +251,12 @@ class Repository:
         conf = {lc.cell(r, "instance_id"): r for r in lc.where("lattice_id", lat)}
         if not conf:
             raise KeyError(f"решётки {lat} нет в {lc.path}")
-        order = [cn.cell(r, "instance_id") for r in cn.where("lattice_id", lat)]
+        cn_rows = cn.where("lattice_id", lat)
+        order = [cn.cell(r, "instance_id") for r in cn_rows]
         order.sort(key=int)                                       # порядок обхода — instance_id как целое
+        check_connectivity(lat, order, {cn.cell(r, "instance_id"): (cn.cell(r, "prev_instance_id").strip(),
+                                                                    cn.cell(r, "next_instance_id").strip())
+                                        for r in cn_rows}, cn.path)
         missing = [i for i in order if i not in conf]
         if missing:
             raise ValueError(f"решётка {lat}: в element_connectivity есть instance_id без строки lattice_configs: "
@@ -409,13 +413,32 @@ class Repository:
                 tilt_v=g("tilt_v_mrad") * mrad, roll=g("roll_mrad") * mrad))
         return tuple(out)
 
-    @staticmethod
-    def _meta(lat: int) -> Optional[MachineMeta]:
-        from .machines import LATTICE_INFO
+    def _meta(self, lat: int) -> Optional[MachineMeta]:
+        """Паспорт: строка таблицы `machines` (с учётом overlay), иначе встроенный (synchrotronsim.machines)."""
+        from .machines import LATTICE_INFO, info_from_row
+        t = self.table("machines", required=False)
+        rows = t.where("lattice_id", str(int(lat)))
+        if rows:
+            return _meta_from_info(info_from_row(lambda c, r=rows[0]: t.cell(r, c)))
         inf = LATTICE_INFO.get(lat)
         if not inf:
             return None
         return _meta_from_info(inf)
+
+
+def check_connectivity(lat, order: Sequence[str], links: Dict[str, tuple], where: str = "element_connectivity"):
+    """Порядок обхода — instance_id как целое (единственный источник); prev/next связности, если заданы, обязаны
+    с ним совпадать (у кольца последний ссылается на первый, у линии — пусто). Расхождение — ошибка: иначе таблица
+    молча описывала бы другую решётку, чем трекают ядра (docs/LIBRARY_ARCHITECTURE.md §7.2)."""
+    n = len(order)
+    for k, iid in enumerate(order):
+        prv, nxt = links.get(iid, ("", ""))
+        if nxt and nxt != order[(k + 1) % n]:
+            raise ValueError(f"решётка {lat}: у {iid} next_instance_id = {nxt}, а по порядку instance_id следующий — "
+                             f"{order[(k + 1) % n]} ({where})")
+        if prv and prv != order[k - 1]:
+            raise ValueError(f"решётка {lat}: у {iid} prev_instance_id = {prv}, а по порядку instance_id предыдущий — "
+                             f"{order[k - 1]} ({where})")
 
 
 def _meta_from_info(inf) -> Optional[MachineMeta]:

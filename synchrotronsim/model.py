@@ -371,7 +371,7 @@ class ErrorSigma:
 
 @dataclass(frozen=True)
 class MachineMeta:
-    """Паспортные данные установки. Сейчас живут в коде (`facility_report.LATTICE_INFO`), не в БД."""
+    """Паспортные данные установки: таблица БД `machines` (запасной вариант — встроенные `synchrotronsim.machines`)."""
     label: str
     design_energy_mev: float
     rf_volt_mv: float

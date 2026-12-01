@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
 """Паспортные данные установок по номеру решётки: энергия, ВЧ (напряжение МВ, кратность), суперпериоды и
-пределы проб амплитуды для паспорта. Единственный источник (перенесено из facility_report.LATTICE_INFO
-2026-11-24 — facility_report импортирует отсюда). По плану (docs/LIBRARY_ARCHITECTURE.md, раздел 7)
-место этих данных — таблица БД; пока это код."""
+пределы проб амплитуды для паспорта.
 
-LATTICE_INFO = {
+ИСТОЧНИК — таблица БД `workspace/tables/machines.csv` (lattice_id;label;energy_mev;rf_volt_mv;rf_harmonic;
+superperiods;x_probe_mm;y_probe_mm;d_probe_pct;loss_m; docs/LIBRARY_ARCHITECTURE.md §7.11): строка решётки там главнее.
+Ниже — встроенные значения (прежний facility_report.LATTICE_INFO) на случай БД без этой таблицы (чистая копия
+репозитория). `LATTICE_INFO` — их слияние при импорте; модель (`synchrotronsim.db`) читает таблицу сама, с учётом
+рабочей папки (overlay) и правок на ходу."""
+import csv
+import io
+import os
+
+_BUILTIN = {
     25: dict(label="СИЛА 2025.08.29", energy_mev=6000.0, rf=(8.0, 1296), superperiods=40,
              x_probe_mm=30.0, y_probe_mm=20.0, d_probe_pct=12.0, loss_m=0.05),
     26: dict(label="СИЛА 2026.06.11", energy_mev=6000.0, rf=(8.0, 1296), superperiods=40,
@@ -16,6 +23,56 @@ LATTICE_INFO = {
     1:  dict(label="СИЛА (реш. 1)", energy_mev=6000.0, rf=(8.0, 1296), superperiods=40,
              x_probe_mm=30.0, y_probe_mm=20.0, d_probe_pct=12.0, loss_m=0.05),
 }
+COLUMNS = ("lattice_id", "label", "energy_mev", "rf_volt_mv", "rf_harmonic", "superperiods", "x_probe_mm",
+           "y_probe_mm", "d_probe_pct", "loss_m")
+_PROBES = ("x_probe_mm", "y_probe_mm", "d_probe_pct", "loss_m")
+
+
+def info_from_row(get) -> dict:
+    """Строка таблицы machines (get(столбец) → текст) → паспорт в виде LATTICE_INFO. Пустые пределы проб — нет ключа."""
+    num = lambda s: float(str(s).strip().replace(",", "."))
+    d = dict(label=get("label").strip(), energy_mev=num(get("energy_mev")),
+             rf=(num(get("rf_volt_mv")), int(num(get("rf_harmonic")))), superperiods=int(num(get("superperiods"))))
+    for k in _PROBES:
+        v = (get(k) or "").strip()
+        if v:
+            d[k] = num(v)
+    return d
+
+
+def table_path(root=None) -> str:
+    root = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "workspace", "tables", "machines.csv")
+
+
+def load_table(path=None) -> dict:
+    """{lattice_id: паспорт} из machines.csv; нет файла — {}."""
+    path = path or table_path()
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with io.open(path, encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f, delimiter=";"):
+            if (r.get("lattice_id") or "").strip():
+                out[int(r["lattice_id"])] = info_from_row(lambda c, r=r: r.get(c) or "")
+    return out
+
+
+def write_table(info: dict, path=None) -> str:
+    """Паспорта {lattice_id: …} в machines.csv (машинная таблица: «;», точка)."""
+    path = path or table_path()
+    with io.open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(COLUMNS)
+        for lat in sorted(info):
+            d = info[lat]
+            w.writerow([lat, d["label"], repr(float(d["energy_mev"])), repr(float(d["rf"][0])), int(d["rf"][1]),
+                        int(d["superperiods"])] + [repr(float(d[k])) if k in d else "" for k in _PROBES])
+    return path
+
+
+LATTICE_INFO = {k: dict(v) for k, v in _BUILTIN.items()}
+LATTICE_INFO.update(load_table())
 
 
 # ---------------------------------------------------------------------------------------------- по объекту Machine

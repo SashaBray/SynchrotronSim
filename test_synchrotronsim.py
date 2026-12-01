@@ -10517,5 +10517,38 @@ class TestCodeDocuments(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(a[2], float), np.asarray(c[2], float), err_msg=n)
 
 
+class TestPassportTableAndOrder(unittest.TestCase):
+    """§7.2/§7.11 docs/LIBRARY_ARCHITECTURE.md: паспорт установок — таблица machines (главнее встроенного, с учётом
+    overlay, запись/чтение без потерь); порядок обхода — instance_id, связность prev/next обязана с ним совпадать."""
+
+    def test_connectivity_must_agree_with_order(self):
+        from synchrotronsim.db import check_connectivity
+        order = ["1", "2", "3"]
+        check_connectivity(9, order, {"1": ("3", "2"), "2": ("1", "3"), "3": ("2", "1")})   # кольцо
+        check_connectivity(9, order, {"1": ("", "2"), "2": ("1", "3"), "3": ("2", "")})     # линия
+        check_connectivity(9, order, {})                                                    # связности нет
+        with self.assertRaises(ValueError):
+            check_connectivity(9, order, {"1": ("", "3"), "2": ("1", "3"), "3": ("2", "")})
+        with self.assertRaises(ValueError):
+            check_connectivity(9, order, {"2": ("3", "3")})
+
+    def test_passport_table(self):
+        import tempfile, shutil
+        from synchrotronsim import machines, db
+        tmp = tempfile.mkdtemp(prefix="ss_mach_"); self.addCleanup(shutil.rmtree, tmp, True)
+        p = machines.write_table(machines._BUILTIN, os.path.join(tmp, "machines.csv"))
+        self.assertEqual(machines.load_table(p), machines._BUILTIN)            # запись/чтение без потерь
+        for lat, inf in machines._BUILTIN.items():
+            self.assertEqual(machines.LATTICE_INFO[lat]["rf"], inf["rf"])
+        base = db.open_db().machine(2)
+        info = dict(machines._BUILTIN)
+        info[2] = dict(info[2], label="Сибирь (overlay)", rf=(2.6, 75))
+        machines.write_table(info, p)
+        m = db.open_db(overlay=tmp).machine(2)                                  # таблица overlay главнее
+        self.assertEqual((m.meta.label, m.meta.rf_volt_mv), ("Сибирь (overlay)", 2.6))
+        self.assertNotEqual(m.fingerprint, base.fingerprint)                     # паспорт — часть отпечатка
+        self.assertEqual(db.open_db().machine(2).meta.label, base.meta.label)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
