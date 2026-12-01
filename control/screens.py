@@ -9,7 +9,8 @@
     params="quantity=power;res=81;point=0,0")` → рекордер `ScreenVideoRecorder` (control/recorders.py);
   * кокпит (`Runner.record_tick`) — подписка на адрес `screen.<id>` берёт готовые фоновые кадры движка.
 В прогоне — артефакт `screen_<id>` (кадры (n, сетка, сетка), шаги, модельное время, зазор, E₁, пик, мощность,
-спектры в точке) и анимация `screen_<id>.gif` (общая шкала цвета на все кадры — изменения видны).
+спектры в точке) и анимация `screen_<id>.gif` + видео `screen_<id>.mp4` (при imageio-ffmpeg) — общая шкала цвета
+на все кадры, изменения видны.
 """
 from __future__ import annotations
 
@@ -233,14 +234,32 @@ class ScreenFrames:
 
     def gif(self, fps: float = 4.0) -> Optional[bytes]:
         """Анимация кадров (общая шкала цвета) — байты GIF; нет matplotlib/Pillow или кадров — None."""
-        if not self.frames:
+        imgs = self.images()
+        if not imgs:
             return None
+        out = io.BytesIO()
+        imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:], duration=int(1000 / max(fps, 0.1)),
+                     loop=0)
+        return out.getvalue()
+
+    def mp4(self, fps: float = 4.0) -> Optional[bytes]:
+        """Те же кадры видео H.264 (MP4); нет кодировщика (imageio-ffmpeg) или кадров — None."""
+        from synchrotronsim.viz import mp4_available, video_bytes
+        if not mp4_available():
+            return None
+        imgs = self.images()
+        return video_bytes(imgs, fps) if imgs else None
+
+    def images(self):
+        """Кадры анимации (PIL.Image, общая шкала цвета); нет matplotlib/Pillow или кадров — []."""
+        if not self.frames:
+            return []
         try:
             from matplotlib.figure import Figure
             from matplotlib.backends.backend_agg import FigureCanvasAgg
             from PIL import Image
         except Exception:                                  # noqa: BLE001 — видео опционально
-            return None
+            return []
         q = self.frames[0]["quantity"]
         vmax = max(float(np.nanmax(f["I"])) for f in self.frames) or 1.0
         unit = "Вт/мм²" if q == "power" else "поток на E₁, отн."
@@ -263,10 +282,7 @@ class ScreenFrames:
             fig.canvas.draw()
             buf = np.asarray(fig.canvas.buffer_rgba())
             imgs.append(Image.fromarray(buf[..., :3].copy()))
-        out = io.BytesIO()
-        imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:], duration=int(1000 / max(fps, 0.1)),
-                     loop=0)
-        return out.getvalue()
+        return imgs
 
     def write(self, run) -> Optional[str]:
         """Артефакт `screen_<id>` (npz) и анимация `screen_<id>.gif` в прогон run. Возврат пути npz или None."""
@@ -276,7 +292,15 @@ class ScreenFrames:
         n = len(arr["step"])
         meta = f"экран {self.sid}: {n} кадр(ов), {self.frames[0]['quantity']}, шаги {arr['step'][0]}…{arr['step'][-1]}"
         rel = run.artifact(f"screen_{self.sid}", arr, meta=meta)
-        g = self.gif(float(self.cfg.get("fps") or 4.0))
+        fps = float(self.cfg.get("fps") or 4.0)
+        g = self.gif(fps)
         if g:
             run.attach(f"screen_{self.sid}.gif", g, meta=f"анимация экрана {self.sid} ({n} кадров)")
+        try:
+            v = self.mp4(fps)
+        except Exception as e:                             # noqa: BLE001 — видео опционально, GIF уже есть
+            v = None
+            run.log(f"экран {self.sid}: MP4 не записан ({type(e).__name__}: {e})")
+        if v:
+            run.attach(f"screen_{self.sid}.mp4", v, meta=f"видео экрана {self.sid} ({n} кадров, H.264)")
         return rel

@@ -9823,6 +9823,10 @@ class TestScreenVideo(unittest.TestCase):
         with open(os.path.join(run.path, "artifacts", "screen_SCR_und_01.gif"), "rb") as f:
             g = f.read()
         self.assertEqual(Image.open(io.BytesIO(g)).n_frames, 4)
+        from synchrotronsim.viz import mp4_available
+        if mp4_available():                                           # то же видео H.264 рядом с GIF
+            with open(os.path.join(run.path, "artifacts", "screen_SCR_und_01.mp4"), "rb") as f:
+                self.assertEqual(f.read(12)[4:8], b"ftyp")
         step, t, e1 = run.series("rec.screen_SCR_und_01.e1_keV")
         self.assertEqual(len(step), 4)
         self.assertAlmostEqual(float(e1[0]), 7.008, delta=0.01)   # E₁ при зазоре 5 мм
@@ -10686,8 +10690,37 @@ class TestOpenLine(unittest.TestCase):
         self.assertAlmostEqual(float(tw["betax"][-1]), Bf[0, 0], delta=1e-9)
         self.assertAlmostEqual(float(tw["alphax"][-1]), -Bf[0, 1], delta=1e-9)
         self.assertAlmostEqual(float(tw["etax"][-1]), float(R[-1][0, 0] * 0.1), delta=1e-9)   # дрейфы/квадруполи: η = R11·η0
-        with self.assertRaises(ValueError):
-            ra.twiss(rc.CppRing(machine=self._line().machine(943), design_mev=3000.0, backend="ext", apertures=None))
+        per = rc.CppRing(machine=self._line().machine(943), design_mev=3000.0, nsl=40, backend="ext", apertures=None)
+        self.addCleanup(per.close)
+        tp = ra.twiss(per)                                            # без twiss0 — периодическое решение линии
+        self.assertEqual(tp["twiss0_source"], "periodic")
+        t0p = tp["twiss0"]
+        self.assertAlmostEqual(float(tp["betax"][-1]), t0p["beta_x"], delta=1e-9)      # период: β на финише = β0
+        self.assertAlmostEqual(float(tp["alphay"][-1]), t0p["alpha_y"], delta=1e-9)
+        from synchrotronsim import lattice as lt
+        weak = lt.Lattice("weak", [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(10.0)], energy_mev=3000.0,
+                          line=True)                                  # линия как период неустойчива
+        rw = rc.CppRing(machine=weak.machine(947), design_mev=3000.0, nsl=40, backend="ext", apertures=None)
+        self.addCleanup(rw.close)
+        with self.assertRaises(ValueError) as cm:
+            ra.twiss(rw)
+        self.assertIn("twiss0_from_beam", str(cm.exception))
+        rng = np.random.default_rng(3)                                # статистический Твисс пучка ≡ заданному
+        bx, ax_, by, ay, ex, ey = 4.0, -0.7, 1.5, 0.4, 2e-9, 5e-11
+        def mk(b, a, e, n):
+            u = rng.standard_normal((n, 2))
+            x = math.sqrt(e * b) * u[:, 0]
+            p = math.sqrt(e / b) * (u[:, 1] - a * u[:, 0])
+            return x, p
+        n = 400000
+        Z = np.zeros((n, 6))
+        Z[:, 0], Z[:, 1] = mk(bx, ax_, ex, n); Z[:, 2], Z[:, 3] = mk(by, ay, ey, n)
+        Z[:, 5] = 1e-3 * rng.standard_normal(n); Z[:, 0] += 0.2 * Z[:, 5]
+        tb = ra.twiss0_from_beam(Z)
+        self.assertAlmostEqual(tb["beta_x"], bx, delta=0.03); self.assertAlmostEqual(tb["alpha_x"], ax_, delta=0.01)
+        self.assertAlmostEqual(tb["beta_y"], by, delta=0.01); self.assertAlmostEqual(tb["eta_x"], 0.2, delta=0.005)
+        ta = ra.twiss0_at(per, 1)                                     # Твисс машины в точке — начальные условия
+        self.assertAlmostEqual(ta["beta_x"], float(tp["betax"][1]), delta=1e-12)
         ref = rc.CppRing(machine=self._line(k=2.8).machine(946), design_mev=3000.0, nsl=40, backend="ext",
                          apertures=None, twiss0=t0)                    # достижимая цель: β при других силах
         self.addCleanup(ref.close)
@@ -10870,6 +10903,12 @@ class TestVizScene(unittest.TestCase):
         self.assertGreater(os.path.getsize(png), 1000)
         gif = sc.animate(os.path.join(tmp, "s.gif"))
         self.assertEqual(Image.open(gif).n_frames, 2)
+        if viz.mp4_available():                                       # видео H.264 (imageio-ffmpeg)
+            mp4 = sc.animate(os.path.join(tmp, "s.mp4"))
+            with open(mp4, "rb") as fh:
+                self.assertEqual(fh.read(12)[4:8], b"ftyp")
+            import imageio.v2 as iio
+            self.assertEqual(iio.get_reader(mp4).count_frames(), 2)
         B = np.random.default_rng(1).normal(0, 1e-4, (500, 6))
         fig = viz.phase_space(B, sc.ring.track(B, 3), os.path.join(tmp, "b.html"))
         self.assertEqual(len(fig.data), 8)

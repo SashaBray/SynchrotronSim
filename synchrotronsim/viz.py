@@ -8,7 +8,7 @@
     sc.show()                                  # окно pyvista (как прежний модуль: магниты блоками, пучок линиями)
     sc.screenshot("ring.png", view="xy")       # кадр без окна
     sc.to_html("ring.html")                    # самодостаточный HTML (plotly внутри файла): крутить/зумить, наведение
-    sc.animate("beam.gif")                     # анимация по оборотам: GIF (Pillow); .mp4 — если есть imageio-ffmpeg
+    sc.animate("beam.mp4")                     # анимация по оборотам: .mp4 (H.264, imageio-ffmpeg) или .gif
     viz.phase_space(before, after, "beam.html")   # пучок до и после: x–px, y–py, x–y, t–δ (наведение — значения)
 
 Геометрия — из описания ядра (`ring.describe()`): рамки входа/выхода каждого элемента, изгибы — дугой по
@@ -303,24 +303,61 @@ class Scene:
 
 
 # ---------------------------------------------------------------------------------------------- кадры
+def mp4_available() -> bool:
+    """Есть ли кодировщик видео (imageio + imageio-ffmpeg со встроенным ffmpeg)."""
+    try:
+        import imageio.v2                                          # noqa: F401
+        import imageio_ffmpeg                                      # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def video_bytes(frames, fps: float = 4.0, ext: str = ".mp4") -> bytes:
+    """Кадры (PIL.Image) → байты видео (H.264 в MP4; кадры дополняются до чётных размеров белым — так требует
+    yuv420p; размер кадров выравнивается по первому)."""
+    import tempfile
+    import imageio.v2 as iio
+    from PIL import Image
+    W, H = frames[0].size
+    W2, H2 = W + (W % 2), H + (H % 2)
+    fd, tmp = tempfile.mkstemp(suffix=ext)
+    os.close(fd)
+    try:
+        with iio.get_writer(tmp, fps=float(fps), codec="libx264", quality=8, macro_block_size=2,
+                            pixelformat="yuv420p") as w:
+            for f in frames:
+                im = f.convert("RGB")
+                if im.size != (W, H):
+                    im = im.resize((W, H))
+                if (W2, H2) != (W, H):
+                    pad = Image.new("RGB", (W2, H2), (255, 255, 255))
+                    pad.paste(im, (0, 0))
+                    im = pad
+                w.append_data(np.asarray(im))
+        with open(tmp, "rb") as fh:
+            return fh.read()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def save_frames(frames, path: str, fps: int = 4) -> str:
-    """Кадры (PIL.Image) → .gif (Pillow) или .mp4/.avi (imageio-ffmpeg — если установлен)."""
+    """Кадры (PIL.Image) → .gif (Pillow) или .mp4 (H.264, imageio-ffmpeg)."""
     if not frames:
         raise ValueError("нет кадров")
     ext = os.path.splitext(path)[1].lower()
     if ext == ".gif":
         frames[0].save(path, save_all=True, append_images=frames[1:], duration=int(1000 / max(1, fps)), loop=0)
         return path
-    try:
-        import imageio.v2 as iio                                   # noqa: F401
-        import imageio_ffmpeg                                      # noqa: F401
-    except ImportError as e:
+    if not mp4_available():
         raise RuntimeError(f"{ext}: нужен imageio-ffmpeg (pip install imageio imageio-ffmpeg); GIF работает без "
-                           f"него — сохраните в .gif") from e
-    import imageio.v2 as iio
-    with iio.get_writer(path, fps=fps) as w:
-        for f in frames:
-            w.append_data(np.asarray(f.convert("RGB")))
+                           f"него — сохраните в .gif")
+    data = video_bytes(frames, fps, ext)
+    with open(path, "wb") as fh:
+        fh.write(data)
     return path
 
 

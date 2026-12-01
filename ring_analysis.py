@@ -436,21 +436,98 @@ def twiss_from_initial(R, s, twiss0):
     return out
 
 
+def twiss0_periodic(M):
+    """Начальные функции Твисса — ПЕРИОДИЧЕСКОЕ решение матрицы M (линия как ячейка повторяющейся структуры; так
+    делают MAD-X и elegant matched=1, если начальные условия не заданы): β0, α0 из M (несвязанные блоки), η0 —
+    неподвижная точка (I − M)·η = M[:4, 5]. Линия как период неустойчива (|cos μ| ≥ 1) — периодического решения
+    нет: ValueError с подсказкой."""
+    M = np.asarray(M, float)
+    out = {}
+    for pl, i in (("x", 0), ("y", 2)):
+        m = M[i:i + 2, i:i + 2]
+        cmu = 0.5 * float(np.trace(m))
+        if abs(cmu) >= 1:
+            raise ValueError(
+                f"Твисс линии: начальные функции не заданы, а периодического решения нет — линия как период "
+                f"неустойчива по {pl} (cos μ = {cmu:.6g}). Задайте twiss0 от источника пучка: "
+                f"ra.twiss0_from_beam(частицы) — статистический Твисс распределения; ra.twiss0_at(кольцо, j) — Твисс "
+                f"другой машины в точке вывода; или dict(beta_x=…, alpha_x=…, beta_y=…, alpha_y=…)")
+        smu = math.copysign(math.sqrt(1 - cmu * cmu), m[0, 1])
+        out[f"beta_{pl}"] = float(m[0, 1] / smu)
+        out[f"alpha_{pl}"] = float((m[0, 0] - m[1, 1]) / (2 * smu))
+    D0 = np.linalg.solve(np.eye(4) - M[:4, :4], M[:4, 5])
+    out.update(eta_x=float(D0[0]), eta_xp=float(D0[1]), eta_y=float(D0[2]), eta_yp=float(D0[3]))
+    return out
+
+
+def twiss0_from_beam(states):
+    """Статистические функции Твисса распределения частиц (N, 6): η = ⟨u·δ⟩/⟨δ²⟩, η′ = ⟨p_u·δ⟩/⟨δ²⟩ (при разбросе
+    δ), бетатронная часть u − η·δ: ε = √(⟨u²⟩⟨p²⟩ − ⟨up⟩²), β = ⟨u²⟩/ε, α = −⟨up⟩/ε (как Твисс из моментов пучка
+    elegant/ASTRA). Потерянные (NaN) не учитываются."""
+    Z = np.asarray(states, float)
+    Z = Z[np.all(np.isfinite(Z), 1)]
+    if len(Z) < 3:
+        raise ValueError("twiss0_from_beam: нужно хотя бы 3 живые частицы")
+    Z = Z - Z.mean(0)
+    d = Z[:, 5]
+    sd2 = float(np.mean(d * d))
+    out = {}
+    for pl, i in (("x", 0), ("y", 2)):
+        eta = float(np.mean(Z[:, i] * d) / sd2) if sd2 > 0 else 0.0
+        etap = float(np.mean(Z[:, i + 1] * d) / sd2) if sd2 > 0 else 0.0
+        u, p = Z[:, i] - eta * d, Z[:, i + 1] - etap * d
+        uu, pp, up = float(np.mean(u * u)), float(np.mean(p * p)), float(np.mean(u * p))
+        eps = math.sqrt(max(uu * pp - up * up, 0.0))
+        if not eps > 0:
+            raise ValueError(f"twiss0_from_beam: нулевой эмиттанс по {pl} — Твисс распределения не определён")
+        out[f"beta_{pl}"], out[f"alpha_{pl}"] = uu / eps, -up / eps
+        out[f"eta_{pl}"], out[f"eta_{pl}p"] = eta, etap
+        out[f"emit_{pl}"] = eps
+    return out
+
+
+def twiss0_at(ring, j, delta=0.0):
+    """Функции Твисса машины ring (кольцо или линия со своим twiss0) в строке j track_elements (выход элемента j;
+    n_mag — плоскость конца оборота) — начальные условия для линии, которая начинается там (вывод из кольца)."""
+    tw = twiss(ring, delta)
+    j = int(j)
+    return dict(beta_x=float(tw["betax"][j]), alpha_x=float(tw["alphax"][j]), beta_y=float(tw["betay"][j]),
+                alpha_y=float(tw["alphay"][j]), eta_x=float(tw["etax"][j]), eta_xp=float(tw["etaxp"][j]),
+                eta_y=float(tw["etay"][j]), eta_yp=float(tw["etayp"][j]))
+
+
+def line_twiss0(ring, R, twiss0=None):
+    """Начальные условия линии: twiss0 (dict) или ring.twiss0; не заданы или "periodic" — периодическое решение
+    линии (twiss0_periodic). Возврат (dict, источник: "задан" | "periodic")."""
+    t0 = twiss0 if twiss0 is not None else getattr(ring, "twiss0", None)
+    if isinstance(t0, dict):
+        return t0, "задан"
+    if t0 is None or t0 == "periodic":
+        return twiss0_periodic(R[-1]), "periodic"
+    raise ValueError(f"twiss0: dict(beta_x=…, alpha_x=…, beta_y=…, alpha_y=…) или 'periodic', не {t0!r}")
+
+
 def optics_from_matrices(ring, R):
-    """Твисс по матрицам R: кольцо — периодический (twiss_from_matrices), линия — от ring.twiss0."""
+    """Твисс по матрицам R: кольцо — периодический (twiss_from_matrices), линия — от ring.twiss0 (не задан —
+    периодическое решение линии)."""
     s = np.append(ring.s_out, ring.circumference)
     if is_line(ring):
-        return twiss_from_initial(R, s, getattr(ring, "twiss0", None))
+        t0, src = line_twiss0(ring, R)
+        out = twiss_from_initial(R, s, t0)
+        out["twiss0_source"] = src
+        return out
     return twiss_from_matrices(R, s, ring.circumference)
 
 
 def twiss(ring, delta=0.0, orbit=None, eps=FD_EPS, twiss0=None):
     """Функции Твисса в строках track_elements (последняя — плоскость конца оборота). Кольцо — периодические;
-    открытая линия — от начальных twiss0 (или ring.twiss0), «орбита» — вход пучка (ring.orbit0 или нули)."""
+    открытая линия — от начальных twiss0 (или ring.twiss0; не заданы — периодическое решение линии, если оно есть;
+    источник — tw["twiss0_source"]), «орбита» — вход пучка (ring.orbit0 или нули)."""
     orbit, R, orb_s = transfer_matrices(ring, delta, orbit, eps=eps)
-    if twiss0 is not None or is_line(ring):
-        tw = twiss_from_initial(R, np.append(ring.s_out, ring.circumference),
-                                twiss0 if twiss0 is not None else getattr(ring, "twiss0", None))
+    if (twiss0 is not None and twiss0 != "periodic") or is_line(ring):
+        t0, src = line_twiss0(ring, R, twiss0)
+        tw = twiss_from_initial(R, np.append(ring.s_out, ring.circumference), t0)
+        tw["twiss0_source"] = src
     else:
         tw = twiss_from_matrices(R, np.append(ring.s_out, ring.circumference), ring.circumference)
     tw.update(orbit=orb_s, closed_orbit=orbit, delta=delta, R=R)

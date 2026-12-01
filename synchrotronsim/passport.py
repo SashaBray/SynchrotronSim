@@ -91,7 +91,8 @@ def passport(obj, tracking: bool = False, turns: int = 512, nsl: int = 40, probe
 def line_passport(machine, twiss0: Optional[dict] = None, orbit0=None, nsl: int = 40) -> Dict[str, Any]:
     """Паспорт открытой линии: геометрия (длина, элементы по видам, Σ угла), матрица переноса 6×6 R старт → финиш
     (вокруг входа пучка orbit0), матрицы до выхода каждого элемента, функции Твисса от twiss0 и их значения на
-    финише (twiss0 не задан — без Твисса)."""
+    финише. twiss0 не задан — периодическое решение линии (twiss0_source = "periodic"); его нет — без Твисса,
+    причина в twiss_error."""
     import ring_analysis as ra
     inf = info(machine)
     ring = ring_of(machine, nsl=nsl, twiss0=twiss0, orbit0=orbit0)
@@ -109,11 +110,16 @@ def line_passport(machine, twiss0: Optional[dict] = None, orbit0=None, nsl: int 
                              sum_angle=float(np.sum(np.abs(D["theta0"])))),
                    s=np.append(np.asarray(ring.s_out, float), float(ring.circumference)),
                    names=list(ring.names) + ["финиш"], R=R[-1], R_elements=R, orbit=orb, orbit0=z0)
-        if twiss0:
+        try:                                            # не задан — периодическое решение линии (если есть)
             tw = ra.twiss(ring, orbit=z0)
+        except ValueError as e:
+            tw = None
+            out["twiss_error"] = str(e)
+        if tw is not None:
             out["twiss"] = {k: np.asarray(tw[k]) for k in ("betax", "betay", "alphax", "alphay", "psix", "psiy",
                                                            "etax", "etaxp", "etay", "etayp")}
-            out["twiss0"] = dict(twiss0)
+            out["twiss0"] = dict(tw["twiss0"]) if "twiss0" in tw else dict(twiss0 or {})
+            out["twiss0_source"] = tw.get("twiss0_source", "задан")
             out["final"] = {k: float(v[-1]) for k, v in out["twiss"].items()}
             out["final"].update(mux=float(tw["nux"]), muy=float(tw["nuy"]))
         return out
@@ -144,10 +150,17 @@ def _line_html(d) -> str:
             ("старт → первый элемент", f"{g['start_m']:.4f} м"), ("последний элемент → финиш", f"{g['finish_m']:.4f} м")]
     if d.get("final"):
         f = d["final"]
-        rows += [("β_x / β_y на финише", f"{f['betax']:.6g} / {f['betay']:.6g} м"),
+        src = {"periodic": "периодическое решение линии", "задан": "заданы"}.get(d.get("twiss0_source"), "")
+        t0 = d.get("twiss0") or {}
+        rows += [("начальные β_x / β_y, α_x / α_y", f"{t0.get('beta_x', float('nan')):.6g} / "
+                  f"{t0.get('beta_y', float('nan')):.6g} м, {t0.get('alpha_x', float('nan')):.6g} / "
+                  f"{t0.get('alpha_y', float('nan')):.6g} ({src})"),
+                 ("β_x / β_y на финише", f"{f['betax']:.6g} / {f['betay']:.6g} м"),
                  ("α_x / α_y на финише", f"{f['alphax']:.6g} / {f['alphay']:.6g}"),
                  ("η_x / η_x′ на финише", f"{f['etax']:.6g} м / {f['etaxp']:.6g}"),
                  ("набег фазы μ_x / μ_y", f"{f['mux']:.6g} / {f['muy']:.6g} (×2π)")]
+    if d.get("twiss_error"):
+        rows.append(("функции Твисса", d["twiss_error"]))
     tbl = "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
     R = d["R"]
     rtab = "".join("<tr>" + "".join(f"<td>{R[i, j]:+.6e}</td>" for j in range(6)) + "</tr>" for i in range(6))
