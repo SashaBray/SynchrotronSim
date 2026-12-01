@@ -86,6 +86,7 @@ class Element:
     sol_ks: float = 0.0                    # соленоид: KS = Bs/(Bρ) (elegant SOLE, MAD-X SOLENOID), 1/м
     fringe: int = 0                        # края квадруполя (жёсткий, Ли-Уайтинг): 1 вход, 2 выход, 3 оба (True)
     params: Dict[str, float] = dataclasses.field(default_factory=dict)   # параметры ядра как есть (матрица C/R/T…)
+    crab_deg: Optional[float] = None       # краб-резонатор: плоскость отклонения, ° (0 — x, 90 — y); None — ускоряющий
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -196,6 +197,15 @@ def Cavity(name, L=0.0, volt_mv=0.0, phase_deg=None, harmonic=None, own=None, **
     ΔE = V·sin(φ + 2πh·t/C_RF), как ядро (CAV). Живая ручка — rf.<id>.volt|phase|harmonic."""
     own = (phase_deg is not None or harmonic is not None) if own is None else bool(own)
     return Element(name, "cavity", L, volt_mv=volt_mv, phase_deg=phase_deg, harmonic=harmonic, cav_own=own, **kw)
+
+
+def CrabCavity(name, volt_mv, harmonic, phase_deg=0.0, plane="x", L=0.0, **kw) -> Element:
+    """Краб-резонатор (ВЧ-дефлектор; RFDF elegant, CrabCavityPass pyAT), тонкий в точке пути: θ = φ + 2πh·τ/C_RF,
+    поперечный удар Δp⊥ = V/(p0c)·sin θ в плоскости plane ("x", "y" или угол, °; 0 — x), продольный — по
+    Панофскому–Венцелю ΔE = −V·k·x_plane·cos θ. Свои V (МВ), h, φ (°) — ручки rf.<id>.volt|phase|harmonic."""
+    ang = {"x": 0.0, "y": 90.0}.get(plane, plane)
+    return Element(name, "cavity", L, volt_mv=volt_mv, phase_deg=phase_deg, harmonic=harmonic, cav_own=True,
+                   crab_deg=float(ang), **kw)
 
 
 UND_HARD_EDGE = 8.0 / math.pi ** 2       # L'/(λ_u/2): полюс-эквивалент «жёсткий край» (∫B и ∫B² полупериода)
@@ -642,6 +652,7 @@ class Lattice:
             raise ValueError("в решётке нет ни одного элемента кроме дрейфов")
         for k in range(len(cn) - 1):
             cn[k][4] = cn[k + 1][1]
+        crabs = [e.crab_deg for e in self.elements if e.kind == "cavity"]
         shared = [r[-1][0] for r in cav if not r[-1][1]]
         vsum = sum(shared)
         for r in cav:
@@ -663,6 +674,10 @@ class Lattice:
         if cav:
             out["rf_cavities"] = {"header": ["cavity_id", "lattice_id", "x", "y", "z", "nx", "ny", "nz", "volt_share",
                                              "note", "volt_mv", "phase_deg", "harmonic"], "rows": cav}
+            if any(c is not None for c in crabs):          # краб-резонаторы — столбцом crab_deg (иначе таблица прежняя)
+                out["rf_cavities"]["header"].append("crab_deg")
+                for r, c in zip(cav, crabs):
+                    r.append("" if c is None else f(c))
         if mp:
             out["multipoles"] = {"header": ["lattice_id", "instance_id", "order", "normal", "skew"], "rows": mp}
         if prm_rows:
@@ -965,7 +980,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 out.append(Cavity(c.cavity_id, 0.0, volt_mv=(float(c.volt_mv) if own and c.volt_mv is not None
                                                              else float(c.volt_share) * volt),
                                   phase_deg=c.phase_deg if own else None, harmonic=c.harmonic if own else None,
-                                  own=own))
+                                  own=own, crab_deg=getattr(c, "crab_deg", None)))
                 pos = u * Lg
             if Lg - pos > 1e-12:
                 out.append(Drift(Lg - pos))
@@ -1054,12 +1069,13 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
             "MONI": "monitor", "HMON": "monitor", "VMON": "monitor", "MONITOR": "monitor",
             "MARK": "marker", "MARKER": "marker", "WATCH": "marker",
             "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity", "ROTATE": "srot", "SROT": "srot",
+            "RFDF": "cavity", "CRABCAVITY": "cavity",
             "SOLE": "solenoid", "SOLENOID": "solenoid", "EMATRIX": "matrix",
             "DRIF": "drift", "DRIFT": "drift", "EDRIFT": "drift", "CSRDRIFT": "drift", "LSCDRIFT": "drift"}
 # переносятся (прочие ненулевые — в report): силы, углы, грани, фриндж, наклон, кики, срезы, ВЧ
 _USED = {"L", "ANGLE", "K1", "K2", "K3", "J1", "J2", "J3", "E1", "E2", "TILT", "HGAP", "FINT", "FINT1", "FINT2",
          "EDGE1_EFFECTS", "EDGE2_EFFECTS", "HKICK", "VKICK", "KICK", "N_SLICES", "N_KICKS", "KNL", "ORDER", "VOLT",
-         "FREQ", "PHASE", "KS"}
+         "FREQ", "PHASE", "KS", "VOLTAGE", "FREQUENCY"}
 _HARMLESS = {"INTEGRATION_ORDER", "SYNCH_RAD", "ISR", "ISR1PART", "USE_RAD_DIST", "ADD_OPENING_ANGLE", "SQRT_ORDER",
              "NONLINEAR", "EXPANSION_ORDER", "GROUP", "EDGE_ORDER", "BORE", "CHANGE_P0", "N_BINS"}
 
@@ -1147,6 +1163,12 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         return Element(name, "marker", 0.0) if keep_markers else (Element(name, "drift", L) if L else None)
     if kind == "monitor":
         return Element(name, "monitor", L)
+    if kind == "cavity" and typ in ("RFDF", "CRABCAVITY"):   # ВЧ-дефлектор: краб в плоскости TILT (рад elegant)
+        # elegant RFDF: Δx' ∝ cos(φ + ω·Δt) (сверено трекингом), у нас sin(φ + k·τ) ⇒ φ_наша = PHASE + 90°
+        e = Element(name, "cavity", L, volt_mv=float(p.get("VOLTAGE", p.get("VOLT", 0.0))) * 1e-6, cav_own=True,
+                    crab_deg=math.degrees(tilt), phase_deg=float(p.get("PHASE", 0.0)) + 90.0)
+        e._lte_crab_freq = float(p.get("FREQUENCY", p.get("FREQ", 0.0)) or 0.0)
+        return e
     if kind == "cavity":
         e = Element(name, "cavity", L, volt_mv=float(p.get("VOLT", 0.0)) * 1e-6)
         e._lte_freq, e._lte_phase = float(p.get("FREQ", 0.0) or 0.0), float(p.get("PHASE", 0.0) or 0.0)
@@ -1265,6 +1287,10 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
             volt = sum(float(c.get("VOLT", 0.0)) for c in main) * 1e-6
             harm = int(round(freq * lat.length / 299792458.0)) if freq else 0
             lat.rf = (volt, harm)
+        for e in lat.elements:                              # краб: кратность ТОЧНО FREQUENCY·C/c (не округляем:
+            f_c = getattr(e, "_lte_crab_freq", None)        # наклон удара ∝ k = 2πf/c, а линия бывает короткой)
+            if f_c:
+                e.harmonic = f_c * lat.length / 299792458.0
         for e in lat.elements:                              # резонатор на ИНОЙ частоте (гармонический) — свои
             f_e = getattr(e, "_lte_freq", None)             # параметры: кратность FREQ·C/c, фаза PHASE, VOLT
             if e.kind == "cavity" and f_e and cav and f_e != float(cav[0].get("FREQ", 0.0)):

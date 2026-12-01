@@ -376,7 +376,7 @@ class Repository:
                             normal=_vec(t, r, ("nx", "ny", "nz")),
                             volt_share=_f(t.cell(r, "volt_share"), 1.0 / len(rows)),
                             note=t.cell(r, "note"), volt_mv=opt(r, "volt_mv"), phase_deg=opt(r, "phase_deg"),
-                            harmonic=opt(r, "harmonic")) for r in rows)
+                            harmonic=opt(r, "harmonic"), crab_deg=opt(r, "crab_deg")) for r in rows)
 
     def _apertures(self, lat: str):
         """Камеры (`apertures`): мм → м; проверки — synchrotronsim.apertures.check_rules (как C++ readApertures)."""

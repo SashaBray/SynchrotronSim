@@ -98,7 +98,7 @@ std::shared_ptr<const mc::LineSpec> spec_of(const nb::dict& d) {
 
 // Резонаторы: [(id, x, y, z, nx, ny, nz, volt_share)] — как CavitySpec из rf_cavities.csv.
 using CavTuple = std::tuple<std::string, double, double, double, double, double, double, double, double, double,
-                            double>;            // id, точка, нормаль, доля, свои V (МВ), φ (°), h (NaN — общие)
+                            double, double>;    // id, точка, нормаль, доля, свои V (МВ), φ (°), h (NaN — общие), краб ψ (рад)
 std::shared_ptr<const std::vector<mc::CavitySpec>> cavs_of(const std::vector<CavTuple>& cs) {
     auto out = std::make_shared<std::vector<mc::CavitySpec>>();
     for (const auto& c : cs) {
@@ -107,7 +107,7 @@ std::shared_ptr<const std::vector<mc::CavitySpec>> cavs_of(const std::vector<Cav
         s.pl.n = { std::get<4>(c), std::get<5>(c), std::get<6>(c) };
         if (!(mc::norm(s.pl.n) > 0)) throw std::runtime_error("резонатор " + s.id + ": нулевая нормаль");
         s.share = std::get<7>(c);
-        s.volt = std::get<8>(c); s.phase = std::get<9>(c); s.harm = std::get<10>(c);
+        s.volt = std::get<8>(c); s.phase = std::get<9>(c); s.harm = std::get<10>(c); s.crab = std::get<11>(c);
         out->push_back(s);
     }
     return out;
@@ -169,11 +169,12 @@ struct Ring {
     // из массивов Python-модели (шаг 2): диск не читается ни при сборке, ни при RESET
     Ring(nb::dict spec, std::vector<CavTuple> cavities, int lattice, double lead, double design_mev, bool sr,
          bool isr, int nsl, int order, bool rf, double volt_mv, double harmonic, double phase_deg, uint64_t seed,
-         std::map<std::string, int> nsl_dev, bool nsl_dev_explicit) {
+         std::map<std::string, int> nsl_dev, bool nsl_dev_explicit, double finish) {
         R.spec = spec_of(spec);
         R.cav_spec = cavs_of(cavities);
         configure(lattice, lead, design_mev, sr, isr, nsl, order, rf, volt_mv, harmonic, phase_deg, seed,
                   std::move(nsl_dev), nsl_dev_explicit);
+        R.cfg.finish = finish;                     // линия — до первой сборки (резонаторы на пути линии)
         nb::gil_scoped_release nogil;
         R.build();
     }
@@ -501,9 +502,10 @@ NB_MODULE(_engine, m) {
              "lattice"_a, "ws"_a, "lead"_a, "design_mev"_a, "sr"_a, "isr"_a, "nsl"_a, "order"_a,
              "rf"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "seed"_a, "nsl_dev"_a, "nsl_dev_explicit"_a)
         .def(nb::init<nb::dict, std::vector<CavTuple>, int, double, double, bool, bool, int, int, bool, double,
-                      double, double, uint64_t, std::map<std::string, int>, bool>(),
+                      double, double, uint64_t, std::map<std::string, int>, bool, double>(),
              "spec"_a, "cavities"_a, "lattice"_a, "lead"_a, "design_mev"_a, "sr"_a, "isr"_a, "nsl"_a, "order"_a,
-             "rf"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "seed"_a, "nsl_dev"_a, "nsl_dev_explicit"_a)
+             "rf"_a, "volt_mv"_a, "harmonic"_a, "phase_deg"_a, "seed"_a, "nsl_dev"_a, "nsl_dev_explicit"_a,
+             "finish"_a = std::numeric_limits<double>::quiet_NaN())
         .def("clone", &Ring::clone, nb::rv_policy::take_ownership)
         .def("snapshot", &Ring::snapshot, nb::rv_policy::take_ownership)
         .def("restore", &Ring::restore, "snapshot"_a)

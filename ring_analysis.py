@@ -135,9 +135,30 @@ class Ring:
         x, px, y, py, t, d = st
         clk.acc = clk.acc + (t - clk.raw) / self.beta(d); clk.raw = t; clk.fired = True
         tau = clk.t0 + clk.acc - (c.s_c / self.circumference) * self.rf_circumference()
+        if getattr(c, "crab_deg", None) is not None:              # краб-резонатор — как C++ crabKick
+            return self.rf_kick_crab(tau, (x, px, y, py, t, d), c)
         if getattr(c, "own", False):                             # свои параметры резонатора — как C++ kickOwn
             return (x, px, y, py, t, self.rf_kick_own(tau, d, c))
         return (x, px, y, py, t, self.rf_kick(tau, d, c.share))
+
+    def rf_kick_crab(self, tau, st, c):
+        """Краб-резонатор: θ = φ + 2πh·τ/C_RF, Δp⊥ = V/(p0c)·sin θ вдоль плоскости ψ, ΔE = −V·k·x_ψ·cos θ (Панофский–
+        Венцель) — дословно C++ crabKick."""
+        x, px, y, py, t, d = st
+        rf = self.rf
+        V = 0.0 if c.volt_mv is None else float(c.volt_mv)
+        ph = math.radians(rf["phase_deg"] if c.phase_deg is None else float(c.phase_deg))
+        h = rf["harmonic"] if c.harmonic is None else float(c.harmonic)
+        k = 2.0 * math.pi * h / self.rf_circumference()
+        th = ph + k * tau
+        psi = math.radians(float(c.crab_deg))
+        cs, sn = math.cos(psi), math.sin(psi)
+        a = V / self.design_mev * math.sin(th)
+        xc = x * cs + y * sn
+        dE = -V * k * xc * math.cos(th)
+        pc = self.design_mev * (1.0 + d)
+        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + dE
+        return (x, px + a * cs, y, py + a * sn, t, math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0)
 
     def rf_kick_own(self, t, d, c):
         """Резонатор со своими V (МВ), φ (°), h (None — общие V·доля, φ, h): ΔE = V·sin(φ + 2πh·t/C_RF); без RFH."""

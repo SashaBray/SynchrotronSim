@@ -157,11 +157,12 @@ class CavityNode(PlaneMagnet):
     s_c — опорная дуга от старт-плоскости, share — доля напряжения."""
     is_cavity = True
 
-    def __init__(self, center, axis, cavity_id, share, volt_mv=None, phase_deg=None, harmonic=None):
+    def __init__(self, center, axis, cavity_id, share, volt_mv=None, phase_deg=None, harmonic=None, crab_deg=None):
         super().__init__(center, axis)
         self.cavity_id = str(cavity_id); self.share = float(share); self.s_c = 0.0
         self.volt_mv, self.phase_deg, self.harmonic = volt_mv, phase_deg, harmonic   # свои (None — общие ВЧ)
-        self.own = any(v is not None for v in (volt_mv, phase_deg, harmonic))
+        self.crab_deg = crab_deg                                     # краб-резонатор: плоскость отклонения, °
+        self.own = any(v is not None for v in (volt_mv, phase_deg, harmonic, crab_deg))
         self.dev = f"RF_CAVITY_{cavity_id}"; self.devs = [self.dev]
 
 
@@ -266,7 +267,8 @@ def load_cavities(lattice):
         sh = _num(r.get("volt_share"))
         out.append(dict(cavity_id=r.get("cavity_id"), center=pl[0], normal=pl[1],
                         share=(1.0 / len(mine)) if sh is None else sh, volt_mv=_num(r.get("volt_mv")),
-                        phase_deg=_num(r.get("phase_deg")), harmonic=_num(r.get("harmonic"))))
+                        phase_deg=_num(r.get("phase_deg")), harmonic=_num(r.get("harmonic")),
+                        crab_deg=_num(r.get("crab_deg"))))
     return out
 
 

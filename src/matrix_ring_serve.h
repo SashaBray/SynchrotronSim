@@ -439,6 +439,19 @@ struct RingModel {
     void cavKick(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
         double tau = k.t0 + k.acc - (c.s_c / circumference) * c_rf;
+        if (c.crab()) {                              // краб-резонатор: поперечный удар + Панофский–Венцель
+            const double PI = 3.14159265358979323846;
+            double V = std::isnan(c.cav_v) ? 0.0 : c.cav_v;
+            double ph = std::isnan(c.cav_ph) ? cfg.phase_deg : c.cav_ph;
+            double hc = std::isnan(c.cav_h) ? cfg.harmonic : c.cav_h;
+            if (rfmod.on()) {
+                double ts = Tabs / C_LIGHT;
+                ph += rfmod.phase.empty() ? 0.0 : rfmod.phase(ts);
+                V = rfmod.amp.empty() ? V : V * (1.0 + rfmod.amp(ts));
+            }
+            crabKick(s, V, ph * PI / 180.0, hc, c_rf, cfg.design_mev, c.cav_crab, tau);
+            return;
+        }
         s.delta = c.cavOwn() ? rfKickOwn(tau, s.delta, c, Tabs) : rfKick(tau, s.delta, c.cav_share, Tabs);
     }
     // Дрейф prev → события промежутка перед mags[j] (j = n — хвост до плоскости): резонаторы (при включённом ВЧ)

@@ -217,6 +217,9 @@ class _PipeBackend:
             args.append(ring.ws)
         env = dict(os.environ)
         env.pop("SS_NSL_DEV", None)
+        env.pop("SS_FINISH", None)
+        if getattr(ring, "finish_m", None) is not None:             # линия — до первой сборки сервера
+            env["SS_FINISH"] = repr(float(ring.finish_m))
         if ring.nsl_dev:
             env["SS_NSL_DEV"] = ring._nsl_dev_env()
         self._proc = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -703,7 +706,8 @@ class CppRing:
                             volt_mv=float(rf.get("volt_mv", 0.0)) * float(c.volt_share) if v is None else float(v),
                             phase_deg=float(rf.get("phase_deg", 0.0)) if ph is None else float(ph),
                             harmonic=float(rf.get("harmonic", 0.0)) if h is None else float(h),
-                            own=any(x is not None for x in (v, ph, h))))
+                            own=any(x is not None for x in (v, ph, h)),
+                            crab_deg=getattr(c, "crab_deg", None)))
         return out
 
     def set_cavity(self, cavity_id, volt_mv=..., phase_deg=..., harmonic=...):

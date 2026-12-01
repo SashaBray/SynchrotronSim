@@ -91,8 +91,11 @@ def cavity_specs(machine):
     """Резонаторы установки для C++: [(id, x, y, z, nx, ny, nz, доля напряжения, свои V, φ, h — NaN: общие)]."""
     nan = float("nan")
     f = lambda v: nan if v is None else float(v)
+    import math
+    cr = lambda v: nan if v is None else math.radians(float(v))
     return [(c.cavity_id, *map(float, c.point), *map(float, c.normal), float(c.volt_share),
-             f(getattr(c, "volt_mv", None)), f(getattr(c, "phase_deg", None)), f(getattr(c, "harmonic", None)))
+             f(getattr(c, "volt_mv", None)), f(getattr(c, "phase_deg", None)), f(getattr(c, "harmonic", None)),
+             cr(getattr(c, "crab_deg", None)))
             for c in machine.cavities]
 
 
@@ -145,7 +148,8 @@ class ExtRing:
                 machine = Repository(overlay=ws).machine(self.lattice)
             self.machine = machine
             self._r = _eng_mod.Ring(spec=line_spec(machine), cavities=cavity_specs(machine),
-                                    lattice=self.lattice, **common)
+                                    lattice=self.lattice, **common,
+                                    finish=float("nan") if self.finish_m is None else self.finish_m)
         else:
             raise ValueError(f"ExtRing: source = db | csv, не {source!r}")
         if self.finish_m is not None:                                # открытая линия — до снимка свежего кольца

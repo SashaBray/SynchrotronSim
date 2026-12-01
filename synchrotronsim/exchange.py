@@ -69,10 +69,19 @@ def element_list(ring, gap_tol=1e-9):
             out.append(dict(type="drift", name=name, L=float(L), j=None))
         elif L < -gap_tol:
             raise ValueError(f"перекрытие элементов {L:.3e} м у {name}: обмен не определён")
-    drift(s_in[0], "D_LEAD")
+    crab = _crab_points(ring)                         # краб-резонаторы: {промежуток: [(доля, резонатор)]}
+
+    def gap(g, L, name):
+        pos = 0.0
+        for u, c in sorted(crab.get(g, ()), key=lambda x: x[0]):
+            drift(u * L - pos, f"{name}a{len(out)}")
+            out.append(dict(type="crab", name=f"CRAB_{c['id']}".replace(".", "_"), L=0.0, cav=c, j=None))
+            pos = u * L
+        drift(L - pos, name)
+    gap(0, s_in[0], "D_LEAD")
     for j, m in enumerate(mags):
         if j > 0:
-            drift(s_in[j] - s_out[j - 1], f"D{j:05d}")
+            gap(j, s_in[j] - s_out[j - 1], f"D{j:05d}")
         L = float(m.Leff)
         name = f"{str(m.dev or m.kind).upper()}_{j:05d}".replace(".", "_").replace("-", "_")
         nsl = int(getattr(m, "_nsl_sector", 0) or getattr(m, "nsl", 1) or 1)
@@ -104,7 +113,36 @@ def element_list(ring, gap_tol=1e-9):
                             fringe=int(getattr(m, "qfringe", 0) or 0)))
         else:
             out.append(dict(type="drift", name=name, L=L, j=j, kind=m.kind))
-    drift(float(ring.circumference) - s_out[-1], "D_TAIL")
+    gap(len(mags), float(ring.circumference) - s_out[-1], "D_TAIL")
+    return out
+
+
+def _crab_points(ring):
+    """Краб-резонаторы кольца по промежуткам: {g: [(доля пути в промежутке, описание резонатора)]}; g — номер
+    промежутка перед магнитом g (len — хвост). Место — проекция точки резонатора на отрезок между гранями."""
+    if not hasattr(ring, "cavities") or not hasattr(ring, "describe"):
+        return {}
+    cav = {c["id"]: c for c in ring.cavities() if c.get("crab_deg") is not None}
+    if not cav:
+        return {}
+    D = ring.describe()
+    n = len(D["Leff"])
+    out = {}
+    for c in ring.machine.cavities:
+        if c.cavity_id not in cav:
+            continue
+        P = np.asarray(c.point, float)
+        best = None
+        for g in range(n + 1):
+            A = np.asarray(D["plane_fr_out"][0] if g == 0 else D["fr_out"][g - 1][0], float)
+            B = np.asarray(D["fr_in"][g][0] if g < n else D.get("finish_fr_in", D["plane_fr_in"])[0], float)
+            d = B - A
+            L2 = float(d @ d)
+            u = float(np.clip((P - A) @ d / L2, 0.0, 1.0)) if L2 > 0 else 0.0
+            dist = float(np.linalg.norm(A + u * d - P))
+            if best is None or dist < best[0]:
+                best = (dist, g, u)
+        out.setdefault(best[1], []).append((best[2], cav[c.cavity_id]))
     return out
 
 
@@ -133,6 +171,16 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
         elif e["type"] == "thin":
             PB, PA = _polynom(e["K"]), _polynom(e["J"])
             els.append(at.ThinMultipole(e["name"], PA, PB, MaxOrder=len(PB) - 1, PassMethod="ThinMPolePass"))
+        elif e["type"] == "crab":                              # краб: CrabCavityPass (Vx, Vy, частота, фаза)
+            c = e["cav"]
+            V, ps = float(c["volt_mv"]) * 1e6, math.radians(float(c["crab_deg"]))
+            c_rf = float(ring.rf_circumference()) if hasattr(ring, "rf_circumference") else float(ring.circumference)
+            # pyAT: θ = k·(ct − TimeLag) − PhaseLag (сверено пробой); у нас θ = k·τ + φ ⇒ PhaseLag = −φ
+            els.append(at.Element(e["name"], PassMethod="CrabCavityPass", Length=0.0,
+                                  Voltages=np.array([V * math.cos(ps), V * math.sin(ps)]),
+                                  Frequency=float(c["harmonic"]) * C_LIGHT / c_rf,
+                                  PhaseLag=-math.radians(float(c["phase_deg"])), TimeLag=0.0,
+                                  Energy=E_ev, SigPhi=0.0, SigVV=0.0))
         elif e["type"] == "solenoid":                          # pyAT: K = Bs/(Bρ) = ks (сверено), линейный проход
             els.append(at.Element(e["name"], Length=e["L"], K=e["ks"], PassMethod="SolenoidLinearPass"))
         elif e["type"] == "matrix":                            # pyAT: (x, px, y, py, δ, ct); только линейная часть
@@ -179,6 +227,10 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         tl = f", tilt={float(e['tilt'])!r}" if e.get("tilt") else ""     # TILT/плоскости поворота (SROT)
         if e["type"] == "drift":
             s += e["L"]                                              # дрейфы MAD-X строит сам по позициям
+            continue
+        if e["type"] == "crab":
+            lines.append(f"! {nm}: краб-резонатор (V {e['cav']['volt_mv']} МВ, h {e['cav']['harmonic']}, "
+                         f"φ {e['cav']['phase_deg']}°, плоскость {e['cav']['crab_deg']}°) — в MAD-X CRABCAVITY вручную")
             continue
         if e["type"] == "solenoid":
             lines.append(f"{nm}: solenoid, l={e['L']!r}, ks={e['ks']!r};")

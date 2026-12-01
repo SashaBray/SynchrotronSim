@@ -91,6 +91,8 @@ struct Node {
     // свои параметры резонатора: напряжение (МВ), фаза (°), кратность; NaN — общие ВЧ (V·доля, φ, h)
     double cav_v = std::numeric_limits<double>::quiet_NaN(), cav_ph = std::numeric_limits<double>::quiet_NaN(), cav_h = std::numeric_limits<double>::quiet_NaN();
     bool cavOwn() const { return !(std::isnan(cav_v) && std::isnan(cav_ph) && std::isnan(cav_h)); }
+    double cav_crab = std::numeric_limits<double>::quiet_NaN();   // краб: плоскость отклонения ψ, рад; NaN — ускоряющий
+    bool crab() const { return !std::isnan(cav_crab); }
     bool   kicker = false; int kick_idx = -1;        // узел-импульсный кикер (индекс в Injection::kickers)
     Aperture ap;                                     // камера узла (форма 0 — нет)
     // Плоскость инжекции — тело=тождество; иначе физдвижок (Element::body сам даёт дрейф для не-sector/не-kick).
@@ -626,7 +628,24 @@ inline ExpPlanes readExpPlanes(const Table& ex, const std::vector<std::string>& 
 
 struct CavitySpec { std::string id; PlaneSpec pl; double share = 1.0;
                     double volt = std::numeric_limits<double>::quiet_NaN(), phase = std::numeric_limits<double>::quiet_NaN(), harm = std::numeric_limits<double>::quiet_NaN();   // свои V (МВ), φ (°), h; NaN — общие
-                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm)); } };
+                    double crab = std::numeric_limits<double>::quiet_NaN();   // краб (ВЧ-дефлектор): плоскость отклонения ψ, рад
+                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm)) || !std::isnan(crab); } };
+
+// КРАБ-РЕЗОНАТОР (ВЧ-дефлектор, тонкий): θ = φ + 2πh·τ/C_RF; поперечный удар Δp⊥ = V/(p0c)·sin θ вдоль ψ
+// (x·cos ψ + y·sin ψ), продольный — по Панофскому–Венцелю ΔE = −V·k·x_ψ·cos θ, k = 2πh/C_RF; δ — из энергии точно
+// (как у ускоряющего). V — МВ, design — p0c, МэВ. Симплектичен (производящая U = −(V/p0c)·x_ψ·sin θ).
+inline void crabKick(State& s, double V, double ph_rad, double hc, double c_rf, double design, double psi,
+                     double tau) {
+    const double PI = 3.14159265358979323846;
+    const double k = 2.0 * PI * hc / c_rf, th = ph_rad + k * tau;
+    const double cs = std::cos(psi), sn = std::sin(psi), a = V / design * std::sin(th);
+    const double xc = s.x * cs + s.y * sn;
+    s.px += a * cs; s.py += a * sn;
+    const double dE = -V * k * xc * std::cos(th);
+    const double pc = design * (1.0 + s.delta);
+    const double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
+    s.delta = std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
+}
 
 // Резонаторы установки (rf_cavities.csv; нет файла ⇒ нет резонаторов). Пустой volt_share ⇒ 1/N.
 inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) {
@@ -638,6 +657,7 @@ inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) 
     Table t = readTable(ws + "tables/rf_cavities.csv");
     int ci = t.col("cavity_id"), cl = t.col("lattice_id"), cs = t.col("volt_share");
     int cvv = t.col("volt_mv"), cvp = t.col("phase_deg"), cvh = t.col("harmonic");   // необязательные: свои V, φ, h
+    int ccr = t.col("crab_deg");                                                   // необязательный: краб (плоскость, °)
     auto opt = [&](const std::vector<std::string>& r, int c) {
         std::string v = c >= 0 ? cell(r, c) : std::string();
         return (v.empty() || v == "-") ? std::numeric_limits<double>::quiet_NaN() : std::stod(v);
@@ -650,6 +670,8 @@ inline std::vector<CavitySpec> readCavities(const std::string& ws, int lattice) 
         std::string s = cell(*r, cs);
         c.share = (s.empty() || s == "-") ? 1.0 / (double)mine.size() : std::stod(s);
         c.volt = opt(*r, cvv); c.phase = opt(*r, cvp); c.harm = opt(*r, cvh);
+        c.crab = opt(*r, ccr);
+        if (!std::isnan(c.crab)) c.crab *= 3.14159265358979323846 / 180.0;   // crab_deg → рад
         out.push_back(c);
     }
     return out;
@@ -1079,7 +1101,7 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
         if (hit < 0) { inj.skipped.push_back(cv.id); continue; }        // вне пути или в старте разомкнутой линии
         Node nd = makePlane(cv.pl.c, cv.pl.n);
         nd.cavity = true; nd.cav_share = cv.share; nd.dev = "RF_CAVITY_" + cv.id;
-        nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm;
+        nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm; nd.cav_crab = cv.crab;
         ins[hit].push_back({ ac, nd });
     }
     for (auto& kp : kick) {
@@ -1198,7 +1220,20 @@ struct RfSpec {
         if (type != SINE) return;
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
         double tau = k.t0 + k.acc - (c.s_c / L) * c_rf;
+        if (c.crab()) { kickCrab(s, tau, c, Tabs); return; }
         s.delta = c.cavOwn() ? kickOwn(s.delta, tau, c, Tabs) : kick(s.delta, tau, c.cav_share, Tabs);
+    }
+    void kickCrab(State& s, double tau, const Node& c, double Tabs = 0.0) const {
+        const double PI = 3.14159265358979323846;
+        double V = std::isnan(c.cav_v) ? 0.0 : c.cav_v;
+        double ph = std::isnan(c.cav_ph) ? phase : c.cav_ph * PI / 180.0;
+        double hc = std::isnan(c.cav_h) ? h : c.cav_h;
+        if (mod.on()) {
+            double ts = Tabs / C_LIGHT;
+            ph += mod.phase.empty() ? 0.0 : mod.phase(ts) * PI / 180.0;
+            V = mod.amp.empty() ? V : V * (1.0 + mod.amp(ts));
+        }
+        crabKick(s, V, ph, hc, c_rf, design, c.cav_crab, tau);
     }
     void endPass(State& s, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { if (end_share > 0) s.delta = ideal_delta; return; }

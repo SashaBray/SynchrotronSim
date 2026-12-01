@@ -302,6 +302,8 @@ class Cavity:
     volt_mv: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
     phase_deg: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
     harmonic: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+    # краб-резонатор (ВЧ-дефлектор): плоскость отклонения, ° (0 — по x, 90 — по y); None — ускоряющий
+    crab_deg: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
 
     @property
     def own(self) -> bool:

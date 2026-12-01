@@ -414,6 +414,8 @@ static int runRingServe(int argc, char* argv[]) {
     R.cfg.rf = std::stoi(argv[9]) != 0; R.cfg.volt_mv = std::stod(argv[10]);
     R.cfg.harmonic = std::stod(argv[11]); R.cfg.phase_deg = std::stod(argv[12]);
     R.cfg.seed = (uint64_t)std::stoull(argv[13]);
+    if (const char* f = std::getenv("SS_FINISH"))           // линия — до первой сборки (резонаторы на пути линии)
+        if (f[0]) R.cfg.finish = std::stod(f);
     try {
         return mc::serveRing(R);
     } catch (const std::exception& e) {

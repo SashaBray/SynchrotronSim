@@ -12348,5 +12348,156 @@ class TestSolenoidMatrixFringe(unittest.TestCase):
         np.testing.assert_allclose(got, trk, atol=1e-11)
 
 
+class TestCrabCavity(unittest.TestCase):
+    """Краб-резонатор (ВЧ-дефлектор) — вид резонатора с плоскостью отклонения (rf_cavities.crab_deg): θ = φ + 2πh·τ/C,
+    Δp⊥ = V/(p0c)·sin θ, ΔE = −V·k·x·cos θ (Панофский–Венцель); симплектичен; ≡ pyAT CrabCavityPass; ручки
+    rf.<id>.*; импорт RFDF; экспорт в pyAT на своё место."""
+
+    H = 20
+
+    def _line(self, crab_kw=None, lid=2501):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        kw = dict(volt_mv=3.0, harmonic=self.H, phase_deg=0.0, plane="x")
+        kw.update(crab_kw or {})
+        els = [lt.Drift(0.1), lt.Monitor("M0"), lt.Drift(0.5), lt.CrabCavity("CR", **kw), lt.Drift(0.5),
+               lt.Monitor("M1"), lt.Drift(0.1)]
+        lat = lt.Lattice("crab", els, energy_mev=3000.0, line=True, rf=(0.0, self.H))
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=3000.0, nsl=8, apertures=None, backend="ext",
+                       rf=dict(volt_mv=0.0, harmonic=self.H, phase_deg=0.0))
+        self.addCleanup(r.close)
+        return r, lat
+
+    def test_kick_formula_plane_and_knobs(self):
+        r, lat = self._line()
+        C = float(r.rf_circumference())
+        z = np.array([[1e-3, 0.0, 5e-4, 0.0, 0.02, 1e-3]])
+        out = r.track(z, 1)[0]
+        k = 2 * math.pi * self.H / C
+        th = k * 0.02                                              # τ ≈ t (β ≈ 1; px = py = 0 — путь не меняется)
+        self.assertAlmostEqual(out[1], 3.0 / 3000.0 * math.sin(th), delta=2e-9)   # τ ещё несёт (1/β−1)·путь
+        self.assertAlmostEqual(out[3], 0.0, delta=1e-18)
+        self.assertAlmostEqual(out[5] - 1e-3, -3.0 / 3000.0 * k * 1e-3 * math.cos(th), delta=2e-9)   # Панофский–Венцель
+        c = {x["id"]: x for x in r.cavities()}
+        cid = next(iter(c))
+        self.assertEqual(c[cid]["crab_deg"], 0.0)
+        r.knob(f"rf.{cid}.volt").set(6.0)                          # ручка напряжения краба
+        self.assertAlmostEqual(r.track(z, 1)[0][1], 6.0 / 3000.0 * math.sin(th), delta=4e-9)
+        ry, _ = self._line(dict(plane="y"), lid=2502)
+        oy = ry.track(z, 1)[0]
+        self.assertAlmostEqual(oy[3], out[1], delta=1e-15)          # плоскость y — тот же удар по py
+        self.assertAlmostEqual(oy[1], 0.0, delta=1e-18)
+
+    def test_symplectic(self):
+        import ring_analysis as ra
+        from synchrotronsim import lattice as lt
+        import ring_cpp as rc
+        r, _ = self._line(dict(phase_deg=30.0))
+        z0 = np.array([1e-3, 2e-5, -5e-4, 1e-5, 0.01, 1e-4])
+        _, M = ra.one_turn_matrix(r, orbit=z0)
+        J = np.zeros((6, 6))
+        for i in (0, 2, 4):
+            J[i, i + 1], J[i + 1, i] = 1.0, -1.0
+        err = [np.abs(M.T @ (s * J) @ M - s * J).max() for s in (1.0,)]
+        Jt = J.copy(); Jt[4, 5], Jt[5, 4] = -1.0, 1.0                 # пара (−t, δ) — как у ускоряющего
+        e1, e2 = np.abs(M.T @ J @ M - J).max(), np.abs(M.T @ Jt @ M - Jt).max()
+        self.assertLess(min(e1, e2), 1e-9)
+
+    @unittest.skipUnless(_have("at"), "нет pyAT")
+    def test_matches_pyat(self):
+        import at
+        from synchrotronsim import exchange as xc
+        r, _ = self._line(dict(phase_deg=20.0, plane=30.0))
+        pl = xc.to_pyat(r, exact=True)
+        self.assertIn("CrabCavityPass", [e.PassMethod for e in pl])
+        Z = np.array([[1e-3, 1e-5, 5e-4, -1e-5, 0.03, 1e-3], [-2e-3, 0.0, 1e-3, 2e-5, -0.05, -5e-4]])
+        ss = r.track(Z, 1)
+        zin = np.stack([Z[:, 0], Z[:, 1], Z[:, 2], Z[:, 3], Z[:, 5], Z[:, 4]])
+        o = at.lattice_pass(pl, zin.copy(), nturns=1)[:, :, 0, 0]
+        np.testing.assert_allclose(o[[0, 1, 2, 3]].T, ss[:, [0, 1, 2, 3]], atol=2e-9)
+        # τ: у pyAT ct — только разность путей, у нас ещё запаздывание L·(1/β − 1) по скорости частицы
+        g = 3000.0 * (1 + Z[:, 5]) / 0.51099895069
+        L = float(r.circumference)
+        np.testing.assert_allclose(ss[:, 4] - o[5], L * (1 / np.sqrt(1 - 1 / g ** 2) - 1), atol=2e-9)
+        # энергия: у pyAT Δδ = −V·k·x·cos θ/(E0·(1+δ)) (сверено пробой), у нас точно ΔE = −V·k·x·cos θ (Панофский–Венцель)
+        np.testing.assert_allclose(ss[:, 5] - Z[:, 5], (o[4] - Z[:, 5]) * (1 + Z[:, 5]), atol=5e-10)   # θ по ct pyAT (без β)
+
+    def test_lte_rfdf_import(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt
+        tmp = tempfile.mkdtemp(prefix="ss_crab_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "c.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("D: DRIF, L=0.5\nCR: RFDF, L=0, VOLTAGE=3e6, FREQUENCY=5.0e9, PHASE=10, TILT=1.5707963267948966\n"
+                     "M: MONI\nL: LINE=(M, D, CR, D, M)\n")
+        lat = lt.from_lte(f, energy_mev=3000.0)
+        e = next(x for x in lat.elements if x.kind == "cavity")
+        self.assertAlmostEqual(e.crab_deg, 90.0, delta=1e-9)
+        self.assertAlmostEqual(e.volt_mv, 3.0, delta=1e-12)
+        self.assertAlmostEqual(e.phase_deg, 100.0, delta=1e-12)              # elegant: удар ∝ cos ⇒ +90°
+        self.assertAlmostEqual(e.harmonic, 5.0e9 * lat.length / 299792458.0, delta=1e-12)   # точная частота
+        self.assertEqual(lat.tables(2503)["rf_cavities"]["header"][-1], "crab_deg")
+
+    def test_backends_documents_round_trip(self):
+        """Краб одинаков в обоих бэкендах (pipe читает таблицы рабочей папки — столбец crab_deg), переживает документ
+        .ssmachine и from_machine (машина → конструктор)."""
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt, documents
+        r, lat = self._line(dict(phase_deg=25.0, plane=30.0), lid=2505)
+        Z = np.array([[1e-3, 1e-5, 5e-4, -1e-5, 0.03, 1e-3], [-2e-3, 0.0, 1e-3, 2e-5, -0.05, -5e-4]])
+        ref = r.track(Z, 1)
+        tmp = tempfile.mkdtemp(prefix="ss_crabws_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(tmp, 2505)
+        mm = lat.machine(2505).meta
+        rp = rc.CppRing(lattice=2505, ws=tmp + os.sep, design_mev=3000.0, nsl=8, apertures=None, backend="pipe",
+                        start_before_first_m=mm.start_m, finish_m=mm.finish_m,
+                        rf=dict(volt_mv=0.0, harmonic=self.H, phase_deg=0.0))
+        self.addCleanup(rp.close)
+        np.testing.assert_array_equal(rp.track(Z, 1), ref)
+        f = lat.save(os.path.join(tmp, "crab.ssmachine"), 2505)
+        M = documents.load_machine(f)
+        self.assertEqual([c.crab_deg for c in M.cavities], [30.0])
+        rd = rc.CppRing(machine=M, design_mev=3000.0, nsl=8, apertures=None, backend="ext",
+                        rf=dict(volt_mv=0.0, harmonic=self.H, phase_deg=0.0))
+        self.addCleanup(rd.close)
+        np.testing.assert_array_equal(rd.track(Z, 1), ref)
+        lat2 = lt.from_machine(lat.machine(2505))
+        self.assertEqual([e.crab_deg for e in lat2.elements if e.kind == "cavity"], [30.0])
+        r2 = rc.CppRing(machine=lat2.machine(2506), design_mev=3000.0, nsl=8, apertures=None, backend="ext",
+                        rf=dict(volt_mv=0.0, harmonic=self.H, phase_deg=0.0))
+        self.addCleanup(r2.close)
+        np.testing.assert_array_equal(r2.track(Z, 1), ref)
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_matches_elegant_rfdf(self):
+        """Импорт RFDF ≡ трекингу elegant: поперечные ≤ 1e-9; энергия — Панофский–Венцель плюс у elegant второй
+        порядок |Δp⊥|²/2 (его модель отклоняющего поля держит p_z), этот член вычитается."""
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        defs = ["D: DRIF, L=0.4", "DS: DRIF, L=0.1", "M0: MONI",
+                "CR: RFDF, L=0, VOLTAGE=3e6, FREQUENCY=5.0e9, PHASE=20, TILT=0.4", "M: MONI"]
+        names = ["DS", "M0", "D", "CR", "D", "M", "DS"]
+        tmp = tempfile.mkdtemp(prefix="ss_crab_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "c.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
+        lat = lt.from_lte(f, energy_mev=3000.0)
+        lat.line = True
+        r = rc.CppRing(machine=lat.machine(2504), design_mev=3000.0, nsl=8, apertures=None, backend="ext",
+                       rf=dict(volt_mv=0.0, harmonic=1, phase_deg=0.0))
+        self.addCleanup(r.close)
+        # px = py = 0 на входе: τ у краба = начальному, а опора elegant по времени — центроид (среднее τ = 0)
+        Z = np.array([[1e-3, 0, 5e-4, 0, 0.0, 1e-3], [-2e-3, 0, 1e-3, 0, 0.0075, -5e-4],
+                      [5e-4, 0, -1e-3, 0, -0.0075, 0.0], [0.0, 0, 0.0, 0, 0.003, 2e-3], [1e-3, 0, 0.0, 0, -0.003, 0.0]])
+        ss = r.track(Z, 1)
+        Ze = Z.copy(); Ze[:, 4] /= 299792458.0                           # elegant: t в секундах
+        el = _elegant_track_line(defs, names, Ze, E=3000.0, tag="ss_rfdf")
+        np.testing.assert_allclose(el[:, :4], ss[:, :4], atol=1e-9)
+        dp2 = (el[:, 1] ** 2 + el[:, 3] ** 2 - Z[:, 1] ** 2 - Z[:, 3] ** 2) / 2
+        np.testing.assert_allclose(el[:, 5] - dp2, ss[:, 5], atol=1e-9)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
