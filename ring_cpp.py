@@ -303,6 +303,11 @@ class _PipeBackend:
         pay = np.concatenate([np.asarray(rows, float), np.ascontiguousarray(a, float).ravel()])
         return self._doubles(f"BPMTBT {len(a)} {int(n_turns)} {k} {int(turn0)}", pay).reshape(len(a), int(n_turns), k, 6)
 
+    def track_bpm_moments(self, a, n_turns, rows, turn0=0):
+        k = len(rows)
+        pay = np.concatenate([np.asarray(rows, float), np.ascontiguousarray(a, float).ravel()])
+        return self._doubles(f"BPMMOM {len(a)} {int(n_turns)} {k} {int(turn0)}", pay).reshape(int(n_turns), k, 28)
+
     def apertures(self, arr):
         a = np.ascontiguousarray(arr, dtype="<f8").reshape(-1, 5)
         self._text_payload(f"APERTURES {len(a)}", a)
@@ -425,6 +430,9 @@ class _ExtBackend:
 
     def track_bpm(self, a, n_turns, rows, turn0=0):
         return self.x._r.track_bpm(a, int(n_turns), [int(v) for v in rows], int(turn0))
+
+    def track_bpm_moments(self, a, n_turns, rows, turn0=0):
+        return self.x._r.track_bpm_moments(a, int(n_turns), [int(v) for v in rows], int(turn0))
 
     def track_pieces(self, a):
         return self.x.track_pieces(a)
@@ -737,6 +745,22 @@ class CppRing:
         u, inv = bpm_rows(rows, self.n_mag)
         out = self._be.track_bpm(self._states(states), int(n_turns), u, int(turn0))
         return out[:, :, inv, :] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else out
+
+    _UPPER = [(a, b) for a in range(6) for b in range(a, 6)]
+
+    def track_bpm_moments(self, states, n_turns, rows, turn0=0):
+        """Пооборотные МОМЕНТЫ пучка в строках rows (как track_bpm, но свёртка в ядре — частицы через границу не идут):
+        dict(n — число живых (n_turns, |rows|), mean — среднее (…, 6), cov — центральные вторые моменты (…, 6, 6),
+        делитель — число частиц). Нет живых — NaN. Не зависит от числа потоков. Оба бэкенда."""
+        from synchrotronsim.modes import bpm_rows
+        u, inv = bpm_rows(rows, self.n_mag)
+        out = np.asarray(self._be.track_bpm_moments(self._states(states), int(n_turns), u, int(turn0)), float)
+        if len(u) != len(inv) or np.any(inv != np.arange(len(inv))):
+            out = out[:, inv, :]
+        cov = np.empty(out.shape[:2] + (6, 6))
+        for k, (a, b) in enumerate(self._UPPER):
+            cov[..., a, b] = cov[..., b, a] = out[..., 7 + k]
+        return {"n": out[..., 0], "mean": out[..., 1:7], "cov": cov}
 
     def track_pieces(self, states):
         return self._be.track_pieces(self._states(states))

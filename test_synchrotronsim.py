@@ -9703,6 +9703,46 @@ class TestKnobs(unittest.TestCase):
             r.knob("rf.freq")                                    # кольцо без ВЧ
 
 
+class TestBpmMoments(unittest.TestCase):
+    """Моменты пучка в мониторах со свёрткой в ядре (track_bpm_moments, §4.5): ≡ numpy-свёртке полного track_bpm
+    (включая потери), не зависят от числа потоков (бит-в-бит), ext ≡ pipe."""
+
+    def test_moments_match_full_tbt(self):
+        import ring_cpp
+        from synchrotronsim import response as rs
+        r = rs.make_ring(26); self.addCleanup(r.close)
+        mon = rs.Index(r).monitors()
+        rows = list(mon[::10]) + [int(mon[3])]                   # с повтором и не по порядку — как у track_bpm
+        rng = np.random.default_rng(3)
+        S = np.zeros((300, 6))
+        S[:, 0] = rng.normal(0, 1.5e-3, 300); S[:, 2] = rng.normal(0, 1e-3, 300)   # крупные — часть теряется
+        S[:, 5] = rng.normal(0, 1e-3, 300)
+        full = r.track_bpm(S, 12, rows)
+        mom = r.track_bpm_moments(S, 12, rows)
+        ok = np.all(np.isfinite(full), axis=-1)
+        n_ref = ok.sum(axis=0)
+        np.testing.assert_array_equal(mom["n"], n_ref)
+        self.assertLess(int(n_ref.min()), 300)                   # потери есть
+        for k in (0, 5, 11):
+            for i in range(len(rows)):
+                X = full[ok[:, k, i], k, i, :]
+                np.testing.assert_allclose(mom["mean"][k, i], X.mean(axis=0), rtol=1e-12, atol=1e-18)
+                C = np.cov(X.T, ddof=0)
+                s = np.sqrt(np.clip(np.diag(C), 0, None)); m_ = np.abs(X.mean(axis=0))
+                tol = 1e-9 * np.outer(s, s) + 1e-13 * (np.outer(s, m_) + np.outer(m_, s))   # σσ + округление средних
+                self.assertTrue(np.all(np.abs(mom["cov"][k, i] - C) <= tol + 1e-30),
+                                np.max(np.abs(mom["cov"][k, i] - C) - tol))
+        r.set_threads(1)
+        m1 = r.track_bpm_moments(S, 12, rows)
+        r.set_threads(0)
+        for key in ("n", "mean", "cov"):
+            np.testing.assert_array_equal(m1[key], mom[key])
+        rp = ring_cpp.CppRing(lattice=26, design_mev=6000.0, nsl=8, order=4, backend="pipe"); self.addCleanup(rp.close)
+        mp = rp.track_bpm_moments(S, 12, rows)
+        for key in ("n", "mean", "cov"):
+            np.testing.assert_array_equal(mp[key], mom[key])
+
+
 class TestMachineVariant(unittest.TestCase):
     """Вариант машины как дельта (synchrotronsim.variant, §3.3): тот же розыгрыш, что errors.perturbed_workspace;
     поза и поле мультиполей живыми командами ≡ пересобранному кольцу из рабочей папки; поле секторного изгиба — FSE

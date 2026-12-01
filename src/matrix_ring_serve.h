@@ -677,6 +677,76 @@ struct RingModel {
         return out;
     }
 
+    // Пооборотные МОМЕНТЫ пучка в строках rows (как bpmTbt, но свёртка в ядре — через границу не идут частицы):
+    // на оборот и строку — 28 чисел: число живых частиц, среднее (x, px, y, py, t, δ), центральные вторые моменты
+    // (верхний треугольник 6×6 по строкам: xx, x·px, …, δδ; делитель — число частиц). Обороты — внешний цикл,
+    // частицы — параллельно (у каждой своё состояние, генератор ISR и часы, как в bpmTbt); свёртка блоками по CH
+    // частиц: внутри блока — Уэлфорд по порядку частиц, блоки — слиянием Чана по порядку. Порядок суммирования
+    // фиксирован ⇒ результат не зависит от числа потоков; центрирование — без потери точности на орбите ≫ σ.
+    std::vector<double> bpmMoments(const std::vector<State>& in, int turns, const std::vector<long>& rows,
+                                   long turn0 = 0) {
+        ++requests;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] < 0 || rows[i] > (long)mags.size()) throw std::runtime_error("BPMMOM: строка вне кольца");
+            if (i && rows[i] <= rows[i - 1]) throw std::runtime_error("BPMMOM: строки должны возрастать");
+        }
+        if (turns < 0) throw std::runtime_error("BPMMOM: turns < 0");
+        const double NaN = std::numeric_limits<double>::quiet_NaN();
+        const size_t n = in.size(), nr = rows.size(), W = 28, CH = 4096;
+        std::vector<double> out((size_t)turns * nr * W, 0.0);
+        std::vector<State> st(in);
+        std::vector<IsrRng> rng; rng.reserve(n);
+        for (size_t p = 0; p < n; ++p) rng.emplace_back(particleSeed((long)p));
+        std::vector<double> T(n);
+        for (size_t p = 0; p < n; ++p) T[p] = (double)turn0 * clockLen() + st[p].t;
+        std::vector<char> alive(n, 1);
+        std::vector<double> buf(std::min(n, CH) * nr * 6);
+        for (int k = 0; k < turns; ++k) {
+            for (size_t c0 = 0; c0 < n; c0 += CH) {
+                const size_t c1 = std::min(n, c0 + CH), m = c1 - c0;
+                std::fill(buf.begin(), buf.begin() + m * nr * 6, NaN);
+                #pragma omp parallel for schedule(dynamic) num_threads(nthreads())
+                for (long p = (long)c0; p < (long)c1; ++p) {
+                    if (!alive[p]) continue;
+                    IsrRng* r = cfg.isr ? &rng[p] : nullptr;
+                    double* Tp = clockOn() ? &T[p] : nullptr;
+                    Rec rec{ rows.data(), nr, 0, &buf[((size_t)p - c0) * nr * 6] };
+                    if (!turn(st[p], r, Tp, nullptr, &rec)) alive[p] = 0;
+                }
+                #pragma omp parallel for schedule(static) num_threads(nthreads())
+                for (long i = 0; i < (long)nr; ++i) {
+                    double cnt = 0.0, mu[6] = {0, 0, 0, 0, 0, 0}, M[21] = {0};
+                    for (size_t q = 0; q < m; ++q) {            // блок: Уэлфорд по порядку частиц
+                        const double* x = &buf[(q * nr + (size_t)i) * 6];
+                        bool ok = true;
+                        for (int a = 0; a < 6; ++a) ok = ok && std::isfinite(x[a]);
+                        if (!ok) continue;
+                        cnt += 1.0;
+                        double d[6];
+                        for (int a = 0; a < 6; ++a) { d[a] = x[a] - mu[a]; mu[a] += d[a] / cnt; }
+                        for (int a = 0, u = 0; a < 6; ++a)
+                            for (int b = a; b < 6; ++b, ++u) M[u] += d[a] * (x[b] - mu[b]);
+                    }
+                    if (cnt == 0.0) continue;
+                    double* o = &out[((size_t)k * nr + (size_t)i) * W];
+                    const double n0 = o[0], nn = n0 + cnt;           // слияние с накопленным (Чан)
+                    double dl[6];
+                    for (int a = 0; a < 6; ++a) dl[a] = mu[a] - o[1 + a];
+                    for (int a = 0, u = 0; a < 6; ++a)
+                        for (int b = a; b < 6; ++b, ++u) o[7 + u] += M[u] + dl[a] * dl[b] * n0 * cnt / nn;
+                    for (int a = 0; a < 6; ++a) o[1 + a] += dl[a] * cnt / nn;
+                    o[0] = nn;
+                }
+            }
+        }
+        for (size_t c = 0; c < (size_t)turns * nr; ++c) {        // суммы квадратов отклонений → моменты
+            double* o = &out[c * W];
+            if (o[0] > 0.0) { for (int u = 0; u < 21; ++u) o[7 + u] /= o[0]; }
+            else { for (int a = 1; a < (int)W; ++a) o[a] = NaN; }
+        }
+        return out;
+    }
+
     std::vector<double> elements(const std::vector<State>& in, long turn0 = 0) {
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
@@ -937,6 +1007,15 @@ inline int serveRing(RingModel& R) {
                 for (long i = 0; i < k; ++i) rows[i] = (long)rb[i];
                 if (!readStates(st, n)) break;
                 sendDoubles(R.bpmTbt(st, turns, rows, turn0));
+            } else if (cmd == "BPMMOM") {                     // пооборотные моменты пучка в строках (свёртка в ядре)
+                long n; int turns; long k; long turn0 = 0; is >> n >> turns >> k;
+                if (!(is >> turn0)) turn0 = 0;
+                std::vector<double> rb((size_t)k);
+                if (k > 0 && std::fread(rb.data(), sizeof(double), rb.size(), stdin) != rb.size()) break;
+                std::vector<long> rows((size_t)k);
+                for (long i = 0; i < k; ++i) rows[i] = (long)rb[i];
+                if (!readStates(st, n)) break;
+                sendDoubles(R.bpmMoments(st, turns, rows, turn0));
             } else if (cmd == "PULSES") {                     // импульсные кикеры: n строк, см. шапку
                 long n; is >> n;
                 std::vector<KickerPulse> ks;
