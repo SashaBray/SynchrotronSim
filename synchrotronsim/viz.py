@@ -9,10 +9,14 @@
     sc.screenshot("ring.png", view="xy")       # кадр без окна
     sc.to_html("ring.html")                    # самодостаточный HTML (plotly внутри файла): крутить/зумить, наведение
     sc.animate("beam.mp4")                     # анимация по оборотам: .mp4 (H.264, imageio-ffmpeg) или .gif
+    viz.Scene(ring, models=ms)                 # 3D-модели элементов (synchrotronsim.models3d): набор, файл набора,
+    #                                            "auto" (по умолчанию — справочник БД, если есть) или None (блоки)
     viz.phase_space(before, after, "beam.html")   # пучок до и после: x–px, y–py, x–y, t–δ (наведение — значения)
 
 Геометрия — из описания ядра (`ring.describe()`): рамки входа/выхода каждого элемента, изгибы — дугой по
-касательным на входе и выходе. Траектория — состояния `track_elements` на выходе каждого элемента, переведённые
+касательным на входе и выходе. Элемент с назначенной 3D-моделью рисуется ею (в рамке ящика элемента — центр, ось,
+поперечная, верх, как у кокпита; растяжение по длине — `length` модели), остальные — блоками по видам. Тяжёлые
+сетки прореживаются под бюджет треугольников (`tri_cap` окна, `html_tri_cap` HTML; нужен pyvista). Траектория — состояния `track_elements` на выходе каждого элемента, переведённые
 в глобальные координаты рамки выхода (x вдоль u, y вдоль v) — ровно то, что трекает ядро, с возмущениями.
 Масштаб отклонений — `scale` (по умолчанию 1: реальные метры; для наглядности малых орбит — 100…1000).
 """
@@ -72,17 +76,18 @@ def _box(p0, p1, u, v, w, h):
 _QUADS = ((0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0))
 
 
-def element_boxes(D, kinds, min_len=0.02, arc_seg=8):
+def element_boxes(D, kinds, min_len=0.02, arc_seg=8, rows=None, sizes=None):
     """{вид: (вершины (m, 3), четырёхугольники (q, 4))} — блоки элементов по описанию ядра D. Изгибы — arc_seg
-    брусков по дуге; элементы нулевой длины — тонкие пластины min_len."""
+    брусков по дуге; элементы нулевой длины — тонкие пластины min_len. rows — только эти элементы (None — все);
+    sizes — {j: (ширина, высота)} вместо размера вида."""
     out: Dict[str, list] = {}
     n = len(kinds)
-    for j in range(n):
+    for j in (range(n) if rows is None else rows):
         kind = str(kinds[j] or "multipole")
         P0, A0, U0, V0 = (np.asarray(D["fr_in"][j][q], float) for q in range(4))
         P1, A1 = np.asarray(D["fr_out"][j][0], float), np.asarray(D["fr_out"][j][1], float)
         L = float(D["Leff"][j])
-        s = KIND_SIZE.get(kind, 0.18)
+        sw, sh = (sizes or {}).get(j) or (KIND_SIZE.get(kind, 0.18),) * 2
         verts, quads = out.setdefault(kind, ([], []))
         if L < min_len:                                          # тонкий элемент — пластина по оси
             c = 0.5 * (P0 + P1)
@@ -98,7 +103,7 @@ def element_boxes(D, kinds, min_len=0.02, arc_seg=8):
                 segs.append((pts[q], pts[q + 1], uu, vv))
         for p0, p1, uu, vv in segs:
             base = sum(len(x) for x in verts)
-            verts.append(_box(p0, p1, uu, vv, s, s))
+            verts.append(_box(p0, p1, uu, vv, sw, sh))
             quads.extend(tuple(base + i for i in f) for f in _QUADS)
     return {k: (np.vstack(v), np.asarray(qd, int)) for k, (v, qd) in out.items() if v}
 
@@ -121,17 +126,98 @@ def global_points(states_rows, D, plane_frame=None):
 class Scene:
     """Магниты кольца + траектории частиц. ring — CppRing / Machine / Lattice (см. as_ring)."""
 
-    def __init__(self, ring, scale: float = 1.0, **ring_kw):
+    def __init__(self, ring, scale: float = 1.0, models="auto", tri_cap: int = 3_000_000,
+                 html_tri_cap: int = 400_000, **ring_kw):
+        from .models3d import as_model_set
         self.ring = as_ring(ring, **ring_kw)
         self.D = self.ring.describe()
         self.kinds = [str(k or "") for k in self.ring.kinds]
         self.names = [str(n or "") for n in self.ring.names]
         self.scale = float(scale)
-        self.boxes = element_boxes(self.D, self.kinds)
-        self.counts = {k: sum(1 for x in self.kinds if (x or "multipole") == k) for k in self.boxes}
+        self.tri_cap, self.html_tri_cap = int(tri_cap), int(html_tri_cap)
+        self.models = as_model_set(models, self.ring)
+        self.unmatched = []                                    # селекторы набора без элементов в этой машине
+        self._assigned = [None] * len(self.kinds)              # модель элемента (None — блок)
+        if self.models is not None:
+            self._assigned, _, self.unmatched = self.models.resolve(self.ring)
+        rows = [j for j, m in enumerate(self._assigned) if m is None]
+        self.boxes = element_boxes(self.D, self.kinds, rows=rows)
+        self.counts = {k: sum(1 for x in self.kinds if (x or "multipole") == k)     # все элементы по видам
+                       for k in {str(x or "multipole") for x in self.kinds}}
+        self.box_counts = {k: sum(1 for j in rows if (self.kinds[j] or "multipole") == k) for k in self.boxes}
+        self._parts_cache: Dict[int, list] = {}
         self.states: Optional[np.ndarray] = None              # (N, turns, n_mag+1, 6) — выходы элементов
         self.starts: Optional[np.ndarray] = None              # (N, turns, 6) — состояние у старта оборота
         self._turns: Optional[int] = None                     # рисовать обороты 0…_turns−1 (анимация)
+
+    # ---- 3D-модели ----
+    def model_table(self):
+        """Кто какую модель получил: [{index, name, device, kind, selector, model}] (ModelSet.table)."""
+        if self.models is None:
+            return []
+        return self.models.table(self.ring)
+
+    def model_parts(self, tri_cap: Optional[int] = None):
+        """Тела элементов с моделями: [{label, kind, V (n, 3), F (m, 3), color, opacity, count}] — по одной части на
+        модель и вид (инстансы склеены). Сетки файлов прорежены под tri_cap треугольников (pyvista)."""
+        cap = int(self.tri_cap if tri_cap is None else tri_cap)
+        if cap in self._parts_cache:
+            return self._parts_cache[cap]
+        from .models3d import read_mesh
+        groups: Dict[tuple, list] = {}
+        arcs: Dict[tuple, list] = {}                            # брусок-примитив на изгибе — дугой (element_boxes)
+        for j, m in enumerate(self._assigned):
+            if m is None or m.hidden:
+                continue
+            dst = arcs if (m.shape == "box" and bool(self.D["sector"][j])) else groups
+            dst.setdefault((m.key(), self.kinds[j] or "multipole"), [m, []])[1].append(j)
+        total = 0                                               # треугольников без прореживания
+        for m, rows in groups.values():
+            total += (len(read_mesh(m.file)[1]) if m.file else 12) * len(rows)
+        red = 1.0 - cap / total if total > cap > 0 else 0.0
+        meshes: Dict[str, tuple] = {}
+        parts = []
+        for (_, kind), (m, rows) in groups.items():
+            mesh = None
+            if m.file and red > 0:
+                if m.file not in meshes:
+                    meshes[m.file] = _decimated(read_mesh(m.file), red)
+                mesh = meshes[m.file]
+            Vs, Fs, base, cache = [], [], 0, {}
+            for j in rows:
+                L = float(self.D["Leff"][j])
+                key = round(L, 9)
+                if key not in cache:
+                    cache[key] = m.local(L, kind_size=KIND_SIZE.get(kind, 0.18), mesh=mesh)
+                V, F = cache[key]
+                R = np.stack([np.asarray(self.D["axis"][j], float), np.asarray(self.D["uhat"][j], float),
+                              np.asarray(self.D["vhat"][j], float)])
+                Vs.append(np.asarray(self.D["center"][j], float) + V @ R)
+                Fs.append(F + base)
+                base += len(V)
+            label = (os.path.basename(m.file) if m.file else m.shape)
+            parts.append(dict(label=f"{label} ({kind}) x{len(rows)}", kind=kind, V=np.vstack(Vs), F=np.vstack(Fs),
+                              color=m.color or KIND_COLORS.get(kind, "#999999"), opacity=m.opacity, count=len(rows)))
+        for (_, kind), (m, rows) in arcs.items():
+            for _, (V, Q) in element_boxes(self.D, self.kinds, rows=rows, sizes={j: m.size for j in rows}).items():
+                parts.append(dict(label=f"box ({kind}) x{len(rows)}", kind=kind, V=V,
+                                  F=np.vstack([Q[:, [0, 1, 2]], Q[:, [0, 2, 3]]]),
+                                  color=m.color or KIND_COLORS.get(kind, "#999999"), opacity=m.opacity,
+                                  count=len(rows)))
+        self._parts_cache[cap] = parts
+        return parts
+
+    @staticmethod
+    def _model_legend(parts):
+        """Подписи легенды моделей: одна на вид («quad x322 (3D)») у первой части вида, остальным — None."""
+        tot: Dict[str, int] = {}
+        for p in parts:
+            tot[p["kind"]] = tot.get(p["kind"], 0) + p["count"]
+        seen, out = set(), []
+        for p in parts:
+            out.append(None if p["kind"] in seen else f"{p['kind']} x{tot[p['kind']]} (3D)")
+            seen.add(p["kind"])
+        return out
 
     # ---- пучок ----
     def track(self, states, turns: int = 1, turn0: int = 0) -> "Scene":
@@ -219,7 +305,12 @@ class Scene:
         for kind, (V, Q) in self.boxes.items():
             faces = np.hstack([np.full((len(Q), 1), 4), Q]).ravel()
             pl.add_mesh(pv.PolyData(V, faces), color=KIND_COLORS.get(kind, "#999999"), opacity=opacity,
-                        show_edges=False, label=f"{kind} x{self.counts.get(kind, 0)}")
+                        show_edges=False, label=f"{kind} x{self.box_counts.get(kind, 0)}")
+        legend = self._model_legend(self.model_parts())
+        for part, lab in zip(self.model_parts(), legend):
+            faces = np.hstack([np.full((len(part["F"]), 1), 3), part["F"]]).ravel()
+            pl.add_mesh(pv.PolyData(part["V"], faces), color=part["color"], show_edges=False,
+                        opacity=opacity if part["opacity"] is None else part["opacity"], label=lab)
         for p, pts in self._polylines():
             if len(pts) < 2:
                 continue
@@ -276,8 +367,16 @@ class Scene:
             tri = np.vstack([Q[:, [0, 1, 2]], Q[:, [0, 2, 3]]])
             fig.add_trace(go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=tri[:, 0], j=tri[:, 1], k=tri[:, 2],
                                     color=KIND_COLORS.get(kind, "#999999"), opacity=opacity,
-                                    name=f"{kind} ×{self.counts.get(kind, 0)}",
+                                    name=f"{kind} ×{self.box_counts.get(kind, 0)}",
                                     showlegend=True, hoverinfo="name", flatshading=True))
+        parts = self.model_parts(self.html_tri_cap)
+        for part, lab in zip(parts, self._model_legend(parts)):
+            V, F = part["V"], part["F"]
+            fig.add_trace(go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=F[:, 0], j=F[:, 1], k=F[:, 2],
+                                    color=part["color"], opacity=opacity if part["opacity"] is None else part["opacity"],
+                                    name=(lab or "").replace(" x", " ×"), legendgroup=f"3d:{part['kind']}",
+                                    showlegend=lab is not None, hovertext=part["label"].replace(" x", " ×"),
+                                    hoverinfo="text", flatshading=True))
         if self.states is not None:
             for p in range(self.states.shape[0]):
                 P, lab = self._particle_path(p)
@@ -300,6 +399,21 @@ class Scene:
         fig.update_layout(title=title)
         fig.write_html(path, include_plotlyjs="inline", full_html=True)
         return path
+
+
+def _decimated(mesh, reduction: float):
+    """Сетка (V, F), прореженная на долю reduction (pyvista decimate); без pyvista — как есть."""
+    V, F = mesh
+    try:
+        import pyvista as pv
+    except ImportError:
+        return mesh
+    m = pv.PolyData(np.asarray(V, float), np.hstack([np.full((len(F), 1), 3), np.asarray(F, int)]).ravel())
+    try:
+        d = m.decimate(min(0.98, float(reduction)))
+    except Exception:
+        return mesh
+    return np.asarray(d.points, float), np.asarray(d.faces).reshape(-1, 4)[:, 1:].astype(int)
 
 
 # ---------------------------------------------------------------------------------------------- кадры

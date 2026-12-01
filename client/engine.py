@@ -627,7 +627,11 @@ def describe_session(plant, state, sch, exp=None) -> dict:
     """Описание собранного сеанса для интерфейса: опыт, геометрия сцены, ондуляторы, контуры, оптика, наблюдаемые,
     экраны, машина. Только числа и строки — уходит по сети как есть."""
     from .scene3d import build_geometry
-    geom = build_geometry(plant, state)
+    try:                                                         # 3D-модели опыта (models3d) — поверх справочника
+        ms = exp.model_set() if exp is not None else None
+    except Exception:
+        ms = None
+    geom = build_geometry(plant, state, models=ms)
     m = getattr(plant, "machine", None)
     scr = [(s["sid"], s.get("kind", "")) for s in (geom.get("screens") or [])] or \
         [(sid, "") for sid in read_screen_ids(m)]

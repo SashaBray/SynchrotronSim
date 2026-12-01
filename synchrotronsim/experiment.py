@@ -115,6 +115,8 @@ class Experiment:
     kernel: Dict[str, Any] = field(default_factory=dict)   # ядро: nsl, order, nsl_dev, radiation, edge_order,
     #                                                        apertures, rf_phase_deg — поверх аргументов plant
     machine_file: str = ""         # машина файлом .ssmachine (путь — относительно файла опыта); "" — из хранилища
+    models: Union[str, Dict[str, Any]] = ""   # 3D-модели элементов (synchrotronsim.models3d): файл набора
+    #                                           (относительно файла опыта) или сам набор (ModelSet.to_dict); "" — нет
 
     def __post_init__(self):
         if self.program:
@@ -216,7 +218,7 @@ class Experiment:
     # ---- сериализация ----------------------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
         d = _jsonable(asdict(self))
-        for k in ("program", "setup", "machine_file", "beam", "kernel"):   # без них — прежняя запись
+        for k in ("program", "setup", "machine_file", "beam", "kernel", "models"):   # без них — прежняя запись
             if not d.get(k):
                 d.pop(k, None)
         if (d.get("run") or {}).get("save_every") is None:
@@ -254,7 +256,8 @@ class Experiment:
                    seed=int(d.get("seed", 1)), note=d.get("note", ""), source=d.get("source", ""),
                    machine_rev=str(d.get("machine_rev", "") or ""), program=list(d.get("program") or []),
                    setup=dict(d.get("setup") or {}), machine_file=str(d.get("machine_file", "") or ""),
-                   beam=dict(d.get("beam") or {}), kernel=dict(d.get("kernel") or {}))
+                   beam=dict(d.get("beam") or {}), kernel=dict(d.get("kernel") or {}),
+                   models=d.get("models") or "")
 
     def to_json(self, path: str) -> str:
         with open(path, "w", encoding="utf-8") as f:
@@ -312,6 +315,22 @@ class Experiment:
             return self.machine_file
         return os.path.join(getattr(self, "_base", "") or os.getcwd(), self.machine_file)
 
+    def model_set(self):
+        """3D-модели опыта (ModelSet) или None: файл набора — относительно файла опыта, из которого он прочитан."""
+        if not self.models:
+            return None
+        from .models3d import as_model_set
+        return as_model_set(self.models, base=getattr(self, "_base", "") or os.getcwd())
+
+    def _pack_models(self, exp, folder: str, stem: str):
+        """Набор моделей опыта → файл набора в folder (сетки скопированы в folder/<stem>/); exp.models — имя файла."""
+        ms = self.model_set()
+        if ms is None:
+            return
+        packed = ms.pack(folder, sub=stem)
+        packed.save(os.path.join(folder, stem + ".toml"))
+        exp.models = stem + ".toml"
+
     def save(self, path: str, machine=None, root: Optional[str] = None) -> str:
         """Опыт без БД:
           *.ssexp / *.zip — ОДИН файл: опыт + документ машины + исходники контуров (save_bundle);
@@ -330,15 +349,18 @@ class Experiment:
         if low.endswith((".toml", ".json")):
             base = os.path.dirname(os.path.abspath(path))
             os.makedirs(base, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(path))[0]
             if machine is not None:
-                mf = os.path.splitext(os.path.basename(path))[0] + ".ssmachine"
+                mf = stem + ".ssmachine"
                 save_machine(machine, os.path.join(base, mf))
                 exp.machine_file = mf
+            self._pack_models(exp, base, stem + ".models")
             return exp.to_toml(path) if low.endswith(".toml") else exp.to_json(path)
         os.makedirs(path, exist_ok=True)
         if machine is not None:
             save_machine(machine, os.path.join(path, "machine.ssmachine"))
             exp.machine_file = "machine.ssmachine"
+        self._pack_models(exp, path, "models")
         if self.code_refs():
             from . import code as _code
             os.makedirs(os.path.join(path, "code"), exist_ok=True)
@@ -411,8 +433,19 @@ class Experiment:
             machine = open_store(root=root).get("machine", ref.id, ref.rev or None)
         m = machine
         devs = set(m.devices)
+        exp = self
+        ms = self.model_set()
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("experiment.json", json.dumps(self.to_dict(), ensure_ascii=False, indent=1))
+            if ms is not None:                                   # 3D-модели: набор + сетки в models/
+                import copy
+                import tempfile
+                exp = copy.copy(self)
+                with tempfile.TemporaryDirectory(prefix="ss_models_") as tmp:
+                    ms.pack(tmp, sub="models").save(os.path.join(tmp, "models", "models.toml"))
+                    for fn in sorted(os.listdir(os.path.join(tmp, "models"))):
+                        z.write(os.path.join(tmp, "models", fn), f"models/{fn}")
+                exp.models = "models/models.toml"
+            z.writestr("experiment.json", json.dumps(exp.to_dict(), ensure_ascii=False, indent=1))
             z.writestr("machine.ssd", machine_to_bytes(m, machine_id=str(m.lattice_id)))
             if self.code_refs():                                 # исходники контуров — в пакет (воспроизводимость)
                 from . import code as _code
@@ -461,6 +494,8 @@ class Experiment:
             if "machine.ssd" not in z.namelist():
                 raise RuntimeError(f"пакет {path} старого формата (без machine.ssd) — load_bundle(путь, папка)")
             m = machine_from_bytes(z.read("machine.ssd"), source=f"document:{path}")
+            if exp.models and isinstance(exp.models, str) and exp.models.startswith("models/"):
+                exp.models = _extract_models(z, path)          # сетки пакета → папка кэша (по содержимому)
         if m.fingerprint != info["fingerprint"]:
             raise RuntimeError(f"пакет {path}: документ машины {m.fingerprint[:12]} ≠ манифест {info['fingerprint'][:12]}")
         return exp, m
@@ -490,3 +525,21 @@ _CADENCE = {"per_turn": "per_step", "snapshot": "final", "post": "final"}   # п
 def _is_recorder(signal: str) -> bool:
     from control.recorders import REGISTRY
     return signal in REGISTRY
+
+
+def _extract_models(z: "zipfile.ZipFile", path: str) -> str:
+    """Распаковать models/ пакета в папку кэша (имя — хэш содержимого: повторное открытие не пишет заново);
+    вернуть абсолютный путь файла набора."""
+    import hashlib
+    import tempfile
+    names = sorted(n for n in z.namelist() if n.startswith("models/") and not n.endswith("/"))
+    h = hashlib.sha256()
+    for n in names:
+        h.update(n.encode("utf-8")); h.update(z.read(n))
+    dest = os.path.join(tempfile.gettempdir(), "synchrotronsim_models", h.hexdigest()[:16])
+    if not os.path.exists(os.path.join(dest, "models", "models.toml")):
+        for n in names:
+            if ".." in n.split("/"):
+                raise RuntimeError(f"пакет {path}: недопустимое имя {n}")
+            z.extract(n, dest)
+    return os.path.join(dest, "models", "models.toml")

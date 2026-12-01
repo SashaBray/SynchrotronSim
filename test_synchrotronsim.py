@@ -11590,5 +11590,148 @@ class TestPaperBenchmarks(unittest.TestCase):
                 self.assertEqual(f.read().splitlines()[1], "b;x;1,5;1,25;0,2;да;3")
 
 
+class TestModels3D(unittest.TestCase):
+    """3D-модели элементов (synchrotronsim.models3d): точность селекторов (элемент > тип > шаблон > вид > все; при
+    равной — позже), рамка модели → рамка элемента (единицы, оси, доворот, origin, растяжение по length, сдвиг),
+    набор файлом и упаковка с опытом (папка, .toml, .ssexp), справочник БД, сцена viz и тела кокпита."""
+
+    @classmethod
+    def setUpClass(cls):
+        import math, tempfile
+        import pyvista as pv
+        from synchrotronsim import lattice as lt
+        cls.tmp = tempfile.mkdtemp(prefix="ss_m3_")
+        cls.cube = os.path.join(cls.tmp, "cad", "quad.stl")
+        os.makedirs(os.path.dirname(cls.cube))
+        pv.Cube(x_length=300.0, y_length=400.0, z_length=200.0).triangulate().save(cls.cube)   # мм
+        ang = 2 * math.pi / 16
+        cls.lat = lt.Lattice("m3", energy_mev=1000.0)
+        for i in range(8):
+            cls.lat.extend([lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang),
+                            lt.Drift(0.3), lt.Quad("QD", 0.4, -2.5), lt.Drift(0.3), lt.Monitor("BPM"),
+                            lt.Bend("B", 1.0, ang), lt.Drift(0.5)])
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, True)
+
+    def test_selectors_precedence_and_table(self):
+        from synchrotronsim import models3d as m3, viz
+        ms = (m3.ModelSet().assign("kind:quad", self.cube).assign("QF", m3.box(0.1, 0.1))
+              .assign("#2", None).assign("XX*", m3.box()).assign("quad", m3.cylinder(0.1)))
+        sc = viz.Scene(self.lat, models=ms)
+        self.assertEqual(sc.unmatched, ["XX*"])
+        t = sc.model_table()
+        self.assertEqual(t[0]["device"], "QF")
+        self.assertEqual((t[0]["selector"], t[0]["model"]), ("QF", "box"))                     # тип > вид
+        self.assertEqual((t[2]["device"], t[2]["model"]), ("QD", "скрыт"))                      # элемент > тип
+        qd = [r for r in t if r["device"] == "QD" and r["index"] != 2]
+        self.assertEqual({(r["selector"], r["model"]) for r in qd}, {("quad", "cylinder")})    # вид: позже — сильнее
+        self.assertEqual(t[1]["model"], "—")                                                    # диполь — блок
+        self.assertEqual(sc.box_counts["dipole"], 16)
+        self.assertNotIn("quad", sc.box_counts)
+        self.assertEqual(sum(p["count"] for p in sc.model_parts()), 15)                         # QF 8 + QD 7
+
+    def test_frame_units_axes_length(self):
+        from synchrotronsim import models3d as m3
+        ext = lambda V: V.max(0) - V.min(0)
+        V, F = m3.Model3D(file=self.cube).local(0.2)
+        np.testing.assert_allclose(ext(V), [0.3, 0.4, 0.2], atol=1e-12)                      # мм → м, оси как есть
+        self.assertEqual(F.shape[1], 3)
+        V, _ = m3.Model3D(file=self.cube, beam="+y", up="+x").local(0.2)                       # y модели — вдоль
+        np.testing.assert_allclose(ext(V), [0.4, 0.2, 0.3], atol=1e-12)
+        V, _ = m3.Model3D(file=self.cube, length=0.3).local(0.6)                               # растяжение L/length
+        np.testing.assert_allclose(ext(V), [0.6, 0.4, 0.2], atol=1e-12)
+        V, _ = m3.Model3D(file=self.cube, length="bbox").local(0.15)
+        np.testing.assert_allclose(ext(V), [0.15, 0.4, 0.2], atol=1e-12)
+        V, _ = m3.Model3D(file=self.cube, origin="entry", length=0.3).local(0.6)               # передняя грань на входе
+        self.assertAlmostEqual(float(V[:, 0].min()), -0.3, delta=1e-12)
+        self.assertAlmostEqual(float(V[:, 0].max()), 0.3, delta=1e-12)
+        V, _ = m3.Model3D(file=self.cube, rot_deg=(0, 0, 90), offset=(0, 0, 0.05)).local(0.2)
+        np.testing.assert_allclose(ext(V), [0.4, 0.3, 0.2], atol=1e-12)
+        self.assertAlmostEqual(float(V[:, 2].mean()), 0.05, delta=1e-12)
+        with self.assertRaises(ValueError):
+            m3.Model3D(file=self.cube, beam="+z", up="-z")
+        with self.assertRaises(ValueError):
+            m3.Model3D(file=self.cube, shape="box")
+        Vb, Fb = m3._read_builtin(self.cube)                                                    # без pyvista — то же
+        Vp, Fp = m3.read_mesh(self.cube)
+        self.assertEqual(len(Fb), len(Fp))
+        np.testing.assert_allclose(np.sort(Vb[Fb].reshape(-1, 3), 0), np.sort(Vp[Fp].reshape(-1, 3), 0), atol=1e-4)
+
+    def test_scene_placement_follows_element_frame(self):
+        from synchrotronsim import models3d as m3, viz
+        sc = viz.Scene(self.lat, models=m3.ModelSet().assign("QD", self.cube, length=0.3))
+        part = sc.model_parts()[0]
+        self.assertEqual(part["count"], 8)
+        j = sc.names.index("QD")
+        D = sc.D
+        c, a = np.asarray(D["center"][j]), np.asarray(D["axis"][j])
+        V = part["V"][: len(part["V"]) // 8]                                                    # первый QD
+        np.testing.assert_allclose(V.mean(0), c, atol=1e-12)
+        along = (V - c) @ a
+        self.assertAlmostEqual(float(along.max() - along.min()), float(D["Leff"][j]), delta=1e-12)   # 0,4 м
+
+    def test_files_pack_and_experiment_forms(self):
+        import pyvista as pv
+        from synchrotronsim import models3d as m3
+        from synchrotronsim.experiment import Experiment, PlantSpec
+        ms = m3.ModelSet().assign("kind:quad", self.cube, length=0.3, color="#123456").assign("#1", None)
+        for ext in ("toml", "json"):
+            f = ms.save(os.path.join(self.tmp, "sets", f"models.{ext}"))
+            self.assertEqual(m3.ModelSet.load(f).rules, ms.rules)
+        exp = Experiment(name="m3", lattice_id=1960, plant=PlantSpec("tbt", dict(nsl=4)), models=ms.to_dict())
+        self.assertEqual(Experiment.from_toml(exp.to_toml()).models, exp.models)
+        m = self.lat.machine(1960)
+        for form in ("dir", "e.toml", "e.ssexp"):
+            dst = os.path.join(self.tmp, "exp_" + form.replace(".", "_"))
+            os.makedirs(dst, exist_ok=True)
+            path = exp.save(dst if form == "dir" else os.path.join(dst, form), machine=m)
+            e2, _ = Experiment.load(path)
+            ms2 = e2.model_set()
+            self.assertEqual(len(ms2.rules), 2)
+            self.assertTrue(all(os.path.exists(f) for f in ms2.files))
+            self.assertNotEqual(os.path.dirname(ms2.files[0]), os.path.dirname(self.cube))   # копия, не оригинал
+            self.assertEqual(pv.read(ms2.files[0]).n_cells, pv.read(self.cube).n_cells)
+            self.assertEqual([r[1].length for r in ms2.rules], [0.3, None])
+
+    def test_from_machine_db_and_budget(self):
+        from synchrotronsim import models3d as m3, viz
+        from synchrotronsim.store import open_store
+        m = open_store().machine(26)
+        ms = m3.ModelSet.from_machine(m)
+        self.assertGreater(len(ms), 50)
+        self.assertEqual(ms.missing, [])
+        dq = next(mm for s, mm in ms.rules if m.devices[s].kind == "dq" and abs(m.devices[s].rot_z) > 1)
+        self.assertAlmostEqual(dq.rot_deg[2], 180.0, delta=1e-9)                              # rot_z_deg справочника
+        sc = viz.Scene(26, tri_cap=500_000)
+        n = sum(len(p["F"]) for p in sc.model_parts())
+        self.assertLess(n, 600_000)
+        self.assertGreater(n, 300_000)
+        self.assertEqual(len(viz.Scene(26, models=None).model_parts()), 0)
+
+    def test_cockpit_bodies(self):
+        from synchrotronsim import models3d as m3
+        from synchrotronsim.experiment import Experiment, PlantSpec
+        from synchrotronsim.simulation import build_session
+        from client import scene3d
+        ms = m3.ModelSet().assign("kind:quad", self.cube, length=0.3, color="#123456").assign("BPM", m3.cylinder(0.05))
+        exp = Experiment(name="m3", lattice_id=1961, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=5)),
+                         models=ms.to_dict())
+        S = build_session(exp, machine=self.lat.machine(1961))
+        self.addCleanup(S.close)
+        g = scene3d.build_geometry(S.plant, S.state, models=exp.model_set())
+        self.assertEqual(len(g["models"]), 2)
+        meshes, covered = scene3d.magnet_meshes(g["magnets"], models=g["models"])
+        self.assertEqual(len(covered), 24)                                                     # 16 квадруполей + 8 BPM
+        self.assertEqual(meshes["model0"][2], "#123456")
+        sm = scene3d.SceneModel(g)
+        self.assertEqual(len(sm.magnet_boxes(exclude=covered)), 16)                            # диполи — блоками
+        g0 = scene3d.build_geometry(S.plant, S.state)                                         # без набора — как прежде
+        self.assertNotIn("models", g0)
+        self.assertFalse(any("model" in x for x in g0["magnets"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

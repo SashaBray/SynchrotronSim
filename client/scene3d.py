@@ -43,9 +43,42 @@ def _mag_names(plant):
     return list(nm() if callable(nm) else nm)
 
 
-def build_geometry(plant, state=None, *, decimate: int = 1) -> dict:
+def _resolve_models(ring, models, g):
+    """Набор моделей → ({индекс элемента: № модели | −1 скрыт}, Leff по элементам); g["models"] — описания."""
+    if models is None or ring is None or not hasattr(ring, "describe"):
+        return {}, None
+    try:
+        from synchrotronsim.models3d import ModelSet
+        ms = ModelSet.from_machine(ring.machine)                 # справочник машины + опыт поверх
+        ms.extend(models)
+        res, _, _ = ms.resolve(ring)
+        leff = [float(x) for x in ring.describe()["Leff"]]
+    except Exception:
+        return {}, None
+    keys: Dict[tuple, int] = {}
+    out: Dict[int, int] = {}
+    g["models"] = []
+    for i, m in enumerate(res):
+        if m is None:
+            continue
+        if m.hidden:
+            out[i] = -1
+            continue
+        k = m.key()
+        if k not in keys:
+            keys[k] = len(g["models"])
+            g["models"].append(m.to_dict())
+        out[i] = keys[k]
+    return out, leff
+
+
+def build_geometry(plant, state=None, *, decimate: int = 1, models=None) -> dict:
     """Собрать узел геометрии из работающего plant'а (+доска для живых зазоров). Всё — числа/строки.
     Без ring_cpp (фейк-plant) вернёт вырожденный узел: пустое кольцо + ондуляторы с доски.
+
+    models — 3D-модели опыта (synchrotronsim.models3d.ModelSet, поверх справочника машины): у магнита поле
+    `model` — номер в `bundle["models"]` (описания моделей, пути абсолютные) или −1 (скрыт); без models — как
+    прежде (STL справочника по типу устройства).
 
     `named` — адресуемые элементы (имя из plant.magnets ↔ индекс ring.mags, кроме пол-модулей): для
     пикинга (hover/ПКМ) и адреса `element.<name>.*`. Центры в X-Y (планарное кольцо, z=0)."""
@@ -54,6 +87,7 @@ def build_geometry(plant, state=None, *, decimate: int = 1) -> dict:
                "centers": [], "mon_xy": [], "named": [], "magnets": [], "undulators": {}, "screens": [],
                "sensors": []}
     ring = getattr(plant, "ring", None)
+    assigned, leff = _resolve_models(ring, models, g)
     if ring is not None and getattr(ring, "mags", None) is not None:
         mags = ring.mags
         step = max(1, int(decimate))
@@ -105,7 +139,8 @@ def build_geometry(plant, state=None, *, decimate: int = 1) -> dict:
                                      "axis": a2s, "idx": _midx,
                                      "meas_noise": float(getattr(plant, "meas_noise", 0.0) or 0.0)})
                 _midx += 1
-            if kind in DRAW_KINDS:                               # тело магнита: STL-инстанс + запас (блок)
+            mdl = assigned.get(i) if assigned else None
+            if kind in DRAW_KINDS or (mdl is not None and mdl >= 0):   # тело: STL/модель-инстанс + запас (блок)
                 ax = getattr(m, "axis", None)
                 uh = getattr(m, "uhat", None)
                 a2 = [float(ax[0]), float(ax[1])] if ax is not None else _axis_xy(mags, i)
@@ -116,6 +151,10 @@ def build_geometry(plant, state=None, *, decimate: int = 1) -> dict:
                 g["magnets"].append({"name": nm, "dev": dev,
                                      "c": [cx, cy], "ax": a2, "ux": u2, "t": t,
                                      "L": float(getattr(m, "L", 0.0) or 0.0), "kind": kind})
+                if mdl is not None:
+                    g["magnets"][-1]["model"] = int(mdl)
+                    g["magnets"][-1]["Leff"] = float(leff[i]) if leff is not None and i < len(leff) else \
+                        g["magnets"][-1]["L"]
         # якоря ондуляторов: group_id → якорь (выходной полюс) + осевое направление + ЦЕНТРЫ ПОЛЮСОВ (для отрисовки
         # самого ондулятора периодическим рядом). Полюса — из plant._und_poles; старый путь (якорь-UFC после полюсов)
         # — сбор назад по s от якоря, если plant их не отдаёт.
@@ -292,6 +331,7 @@ class SceneModel:
         self._named_xy = np.asarray([n["xy"] for n in self.named], float).reshape(-1, 2) if self.named \
             else np.zeros((0, 2))
         self.magnets = list(self.bundle.get("magnets", []))
+        self.models = list(self.bundle.get("models", []))       # описания 3D-моделей опыта (models3d.Model3D)
         self.screens = list(self.bundle.get("screens", []))
         self.sensors = list(self.bundle.get("sensors", []))
         self._sensor_xy = (np.asarray([s["xy"] for s in self.sensors], float).reshape(-1, 2)
@@ -407,11 +447,14 @@ class SceneModel:
             return np.zeros((0, 3))
         return np.column_stack([self._named_xy, np.zeros(len(self._named_xy))])
 
-    def magnet_boxes(self):
+    def magnet_boxes(self, exclude=None):
         """Ориентированные блоки-тела магнитов: список (center3, axis3, uhat3, hl, hw, hh, kind). Длина
-        вдоль оси пучка (утрирована, чтобы читалось на кольце), ширина/высота — по типу. Для рендера тел."""
+        вдоль оси пучка (утрирована, чтобы читалось на кольце), ширина/высота — по типу. Для рендера тел.
+        exclude — имена магнитов без блока (у них своё тело или они скрыты)."""
         out = []
         for mg in self.magnets:
+            if exclude and mg.get("name") in exclude:
+                continue
             c = np.array([float(mg["c"][0]), float(mg["c"][1]), 0.0])
             a = np.array([float(mg["ax"][0]), float(mg["ax"][1]), 0.0])
             a = a / (float(np.hypot(a[0], a[1])) or 1.0)
@@ -487,7 +530,72 @@ def _pre_rot(row):
     return vz.rotation_matrix_zyx(*ang) if any(ang) else None
 
 
-def build_magnet_stl_meshes(magnets, *, tri_cap: int = STL_TRI_CAP, root: Optional[str] = None) -> dict:
+def build_magnet_stl_meshes(magnets, *, tri_cap: int = STL_TRI_CAP, root: Optional[str] = None,
+                            models=None) -> dict:
+    """{ключ: (меш, вид)} — тела магнитов (см. magnet_meshes)."""
+    return magnet_meshes(magnets, tri_cap=tri_cap, root=root, models=models)[0]
+
+
+def _model_meshes(magnets, models, tri_cap):
+    """Тела магнитов с моделью опыта (поле model ≥ 0): {f"model{№}": (меш, вид, цвет, прозрачность)} и
+    имена покрытых магнитов (вместе со скрытыми, model = −1)."""
+    import pyvista as pv
+    import visualize as vz
+    from synchrotronsim.models3d import Model3D, read_mesh
+    from synchrotronsim.viz import _decimated, KIND_SIZE
+    specs = [Model3D.from_dict(d) for d in (models or [])]
+    groups: Dict[tuple, list] = defaultdict(list)
+    covered = set()
+    for mg in magnets:
+        k = mg.get("model")
+        if k is None or not mg.get("t"):
+            continue
+        covered.add(mg.get("name"))
+        if int(k) < 0 or int(k) >= len(specs):
+            continue
+        groups[(int(k), round(float(mg.get("Leff", mg.get("L", 0.0))), 9))].append(mg)
+    total = sum((len(read_mesh(specs[k].file)[1]) if specs[k].file else 12) * len(v) for (k, _), v in groups.items())
+    red = 1.0 - float(tri_cap) / total if total > tri_cap > 0 else 0.0
+    dec: Dict[str, tuple] = {}
+    by_model: Dict[int, list] = defaultdict(list)
+    for (k, L), mgs in groups.items():
+        m = specs[k]
+        mesh = None
+        if m.file and red > 0:
+            if m.file not in dec:
+                dec[m.file] = _decimated(read_mesh(m.file), red)
+            mesh = dec[m.file]
+        kind = str(mgs[0].get("kind", ""))
+        V, F = m.local(L, kind_size=KIND_SIZE.get(kind, 0.18), mesh=mesh)
+        base = pv.PolyData(np.asarray(V, float), np.hstack([np.full((len(F), 1), 3), F]).ravel())
+        by_model[k].append((vz.build_combined_mesh(base, np.asarray([mg["t"] for mg in mgs], float)), kind))
+    out = {}
+    for k, items in by_model.items():
+        mesh = items[0][0] if len(items) == 1 else pv.merge([x[0] for x in items])
+        out[f"model{k}"] = (mesh, items[0][1], specs[k].color or None, specs[k].opacity)
+    return out, covered
+
+
+def magnet_meshes(magnets, *, tri_cap: int = STL_TRI_CAP, root: Optional[str] = None, models=None):
+    """(тела, покрытые имена): модели опыта (поле model магнитов, описания models) + STL справочника для
+    остальных. Магниты без тела рисуются блоками (RingScene)."""
+    out, covered = {}, set()
+    if models:
+        try:
+            out, covered = _model_meshes(magnets, models, tri_cap)
+        except Exception as e:                                   # не молчим: сцена — со справочником/блоками
+            import sys
+            print(f"[3D-модели опыта] не построены ({type(e).__name__}: {e}) — справочник/блоки", file=sys.stderr)
+            out, covered = {}, set()
+    rest = [mg for mg in magnets if mg.get("name") not in covered]
+    stl = _stl_meshes(rest, tri_cap=tri_cap, root=root)
+    for dev, val in stl.items():
+        out[dev] = val
+    covered |= {mg.get("name") for mg in rest if str(mg.get("dev", "")) in stl}
+    return out, covered
+
+
+def _stl_meshes(magnets, *, tri_cap: int = STL_TRI_CAP, root: Optional[str] = None) -> dict:
     """НАСТОЯЩИЕ тела магнитов: {dev: (combined_mesh, kind)}. Живые трансформы (yaw/pitch/roll/xyz) из узла,
     STL+поворот по устройству из `hardware_library` (справочник геометрии, не физика), инстансинг через
     `visualize.build_combined_mesh` (тот же конвейер, что у viz_html). Прореживаем под бюджет треугольников,
@@ -717,21 +825,25 @@ def make_ring_scene(parent=None, gap_scale: float = 1.0):
             if self.model is None:
                 return
             try:
-                meshes = build_magnet_stl_meshes(self.model.magnets)
+                meshes, covered = magnet_meshes(self.model.magnets, models=self.model.models)
             except Exception:
-                meshes = {}
+                meshes, covered = {}, set()
             if meshes:
-                for dev, (mesh, kind) in meshes.items():
-                    self.add_mesh(mesh, color=KIND_COLOR.get(kind, DEFAULT_KIND_COLOR),
-                                  opacity=BODY_OPACITY, show_edges=True, edge_color=EDGE_COLOR,
+                for dev, val in meshes.items():
+                    mesh, kind = val[0], val[1]
+                    color = (val[2] if len(val) > 2 else None) or KIND_COLOR.get(kind, DEFAULT_KIND_COLOR)
+                    op = val[3] if len(val) > 3 and val[3] is not None else BODY_OPACITY
+                    self.add_mesh(mesh, color=color, opacity=op, show_edges=True, edge_color=EDGE_COLOR,
                                   line_width=1, name=f"mag_{dev}", pickable=True)
+                if len(covered) < len(self.model.magnets):       # магниты без тела — блоками
+                    self._add_box_bodies(exclude=covered)
                 return
-            self._add_box_bodies()                               # запасной путь: блоки
+            self._add_box_bodies(exclude=covered)                # запасной путь: блоки (скрытые — нет)
 
-        def _add_box_bodies(self):
+        def _add_box_bodies(self, exclude=None):
             """Запасные тела магнитов — ориентированные блоки по типам (один меш на тип)."""
             bykind: Dict[str, list] = defaultdict(list)
-            for (c, a, u, hl, hw, hh, kind) in self.model.magnet_boxes():
+            for (c, a, u, hl, hw, hh, kind) in self.model.magnet_boxes(exclude=exclude):
                 bykind[kind].append((c, a, u, hl, hw, hh))
             for kind, items in bykind.items():
                 mesh = self._boxes_mesh(items)
