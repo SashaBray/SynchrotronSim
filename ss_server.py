@@ -6,6 +6,9 @@
     py -3.14 ss_server.py store --host 0.0.0.0 --port 8701 --token-file lab.token
 На вычислительном сервере:
     py -3.14 ss_server.py compute --host 0.0.0.0 --port 8702 --token-file lab.token --store http://db-pc:8701
+Симулятор для любой среды (MATLAB, Julia, curl — JSON по HTTP, synchrotronsim.jsonapi; клиент MATLAB — matlab/):
+    py -3.14 ss_server.py sim --port 8703                                       # только этот компьютер
+    py -3.14 ss_server.py sim --host 0.0.0.0 --port 8703 --token-file lab.token  # в сети — с токеном
 На своём компьютере (библиотека, клиент):
     py -3.14 ss_server.py site add lab --store http://db-pc:8701 --compute tcp://calc-pc:8702 --token-file lab.token
     py -3.14 ss_server.py site check lab                              # связь, задержка, версии, сборка ядра
@@ -86,6 +89,20 @@ def cmd_compute(a):
         srv.close()
 
 
+def cmd_sim(a):
+    from synchrotronsim.jsonapi import SimServer, PROTOCOL
+    tok = _read_token(a)
+    srv = SimServer(a.host, a.port, token=tok, log_fn=print if a.verbose else None, max_sessions=a.max_sessions)
+    print(f"симулятор (JSON) {srv.url}/v1/call · {PROTOCOL}; токен {'есть' if tok else 'нет (только этот компьютер)'}")
+    print("остановка — Ctrl+C")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
 def cmd_site(a):
     from synchrotronsim.site import Site
     if a.action == "add":
@@ -134,6 +151,13 @@ def main():
             p.add_argument("--store", default="", help="адрес сервера хранилища (http://…); пусто — локальное")
             p.add_argument("--root", default="", help="корень проекта на вычислителе (кэш, прогоны)")
         p.set_defaults(f=fn)
+    p = sub.add_parser("sim", help="симулятор с JSON-API (любая среда: MATLAB, Julia, curl)")
+    p.add_argument("--host", default="127.0.0.1", help="адрес (0.0.0.0 — все сети; нужен токен)")
+    p.add_argument("--port", type=int, default=8703)
+    p.add_argument("--token-file"); p.add_argument("--token-env", default="SS_TOKEN")
+    p.add_argument("--max-sessions", type=int, default=32, help="сеансов в памяти (старые закрываются)")
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(f=cmd_sim)
     p = sub.add_parser("site", help="площадки: add | list | check | remove | publish")
     p.add_argument("action", choices=["add", "list", "check", "remove", "publish"])
     p.add_argument("name", nargs="?", default="")

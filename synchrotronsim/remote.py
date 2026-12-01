@@ -7,7 +7,8 @@
 проверкой родителя, блобы, прогоны. Рабочая копия, статус, разница, сборка `Machine` из среза — у клиента
 (`RemoteStore` — тот же `WorkingCopyStore`, что и локальный `SqliteStore`).
 
-HTTP: GET /v1/ping (без токена: протокол, служба), POST /v1/rpc — тело в формате synchrotronsim.wire
+HTTP: GET /v1/ping (без токена: протокол, служба), POST /v1/rpc — тело в формате synchrotronsim.wire (или JSON —
+synchrotronsim.jsonwire, при Content-Type: application/json; ответ — в том же формате)
 {"op", "args", "kw"} → {"ok": true, "result"} | {"ok": false, "error": имя, "message"}. Токен — заголовок
 `Authorization: Bearer …` (не в адресе). Слушать не только 127.0.0.1 без токена сервер отказывается.
 """
@@ -89,11 +90,17 @@ class _StoreHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.rstrip("/") != "/v1/rpc":
             return self._send(404, b"not found", "text/plain")
+        # формат по заголовку: application/json — JSON (synchrotronsim.jsonwire, для любой среды), иначе двоичный wire
+        js = self.headers.get("Content-Type", "").split(";")[0].strip().lower() == "application/json"
+        from . import jsonwire as jw
+        enc = (lambda o: jw.dumps(o)) if js else wire.encode
+        ctype = "application/json" if js else "application/x-synchrotronsim"
         if not self._authorized():
-            return self._send(401, wire.encode({"ok": False, "error": "AuthError", "message": "нет доступа (токен)"}))
+            return self._send(401, enc({"ok": False, "error": "AuthError", "message": "нет доступа (токен)"}), ctype)
         try:
             n = int(self.headers.get("Content-Length", "0"))
-            msg = wire.decode(self.rfile.read(n))
+            raw = self.rfile.read(n)
+            msg = jw.loads(raw) if js else wire.decode(raw)
             op = msg.get("op")
             if op == "info":
                 res = server_info("store", self.server.store_info())
@@ -104,7 +111,7 @@ class _StoreHandler(BaseHTTPRequestHandler):
             out = {"ok": True, "result": res}
         except Exception as e:                                  # noqa: BLE001 — ошибку отдаём клиенту
             out = {"ok": False, "error": type(e).__name__, "message": str(e)}
-        self._send(200, wire.encode(out))
+        self._send(200, enc(out), ctype)
 
 
 class StoreServer(ThreadingHTTPServer):
