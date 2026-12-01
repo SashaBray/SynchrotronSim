@@ -204,6 +204,20 @@ def _apply_girders(rows, ci, lattice, girders, tg, rng, cutoff):
     return truth
 
 
+def perturbed_rows(lattice, seed, tol, cutoff=2.5, girders=None, bodies=None, skip=(), rows=None):
+    """Розыгрыш одной случайной машины (seed) в памяти: (rows, truth, gtruth) — строки lattice_configs с
+    наложенными ошибками (текст ячеек, как пишет perturbed_workspace), истина по магнитам решётки и по опорам.
+    rows — исходные строки (по умолчанию — таблица БД). Смысл параметров — perturbed_workspace."""
+    rng = np.random.default_rng(seed)
+    if rows is None:
+        src_lc = os.path.join(TB, "lattice_configs.csv")
+        with open(src_lc, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f, delimiter=";"))
+    else:
+        rows = [list(r) for r in rows]
+    return _perturb_rows(rows, lattice, seed, tol, cutoff, girders, bodies, skip, rng)
+
+
 def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5, girders=None, bodies=None, skip=()):
     """Записать возмущённую рабочую папку для одной случайной машины (seed). Возврат пути (для ws=...).
 
@@ -217,10 +231,13 @@ def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5, girders=None, b
       bodies — многомодульные магниты [[instance_id, …], …] (magnet_bodies): один розыгрыш на тело,
         модули сдвигаются/поворачиваются/масштабируются согласованно.
       skip — instance_id без собственных ошибок (полюса ондуляторов — у них свои жёсткие группы)."""
-    rng = np.random.default_rng(seed)
-    src_lc = os.path.join(TB, "lattice_configs.csv")
-    with open(src_lc, encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.reader(f, delimiter=";"))
+    rows, truth, gtruth = perturbed_rows(lattice, seed, tol, cutoff, girders, bodies, skip)
+    _write_workspace(out_dir, rows, truth, gtruth)
+    return out_dir
+
+
+def _perturb_rows(rows, lattice, seed, tol, cutoff, girders, bodies, skip, rng):
+    """Ядро розыгрыша (порядок RNG неизменен): ошибки опор, затем магнитов — в строках rows на месте."""
     hdr = rows[0]; ci = {c: i for i, c in enumerate(hdr)}
     li = ci["lattice_id"]; ki = ci["kind"]
     gtruth = None
@@ -281,7 +298,11 @@ def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5, girders=None, b
             for c in _FIELD:
                 if c in ci and r[ci[c]] not in (None, "", "0"):
                     r[ci[c]] = repr(float(r[ci[c]]) * gain)
-    # запись возмущённой рабочей папки: возмущённый lattice_configs + копии двух таблиц
+    return rows, truth, gtruth
+
+
+def _write_workspace(out_dir, rows, truth, gtruth):
+    """Возмущённая рабочая папка: lattice_configs с ошибками + копии прочих таблиц + истина (для валидации)."""
     dst_tb = os.path.join(out_dir, "tables")
     os.makedirs(dst_tb, exist_ok=True)
     with open(os.path.join(dst_tb, "lattice_configs.csv"), "w", encoding="utf-8", newline="") as f:
@@ -302,7 +323,6 @@ def perturbed_workspace(lattice, seed, tol, out_dir, cutoff=2.5, girders=None, b
             w.writerow(["girder", "n_members", "length_m", "dx_up", "dy_up", "dx_dn", "dy_dn"])
             for g, (n, Lg, a, b, c, e) in enumerate(gtruth):
                 w.writerow([g, n, repr(Lg), repr(a), repr(b), repr(c), repr(e)])
-    return out_dir
 
 
 def load_groups(lattice=None, path=None):

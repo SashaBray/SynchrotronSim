@@ -1062,7 +1062,7 @@ class CppRing:
         """Добавить БАЗОВОЕ возмущение на том же кольце (сразу в ядро; переживает apply_perturb и RESET): правка
         проекта на горячую — DK/DKV/DK2/DK3 (Δk = QP·Δполе). Описание магнитов (`mags`) пересоберётся."""
         cmd = str(cmd).upper()
-        if cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3") and cmd not in MISALIGN:
+        if cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") and cmd not in MISALIGN:
             raise ValueError(f"add_base: {cmd} не базовое возмущение")
         self._perturb.append((cmd, int(j), float(v)))
         self._be.cmd(cmd, int(j), float(v))

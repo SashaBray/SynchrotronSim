@@ -9703,6 +9703,57 @@ class TestKnobs(unittest.TestCase):
             r.knob("rf.freq")                                    # кольцо без ВЧ
 
 
+class TestMachineVariant(unittest.TestCase):
+    """Вариант машины как дельта (synchrotronsim.variant, §3.3): тот же розыгрыш, что errors.perturbed_workspace;
+    поза и поле мультиполей живыми командами ≡ пересобранному кольцу из рабочей папки; поле секторного изгиба — FSE
+    (≡ пересборке у диполя); базовые возмущения переживают apply_perturb; файл туда-обратно."""
+
+    def test_variant_equals_workspace_and_fse(self):
+        import tempfile, shutil, copy
+        import errors, ring_cpp, ring_analysis as ra
+        from synchrotronsim import response as rs
+        from synchrotronsim.variant import MachineVariant
+        tol0 = errors.load_tolerances()
+        tol = {k: dict(v) for k, v in tol0.items()}
+        for k in ("dipole", "dq"):                          # поле изгибов — отдельно ниже (FSE)
+            if k in tol:
+                tol[k]["field_pct"] = 0.0
+        grd, bod = errors.girders_by_gap(26), errors.magnet_bodies(26)
+        base = rs.make_ring(26); self.addCleanup(base.close)
+        v = MachineVariant.sample(26, 7, tol, girders=grd, bodies=bod)
+        self.assertGreater(len(v.instance_ids), 4000)
+        rv = v.on(base); self.addCleanup(rv.close)
+        d = tempfile.mkdtemp(prefix="ss_var_"); self.addCleanup(shutil.rmtree, d, True)
+        errors.perturbed_workspace(26, 7, tol, d, girders=grd, bodies=bod)
+        rw = ring_cpp.CppRing(lattice=26, ws=d, design_mev=6000.0, nsl=8, order=4); self.addCleanup(rw.close)
+        cv, cw = ra.closed_orbit(rv), ra.closed_orbit(rw)
+        ov, ow = rv.track_elements([cv])[0][:, [0, 2]], rw.track_elements([cw])[0][:, [0, 2]]
+        self.assertGreater(np.max(np.abs(ow)), 1e-4)                    # машина с ошибками — орбита ~мм
+        self.assertLess(np.max(np.abs(ov - ow)) / np.max(np.abs(ow)), 1e-7)
+        rv.apply_perturb()                                              # базовые возмущения переживают RESET
+        self.assertTrue(np.allclose(ra.closed_orbit(rv), cv, atol=1e-10))
+        p = np.array([1e-4, 0, -5e-5, 0, 0, 1e-3])
+        fresh = rs.make_ring(26); self.addCleanup(fresh.close)
+        self.assertTrue(np.array_equal(base.track_elements([p])[0], fresh.track_elements([p])[0]))  # база чиста
+        f = os.path.join(d, "v.json"); v.save(f); v2 = MachineVariant.load(f)
+        self.assertEqual(v2.commands(base), v.commands(base))
+        # поле главного диполя: FSE ≡ пересборке с mat_* ×(1+δ)
+        m = base.machine
+        devs = [str(x) for x in m.elements.device_type]
+        j = next(i for i, k in enumerate(m.elements.kind) if k == "dipole" and devs[i].startswith("und_DL") and i > 100)
+        vf = MachineVariant(26, None, [str(m.elements.instance_id[j])], np.zeros((1, 6)), np.array([1e-3]))
+        self.assertEqual(vf.commands(base), [("FSE", j, 1e-3)])
+        r1 = vf.on(base); self.addCleanup(r1.close)
+        m2 = copy.deepcopy(m)
+        for c in ("mat_B", "mat_G", "mat_Gv", "mat_S", "mat_O"):
+            getattr(m2.elements, c)[j] *= 1.001
+        r2 = rs.make_ring(m2); self.addCleanup(r2.close)
+        mon = rs.Index(base).monitors()
+        o1 = r1.track_elements([ra.closed_orbit(r1)])[0][mon, 0]
+        o2 = r2.track_elements([ra.closed_orbit(r2)])[0][mon, 0]
+        self.assertLess(np.max(np.abs(o1 - o2)) / np.max(np.abs(o2)), 1e-4)
+
+
 class TestScreenVideo(unittest.TestCase):
     """Запись экранов в прогон (control.screens): подписка `screen.<id>` в пакетном прогоне — кадр на окно,
     артефакт с кадрами и спектрами, анимация GIF, ряды E₁/зазора; у кокпита Runner берёт готовые фоновые кадры
