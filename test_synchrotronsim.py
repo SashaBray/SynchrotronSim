@@ -13274,5 +13274,128 @@ class TestGirders(unittest.TestCase):
         np.testing.assert_array_equal(v5.pose, v4.pose)
 
 
+class TestKickMapElement(unittest.TestCase):
+    """Фаза 8: кик-карта ИД — элемент машины (kick_maps → Machine.kickmaps, документ, from_machine; кольцо ставит
+    карту само, ≡ set_kickmap бит в бит; оба бэкенда; экспорт pyAT InsertionDeviceKickMap ≡ ядру); эллиптический
+    ондулятор — сумма плоских карт Эллома ≡ численному интегралу поля, фазонезависимо; правки сохраняют поля машины."""
+
+    E = 3000.0
+
+    def _line(self, el, lid, backend="ext", ws=None, lat_only=False):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("km", [lt.Drift(0.1), lt.Monitor("M0"), lt.Drift(0.2), el, lt.Drift(0.2), lt.Monitor("M1"),
+                                lt.Drift(0.1)], energy_mev=self.E, line=True)
+        if lat_only:
+            return lat
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=self.E, nsl=8, apertures=None, backend=backend)
+        self.addCleanup(r.close)
+        return r, lat
+
+    def test_elliptical_map_vs_field_integral(self):
+        from synchrotronsim import kickmap as kmp
+        lam, N = 0.05, 10
+        L = lam * N
+        x = np.linspace(-4e-3, 4e-3, 5); y = np.linspace(-2e-3, 2e-3, 5)
+        for ph in (0.0, math.pi):                                  # первые интегралы без среднего — эталон честный
+            km = kmp.elliptical_undulator(0.4, 0.7, lam, L, x, y, kx=30.0, ky=20.0, phase=ph)
+            num = kmp.from_field(kmp.elliptical_field(0.4, 0.7, lam, ph, kx=30.0, ky=20.0), L, x, y, nz=20000,
+                                 h=1e-6)
+            sc = np.abs(km.ky).max()
+            np.testing.assert_allclose(num.kx, km.kx, rtol=0, atol=2e-4 * sc)
+            np.testing.assert_allclose(num.ky, km.ky, rtol=0, atol=2e-4 * sc)
+        # со спадом — связь ∝ cos φ (знак меняется с фазой), без спада — карты при φ = 0, π/2, π одинаковы
+        a0 = kmp.elliptical_undulator(0.4, 0.7, lam, L, x, y, kx=30.0, ky=20.0, phase=0.0)
+        a1 = kmp.elliptical_undulator(0.4, 0.7, lam, L, x, y, kx=30.0, ky=20.0, phase=math.pi)
+        ah = kmp.elliptical_undulator(0.4, 0.7, lam, L, x, y, kx=30.0, ky=20.0, phase=math.pi / 2)
+        np.testing.assert_allclose(ah.kx, 0.5 * (a0.kx + a1.kx), rtol=0, atol=1e-15 * np.abs(a0.kx).max())
+        self.assertGreater(np.abs(a0.kx[0, 2]), 1e-3 * np.abs(a0.kx).max())   # x = 0: удар ∝ y — связь
+        f0 = [kmp.elliptical_undulator(0.4, 0.7, lam, L, x, y, phase=p_) for p_ in (0.0, math.pi / 2, math.pi)]
+        np.testing.assert_allclose(f0[0].ky, f0[1].ky, rtol=1e-14); np.testing.assert_allclose(f0[0].ky, f0[2].ky, rtol=1e-14)
+        # линейная фокусировка у оси: Ky/y → −L·By0²/2, Kx/x → −L·Bx0²/2 (Т²·м)
+        k0 = kmp.elliptical_undulator(0.4, 0.7, lam, L, np.array([-1e-6, 0, 1e-6]), np.array([-1e-6, 0, 1e-6]))
+        self.assertAlmostEqual(k0.ky[2, 1] / 1e-6, -L * 0.7 ** 2 / 2, delta=1e-6)
+        self.assertAlmostEqual(k0.kx[1, 2] / 1e-6, -L * 0.4 ** 2 / 2, delta=1e-6)
+
+    def test_machine_element_backends_documents_pyat(self):
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt, documents, exchange as xc, kickmap as kmp
+        und = lt.EllipticalUndulator("EU", 0.05, 20, Bx0=0.5, By0=0.8, kx=20.0, ky=10.0)
+        r, lat = self._line(und, 3101)
+        M = lat.machine(3101)
+        self.assertEqual(len(M.kickmaps), 1)
+        Z = np.random.default_rng(1).normal(0, [1.5e-3, 1e-5, 8e-4, 1e-5, 0.0, 1e-3], (40, 6))
+        ref = r.track(Z, 1)
+        # ≡ ручной set_kickmap на элементе без карты (та же геометрия)
+        bare = lt.Element("EU", "kickmap", und.L)
+        rb, latb = self._line(bare, 3102)
+        jb = [j for j, d in enumerate(rb.machine.elements.device_type) if str(d) == "EU"][0]
+        rb.set_kickmap(jb, und.kickmap, und.kick_nslice)
+        np.testing.assert_array_equal(rb.track(Z, 1), ref)
+        self.assertTrue(np.any(ref[:, 3] != Z[:, 3]))              # карта действует
+        # документ, from_machine, pipe по рабочей папке
+        tmp = tempfile.mkdtemp(prefix="ss_km_"); self.addCleanup(shutil.rmtree, tmp, True)
+        M2 = documents.load_machine(lat.save(os.path.join(tmp, "km.ssmachine"), 3101))
+        self.assertEqual(M2.fingerprint, M.fingerprint)
+        r2 = rc.CppRing(machine=M2, design_mev=self.E, nsl=8, apertures=None, backend="ext"); self.addCleanup(r2.close)
+        np.testing.assert_array_equal(r2.track(Z, 1), ref)
+        lat3 = lt.from_machine(M)
+        r3 = rc.CppRing(machine=lat3.machine(3103), design_mev=self.E, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(r3.close)
+        np.testing.assert_array_equal(r3.track(Z, 1), ref)
+        lat.write_tables(tmp, 3101)
+        mm = M.meta
+        for be in ("pipe", "ext"):
+            rp = rc.CppRing(lattice=3101, ws=tmp + os.sep, design_mev=self.E, nsl=8, apertures=None, backend=be,
+                            start_before_first_m=mm.start_m, finish_m=mm.finish_m)
+            self.addCleanup(rp.close)
+            np.testing.assert_array_equal(rp.track(Z, 1), ref)
+        if _have("at"):
+            import at
+            pl = xc.to_pyat(r, exact=True)
+            self.assertIn("IdTablePass", [e.PassMethod for e in pl])
+            pl.disable_6d()
+            pa = np.asfortranarray(np.vstack([Z[:, 0], Z[:, 1], Z[:, 2], Z[:, 3], Z[:, 5], Z[:, 4]]))
+            o = pl.track(pa, nturns=1)[0][:, :, 0, -1]
+            np.testing.assert_allclose(o[:4].T, ref[:, :4], rtol=0, atol=1e-12)
+
+    def test_ring_tune_shift_and_edits_keep_fields(self):
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import lattice as lt, kickmap as kmp, edits
+        ang = 2 * math.pi / 16
+
+        def ring(first, lid):
+            lat = lt.Lattice("kmr", energy_mev=self.E)
+            for i in range(8):
+                lat.extend(first(i) + [lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                                       lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang),
+                                       lt.Drift(0.5)])
+            r = rc.CppRing(machine=lat.machine(lid), design_mev=self.E, nsl=8, apertures=None, backend="ext")
+            self.addCleanup(r.close)
+            return r, lat
+        und = lambda: lt.EllipticalUndulator("EU", 0.05, 4, Bx0=0.3, By0=0.5)
+        r0, _ = ring(lambda i: [lt.Drift(0.5)] if i else [lt.Drift(0.15), lt.Element("EU", "kickmap", 0.2),
+                                                          lt.Drift(0.15)], 3110)
+        r1, lat1 = ring(lambda i: [lt.Drift(0.5)] if i else [lt.Drift(0.15), und(), lt.Drift(0.15)], 3111)
+        tw = ra.twiss(r0)
+        j = [k for k, d in enumerate(r0.machine.elements.device_type) if str(d) == "EU"][0]
+        b2 = (kmp.brho(self.E)) ** 2
+        nu0 = ra.tunes_from_matrix(ra.one_turn_matrix(r0)[1]); nu1 = ra.tunes_from_matrix(ra.one_turn_matrix(r1)[1])
+        u = (np.arange(4) + 0.5) * 0.05                              # удары карты (4 среза) — от выхода назад
+        avg = lambda b, a: float(np.mean(b + 2 * a * u + (1 + a * a) / b * u * u))   # β по дрейфу от выхода
+        bx = avg(tw["betax"][j], tw["alphax"][j]); by = avg(tw["betay"][j], tw["alphay"][j])
+        self.assertAlmostEqual((nu1[0] - nu0[0]) / (bx * 0.2 * 0.3 ** 2 / (8 * math.pi * b2)), 1.0, delta=0.05)
+        self.assertAlmostEqual((nu1[1] - nu0[1]) / (by * 0.2 * 0.5 ** 2 / (8 * math.pi * b2)), 1.0, delta=0.05)
+        # правки машины сохраняют кик-карты, параметры и прочие поля
+        M = lat1.machine(3111)
+        sl = {"tables": lat1.tables(3111)}
+        jq = [k for k, kd in enumerate(M.elements.kind) if str(kd) == "quad"][0]
+        e = edits.make_edit(M, sl, jq, "x", float(M.instances.x[M.elements.member_start[jq]]) + 1e-6)
+        M2 = edits.apply_machine(M, e)
+        self.assertEqual(M2.kickmaps, M.kickmaps)
+        self.assertNotEqual(M2.fingerprint, M.fingerprint)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

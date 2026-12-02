@@ -2491,6 +2491,25 @@ out = kmp.apply(states, km, 6000.0, length=L, nslice=1)   # эталон про�
   импульса входит в полюс под другим углом. ADTS полюсов от грани не меняется (+685).
 - Карты по времени не стоят ничего (5,4 мс — как кольцо без ИД), полюсная модель — вдвое медленнее.
 
+**Кик-карта — элемент машины; эллиптический ондулятор** (2026-12-02):
+
+```python
+lt.KickMapID("ID05", km, nslice=20)                         # km — KickMap (RADIA, from_field, аналитика)
+lt.EllipticalUndulator("EU", 0.05, 40, Bx0=0.5, By0=0.8, kx=20, ky=10, phase=math.pi / 2)   # APPLE-II / спиральный
+kmp.elliptical_undulator(Bx0, By0, lam, L, x, y, kx, ky, phase)     # карта Эллома эллиптического ондулятора
+```
+
+Карта — часть машины: необязательная таблица `kick_maps` (`lattice_id;instance_id;length_m;nslice;x_m;y_m;kx_T2m2;
+ky_T2m2;kx1_Tm;ky1_Tm`, массивы числами через пробел) → `Machine.kickmaps` (`model.KickMapSpec`; в отпечатке —
+только если есть), документ `.ssmachine`, `from_machine`; кольцо (оба бэкенда, `ws`) ставит карты на свои элементы
+само — ≡ `set_kickmap` бит в бит. Экспорт pyAT — `InsertionDeviceKickMap` (IdTablePass, ≡ ядру до 10⁻¹²), MAD-X —
+пометка. Эллиптический ондулятор: Φ Эллома с первыми интегралами двух частей —
+Φ = (L/2k²)·[X1² + Y1² + X2² + Y2² + 2·cos φ·(X1X2 + Y1Y2)] (By-часть со спадом kx по x, Bx-часть со спадом ky по y);
+без спада перекрёстный член — ноль (сумма двух плоских, от фазы не зависит), со спадом — связь плоскостей ∝ cos φ
+(у оси — косой квадруполь). ≡ численному интегралу поля (`elliptical_field`, φ = 0 и π) до 2·10⁻⁴ (шаг по z);
+сдвиг частот кольца ≡ β·L·B²/(8π(Bρ)²) до 5 %. Карта излучения не даёт (как pyAT); аналитика `ring_matrix`/`ring_map`
+видит элемент дрейфом (оптика трекингом — с картой). Тест — `TestKickMapElement`.
+
 ### Шлюз в пультовую: EPICS CA, режимы model / shadow / twin (`synchrotronsim.gateway`, `gateway_check.py`)
 
 Инструмент 11 плана. Планировщик SynchrotronSim (любой plant и контуры) публикуется как soft-IOC EPICS Channel

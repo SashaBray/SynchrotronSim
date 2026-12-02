@@ -138,6 +138,49 @@ def planar_undulator(B0, lam, L, x, y, kx=0.0):
     return KickMap(x, y, Kx, Ky, L)
 
 
+def elliptical_undulator(Bx0, By0, lam, L, x, y, kx=0.0, ky=0.0, phase=0.0):
+    """Кик-карта эллиптического (APPLE-II, спирального) ондулятора: By-часть (амплитуда By0, спад по x — kx) +
+    Bx-часть (Bx0, спад по y — ky; плоский ондулятор, повёрнутый на 90°) со сдвигом фазы phase по z. С первыми
+    интегралами I = (X1·sin kz + X2·sin(kz+φ), Y1·sin kz + Y2·sin(kz+φ))/k:
+      Φ = (L/2k²)·[X1² + Y1² + X2² + Y2² + 2·cos φ·(X1·X2 + Y1·Y2)],
+      X1 = −By0·(kx/k1)·sin(kx·x)·sh(k1·y), Y1 = By0·cos(kx·x)·ch(k1·y), k1² = k² + kx²,
+      X2 = Bx0·cos(ky·y)·ch(k2·x), Y2 = −Bx0·(ky/k2)·sin(ky·y)·sh(k2·x), k2² = k² + ky².
+    Без спада (kx = ky = 0) перекрёстный член — ноль: удар — сумма двух плоских, от фазы не зависит (By-часть
+    фокусирует по y, Bx-часть — по x). Со спадом он ∝ cos φ и связывает плоскости (косой квадруполь у оси ∝ x·y) —
+    зависимость фокусировки APPLE-II от фазы."""
+    k = 2 * math.pi / lam
+    k1, k2 = math.sqrt(k * k + kx * kx), math.sqrt(k * k + ky * ky)
+    X, Y = np.meshgrid(np.asarray(x, float), np.asarray(y, float))
+    sa, ca, sh1, ch1 = np.sin(kx * X), np.cos(kx * X), np.sinh(k1 * Y), np.cosh(k1 * Y)
+    sb, cb, sh2, ch2 = np.sin(ky * Y), np.cos(ky * Y), np.sinh(k2 * X), np.cosh(k2 * X)
+    B1, B2 = float(By0), float(Bx0)
+    X1, Y1 = -B1 * (kx / k1) * sa * sh1, B1 * ca * ch1
+    X2, Y2 = B2 * cb * ch2, -B2 * (ky / k2) * sb * sh2
+    X1x, X1y = -B1 * (kx * kx / k1) * ca * sh1, -B1 * kx * sa * ch1
+    Y1x, Y1y = -B1 * kx * sa * ch1, B1 * k1 * ca * sh1
+    X2x, X2y = B2 * k2 * cb * sh2, -B2 * ky * sb * ch2
+    Y2x, Y2y = -B2 * ky * sb * ch2, -B2 * (ky * ky / k2) * cb * sh2
+    c = math.cos(phase)
+    a = L / (2 * k * k)                                     # K = −½∇Φ
+    Kx = -a * (X1 * X1x + Y1 * Y1x + X2 * X2x + Y2 * Y2x + c * (X1x * X2 + X1 * X2x + Y1x * Y2 + Y1 * Y2x))
+    Ky = -a * (X1 * X1y + Y1 * Y1y + X2 * X2y + Y2 * Y2y + c * (X1y * X2 + X1 * X2y + Y1y * Y2 + Y1 * Y2y))
+    return KickMap(x, y, Kx, Ky, L)
+
+
+def elliptical_field(Bx0, By0, lam, phase=0.0, kx=0.0, ky=0.0):
+    """Поле (x, y, z) → (Bx, By, Bz) эллиптического ондулятора: сумма плоского (By0, kx) и повёрнутого на 90°
+    (Bx0, ky) со сдвигом фазы phase (рад) по z."""
+    f1 = planar_field(By0, lam, kx)
+    f2 = planar_field(Bx0, lam, ky)
+    k = 2 * math.pi / lam
+
+    def field(x, y, z):
+        bx1, by1, bz1 = f1(x, y, z)
+        by2, bx2, bz2 = f2(y, x, z + phase / k)              # повёрнутое: «главная» компонента — Bx
+        return bx1 + bx2, by1 + by2, bz1 + bz2
+    return field
+
+
 def planar_field(B0, lam, kx=0.0):
     """Функция поля (x, y, z) → (Bx, By, Bz) [Тл] плоского ондулятора со спадом (z от входа, sin-старт)."""
     k = 2 * math.pi / lam

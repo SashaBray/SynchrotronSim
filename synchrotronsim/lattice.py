@@ -48,7 +48,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
 
 KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot",
-         "solenoid", "matrix", "lens", "matter", "esep")
+         "solenoid", "matrix", "lens", "matter", "esep", "kickmap")
 _MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
 _LENS_KEYS = ("lens_K", "lens_sx", "lens_sy", "lens_x0", "lens_y0", "lens_prof", "lens_r1", "lens_r2", "lens_sz",
               "lens_z0", "nl_k", "nl_c")
@@ -95,6 +95,8 @@ class Element:
     fringe: int = 0                        # края квадруполя (жёсткий, Ли-Уайтинг): 1 вход, 2 выход, 3 оба (True)
     params: Dict[str, float] = dataclasses.field(default_factory=dict)   # параметры ядра как есть (матрица C/R/T…)
     crab_deg: Optional[float] = None       # краб-резонатор: плоскость отклонения, ° (0 — x, 90 — y); None — ускоряющий
+    kickmap: Optional[object] = None       # кик-карта ИД (synchrotronsim.kickmap.KickMap) — вид kickmap
+    kick_nslice: int = 1                   # кик-карта: число ударов по длине элемента
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -229,6 +231,30 @@ def NonlinearLens(name, knll, cnll, L=0.0, **kw) -> Element:
     Δpx = −(k/c)·Re f′(ζ), Δpy = +(k/c)·Im f′(ζ) — ≡ трекингу MAD-X до 1e-15. knll (м), cnll (м) — как у MAD-X.
     Ручки element.<имя>.nl_k|nl_c."""
     return Element(name, "lens", L, params={"nl_k": float(knll), "nl_c": float(cnll)}, **kw)
+
+
+def KickMapID(name, kickmap, nslice=1, L=None, **kw) -> Element:
+    """ИД кик-картой Эллома (synchrotronsim.kickmap.KickMap, Т²·м²): бесполевой элемент длины L (None — длина карты)
+    с nslice ударами — ≡ pyAT IdTablePass. Карта — часть машины (таблица kick_maps, документ), кольцо ставит её само;
+    удар нормируется на опорную энергию кольца (подъём энергии пересчитывает). Излучения карта не даёт."""
+    km = kickmap
+    return Element(name, "kickmap", float(km.L if L is None else L), kickmap=km, kick_nslice=int(nslice), **kw)
+
+
+def EllipticalUndulator(name, period, n_periods, Bx0=0.0, By0=0.0, x=None, y=None, kx=0.0, ky=0.0, phase=0.0,
+                        nslice=None, **kw) -> Element:
+    """Эллиптический (APPLE-II, спиральный) ондулятор кик-картой: амплитуды Bx0 (вертикальная раскачка) и By0
+    (горизонтальная), Тл; спад поля поперёк — kx (By-часть по x), ky (Bx-часть по y), 1/м; phase — сдвиг фазы
+    частей (рад; π/2 — спиральный); сетка x, y, м (по умолчанию ±10 × ±5 мм). Карта — kickmap.elliptical_undulator
+    (со спадом — связь плоскостей ∝ cos phase); фокусировка у оси: Δx′ = −L·Bx0²/(2(Bρ)²)·x, Δy′ = −L·By0²/(2(Bρ)²)·y.
+    nslice — по умолчанию число периодов."""
+    import numpy as np
+    from .kickmap import elliptical_undulator
+    L = float(period) * int(n_periods)
+    x = np.linspace(-0.01, 0.01, 41) if x is None else x
+    y = np.linspace(-0.005, 0.005, 21) if y is None else y
+    km = elliptical_undulator(Bx0, By0, float(period), L, x, y, kx, ky, phase)
+    return KickMapID(name, km, int(nslice or n_periods), **kw)
 
 
 def Separator(name, L, Ex=0.0, Ey=0.0, **kw) -> Element:
@@ -881,6 +907,17 @@ class Lattice:
         if ap:
             out["apertures"] = {"header": ["lattice_id", "match", "shape", "ax_mm", "ay_mm", "dx_mm", "dy_mm", "note"],
                                 "rows": ap}
+        import numpy as np
+        km_rows = []
+        for k_el, e in enumerate(self.elements):
+            if e.kickmap is not None and k_el in iid_of:
+                km = e.kickmap
+                arr = lambda v: "" if v is None else " ".join(repr(float(q)) for q in np.ravel(v))
+                km_rows.append([lid, str(iid_of[k_el]), f(km.L), str(int(e.kick_nslice)), arr(km.x), arr(km.y),
+                                arr(km.kx), arr(km.ky), arr(km.kx1), arr(km.ky1)])
+        if km_rows:
+            out["kick_maps"] = {"header": ["lattice_id", "instance_id", "length_m", "nslice", "x_m", "y_m", "kx_T2m2",
+                                           "ky_T2m2", "kx1_Tm", "ky1_Tm"], "rows": km_rows}
         if self.screens:
             out["screens"] = {"header": ["lattice_id", "screen_id", "source_ref", "source_kind", "cx", "cy", "cz", "nx",
                                          "ny", "nz", "ux", "uy", "uz", "vx", "vy", "vz", "width_mm", "height_mm", "mode",
@@ -1128,7 +1165,7 @@ class Lattice:
 
 # ---------------------------------------------------------------------------------------------- машина → решётка
 _KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", "oct": "oct",
-            "solenoid": "solenoid", "matrix": "matrix", "lens": "lens", "matter": "matter", "esep": "esep",
+            "solenoid": "solenoid", "matrix": "matrix", "lens": "lens", "matter": "matter", "esep": "esep", "kickmap": "kickmap",
             "multipole": "multipole", "kicker": "kicker", "corrector": "kicker", "monitor": "monitor",
             "marker": "marker"}
 
@@ -1183,6 +1220,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             cav_at.setdefault(best[1], []).append((best[2], c))
         mp_of = lambda arr, k: ([] if ptr is None else list(arr[ptr[k]:ptr[k + 1]]))
         el_of_j: Dict[int, int] = {}                       # элемент машины j → индекс в out
+        km_of = {sp.instance_id: sp for sp in (getattr(machine, "kickmaps", ()) or ())}
 
         def gap(g):
             Lg = gaps[g]
@@ -1263,6 +1301,11 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 kw = dict(L=L, device=dev, tilt=kw["tilt"], params={k: v for k, v in pd.items() if k in _MATTER_KEYS})
             elif kind == "esep":
                 kw = dict(L=L, device=dev, tilt=kw["tilt"], params={k: v for k, v in pd.items() if k in ("es_Ex", "es_Ey")})
+            elif kind == "kickmap":
+                sp = km_of.get(str(E.instance_id[j]))
+                kw = dict(L=L, device=dev, tilt=kw["tilt"])
+                if sp is not None:
+                    kw.update(kickmap=sp.kickmap(), kick_nslice=int(sp.nslice))
             if kind in ("monitor", "marker"):
                 kw = dict(L=L, device=dev, tilt=kw["tilt"])
             if kind != "dipole":

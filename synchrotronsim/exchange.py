@@ -90,6 +90,11 @@ def element_list(ring, gap_tol=1e-9):
             out.append(dict(type="solenoid", name=name, L=L, ks=float(m.sol_ks), nsl=nsl, j=j, kind=m.kind,
                             tilt=float(tilt[j])))
             continue
+        kmaps = getattr(ring, "_kmaps", {}) or {}
+        if j in kmaps:                                       # кик-карта ИД на элементе (таблицы в рад, nslice)
+            out.append(dict(type="kickmap", name=name, L=L, tables=kmaps[j][0], nslice=int(kmaps[j][1]), j=j,
+                            kind=m.kind, tilt=float(tilt[j])))
+            continue
         if getattr(m, "esep", None) is not None:
             out.append(dict(type="esep", name=name, L=L, Ex=m.esep[0], Ey=m.esep[1], j=j, kind=m.kind,
                             tilt=float(tilt[j])))
@@ -193,6 +198,20 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
                                   Frequency=float(c["harmonic"]) * C_LIGHT / c_rf,
                                   PhaseLag=-math.radians(float(c["phase_deg"])), TimeLag=0.0,
                                   Energy=E_ev, SigPhi=0.0, SigVV=0.0))
+        elif e["type"] == "kickmap":                           # pyAT InsertionDeviceKickMap (IdTablePass)
+            import os, tempfile
+            from .kickmap import KickMap, brho
+            x, y, kx, ky, k1x, k1y = e["tables"]
+            b = brho(E_ev / 1e6)                              # таблицы ядра — в рад при опорной энергии
+            km = KickMap(x, y, np.asarray(kx) * b * b, np.asarray(ky) * b * b, e["L"],
+                         None if k1x is None else np.asarray(k1x) * b, None if k1y is None else np.asarray(k1y) * b)
+            fd, path = tempfile.mkstemp(prefix="ss_kmap_", suffix=".txt")
+            os.close(fd)
+            try:
+                km.write_radia(path)
+                els.append(at.InsertionDeviceKickMap(e["name"], e["nslice"], path, E_ev / 1e9))
+            finally:
+                os.remove(path)
         elif e["type"] == "esep":                              # в pyAT нет электростатического сепаратора
             import warnings
             warnings.warn(f"pyAT: сепаратора нет — {e['name']} передан дрейфом (удар полем потерян)")
@@ -265,6 +284,10 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         if e["type"] == "crab":
             lines.append(f"! {nm}: краб-резонатор (V {e['cav']['volt_mv']} МВ, h {e['cav']['harmonic']}, "
                          f"φ {e['cav']['phase_deg']}°, плоскость {e['cav']['crab_deg']}°) — в MAD-X CRABCAVITY вручную")
+            continue
+        if e["type"] == "kickmap":
+            lines.append(f"! {nm}: кик-карта ИД (nslice {e['nslice']}) — в MAD-X не передаётся (дрейф)")
+            s += e["L"]
             continue
         if e["type"] == "esep":                                      # MAD-X ELSEPARATOR: ex, ey в МВ/м
             lines.append(f"{nm}: elseparator, l={e['L']!r}, ex={e['Ex']!r}, ey={e['Ey']!r}{tl};")

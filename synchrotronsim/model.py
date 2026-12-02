@@ -473,6 +473,28 @@ def element_multipoles(instances: InstanceTable, elements: ElementTable, table: 
 
 
 # ---------------------------------------------------------------------------------------------- установка
+@dataclass(frozen=True)
+class KickMapSpec:
+    """Кик-карта ИД элемента (`kick_maps`; synchrotronsim.kickmap.KickMap): оси x (nx), y (ny), м; удары второго
+    порядка kx, ky (ny·nx по строкам y), Т²·м²; первого — kx1, ky1, Т·м (пусто — нет); длина ИД (карты), м; число
+    ударов по длине элемента. Кольцо ставит карту на элемент само (команда ядра KMAP)."""
+    instance_id: str
+    length: float
+    nslice: int
+    x: Tuple[float, ...]
+    y: Tuple[float, ...]
+    kx: Tuple[float, ...]
+    ky: Tuple[float, ...]
+    kx1: Tuple[float, ...] = ()
+    ky1: Tuple[float, ...] = ()
+
+    def kickmap(self):
+        from .kickmap import KickMap
+        sh = (len(self.y), len(self.x))
+        r = lambda v: None if not len(v) else np.reshape(np.asarray(v, float), sh)
+        return KickMap(self.x, self.y, r(self.kx), r(self.ky), self.length, r(self.kx1), r(self.ky1))
+
+
 @dataclass(frozen=True, eq=False)
 class Machine:
     """Установка: решётка + типы устройств + устройства на кольце. Неизменяема; см. `fingerprint`."""
@@ -494,6 +516,7 @@ class Machine:
     # (плоскости поворота, вертикальные изгибы); None — нет столбца (решётки БД): отпечаток прежний.
     tilts: Optional[np.ndarray] = None
     params: Optional[ParamTable] = None              # параметры элементов (соленоид, матрица, края…); None — нет
+    kickmaps: Tuple[KickMapSpec, ...] = ()           # кик-карты ИД на элементах (kick_maps); () — нет
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
 
@@ -518,6 +541,8 @@ class Machine:
             parts.append(("tilts", np.asarray(self.tilts, float)))
         if self.params is not None and len(self.params):   # то же правило: без параметров элементов — прежний
             parts.append(("params", self.params))
+        if self.kickmaps:                           # то же правило: без кик-карт — прежний
+            parts.append(("kickmaps", self.kickmaps))
         return fingerprint_of("Machine/1", *parts)
 
     def element_param_dicts(self) -> List[Dict[str, float]]:

@@ -208,7 +208,7 @@ class Repository:
     # ------------------------------------------------------------------------------------------ установка
     _MACHINE_TABLES = ("lattice_configs", "element_connectivity", "hardware_library", "element_transforms",
                        "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens",
-                       "apertures", "multipoles", "machines")
+                       "apertures", "multipoles", "machines", "element_params", "kick_maps")
     _machines: Dict[tuple, tuple] = {}                 # (папки, решётка) → (подпись таблиц, Machine) — на процесс
     _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
     OV_MACHINES_MAX = 2
@@ -271,8 +271,28 @@ class Repository:
             groups=self._groups(lat), cavities=self._cavities(lat), kickers=self._kickers(lat),
             bpms=self._bpms(lat), screens=self._screens(lat), meta=self._meta(int(lat)),
             apertures=self._apertures(lat), multipoles=self._multipoles(lc, rows, lat),
-            tilts=self._tilts(lc, rows), params=self._params(lat, rows, lc),
+            tilts=self._tilts(lc, rows), params=self._params(lat, rows, lc), kickmaps=self._kickmaps(lat, conf),
             source=self.overlay_dir or self.tables_dir)
+
+    def _kickmaps(self, lat: str, conf):
+        """Кик-карты ИД (необязательная таблица `kick_maps`: lattice_id;instance_id;length_m;nslice;x_m;y_m;kx_T2m2;
+        ky_T2m2;kx1_Tm;ky1_Tm — массивы числами через пробел, таблицы по строкам y). Нет таблицы/строк ⇒ ()."""
+        from .model import KickMapSpec
+        t = self.table("kick_maps", required=False)
+        out = []
+        for r in t.where("lattice_id", lat):
+            iid = t.cell(r, "instance_id").strip()
+            if iid not in conf:
+                raise ValueError(f"{t.path}: instance_id {iid} нет в решётке {lat}")
+            arr = lambda c: tuple(float(v) for v in (t.cell(r, c) or "").split())
+            sp = KickMapSpec(iid, float(t.cell(r, "length_m")), int(float(t.cell(r, "nslice") or 1)),
+                             arr("x_m"), arr("y_m"), arr("kx_T2m2"), arr("ky_T2m2"), arr("kx1_Tm"), arr("ky1_Tm"))
+            n = len(sp.x) * len(sp.y)
+            if len(sp.kx) != n or len(sp.ky) != n or (sp.kx1 and len(sp.kx1) != n) or (sp.ky1 and len(sp.ky1) != n):
+                raise ValueError(f"{t.path}: кик-карта {iid} — таблицы не nx·ny")
+            sp.kickmap()                                  # проверка осей (возрастание)
+            out.append(sp)
+        return tuple(out)
 
     def _params(self, lat: str, rows, lc: Table):
         """Параметры элементов (необязательная таблица `element_params`: lattice_id;instance_id;key;value): по

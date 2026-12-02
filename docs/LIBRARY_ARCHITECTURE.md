@@ -1134,6 +1134,12 @@ machines.girders_of/girders_by_gap(ring); MachineVariant.random(…, girders=) �
 _compose (≡ _perturb_rows + _pose_delta); groups_of(kind="undulator") и errors.load_groups фильтруют вид; from_machine
 переносит камеры (Machine.apertures) и опоры.
 
+Фаза 8 (2026-12-02): кик-карта — элемент машины: вид kickmap, Element.kickmap/kick_nslice, таблица kick_maps →
+Machine.kickmaps (KickMapSpec), документ; CppRing._apply_machine_kickmaps после старта (машина БД грузится только
+при картах в таблицах); exchange → pyAT InsertionDeviceKickMap. kickmap.elliptical_undulator (с перекрёстным
+членом ∝ cos φ), elliptical_field. Попутно: edits.apply_machine терял multipoles/tilts/params; db._MACHINE_TABLES
+не следил за element_params (кэш машины не сбрасывался при правке таблицы).
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без

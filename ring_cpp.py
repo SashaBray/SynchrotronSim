@@ -627,6 +627,27 @@ class CppRing:
         self._py = None
         self.rf_cavities = self._cavity_key() if rf else ()      # резонаторы установки — для отпечатка кэша откликов
         self._start()
+        self._apply_machine_kickmaps()
+
+    def _apply_machine_kickmaps(self):
+        """Кик-карты ИД машины (Machine.kickmaps, таблица kick_maps) — на свои элементы (как set_kickmap). Машина БД
+        грузится, только если в таблицах есть карты этой решётки."""
+        M = self._machine
+        if M is None:
+            from synchrotronsim.db import Repository
+            t = Repository(overlay=self.ws).table("kick_maps", required=False)
+            if not t.where("lattice_id", str(self.lattice)):
+                return
+            M = self.machine
+        specs = getattr(M, "kickmaps", ()) or ()
+        if not specs:
+            return
+        j_of = {}
+        for j in range(len(M.elements)):
+            for iid in M.instances.instance_id[M.elements.members(j)]:
+                j_of[str(iid)] = j
+        for sp in specs:
+            self.set_kickmap(j_of[sp.instance_id], sp.kickmap(), sp.nslice)
 
     @property
     def machine(self):
