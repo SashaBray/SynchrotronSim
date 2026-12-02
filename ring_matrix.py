@@ -117,6 +117,17 @@ def solenoid(L, ks):
     return R
 
 
+def _abs_path(C, R, m):
+    """Карта, линеаризованная по запаздыванию τ от опорной частицы, → на абсолютный путь line_matrices (5-я
+    координата — путь от плоскости, у входа элемента опорная частица имеет t = s_in): τ = t − s_in, поэтому
+    C ← C − s_in·R[:, 4] + s_in·e₄ (строка пути не меняется: R[4, 4] = 1). Без зависимости от τ — без изменений."""
+    s = float(getattr(m, "lens_s", 0.0) or 0.0)
+    if s:
+        e4 = np.zeros(6); e4[4] = 1.0
+        C = C - s * R[:, 4] + s * e4
+    return C, R
+
+
 def lens_affine(m, L):
     """(C, R) линзы (Element::body_lens): срезы дрейф·удар·дрейф, удар линеаризован там, куда пришла опорная частица
     (смещённая линза даёт дипольный удар — он в C, вместе с путём L)."""
@@ -159,7 +170,23 @@ def element_matrix(m):
     if getattr(m, "sol_ks", 0.0):                       # соленоид (связь x–y)
         return C, solenoid(L, m.sol_ks)
     if getattr(m, "lens", None) is not None:            # линза-пучок / НЛ-линза
-        return lens_affine(m, L)
+        return _abs_path(*lens_affine(m, L), m)
+    if getattr(m, "bb6", None) is not None:             # 6D встречный: аффинная карта разностями двойника
+        import lens_field as lf
+        p = m.bb6
+
+        def fz(z):                                      # z[4] — запаздывание пути (у Хираты z = −τ)
+            z = np.asarray(z, float)
+            d0 = drift(0.5 * L) @ z
+            v = lf.bb6_map(p, [d0[0], d0[1], d0[2], d0[3], -d0[4], d0[5]])
+            o = np.array([v[0], v[1], v[2], v[3], -v[4], v[5]])
+            return drift(0.5 * L) @ o
+        C0 = fz(np.zeros(6))
+        R, h = np.eye(6), 1e-8
+        for k in range(6):
+            e = np.zeros(6); e[k] = h
+            R[:, k] = (-fz(2 * e) + 8 * fz(e) - 8 * fz(-e) + fz(-2 * e)) / (12 * h)
+        return _abs_path(C0 + np.array([0.0, 0.0, 0.0, 0.0, L, 0.0]), R, m)
     if getattr(m, "esep", None) is not None:            # сепаратор: опорная частица отклоняется — C; R — якобиан
         import lens_field as lf
         Ex, Ey, E0 = m.esep

@@ -377,6 +377,9 @@ class RingMap:
             return self._matrix(st, m)
         if getattr(m, "sol_ks", 0.0):
             return self._solenoid(st, m)
+        if getattr(m, "bb6", None) is not None:
+            raise ValueError("ring_map: 6D встречный пучок (буст + срезы) рядами не разлагается — используйте трекинг "
+                             "(ra.one_turn_matrix) или ring_matrix")
         if getattr(m, "lens", None) is not None:
             return self._lens(st, m)
         if getattr(m, "esep", None) is not None:        # сепаратор — точное решение рядами

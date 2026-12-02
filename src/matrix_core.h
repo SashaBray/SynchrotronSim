@@ -196,6 +196,16 @@ struct Element {
     //   (потенциал φ = −E·r: на входе меняется только p_s, у выхода энергия возвращается — δ прежний).
     bool   es_on = false;
     double es_Ex = 0.0, es_Ey = 0.0;
+    //   6D встречный пучок (вид lens; Хирата, BBC): bb6_K — сила всего сгустка, м (> 0 — притяжение, как lens_K);
+    //   bb6_sx/bb6_sy — σ сильного пучка в точке встречи; bb6_sz — его σz; bb6_n — равнозарядных срезов; bb6_phi —
+    //   половина угла пересечения (в плоскости x элемента; наклон — креном), рад; bb6_bx/bb6_by — β* сильного (0 —
+    //   без «песочных часов»), bb6_ax/bb6_ay — α*; bb6_x0/bb6_y0 — смещение сильного. Буст → удары по срезам (точка
+    //   встречи S = (z* − z_i*)/2, σ(S), удар по энергии из ∂W/∂S) → обратный буст. Симплектично.
+    bool   bb6_on = false;
+    double bb6_K = 0, bb6_sx = 0, bb6_sy = 0, bb6_sz = 0, bb6_phi = 0, bb6_bx = 0, bb6_by = 0, bb6_ax = 0,
+           bb6_ay = 0, bb6_x0 = 0, bb6_y0 = 0;
+    int    bb6_n = 1;
+    std::vector<double> bb6_u{0.0};                       // центры срезов в σz, голова первой (gaussSlices)
     // опорная дуга входа элемента от плоскости старта (ставят построители пути: buildPath, placePlanes): внутри
     // пролёта t ядра = t0 + пройденный путь ⇒ запаздывание по пути у линзы τ = t − lens_s − (путь внутри элемента)
     double lens_s = 0.0;
@@ -279,6 +289,31 @@ struct Element {
                         || scat_dp != 0.0;
             return;
         }
+        if (key.rfind("bb6_", 0) == 0) {
+            if (kind != "lens")
+                throw std::runtime_error("параметр " + key + " — только у линзы (вид lens, а не " + kind + ")");
+            if      (key == "bb6_K")   bb6_K = v;
+            else if (key == "bb6_sx")  bb6_sx = v;
+            else if (key == "bb6_sy")  bb6_sy = v;
+            else if (key == "bb6_sz")  bb6_sz = v;
+            else if (key == "bb6_phi") bb6_phi = v;
+            else if (key == "bb6_bx")  bb6_bx = v;
+            else if (key == "bb6_by")  bb6_by = v;
+            else if (key == "bb6_ax")  bb6_ax = v;
+            else if (key == "bb6_ay")  bb6_ay = v;
+            else if (key == "bb6_x0")  bb6_x0 = v;
+            else if (key == "bb6_y0")  bb6_y0 = v;
+            else if (key == "bb6_n") {
+                int n = (int)v;
+                if ((double)n != v || n < 1) throw std::runtime_error("bb6_n: целое ≥ 1 (число срезов)");
+                bb6_n = n; bb6_u = gaussSlices(n);
+            }
+            else throw std::runtime_error("параметр 6D встречного пучка: неизвестный ключ «" + key + "» (bb6_K, "
+                                          "bb6_sx, bb6_sy, bb6_sz, bb6_n, bb6_phi, bb6_bx, bb6_by, bb6_ax, bb6_ay, "
+                                          "bb6_x0, bb6_y0)");
+            bb6_on = (bb6_K != 0.0);
+            return;
+        }
         if (key.rfind("lens_", 0) == 0 || key.rfind("nl_", 0) == 0) {
             if (kind != "lens")
                 throw std::runtime_error("параметр " + key + " — только у линзы (вид lens, а не " + kind + ")");
@@ -335,6 +370,16 @@ struct Element {
                 throw std::runtime_error("линза: радиусы профиля — 0 ≤ lens_r1 < lens_r2");
         }
         if (nl_on && !(nl_c > 0.0)) throw std::runtime_error("НЛ-линза: nl_c (cnll) должен быть > 0");
+        if (bb6_on) {
+            if (!(bb6_sx > 0.0 && bb6_sy > 0.0))
+                throw std::runtime_error("6D встречный: σ сильного пучка bb6_sx, bb6_sy > 0 — задайте их до силы");
+            if (!(bb6_sz >= 0.0) || !(bb6_bx >= 0.0) || !(bb6_by >= 0.0))
+                throw std::runtime_error("6D встречный: bb6_sz, bb6_bx, bb6_by ≥ 0");
+            if (!(std::fabs(bb6_phi) < 1.5707963267948966))
+                throw std::runtime_error("6D встречный: |bb6_phi| < π/2");
+            if (lens_on || nl_on)
+                throw std::runtime_error("6D встречный и линза lens_*/nl_* на одном элементе — разделите элементы");
+        }
         if (matter_on) {
             if (matter_X0 < 0.0) throw std::runtime_error("вещество: радиационная длина matter_X0 ≥ 0 (0 — нет вещества)");
             if (scat_x < 0 || scat_xp < 0 || scat_y < 0 || scat_yp < 0 || scat_dp < 0)
@@ -474,6 +519,7 @@ struct Element {
     State body(const State& st, IsrRng* rng = nullptr) const {
         if (mat_on) return body_matrix(st);
         if (solenoid) return body_solenoid(st);
+        if (bb6_on) return body_bb6(st);
         if (lens_on || nl_on) return body_lens(st);
         if (matter_on) return body_matter(st, rng);
         if (es_on) return body_esep(st);
@@ -783,6 +829,74 @@ public:
         p.py += (a1 - a0) * uy;
         p.t += (P / etot) * cdt;
         return p;
+    }
+
+    // 6D встречный пучок (Хирата): z = s − ct = −(запаздывание по пути) — у ядра t − lens_s − путь внутри элемента.
+    void bb6Kick(State& p, double s_local) const {
+        double s, c;
+        sinCosSeries(bb6_phi, s, c);                              // не std::sin/cos: x87 mingw (см. lens_field.h)
+        const double t = s / c;
+        const double x = p.x, px = p.px, y = p.y, py = p.py, d = p.delta;
+        const double z = -(p.t - lens_s - s_local);
+        // буст (Лоренц): лобовая встреча
+        const double h = (1.0 + d) - std::sqrt((1.0 + d) * (1.0 + d) - px * px - py * py);
+        double pxs = (px - h * t) / c, pys = py / c, ds = d - px * t + h * t * t;
+        double ps2 = (1.0 + ds) * (1.0 + ds) - pxs * pxs - pys * pys;
+        if (!(ps2 > 0.0)) throw ParticleLost("6D встречный: p⊥ > p в бусте");
+        double ps = std::sqrt(ps2);
+        double hx = pxs / ps, hy = pys / ps, hz = 1.0 - (1.0 + ds) / ps;
+        double xs = t * z + (1.0 + hx * s) * x, ys = y + hy * s * x, zs = z / c + hz * s * x;
+        // удары по срезам, голова первой
+        const double Ki = bb6_K / bb6_n;
+        const double sx2 = bb6_sx * bb6_sx, sy2 = bb6_sy * bb6_sy;
+        for (int i = 0; i < bb6_n; ++i) {
+            const double zl = bb6_sz * bb6_u[i];                  // центр среза в своей рамке
+            const double zi = zl / c, xi = zl * t + bb6_x0, yi = bb6_y0;
+            const double S = 0.5 * (zs - zi), Sc = S / c;
+            double S11 = sx2, dS11 = 0.0, S33 = sy2, dS33 = 0.0;   // σ² сильного в точке встречи («песочные часы»)
+            if (bb6_bx > 0.0) {
+                const double g = (1.0 + bb6_ax * bb6_ax) / bb6_bx;
+                S11 = sx2 * (1.0 - 2.0 * bb6_ax / bb6_bx * Sc + g / bb6_bx * Sc * Sc);
+                dS11 = sx2 * (-2.0 * bb6_ax / bb6_bx + 2.0 * g / bb6_bx * Sc) / c;
+            }
+            if (bb6_by > 0.0) {
+                const double g = (1.0 + bb6_ay * bb6_ay) / bb6_by;
+                S33 = sy2 * (1.0 - 2.0 * bb6_ay / bb6_by * Sc + g / bb6_by * Sc * Sc);
+                dS33 = sy2 * (-2.0 * bb6_ay / bb6_by + 2.0 * g / bb6_by * Sc) / c;
+            }
+            const double X = xs + S * pxs - xi, Y = ys + S * pys - yi;
+            GaussIP I = gaussIxyP(X, Y, std::sqrt(S11), std::sqrt(S33));
+            const double sa = std::sqrt(2.0 * S11), sb = std::sqrt(2.0 * S33);
+            const double Ix0 = 2.0 / (sa * (sa + sb)), Iy0 = 2.0 / (sb * (sa + sb));
+            const double Fx = -(Ki * X * I.Ix), Fy = -(Ki * Y * I.Iy);
+            const double Gx = Ki * (-0.5 * I.Ix + X * X * I.P1 + 0.5 * Ix0);
+            const double Gy = Ki * (-0.5 * I.Iy + Y * Y * I.P3 + 0.5 * Iy0);
+            const double Fz = 0.5 * (Gx * dS11 + Gy * dS33);
+            ds += Fz + 0.5 * (Fx * (pxs + 0.5 * Fx) + Fy * (pys + 0.5 * Fy));
+            xs -= S * Fx; pxs += Fx;
+            ys -= S * Fy; pys += Fy;
+        }
+        // обратный буст (замкнутая форма: импульсы явно, координаты — линейная система)
+        ps2 = (1.0 + ds) * (1.0 + ds) - pxs * pxs - pys * pys;
+        if (!(ps2 > 0.0)) throw ParticleLost("6D встречный: p⊥ > p в обратном бусте");
+        ps = std::sqrt(ps2);
+        hx = pxs / ps; hy = pys / ps; hz = 1.0 - (1.0 + ds) / ps;
+        const double hs = (1.0 + ds) - ps;
+        const double xn = (xs - s * zs) / (1.0 + hx * s - hz * s * s);
+        const double zn = c * (zs - hz * s * xn);
+        const double yn = ys - hy * s * xn;
+        const double hn = hs * c * c;
+        const double pxn = pxs * c + hn * t;
+        const double pyn = pys * c;
+        const double dn = ds + pxn * t - hn * t * t;
+        p.x = xn; p.px = pxn; p.y = yn; p.py = pyn; p.delta = dn;
+        p.t -= (zn - z);
+    }
+
+    State body_bb6(const State& st) const {
+        State p = st;
+        if (Leff == 0.0) { bb6Kick(p, 0.0); return p; }
+        p = drift(p, 0.5 * Leff); bb6Kick(p, 0.5 * Leff); return drift(p, 0.5 * Leff);
     }
 
     State body_lens(const State& st) const {

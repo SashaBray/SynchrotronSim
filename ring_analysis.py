@@ -403,6 +403,8 @@ def _lens_scale(ring):
                 sc += [r2 - r1] + ([r1] if r1 > 0 else [])
         if pr.get("nl_k"):
             sc.append(pr.get("nl_c", 0.0))
+        if pr.get("bb6_K"):
+            sc += [pr.get("bb6_sx", 0.0), pr.get("bb6_sy", 0.0)]
     sc = [float(v) for v in sc if v > 0]
     return min(sc) if sc else None
 

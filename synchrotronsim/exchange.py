@@ -103,6 +103,9 @@ def element_list(ring, gap_tol=1e-9):
             out.append(dict(type="matter", name=name, L=L, f=float(getattr(m, "matter_f", 1.0)),
                             params=dict(getattr(m, "params", {}) or {}), j=j, kind=m.kind, tilt=float(tilt[j])))
             continue
+        if getattr(m, "bb6", None) is not None:
+            out.append(dict(type="bb6", name=name, L=L, p=dict(m.bb6), j=j, kind=m.kind, tilt=float(tilt[j])))
+            continue
         if getattr(m, "lens", None) is not None:
             out.append(dict(type="lens", name=name, L=L, p=dict(m.lens), nsl=int(getattr(m, "lens_nsl", 1) or 1),
                             j=j, kind=m.kind, tilt=float(tilt[j])))
@@ -220,6 +223,10 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
             import warnings
             warnings.warn(f"pyAT: вещества нет — {e['name']} передан дрейфом (рассеяние и потеря импульса потеряны)")
             els.append(at.Drift(e["name"], e["L"], PassMethod=pdr) if e["L"] else at.Marker(e["name"]))
+        elif e["type"] == "bb6":                               # в pyAT нет 6D встречного пучка
+            import warnings
+            warnings.warn(f"pyAT: 6D встречного пучка нет — {e['name']} передан дрейфом (удар потерян)")
+            els.append(at.Drift(e["name"], e["L"], PassMethod=pdr) if e["L"] else at.Marker(e["name"]))
         elif e["type"] == "lens":                              # в pyAT нет прохода линзы-пучка / НЛ-линзы
             import warnings
             warnings.warn(f"pyAT: линзы-пучка и НЛ-линзы нет — {e['name']} передан дрейфом (удар потерян)")
@@ -296,6 +303,10 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
             continue
         if e["type"] == "matter":
             lines.append(f"! {nm}: вещество/случайные удары {e['params']} — в MAD-X не передаётся (дрейф)")
+            s += e["L"]
+            continue
+        if e["type"] == "bb6":
+            lines.append(f"! {nm}: 6D встречный пучок (Хирата) {e['p']} — в MAD-X не передаётся (дрейф)")
             s += e["L"]
             continue
         if e["type"] == "lens":                                      # тонкие beambeam/nllens по срезам ядра

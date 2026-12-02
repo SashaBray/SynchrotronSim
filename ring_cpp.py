@@ -1189,6 +1189,10 @@ class CppRing:
             m.qfringe = int(pr.get("fringe", 0))
             m.sol_ks = float(mt.QP) * float(pr["Bs"]) if kind == "solenoid" and "Bs" in pr else 0.0
             m.mat = _matrix_of(pr) if kind == "matrix" else None
+            m.bb6 = None                                                    # 6D встречный пучок (Хирата)
+            if kind == "lens" and pr.get("bb6_K"):
+                import lens_field as _lf6
+                m.bb6, m.lens_s = _lf6.bb6_params(pr), float(self.s_in[j])
             if kind == "lens" and (pr.get("lens_K") or pr.get("nl_k")):     # линза-пучок / НЛ-линза (lens_field)
                 import lens_field as _lf
                 m.lens, m.lens_nsl = _lf.lens_params(pr), int(D["nsl"][j])
@@ -1211,7 +1215,7 @@ class CppRing:
                 m.xref, m.xref_in, m.xref_out = m._ref_bow()
             m.nonzero = m.mp_on or any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
                                                             m.kEdge2, m.wkfoc)) or bool(m.sol_ks) or m.mat is not None \
-                or m.lens is not None or m.matter_f != 1.0 or m.esep is not None
+                or m.lens is not None or m.matter_f != 1.0 or m.esep is not None or m.bb6 is not None
             mags.append(m)
         r = object.__new__(ra.Ring)
         r.mags = mags

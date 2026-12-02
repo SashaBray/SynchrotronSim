@@ -51,7 +51,8 @@ KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "mar
          "solenoid", "matrix", "lens", "matter", "esep", "kickmap")
 _MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
 _LENS_KEYS = ("lens_K", "lens_sx", "lens_sy", "lens_x0", "lens_y0", "lens_prof", "lens_r1", "lens_r2", "lens_sz",
-              "lens_z0", "nl_k", "nl_c")
+              "lens_z0", "nl_k", "nl_c", "bb6_K", "bb6_sx", "bb6_sy", "bb6_sz", "bb6_n", "bb6_phi", "bb6_bx", "bb6_by",
+              "bb6_ax", "bb6_ay", "bb6_x0", "bb6_y0")
 _MATTER_KEYS = ("matter_X0", "matter_t", "matter_decay", "matter_scatter", "scat_x", "scat_xp", "scat_y", "scat_yp",
                 "scat_dp")
 # радиационные длины X0, м (PDG «Atomic and nuclear properties of materials»; графит — плотность 2,21 г/см³)
@@ -205,6 +206,28 @@ def BeamBeam(name, n_particles, sigma_x, sigma_y=None, energy_mev=None, x0=0.0, 
     from .lenses import beam_beam_K
     K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge)
     return GaussLens(name, K, sigma_x, sigma_y, x0=x0, y0=y0, **kw)
+
+
+def BeamBeam6D(name, n_particles, sigma_x, sigma_y, sigma_z, energy_mev=None, phi=0.0, n_slices=11, beta_x=0.0,
+               beta_y=0.0, alpha_x=0.0, alpha_y=0.0, x0=0.0, y0=0.0, opposing_charge=1.0, opposing_energy_mev=None,
+               particle_charge=-1.0, L=0.0, **kw) -> Element:
+    """Встречный пучок 6D (слабый–сильный, синхро-бета Хираты): сильный гауссов сгусток n_particles частиц, σx, σy в
+    точке встречи, σz; phi — половина угла пересечения в плоскости x элемента (вертикальное — tilt=π/2), рад;
+    n_slices равнозарядных срезов; beta_x/beta_y — β* сильного (0 — без «песочных часов»), alpha_* — α*; x0, y0 —
+    смещение сильного. Буст в рамку лобовой встречи, удары по срезам в своих точках встречи (поперечные и по энергии),
+    обратный буст — симплектично. Сила — synchrotronsim.lenses.beam_beam_K; energy_mev обязательна. При phi = 0 и
+    одном срезе поперечный удар ≡ BeamBeam (4D). Ручки element.<имя>.bb6_*."""
+    if energy_mev is None:
+        raise ValueError(f"{name}: BeamBeam6D — нужна энергия решётки energy_mev (сила ∝ 1/γ)")
+    from .lenses import beam_beam_K
+    K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge)
+    p = {"bb6_sx": float(sigma_x), "bb6_sy": float(sigma_y), "bb6_sz": float(sigma_z), "bb6_n": float(int(n_slices)),
+         "bb6_K": float(K)}
+    for k, v in (("bb6_phi", phi), ("bb6_bx", beta_x), ("bb6_by", beta_y), ("bb6_ax", alpha_x), ("bb6_ay", alpha_y),
+                 ("bb6_x0", x0), ("bb6_y0", y0)):
+        if v:
+            p[k] = float(v)
+    return Element(name, "lens", L, params=p, **kw)
 
 
 def ElectronLens(name, L, current_a, e_energy_kev, sigma=None, sigma_x=None, sigma_y=None, r1=0.0, r2=None,

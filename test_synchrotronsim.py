@@ -13397,5 +13397,174 @@ class TestKickMapElement(unittest.TestCase):
         self.assertNotEqual(M2.fingerprint, M.fingerprint)
 
 
+class TestBeamBeam6D(unittest.TestCase):
+    """6D встречный пучок (слабый–сильный, синхро-бета Хираты): буст в рамку лобовой встречи и точный обратный, срезы
+    сильного сгустка (равнозарядные; квантили ядра ≡ statistics.NormalDist), «песочные часы», удар по энергии
+    (∂W/∂Σ через I_x, P1); ядро ≡ двойнику; φ = 0 и один срез ≡ 4D-линзе бит в бит; симплектичность; сдвиг частот с
+    углом Пивинского ≡ формуле; оба бэкенда, документ, from_machine, ручка, проверки."""
+
+    E = 3000.0
+
+    def _line(self, els, lid, backend="ext"):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("bb6", [lt.Drift(0.1), lt.Monitor("M0")] + els + [lt.Monitor("M1"), lt.Drift(0.1)],
+                         energy_mev=self.E, line=True)
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=self.E, nsl=8, apertures=None, backend=backend)
+        self.addCleanup(r.close)
+        return r, lat
+
+    def _bb(self, **kw):
+        from synchrotronsim import lattice as lt
+        a = dict(n_particles=1e11, sigma_x=1e-4, sigma_y=3e-5, sigma_z=8e-3, energy_mev=self.E, phi=0.012,
+                 n_slices=7, beta_x=0.3, beta_y=0.02, alpha_x=0.1, x0=1e-5, y0=-5e-6)
+        a.update(kw)
+        return lt.BeamBeam6D("BB", **a)
+
+    def test_kernel_matches_twin_and_boost(self):
+        import lens_field as lf
+        v = [1e-4, 2e-5, -5e-5, 1e-5, 3e-3, 1e-3]
+        np.testing.assert_allclose(lf.boost_inv(lf.boost(v, 0.02), 0.02), v, rtol=0, atol=1e-17)
+        bb = self._bb()
+        r, _ = self._line([bb], 3401)
+        Z = np.array([[1e-4, 2e-5, -3e-5, 1e-5, 2e-3, 1e-3], [-2e-4, 0, 5e-5, -1e-5, -4e-3, -5e-4],
+                      [0, 0, 0, 0, 0, 0], [3e-4, -1e-5, 1e-4, 2e-5, 1.2e-2, 2e-3]])
+        te = r.track_elements(Z)
+        p = lf.bb6_params(bb.params)
+        s0 = float(r.s_in[1])
+        for row in te:
+            a = row[0]                                               # выход M0 = вход встречи (без промежутка)
+            v = lf.bb6_map(p, [a[0], a[1], a[2], a[3], -(a[4] - s0), a[5]])
+            b = row[1]
+            np.testing.assert_allclose([b[0], b[1], b[2], b[3], b[5]], [v[0], v[1], v[2], v[3], v[5]],
+                                       rtol=0, atol=1e-15)
+            self.assertAlmostEqual(b[4] - a[4], -(v[4] + (a[4] - s0)), delta=1e-15)
+        # ring_matrix: аффинная карта на строке встречи ≡ трекингу (смещённый сильный — дипольный удар в C)
+        import ring_matrix as rm
+        lm = rm.line_matrices(r._python_ring())
+        row = lambda q: r.track_elements(np.asarray(q, float)[None])[0][1]
+        np.testing.assert_allclose(lm["C"][1][[0, 1, 2, 3, 5]], row(np.zeros(6))[[0, 1, 2, 3, 5]], atol=1e-15)
+        self.assertGreater(abs(lm["C"][1][1]), 1e-8)
+        for k in (0, 1, 2, 3, 5):
+            e = np.zeros(6); e[k] = 1e-8
+            np.testing.assert_allclose(lm["R"][1][[0, 1, 2, 3, 5], k], ((row(e) - row(-e)) / 2e-8)[[0, 1, 2, 3, 5]],
+                                       atol=1e-6)
+        # то же у 4D-линзы с продольной модуляцией (карта зависит от τ — ring_matrix переводит на абсолютный путь)
+        from synchrotronsim import lattice as lt
+        rl, _ = self._line([lt.Drift(0.3), lt.GaussLens("GL", 2e-9, 1e-4, 3e-5, x0=1e-5, sigma_z=5e-3, z0=2e-3)], 3405)
+        lm = rm.line_matrices(rl._python_ring())
+        row = lambda q: rl.track_elements(np.asarray(q, float)[None])[0][1]
+        np.testing.assert_allclose(lm["C"][1][[0, 1, 2, 3, 5]], row(np.zeros(6))[[0, 1, 2, 3, 5]], atol=1e-15)
+        e = np.zeros(6); e[4] = 1e-6
+        np.testing.assert_allclose(lm["R"][1][1, 4], (row(e) - row(-e))[1] / 2e-6, rtol=1e-6)
+        # квантили срезов ядра ≡ NormalDist: центры срезов задают «размазку» Пивинского — сверяем дисперсию
+        u = lf.gauss_slices(41)
+        self.assertAlmostEqual(np.mean(u), 0.0, delta=1e-15)
+        self.assertLess(np.var(u), 1.0); self.assertGreater(np.var(u), 0.99)
+
+    def test_limits_4d_and_energy_kick(self):
+        from synchrotronsim import lattice as lt
+        K = 2e-9
+        r6, _ = self._line([lt.Element("BB", "lens", 0.0, params={"bb6_K": K, "bb6_sx": 1e-4, "bb6_sy": 3e-5,
+                                                                    "bb6_x0": 1e-5, "bb6_y0": -2e-5})], 3402)
+        r4, _ = self._line([lt.GaussLens("BB", K, 1e-4, 3e-5, x0=1e-5, y0=-2e-5)], 3403)
+        # на строке встречи (дальше дрейф видит новый δ); px = py = 0 ⇒ у встречи z = 0 точно (путь = длине)
+        Z0 = np.array([[1e-4, 0, 2e-5, 0, 0, 0], [5e-4, 0, -1e-4, 0, 0, 1e-3], [-2e-4, 0, 0.0, 0, 0, -1e-3]])
+        b6, b4 = r6.track_elements(Z0)[:, 1], r4.track_elements(Z0)[:, 1]
+        np.testing.assert_array_equal(b6[:, :4], b4[:, :4])          # φ = 0, один срез, z = 0 — ≡ 4D бит в бит
+        np.testing.assert_array_equal(b4[:, 5], Z0[:, 5])
+        Z = np.array([[1e-4, 3e-6, 2e-5, -1e-6, 0, 0], [-2e-4, 1e-6, 0.0, 2e-6, 0, -1e-3]])
+        a6, a4 = r6.track_elements(Z)[:, 1], r4.track_elements(Z)[:, 1]
+        Fx, Fy = a4[:, 1] - a4[:, 1] + (a6[:, 1] - Z[:, 1]), a6[:, 3] - Z[:, 3]
+        np.testing.assert_allclose(Fx, a4[:, 1] - Z[:, 1], rtol=1e-12, atol=0)    # z ≈ 1e-13 у встречи — S·px мал
+        np.testing.assert_allclose(a6[:, 5] - Z[:, 5], 0.5 * (Fx * (Z[:, 1] + 0.5 * Fx) + Fy * (Z[:, 3] + 0.5 * Fy)),
+                                   rtol=1e-12, atol=5e-19)           # удар по энергии Хираты (ulp δ ~ 2e-19)
+
+    def test_symplectic(self):
+        bb = self._bb(n_slices=5)
+        r, _ = self._line([bb], 3404)
+        z0 = np.array([1e-4, 2e-5, -3e-5, 1e-5, 2e-3, 1e-3])
+        h = np.array([1e-8, 1e-9, 1e-8, 1e-9, 1e-7, 1e-8])
+        M = np.zeros((6, 6))
+        for k in range(6):
+            e = np.zeros(6); e[k] = h[k]
+            M[:, k] = (r.track((z0 + e)[None], 1)[0] - r.track((z0 - e)[None], 1)[0]) / (2 * h[k])
+        J = np.zeros((6, 6))
+        for i in (0, 2, 4):
+            J[i, i + 1], J[i + 1, i] = 1.0, -1.0
+        Jt = J.copy(); Jt[4, 5], Jt[5, 4] = -1.0, 1.0                 # пара (−t, δ) ядра — как (z, δ) Хираты
+        self.assertLess(min(np.abs(M.T @ J @ M - J).max(), np.abs(M.T @ Jt @ M - Jt).max()), 1e-7)
+
+    def test_piwinski_tune_shift(self):
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import lattice as lt, lenses
+        ang = 2 * math.pi / 16
+        sx, sy, sz, phi = 2e-4, 5e-5, 1e-2, 0.02                      # Φ = σz·tg φ/σx = 1
+        N = 2e8                                                       # ξ ~ 1e-3
+
+        def ring(first, lid):
+            lat = lt.Lattice("bb6r", energy_mev=self.E)
+            for i in range(8):
+                lat.extend((first if i == 0 else [lt.Drift(0.5)]) + [lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3),
+                           lt.Bend("B", 1.0, ang), lt.Drift(0.3), lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3),
+                           lt.Bend("B", 1.0, ang), lt.Drift(0.5)])
+            r = rc.CppRing(machine=lat.machine(lid), design_mev=self.E, nsl=8, apertures=None, backend="ext")
+            self.addCleanup(r.close)
+            return r
+        r0 = ring([lt.Drift(0.5)], 3410)
+        r1 = ring([lt.BeamBeam6D("BB", N, sx, sy, sz, energy_mev=self.E, phi=phi, n_slices=61), lt.Drift(0.5)], 3411)
+        tw = ra.twiss(r0)
+        bx, by = float(tw["betax"][-1]), float(tw["betay"][-1])
+        z = np.zeros(6)
+        cos_mu = lambda r, i: np.trace(ra.one_turn_matrix(r, orbit=z)[1][2 * i:2 * i + 2, 2 * i:2 * i + 2]) / 2
+        K = lenses.beam_beam_K(N, self.E)
+        sxe = sx * math.sqrt(1 + (sz * math.tan(phi) / sx) ** 2)
+        for i, (b, k) in enumerate(((bx, K / (sxe * (sxe + sy))), (by, K / (sy * (sxe + sy))))):
+            mu0 = math.acos(cos_mu(r0, i))
+            mu1 = math.acos(cos_mu(r1, i))
+            dnu = (mu1 - mu0) / (2 * math.pi) * (1 if math.sin(mu0) > 0 else -1)
+            xi = b * k / (4 * math.pi)                               # Пивинский: σx → σx·√(1 + Φ²)
+            self.assertAlmostEqual(dnu / xi, 1.0, delta=0.03, msg=f"плоскость {'xy'[i]}")
+
+    def test_round_trip_knob_checks(self):
+        import tempfile, shutil, warnings
+        import ring_cpp as rc, ring_map as rmap
+        from synchrotronsim import lattice as lt, documents, exchange as xc
+        bb = self._bb()
+        r, lat = self._line([bb], 3420)
+        Z = np.array([[1e-4, 2e-5, -3e-5, 1e-5, 2e-3, 1e-3], [-2e-4, 0, 5e-5, -1e-5, -4e-3, -5e-4]])
+        ref = r.track(Z, 1)
+        tmp = tempfile.mkdtemp(prefix="ss_bb6_"); self.addCleanup(shutil.rmtree, tmp, True)
+        M2 = documents.load_machine(lat.save(os.path.join(tmp, "bb6.ssmachine"), 3420))
+        r2 = rc.CppRing(machine=M2, design_mev=self.E, nsl=8, apertures=None, backend="ext"); self.addCleanup(r2.close)
+        np.testing.assert_array_equal(r2.track(Z, 1), ref)
+        r3 = rc.CppRing(machine=lt.from_machine(lat.machine(3420)).machine(3421), design_mev=self.E, nsl=8,
+                        apertures=None, backend="ext"); self.addCleanup(r3.close)
+        np.testing.assert_array_equal(r3.track(Z, 1), ref)
+        lat.write_tables(tmp, 3420)
+        mm = lat.machine(3420).meta
+        rp = rc.CppRing(lattice=3420, ws=tmp + os.sep, design_mev=self.E, nsl=8, apertures=None, backend="pipe",
+                        start_before_first_m=mm.start_m, finish_m=mm.finish_m); self.addCleanup(rp.close)
+        np.testing.assert_array_equal(rp.track(Z, 1), ref)
+        kn = r.knob("element.BB.bb6_phi")
+        self.assertAlmostEqual(float(kn.get()[0]), 0.012)
+        kn.set(0.0)
+        self.assertFalse(np.array_equal(r.track(Z, 1), ref))
+        kn.set(0.012)
+        np.testing.assert_array_equal(r.track(Z, 1), ref)
+        with self.assertRaises(ValueError):
+            rmap.RingMap(r, order=2).one_turn()
+        if _have("at"):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                xc.to_pyat(r)
+            self.assertTrue(any("6D встречного" in str(x.message) for x in w))
+        with self.assertRaises(Exception):                                  # σ сильного — обязательны
+            self._line([lt.Element("X", "lens", 0.0, params={"bb6_K": 1e-9})], 3422)
+        with self.assertRaises(Exception):                                  # 6D и 4D на одном элементе
+            self._line([lt.Element("X", "lens", 0.0, params={"bb6_K": 1e-9, "bb6_sx": 1e-4, "bb6_sy": 1e-5,
+                                                             "lens_K": 1e-9, "lens_sx": 1e-4, "lens_sy": 1e-5})], 3423)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

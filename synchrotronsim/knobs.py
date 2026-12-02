@@ -64,7 +64,9 @@ LENS_UNITS = {"lens_K": "м", "lens_sx": "м", "lens_sy": "м", "lens_x0": "м",
               "lens_r2": "м", "lens_sz": "м", "lens_z0": "м", "nl_k": "м", "nl_c": "м",   # линзы (вид lens)
               "matter_X0": "м", "matter_t": "м", "scat_x": "м", "scat_xp": "рад", "scat_y": "м", "scat_yp": "рад",
               "scat_dp": "",                                                                # вещество (matter)
-              "es_Ex": "МВ/м", "es_Ey": "МВ/м"}                                             # сепаратор (esep)
+              "es_Ex": "МВ/м", "es_Ey": "МВ/м",                                             # сепаратор (esep)
+              "bb6_K": "м", "bb6_sx": "м", "bb6_sy": "м", "bb6_sz": "м", "bb6_phi": "рад", "bb6_bx": "м",
+              "bb6_by": "м", "bb6_ax": "", "bb6_ay": "", "bb6_x0": "м", "bb6_y0": "м"}         # 6D встречный
 
 
 def param_attr(attr):

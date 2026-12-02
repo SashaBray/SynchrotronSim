@@ -1140,6 +1140,14 @@ Machine.kickmaps (KickMapSpec), документ; CppRing._apply_machine_kickmap
 членом ∝ cos φ), elliptical_field. Попутно: edits.apply_machine терял multipoles/tilts/params; db._MACHINE_TABLES
 не следил за element_params (кэш машины не сбрасывался при правке таблицы).
 
+6D встречный пучок (2026-12-02): параметры bb6_* у вида lens, Element::bb6Kick (буст Хираты, срезы, обратный буст),
+lens_field.h — gaussIxyP (I_x, I_y, P1, P3 теми же панелями), срезы gaussSlices. Детерминизм сервер ≡ расширение:
+sin/cos/tan, exp, erfc, log у mingw-w64 считают на x87, последний бит зависит от точности x87 процесса-хозяина (как pow
+у ISR) — для φ и квантилей срезов свои sinCosSeries, expDet, normCdfSeries/normInv (только +, ×, ÷ на SSE);
+std::exp в гауссовом интеграле оставлен (его разница тонет в округлении удара, и φ = 0 с одним срезом ≡ 4D-линзе
+бит в бит). ring_matrix: карты, зависящие от τ (линза с σz, 6D), переводятся на абсолютный путь line_matrices
+(_abs_path; раньше линза с модуляцией давала неверный C).
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без

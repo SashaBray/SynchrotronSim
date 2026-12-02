@@ -174,6 +174,84 @@ def kick_jacobian(p, x, y, t=0.0):
     return J
 
 
+# ---- 6D встречный пучок (Хирата; Element::bb6Kick)
+BB6_KEYS = ("bb6_K", "bb6_sx", "bb6_sy", "bb6_sz", "bb6_n", "bb6_phi", "bb6_bx", "bb6_by", "bb6_ax", "bb6_ay",
+            "bb6_x0", "bb6_y0")
+
+
+def bb6_params(pr):
+    g = lambda k, d=0.0: float(pr.get(k, d))
+    return dict(K=g("bb6_K"), sx=g("bb6_sx"), sy=g("bb6_sy"), sz=g("bb6_sz"), n=int(g("bb6_n", 1.0)),
+                phi=g("bb6_phi"), bx=g("bb6_bx"), by=g("bb6_by"), ax=g("bb6_ax"), ay=g("bb6_ay"), x0=g("bb6_x0"),
+                y0=g("bb6_y0"))
+
+
+def gauss_slices(n):
+    """Центры тяжести n равнозарядных срезов стандартного гаусса, голова (больший z) первой."""
+    from statistics import NormalDist
+    if n <= 1:
+        return [0.0]
+    nd = NormalDist()
+    pdf = [0.0] + [math.exp(-0.5 * nd.inv_cdf(k / n) ** 2) / math.sqrt(2 * math.pi) for k in range(1, n)] + [0.0]
+    z = [n * (pdf[k - 1] - pdf[k]) for k in range(1, n + 1)]
+    return z[::-1]
+
+
+def boost(v, phi):
+    """Буст Хираты (x, px, y, py, z, δ) → рамка лобовой встречи; z = s − ct. Конформно-симплектичен (×1/cos φ)."""
+    x, px, y, py, z, d = v
+    c, s, t = math.cos(phi), math.sin(phi), math.tan(phi)
+    h = (1 + d) - math.sqrt((1 + d) ** 2 - px * px - py * py)
+    pxs, pys, ds = (px - h * t) / c, py / c, d - px * t + h * t * t
+    ps = math.sqrt((1 + ds) ** 2 - pxs * pxs - pys * pys)
+    hx, hy, hz = pxs / ps, pys / ps, 1 - (1 + ds) / ps
+    return [t * z + (1 + hx * s) * x, pxs, y + hy * s * x, pys, z / c + hz * s * x, ds]
+
+
+def boost_inv(v, phi):
+    xs, pxs, ys, pys, zs, ds = v
+    c, s, t = math.cos(phi), math.sin(phi), math.tan(phi)
+    ps = math.sqrt((1 + ds) ** 2 - pxs * pxs - pys * pys)
+    hx, hy, hz = pxs / ps, pys / ps, 1 - (1 + ds) / ps
+    hs = (1 + ds) - ps
+    x = (xs - s * zs) / (1 + hx * s - hz * s * s)
+    z = c * (zs - hz * s * x)
+    y = ys - hy * s * x
+    h = hs * c * c
+    px = pxs * c + h * t
+    d = ds + px * t - h * t * t
+    return [x, px, y, pys * c, z, d]
+
+
+def bb6_map(p, v):
+    """Синхро-бета карта Хираты: v = (x, px, y, py, z, δ), z = s − ct → новое состояние."""
+    c, t = math.cos(p["phi"]), math.tan(p["phi"])
+    xs, pxs, ys, pys, zs, ds = boost(v, p["phi"])
+    Ki = p["K"] / p["n"]
+    for u in gauss_slices(p["n"]):
+        zl = p["sz"] * u
+        zi, xi, yi = zl / c, zl * t + p["x0"], p["y0"]
+        S = 0.5 * (zs - zi); Sc = S / c
+        S11, d11, S33, d33 = p["sx"] ** 2, 0.0, p["sy"] ** 2, 0.0
+        if p["bx"] > 0:
+            g = (1 + p["ax"] ** 2) / p["bx"]
+            S11 = p["sx"] ** 2 * (1 - 2 * p["ax"] / p["bx"] * Sc + g / p["bx"] * Sc * Sc)
+            d11 = p["sx"] ** 2 * (-2 * p["ax"] / p["bx"] + 2 * g / p["bx"] * Sc) / c
+        if p["by"] > 0:
+            g = (1 + p["ay"] ** 2) / p["by"]
+            S33 = p["sy"] ** 2 * (1 - 2 * p["ay"] / p["by"] * Sc + g / p["by"] * Sc * Sc)
+            d33 = p["sy"] ** 2 * (-2 * p["ay"] / p["by"] + 2 * g / p["by"] * Sc) / c
+        X, Y = xs + S * pxs - xi, ys + S * pys - yi
+        Ix, Iy, P1, _, P3 = gauss_integrals(X, Y, math.sqrt(S11), math.sqrt(S33))
+        sa, sb = math.sqrt(2 * S11), math.sqrt(2 * S33)
+        Fx, Fy = -(Ki * X * Ix), -(Ki * Y * Iy)
+        Gx = Ki * (-0.5 * Ix + X * X * P1 + 0.5 * 2 / (sa * (sa + sb)))
+        Gy = Ki * (-0.5 * Iy + Y * Y * P3 + 0.5 * 2 / (sb * (sa + sb)))
+        ds += 0.5 * (Gx * d11 + Gy * d33) + 0.5 * (Fx * (pxs + 0.5 * Fx) + Fy * (pys + 0.5 * Fy))
+        xs -= S * Fx; pxs += Fx; ys -= S * Fy; pys += Fy
+    return boost_inv([xs, pxs, ys, pys, zs, ds], p["phi"])
+
+
 # ---- электростатический сепаратор (Element::body_esep)
 MC2_MEV = 0.51099895069
 
