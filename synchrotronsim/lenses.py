@@ -85,7 +85,9 @@ def with_space_charge_slots(lat, max_ds: Optional[float] = None):
         nonlocal k
         k += 1
         return lt.Element(f"SC{k:05d}", "lens", 0.0, device=SC_DEVICE)
-    for e in lat.elements:
+    new_of = {}                                        # индекс элемента в lat → индекс в новой решётке (опоры)
+    for k_old, e in enumerate(lat.elements):
+        new_of[k_old] = len(els)
         if e.kind == "drift" and max_ds and e.L > max_ds:
             n = int(math.ceil(e.L / max_ds))
             for i in range(n):
@@ -93,12 +95,28 @@ def with_space_charge_slots(lat, max_ds: Optional[float] = None):
                 els.append(slot())
             continue
         els.append(e)
-        if e.L > 0:
-            els.append(slot())
+        nxt = lat.elements[k_old + 1] if k_old + 1 < len(lat.elements) else None
+        if e.L > 0 and not (nxt is not None and nxt.kind == "lens" and nxt.L == 0):   # тонкая линза сразу за —
+            els.append(slot())                         # в той же точке: склеились бы в один магнит (ошибка сборки)
+    # внутри группы (между полюсами ондулятора) линз нет: линза — магнит без группы и рвала бы ондулятор на части
+    # (вес линзы — половина расстояний до соседних, поэтому интеграл заряда по кольцу сохраняется)
+    import bisect
+    mags = [i for i, e in enumerate(els) if e.kind not in lt.NOT_MAGNETS and e.device != SC_DEVICE]
+    keep = []
+    for i, e in enumerate(els):
+        if e.device == SC_DEVICE:
+            q = bisect.bisect_left(mags, i)
+            if 0 < q < len(mags) and els[mags[q - 1]].group and els[mags[q - 1]].group == els[mags[q]].group:
+                continue
+        keep.append(i)
+    pos = {i: n for n, i in enumerate(keep)}
+    els = [els[i] for i in keep]
+    new_of = {k: pos[i] for k, i in new_of.items()}
     out = lt.Lattice(lat.name + " +SC", els, energy_mev=lat.energy_mev, rf=lat.rf, superperiods=lat.superperiods,
-                     line=lat.line)
+                     line=lat.line, report=dict(lat.report))
     out.screens = list(lat.screens)
     out.aperture_rules = dict(lat.aperture_rules)
+    out.girders = [(name, [new_of[k] for k in ks]) for name, ks in lat.girders]   # опоры — с новыми индексами
     return out
 
 

@@ -84,6 +84,8 @@ class RingPlant:
         self._measure(state)
 
     def build_response(self, actuators, observables):
+        from .tbt_plant import _check_planes
+        _check_planes("RingPlant", actuators, observables, self.hk_ids, self.vk_ids)
         cols = [self._col[a] for a in actuators]
         if tuple(observables) == ("ebpm.x",):
             return ResponseMatrix(self.Hc[:, cols], self.mon_ids, actuators)

@@ -51,7 +51,7 @@ def _split(spec):
 def cmd_init(a):
     st = _store(a, create=True)
     refs = st.init_from_working(note=a.message or "импорт таблиц рабочей копии")
-    print(f"хранилище: {st.path}")
+    print(f"хранилище: {getattr(st, 'path', None) or getattr(st, 'url', st)}")   # у площадки (--site) — адрес сервера
     print(f"зафиксировано ревизий: {len(refs)}" + ("" if refs else " (всё уже было)"))
     for r in refs:
         print("  ", r.short)

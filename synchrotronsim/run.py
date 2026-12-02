@@ -82,6 +82,9 @@ class Watch:
             raise ValueError(f"Watch: каденс {self.cadence!r}, допустимы {CADENCES}")
         if int(self.every) < 1:
             raise ValueError("Watch: every ≥ 1")
+        if self.store != "series":                               # иное хранение не реализовано — не молчать
+            raise ValueError(f"Watch: store {self.store!r} не поддержан — только 'series' (массивы пишет канал "
+                             f"самописца kind=vector|map|… или run.artifact)")
         if not self.recorder:
             if not AD.is_address(self.addr):
                 raise ValueError(f"Watch: {self.addr!r} — не адрес (области: {sorted(AD.AREAS)})")
@@ -285,6 +288,7 @@ class Run(_read_mixin()):
         self._check()
         if kind not in KINDS:
             raise ValueError(f"тип канала {kind!r}; допустимы {KINDS}")
+        name = AD.canonical(name) if AD.is_address(name) else str(name)   # как record: ряд и канал — под одним именем
         ch = self.manifest.setdefault("channels", {})
         if name not in ch:
             ch[name] = {"kind": kind, "unit": unit, "labels": list(labels) if labels is not None else None,
@@ -300,7 +304,8 @@ class Run(_read_mixin()):
         vector) — как record; тяжёлые копятся и пишутся на диск кусками по CHUNK отсчётов."""
         from .recording import ChannelBuffer, LIGHT, infer_kind, normalize
         self._check()
-        ch = (self.manifest.get("channels") or {}).get(name)
+        name = AD.canonical(name) if AD.is_address(name) else str(name)   # псевдоним адреса (rf.phase, quad.…) —
+        ch = (self.manifest.get("channels") or {}).get(name)              # под каноническим именем, как record
         k = ch["kind"] if ch else (infer_kind(value) if kind == "auto" else kind)
         if ch is None:
             self.declare(name, k, unit, labels, axes, keep=keep)
@@ -338,6 +343,7 @@ class Run(_read_mixin()):
             except OSError:
                 pass
         info["n"] = int(sum(p[1] for p in info["parts"]))
+        self._write_manifest()                               # кусок на диске виден чтению и после падения процесса
 
     def event(self, name: str, step: Optional[int] = None, t: Optional[float] = None, **fields) -> None:
         """Событие (журнал): строка JSON в events.jsonl — пишется сразу."""
@@ -486,12 +492,14 @@ class Run(_read_mixin()):
         for k in keys:
             if k.startswith("len_"):
                 continue
-            cols = [p.get(k) for p in parts]
+            ref = next(p[k] for p in parts if k in p)        # поля нет в куске (extent задан не всегда) — NaN,
+            cols = [p[k] if k in p else np.full((len(p["step"]),) + ref.shape[1:], np.nan) for p in parts]   # не сдвиг
             out[k] = _pad_cat(cols)
-            if any(("len_" + k) in p for p in parts):
+            ragged = len({c.shape[1] for c in cols if c.ndim > 1}) > 1   # длина менялась МЕЖДУ кусками
+            if ragged or any(("len_" + k) in p for p in parts):
                 out["len_" + k] = np.concatenate([p["len_" + k] if ("len_" + k) in p
-                                                  else np.full(len(p["step"]), p[k].shape[1] if p[k].ndim > 1 else 1,
-                                                               np.int64) for p in parts])
+                                                  else np.full(len(p["step"]), (p[k].shape[1] if p[k].ndim > 1 else 1)
+                                                               if k in p else 0, np.int64) for p in parts])
         return out
 
     def events(self) -> List[Dict[str, Any]]:

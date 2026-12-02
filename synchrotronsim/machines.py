@@ -24,9 +24,11 @@ _BUILTIN = {
              x_probe_mm=30.0, y_probe_mm=20.0, d_probe_pct=12.0, loss_m=0.05),
 }
 COLUMNS = ("lattice_id", "label", "energy_mev", "rf_volt_mv", "rf_harmonic", "superperiods", "x_probe_mm",
-           "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m")
-_PROBES = ("x_probe_mm", "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m")   # необязательные числа
-# start_m/finish_m — открытая линия (порталы): старт перед первым магнитом, финиш за последним, м; пусто — кольцо
+           "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m", "finish_roll")
+_PROBES = ("x_probe_mm", "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m",
+           "finish_roll")                                                     # необязательные числа
+# start_m/finish_m — открытая линия (порталы): старт перед первым магнитом, финиш за последним, м; пусто — кольцо;
+# finish_roll — крен рамки финиша (плоскости поворота за последним магнитом), рад
 
 
 def info_from_row(get) -> dict:

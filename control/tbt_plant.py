@@ -52,6 +52,19 @@ PHASE_DEG = 165.0                                             # фаза ВЧ д
 # 200 оборотов (СИ+ВЧ) 2e-5 от амплитуды; трекинг вдвое быстрее. Включается id_pole_nsl (клиент — по умолчанию 1).
 
 
+def _check_planes(who, actuators, observables, hk_ids, vk_ids):
+    """Орбитный отклик есть только у своей плоскости: ebpm.x ← hkick, ebpm.y ← vkick. Без проверки контур с
+    актуаторами «corr.» получал для vkick столбцы hkick (матрица [Hc | Hc]) и делил коррекцию x поровну с
+    вертикальными корректорами."""
+    own = {("ebpm.x",): set(hk_ids), ("ebpm.y",): set(vk_ids)}.get(tuple(observables))
+    if own is None:
+        return
+    bad = [a for a in actuators if a not in own]
+    if bad:
+        raise ValueError(f"{who}: у {observables[0]} нет отклика на актуаторы другой плоскости: {bad[:4]}"
+                         f"{' …' if len(bad) > 4 else ''} (задайте actuator контура — hkick для x, vkick для y)")
+
+
 class TbtPlant:
     def __init__(self, lattice=26, nsl=8, n_part=NP, stride=STRIDE, dist_amp=0.3e-6,
                  dist_rho=1.0, meas_noise=0.0, settle_turns=300, seed=1, dist_seed=11, n_photon=8,
@@ -78,6 +91,7 @@ class TbtPlant:
         self.avg_chunks = avg_chunks                          # окно усреднения орбиты ≈ такт (бетатрон усредняется)
         self.lattice = lattice; self.nsl = nsl
         self.resp_dims = resp_dims                            # 4 — модель контура 4D (δ=0); 6 — на своём 6D-кольце (LOCO-подобно)
+        self._seed = seed
         self._rng = np.random.default_rng(seed)
 
         # --- индексы/источники/K1L из RingModel (его 4D-кольцо) + матрицы отклика 4D-модели
@@ -146,6 +160,7 @@ class TbtPlant:
         # --- многоканальное возмущение из disturbance_spec (режим 4): plant владеет Disturbance,
         #     вливаем её в kick_lists каждый шаг. При spec=None — прежний скалярный путь PATX/PATY.
         self.dist_seed = dist_seed
+        self._dist_spec0 = disturbance_spec                   # закон из конструктора — для пересборки в reset
         self.dist = dist.Disturbance(disturbance_spec, self.ring, seed=dist_seed) if disturbance_spec else None
         self._noise_rev = None                               # ревизия ЖИВОГО закона шума (state.noise), подхват на лету
         self._applied = {}                                   # последнее применённое возмущение (offsets/field) — read-only для state.machine
@@ -219,6 +234,7 @@ class TbtPlant:
         if self.rf_phase_ids and list(actuators) == self.rf_phase_ids:
             raise ValueError("TbtPlant: у фазы ВЧ (rf.phase) нет квазистатического отклика орбиты — актуатор "
                              "динамический (петля фазы по пооборотным данным)")
+        _check_planes("TbtPlant", actuators, observables, self.hk_ids, self.vk_ids)
         cols = [self._col[a] for a in actuators]
         if tuple(observables) == ("ebpm.x",):
             return ResponseMatrix(self.Hc[:, cols], self.mon_ids, actuators)
@@ -503,7 +519,23 @@ class TbtPlant:
         bs = self._und_bscale(state)                          # поле полюсов ИД от зазора → орбита-качка, фокусировка, СИ
         if bs:
             extra["bscales"] = bs
+        # KICK/VKICK ядра «задают», а не прибавляют: вклады одного элемента (корректор + рябь поля + кик зазора) и
+        # БАЗОВЫЙ кик начального состояния опыта (Experiment.setup → ring.commit/add_base) складываем здесь, иначе
+        # последний вклад молча затирал остальные, а корректоры контуров (0) — базовый кик опыта.
+        base = {"KICK": {}, "VKICK": {}}
+        for cmd, j, v in getattr(self.ring, "_perturb", ()) or ():
+            if cmd in base:
+                base[cmd][int(j)] = float(v)                  # задающая команда: действует последняя
+        kk = self._sum_kicks(kk, base["KICK"])
+        vv = self._sum_kicks(vv, base["VKICK"])
         return kk, vv, extra
+
+    @staticmethod
+    def _sum_kicks(pairs, base):
+        d = dict(base)
+        for j, v in pairs:
+            d[int(j)] = d.get(int(j), 0.0) + float(v)
+        return list(d.items())
 
     UND_F_QUANT = 5e-4     # шаг квантования f = K/K_ref: фокусировка ∝ f² ⇒ Δνy ≤ ~1e-7 на ИД
 
@@ -553,10 +585,20 @@ class TbtPlant:
             self.ring.set_bend_scale(ch)
             self._bs_applied = bs
 
+    @staticmethod
+    def _live_mean(a):
+        """Среднее по частицам (ось 0) только по живым: потерянная частица в ядре — NaN, и простое среднее
+        делало NaN всех показаний (а затем — NaN-кики корректоров и гибель пучка). Все потеряны — NaN."""
+        a = np.asarray(a, float)
+        ok = np.isfinite(a)
+        n = ok.sum(axis=0)
+        s = np.where(ok, a, 0.0).sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(n > 0, s / np.maximum(n, 1), np.nan)
+
     def _snapshot(self):
-        """Центроид пучка вдоль линии (track_elements, read-only — выход НЕ переносим)."""
-        return np.mean(np.asarray(self.ring.track_elements(self.bunch.tolist(), turn0=self.turn - self._turn_origin)),
-                       axis=0)
+        """Центроид пучка вдоль линии (track_elements, read-only — выход НЕ переносим), по живым частицам."""
+        return self._live_mean(self.ring.track_elements(self.bunch.tolist(), turn0=self.turn - self._turn_origin))
 
     def _measure(self, state, snap):
         self._snap_buf.append(snap)                           # окно снимков ВСЕЙ линии → state.beam (снимок+среднее)
@@ -591,10 +633,10 @@ class TbtPlant:
         self.long_tbt = adv[:, 1:, 4:6].copy()                # продольные (t, δ) по оборотам — портрет ВЧ
         rf = self.ring.rf
         self.long_rf = (float(rf["phase_deg"]), float(rf["harmonic"]), float(self.ring.rf_circumference()))
-        cen = np.mean(adv[:, 1:, :], axis=0)                  # центроид по частицам, обороты 1..stride
+        cen = self._live_mean(adv[:, 1:, :])                  # центроид по живым частицам, обороты 1..stride
         self.centroid_tbt.extend(cen[:, [0, 1, 2, 3]].tolist())
         self.turn += self.stride
-        if not np.all(np.isfinite(self.bunch)):
+        if not np.any(np.all(np.isfinite(self.bunch), axis=1)):   # потерян весь пучок
             self.alive = False
 
     # --- такты -----------------------------------------------------------------------------------
@@ -602,6 +644,11 @@ class TbtPlant:
         self.bunch = self._bunch0.copy(); self.alive = True; self.turn = 0
         self._last_kick = None; self.centroid_tbt = []; self._amp = self.dist_amp
         self._buf.clear(); self._snap_buf.clear(); self._t = 0.0   # возмущение держим в t=0 на время декогеренции
+        # проход с нуля повторяем: ГСЧ шума BPM и возмущение (его блуждания/ГСЧ) — заново от своих зёрен
+        self._rng = np.random.default_rng(self._seed)
+        spec0 = self._dist_spec0
+        self.dist = dist.Disturbance(spec0, self.ring, seed=self.dist_seed) if spec0 else None
+        self._noise_rev = None
         self._sync_noise(state)                               # подхватить закон шума из доски (state.noise)
         self._apply_rf_waves()                                # тоны шума ВЧ — непрерывно в ядре
         self._apply(state)                                    # корректоры=0 + возмущение

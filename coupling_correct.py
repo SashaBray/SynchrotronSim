@@ -143,8 +143,9 @@ def obs_vector(o, method, w_eta, sqrt_by):
 
 # ---------------------------------------------------------------- отклик
 def jacobian(ideal, kn, mon, norm, dks=1e-3, rebuild=False):
-    """∂(f1001, f1010, ηy в BPM)/∂ks по ручкам kn — разностями на идеальной машине. Кэш по раскладке."""
-    key = hashlib.sha1(repr((LAT, ideal.n_mag, round(ideal.circumference, 9), ideal.nsl, list(kn), list(mon), dks))
+    """∂(f1001, f1010, ηy в BPM)/∂ks по ручкам kn — разностями на идеальной машине. Кэш по раскладке и оптике."""
+    key = hashlib.sha1(repr((LAT, ideal.n_mag, round(ideal.circumference, 9), ideal.nsl, list(kn), list(mon), dks,
+                             oc.optics_signature(ideal)))       # силы и срезы nsl_dev: другая оптика — пересчёт
                        .encode()).hexdigest()[:12]
     path = os.path.join(RES, f"coupling_jac_{key}.pkl")
     if not rebuild and os.path.exists(path):

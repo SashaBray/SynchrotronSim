@@ -269,7 +269,8 @@ class ScreenFrames:
             FigureCanvasAgg(fig)
             ax = fig.add_subplot(111)
             ext = f["extent"] if np.all(np.isfinite(f["extent"])) else None
-            im = ax.imshow(f["I"], origin="lower", cmap="inferno", vmin=0.0, vmax=vmax, extent=ext, aspect="auto")
+            im = ax.imshow(np.asarray(f["I"]).T, origin="lower", cmap="inferno", vmin=0.0, vmax=vmax, extent=ext,
+                           aspect="auto")                     # карта [u, v] → строки v, столбцы u
             fig.colorbar(im, ax=ax, label=unit)
             ax.set_xlabel("u, мм"); ax.set_ylabel("v, мм")
             bits = [f"шаг {f['step']}", f"t = {f['t'] * 1e3:.3f} мс"]

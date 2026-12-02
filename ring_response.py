@@ -78,9 +78,9 @@ def correctors(ring, lm, kinds=("kicker",)):
     out = []
     for j in idx:
         m = ring.mags[j]
-        Rprev = lm["R"][j - 1] if j > 0 else np.eye(6)
-        _, Rj = rm.junction_matrix(ring.mags[j - 1] if j > 0 else ring.plane, m)
-        Rc = rm.drift(m.Leff / 2.0) @ Rj @ Rprev                     # кик — в середине элемента
+        # до входа (строка j−1 — в опорной рамке, проектный крен снимается обратно) и дрейф до середины:
+        # кик — в середине элемента, в его рамке
+        Rc = rm.drift(m.Leff / 2.0) @ _entry_matrix(ring, lm, j)
         out.append((j, ring.s_out[j] - m.Leff / 2.0, Rc))
     return out
 
@@ -140,15 +140,66 @@ def kick_to_currents(ring, j, theta, design_mev=6000.0):
 
 
 # ============================================================================ отклик частот и бета-биения
+def _entry_matrix(ring, lm, j):
+    """Матрица от точки наблюдения до ВХОДА элемента j в его рамке: строка j−1 (выход предыдущего, в опорной
+    рамке — проектный крен снимается обратно) и стык (дрейф) до входной грани j."""
+    m = ring.mags[j]
+    if j == 0:
+        acc, prev = np.eye(6), ring.plane
+    else:
+        prev = ring.mags[j - 1]
+        psi = float(getattr(prev, "row_tilt", 0.0) or 0.0)
+        acc = rm.tilt_matrix(-psi) @ lm["R"][j - 1] if psi else lm["R"][j - 1]
+    return rm.junction_matrix(prev, m)[1] @ acc
+
+
+def element_optics(ring, lm, tw, nodes=8):
+    """Средние по ТЕЛУ элемента βx, βy и фазы ψx, ψy в его середине (массивы по элементам).
+
+    Строки tw — выходы элементов; между выходом j−1 и входом j лежит дрейф, поэтому β на входе берётся по
+    матрице до входной грани, а вдоль тела переносится блоком 2×2 тела (фокусировка k1/k1v, у изгиба h² + k1)
+    и усредняется узлами Гаусса–Лежандра. Начальные β, α — периодические у точки наблюдения (последняя строка)."""
+    u_n, w_n = np.polynomial.legendre.leggauss(nodes)
+    n = len(ring.mags)
+    out = {k: np.zeros(n) for k in ("betax", "betay", "psix", "psiy")}
+    for j, m in enumerate(ring.mags):
+        Rin = _entry_matrix(ring, lm, j)
+        L = float(getattr(m, "Leff", 0.0) or 0.0)
+        sector = bool(getattr(m, "sector", False)) and L > 0
+        h = -m.theta0 / L if sector else 0.0
+        for pl, i, k2 in (("x", 0, h * h + m.k1 if sector else m.k1),
+                          ("y", 2, -m.k1 if sector else -getattr(m, "k1v", m.k1))):
+            if not (getattr(m, "sector", False) or getattr(m, "kick_sector", False)):
+                k2 = 0.0                                                  # без градиента в теле — дрейф
+            b0, a0 = tw["beta" + pl][-1], tw["alpha" + pl][-1]
+            g0 = (1 + a0 * a0) / b0
+            r = Rin[i:i + 2, i:i + 2]
+            bi = r[0, 0] ** 2 * b0 - 2 * r[0, 0] * r[0, 1] * a0 + r[0, 1] ** 2 * g0          # β, α на входе
+            ai = -(r[0, 0] * r[1, 0] * b0 - (r[0, 0] * r[1, 1] + r[0, 1] * r[1, 0]) * a0 + r[0, 1] * r[1, 1] * g0)
+            gi = (1 + ai * ai) / bi
+            bsum = 0.0
+            for uu, ww in zip(u_n, w_n):
+                c, s, _, _ = rm._foc_block(k2, 0.5 * (uu + 1.0) * L)
+                bsum += 0.5 * ww * (c * c * bi - 2 * c * s * ai + s * s * gi)
+            out["beta" + pl][j] = bsum if L > 0 else bi
+            # фаза в середине: набег от строки j−1 (или старта) до середины тела, развёрнутый к ней
+            c, s, cp, sp = rm._foc_block(k2, 0.5 * L)
+            rm_ = np.array([[c, s], [cp, sp]]) @ r
+            ang = math.atan2(rm_[0, 1], rm_[0, 0] * b0 - rm_[0, 1] * a0)
+            ref = tw["psi" + pl][j - 1] if j else 0.0
+            out["psi" + pl][j] = ref + (ang - ref + math.pi) % (2 * math.pi) - math.pi
+    return out
+
+
 def tune_response(ring, lm=None):
-    """dνx/d(K1·L) и dνy/d(K1·L) на каждом элементе: ±β/(4π) по функциям Твисса из матриц."""
+    """dνx/d(K1·L) и dνy/d(K1·L) на каждом элементе: ±⟨β⟩/(4π), β усреднена по телу элемента (element_optics).
+    tw дополняется средними elem_betax/elem_betay и фазами середины elem_psix/elem_psiy (для beta_beat)."""
     lm = lm or rm.line_matrices(ring)
     tw = rm.twiss(ring, lm)
-    bx = np.array([0.5 * (tw["betax"][j - 1] + tw["betax"][j]) if j else tw["betax"][0]
-                   for j in range(len(ring.mags))])
-    by = np.array([0.5 * (tw["betay"][j - 1] + tw["betay"][j]) if j else tw["betay"][0]
-                   for j in range(len(ring.mags))])
-    return bx / (4 * np.pi), -by / (4 * np.pi), tw
+    eo = element_optics(ring, lm, tw)
+    for k, v in eo.items():
+        tw["elem_" + k] = v
+    return eo["betax"] / (4 * np.pi), -eo["betay"] / (4 * np.pi), tw
 
 
 def beta_beat(ring, j, dKL, lm=None, plane="x", tw=None):
@@ -157,10 +208,14 @@ def beta_beat(ring, j, dKL, lm=None, plane="x", tw=None):
     Δβ/β(s) = −(ΔK·L)·β_k/(2·sin 2πν)·cos(2|ψ(s) − ψ_k| − 2πν) — стандартный отклик на тонкую линзу.
     tw — готовые функции Твисса (чтобы не пересчитывать их на каждый элемент)."""
     if tw is None:
-        tw = rm.twiss(ring, lm or rm.line_matrices(ring))
-    b = tw["beta" + plane]; ps = tw["psi" + plane]; nu = tw["nu" + plane]
-    bk = 0.5 * (b[j - 1] + b[j]) if j else b[0]
-    pk = 0.5 * (ps[j - 1] + ps[j]) if j else ps[0]
+        lm = lm or rm.line_matrices(ring)
+        tw = rm.twiss(ring, lm)
+    if "elem_beta" + plane not in tw:                  # β элемента — средняя по телу, фаза — в его середине
+        lm = lm or rm.line_matrices(ring)
+        for k, v in element_optics(ring, lm, tw).items():
+            tw["elem_" + k] = v
+    ps = tw["psi" + plane]; nu = tw["nu" + plane]
+    bk = tw["elem_beta" + plane][j]; pk = tw["elem_psi" + plane][j]
     sign = 1.0 if plane == "x" else -1.0
     return -sign * dKL * bk / (2 * math.sin(2 * math.pi * nu)) * np.cos(2 * np.abs(ps - pk) - 2 * math.pi * nu), tw
 

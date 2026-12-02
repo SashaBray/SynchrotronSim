@@ -150,6 +150,47 @@ def lens_affine(m, L):
     return z + np.array([0.0, 0.0, 0.0, 0.0, L, 0.0]), R
 
 
+def _mp_linear(m):
+    """Линейная часть полинома мультиполей (Bₙ + i·Aₙ, n = 0, 1): (B0, B1, A0, A1). Порядки n ≥ 2 в точке
+    опорной орбиты линейного вклада не дают (как секступоль/октуполь)."""
+    if not getattr(m, "mp_on", False):
+        return 0.0, 0.0, 0.0, 0.0
+    B, A = list(getattr(m, "mpB", ()) or ()), list(getattr(m, "mpA", ()) or ())
+    g = lambda v, n: float(v[n]) if n < len(v) else 0.0
+    return g(B, 0), g(B, 1), g(A, 0), g(A, 1)
+
+
+def _affine_flow(A, c, L):
+    """Точное решение z′ = A·z + c на длине L (z — 6 координат): (C, R) = (∫e^{A(L−s)}ds·c, e^{AL})."""
+    from scipy.linalg import expm
+    G = np.zeros((7, 7)); G[:6, :6] = A * L; G[:6, 6] = c * L
+    E = expm(G)
+    return E[:6, 6].copy(), E[:6, :6].copy()
+
+
+def _body_affine(A, c, L):
+    """(C, R) тела с генератором A и постоянной силой c. Столбец δ у R — производная по δ ВМЕСТЕ с перекрёстным
+    членом «кик × δ» (дрейф по наклону px/(1+δ), сила кика от δ не зависит — как тела ядра), разностью по δ."""
+    C, R = _affine_flow(A, c, L)
+    if np.any(c):
+        h = 1e-6
+        Cd = []
+        for d in (h, -h):
+            Ad = A.copy(); Ad[0, 1] = Ad[2, 3] = 1.0 / (1.0 + d)
+            Cd.append(_affine_flow(Ad, c + d * A[:, 5], L)[0])
+        R[:5, 5] = (Cd[0][:5] - Cd[1][:5]) / (2 * h)      # δ — параметр (сила A[:, 5]·δ), строка δ — тождество
+    return C, R
+
+
+def _with_kick(CR, m):
+    """Кик коррекции hkick/vkick на выходе тела (тела со своей физикой и изгиб — как Element::withKick/body C++)."""
+    C, R = CR
+    hk = float(getattr(m, "hkick", 0.0) or 0.0); vk = float(getattr(m, "vkick", 0.0) or 0.0)
+    if hk or vk:
+        C = C.copy(); C[1] += hk; C[3] += vk
+    return C, R
+
+
 def element_matrix(m):
     """(C, R) элемента решётки SynchrotronSim по его физкоэффициентам.
 
@@ -157,7 +198,9 @@ def element_matrix(m):
     входит в них под углом θ/2, и телу соответствует другая матрица — здесь она не реализована. Ядро в секторном режиме:
     изгиб — край·тело·край, прямой мультиполь — толстая линза (секступоль/октуполь линейно = дрейф).
     Тело выбирается ПО ПОЛЮ, как в ядре (флаги sector/kick_sector), а не по виду: градиент K1 у секступоля,
-    kicker или dq с θ0=0 — тоже толстая линза. Дипольный кик прямого элемента (корректор) — не оптика, не входит."""
+    kicker или dq с θ0=0 — тоже толстая линза. Скью-квадруполь ks и линейная часть полинома мультиполей (n ≤ 1)
+    дают связанную матрицу; дипольные кики (θ0 прямого элемента, hkick/vkick, B0/A0 полинома) — свободный член C
+    (распределённо по длине у прямых тел, на выходе — у изгиба и тел со своей физикой, как в ядре)."""
     if not mt.SECTOR:
         raise RuntimeError("аналитические матрицы описаны для секторного режима ядра: нужен SS_SECTOR=1 "
                            "ДО импорта matrix_tracker")
@@ -166,11 +209,11 @@ def element_matrix(m):
     mat = getattr(m, "mat", None)
     if mat is not None:                                 # матричный элемент: линейная часть (T — нелинейность)
         Cm, Rm, _ = mat
-        return C + np.asarray(Cm, float), np.asarray(Rm, float).copy()
+        return _with_kick((C + np.asarray(Cm, float), np.asarray(Rm, float).copy()), m)
     if getattr(m, "sol_ks", 0.0):                       # соленоид (связь x–y)
-        return C, solenoid(L, m.sol_ks)
+        return _with_kick((C, solenoid(L, m.sol_ks)), m)
     if getattr(m, "lens", None) is not None:            # линза-пучок / НЛ-линза
-        return _abs_path(*lens_affine(m, L), m)
+        return _with_kick(_abs_path(*lens_affine(m, L), m), m)
     if getattr(m, "bb6", None) is not None:             # 6D встречный: аффинная карта разностями двойника
         import lens_field as lf
         p = m.bb6
@@ -186,7 +229,7 @@ def element_matrix(m):
         for k in range(6):
             e = np.zeros(6); e[k] = h
             R[:, k] = (-fz(2 * e) + 8 * fz(e) - 8 * fz(-e) + fz(-2 * e)) / (12 * h)
-        return _abs_path(C0 + np.array([0.0, 0.0, 0.0, 0.0, L, 0.0]), R, m)
+        return _with_kick(_abs_path(C0 + np.array([0.0, 0.0, 0.0, 0.0, L, 0.0]), R, m), m)
     if getattr(m, "esep", None) is not None:            # сепаратор: опорная частица отклоняется — C; R — якобиан
         import lens_field as lf
         Ex, Ey, E0 = m.esep
@@ -196,22 +239,54 @@ def element_matrix(m):
         for k in (0, 1, 2, 3, 5):
             e = np.zeros(6); e[k] = h
             R[:, k] = (-fz(2 * e) + 8 * fz(e) - 8 * fz(-e) + fz(-2 * e)) / (12 * h)
-        return C0, R
+        return _with_kick((C0, R), m)
     f = float(getattr(m, "matter_f", 1.0))
     if f != 1.0:                                        # вещество: дрейф, затем p → f·p (рассеяние — шум, не оптика)
         S = np.diag([1.0, f, 1.0, f, 1.0, f])
         C2 = C.copy(); C2[5] = f - 1.0
-        return C2, S @ drift(L)
-    if L <= 0 or not getattr(m, "nonzero", False):
-        return C, drift(L)
+        return _with_kick((C2, S @ drift(L)), m)
+    hk = float(getattr(m, "hkick", 0.0) or 0.0); vk = float(getattr(m, "vkick", 0.0) or 0.0)
+    ks = float(getattr(m, "ks", 0.0) or 0.0)
+    B0, B1, A0, A1 = _mp_linear(m)
+    th = float(getattr(m, "theta0", 0.0) or 0.0)
+    if L <= 0:                                          # тонкий элемент
+        if getattr(m, "mp_on", False):                  # тонкий мультиполь (body_thin): Δpx = −Re S + hkick, Δpy = Im S + vkick
+            R = np.eye(6); R[1, 0] = -B1; R[1, 2] = A1; R[3, 0] = A1; R[3, 2] = B1
+            return np.array([0.0, hk - B0, 0.0, vk + A0, 0.0, 0.0]), R
+        # корректор нулевой длины (ящик): θ0 (у Python-кольца ring_cpp в нём уже hkick) и vkick
+        return np.array([0.0, th, 0.0, vk, 0.0, 0.0]), drift(0.0)
     if getattr(m, "sector", False):                    # изгиб: h > 0 в рамке ядра (rho0 = −Leff/θ0)
         h = -m.theta0 / L
         e1, e2 = _edges(m)
-        R = e2 @ sector_body(L, h, m.k1) @ e1
-        return C, R
-    if getattr(m, "kick_sector", False) and (m.k1 or m.k1v):   # прямой с градиентом — любого вида
-        return C, quad(L, m.k1, m.k1v)
-    return C, drift(L)                                  # чистый секступоль/октуполь, корректор
+        if not (ks or B0 or B1 or A0 or A1):
+            R = e2 @ sector_body(L, h, m.k1) @ e1      # прежний путь (бит-в-бит)
+            return _with_kick((C, R), m)
+        # связанное тело: скью ks и линейный полином (с множителем кривизны 1 + h·x, как _body_sector_symplectic)
+        A = np.zeros((6, 6))
+        A[0, 1] = A[2, 3] = 1.0
+        A[1, 0] = -(h * h + m.k1) - B1 - B0 * h; A[1, 5] = h; A[1, 2] = -ks + A1
+        A[3, 2] = m.k1 + B1; A[3, 0] = -ks + A1 + A0 * h
+        A[4, 0] = h
+        Cb, Rb = _body_affine(A, np.array([0.0, -B0, 0.0, A0, 0.0, 0.0]), L)
+        Ct, Rt = compose(compose((np.zeros(6), e1), (Cb, Rb)), (np.zeros(6), e2))
+        return _with_kick((C + Ct, Rt), m)
+    if getattr(m, "kick_sector", False):               # прямой мультиполь (кик-тело) — любого вида
+        b0 = th + hk                                    # θ0 прямого элемента и кик коррекции — распределённо
+        if not (ks or B0 or B1 or A0 or A1 or b0 or vk):
+            if m.k1 or m.k1v:
+                return C, quad(L, m.k1, m.k1v)          # прежний путь (бит-в-бит)
+            return C, drift(L)                          # чистый секступоль/октуполь
+        A = np.zeros((6, 6))
+        A[0, 1] = A[2, 3] = 1.0
+        A[1, 0] = -m.k1 - B1; A[1, 2] = -ks + A1
+        A[3, 2] = m.k1v + B1; A[3, 0] = -ks + A1
+        Cb, Rb = _body_affine(A, np.array([0.0, b0 / L - B0, 0.0, vk / L + A0, 0.0, 0.0]), L)
+        return C + Cb, Rb
+    if th or vk:                                        # корректор («ящик»): θ0 (с hkick у ring_cpp) и vkick — распределённо
+        A = np.zeros((6, 6)); A[0, 1] = A[2, 3] = 1.0
+        Cb, Rb = _body_affine(A, np.array([0.0, th / L, 0.0, vk / L, 0.0, 0.0]), L)
+        return C + Cb, Rb
+    return C, drift(L)                                  # выключенный элемент — дрейф
 
 
 # ============================================================================ стыки (модифицированные дрейфы)
@@ -271,6 +346,14 @@ def tilt_matrix(psi):
     return Q
 
 
+def _finish(ring):
+    """Плоскость конца линии: у открытой линии — финиш (у CppRing — финиш его Python-описания), у кольца — старт."""
+    fin = getattr(ring, "finish", None)
+    if fin is None and ra.is_line(ring) and hasattr(ring, "_python_ring"):
+        fin = getattr(ring._python_ring(), "finish", None)
+    return fin if fin is not None else ring.plane
+
+
 def line_matrices(ring):
     """Матрицы от точки наблюдения до выхода каждого магнита и за оборот. Строки — в опорной рамке (проектный
     крен магнита m.row_tilt снимается, как у строк трекинга). Возврат dict: C, R (n_mag+1, …), one_turn_C,
@@ -288,7 +371,7 @@ def line_matrices(ring):
             Q = tilt_matrix(psi)
             Cs[j] = Q @ accC; Rs[j] = Q @ accR
         prev = m
-    accC, accR = compose((accC, accR), junction_matrix(prev, ring.plane))
+    accC, accR = compose((accC, accR), junction_matrix(prev, _finish(ring)))   # линия — до финиша, кольцо — плоскость
     Cs[-1] = accC; Rs[-1] = accR
     et = float(getattr(ring, "end_tilt", 0.0) or 0.0)
     if et:                                              # финиш линии «по уровню» → опорная рамка
@@ -324,9 +407,20 @@ def radiation_integrals(ring, nodes=8):
     Jx, Jy, εx, εy несвязанной теории — нет: они NaN, coupled_bends = True; собственные эмиттансы и декременты
     связанной машины — ra.equilibrium_moments (по Чао) и ra.damping_from_matrix.
 
+    ОГОВОРКА — краевой член I4 и ядро. Здесь I4 содержит краевой член −Σ η·h²·tg(E) (клин поля у наклонной грани,
+    как elegant/MAD-X), а трекинг ядра излучает только в теле изгиба: грань — тонкая линза без излучения. Поэтому
+    декременты по матрице оборота с излучением (ra.damping_from_matrix, ra.equilibrium_moments) соответствуют
+    I4 БЕЗ краевого члена. У СИЛА-26 грани почти секторные: краевой член 2·10⁻⁵ при I4 = −0,133 (Jx 1,9321 против
+    1,9320, εx 38,486 против 38,488 пм). У прямоугольных граней (E = θ/2) расхождение большое: на пробной решётке
+    из 24 изгибов по 15° Jx = 1,006 здесь и 0,076 у ядра. Правка ядра — излучение клина грани (elegant: CSBEND
+    с EDGE_ORDER и изл. в краевом поле) — не сделана.
+
     Возврат dict: I1…I5 (I4, I5 — горизонталь), I4y, I5y, U0 (МэВ), Jx/Jy/Js, taux/tauy/taudelta (с),
     ex0, ey0 (м·рад; ey0 — от вертикальных изгибов), Sdelta0, alphac, coupled_bends; при rf=dict(volt_mv, harmonic) —
-    ещё Qs, phi_s (°) и Sz0 (м)."""
+    ещё eta = αc − 1/γ², Qs, phi_s (°, по знаку η — как longitudinal.bucket) и Sz0 (м). Открытая линия — ValueError."""
+    if ra.is_line(ring):                                # равновесие — свойство замкнутого кольца, у линии его нет
+        raise ValueError("radiation_integrals: открытая линия — периодических функций Твисса и равновесного пучка нет; "
+                         "интегралы излучения считаются только для кольца")
     mags = ring.mags
     u_n, w_n = np.polynomial.legendre.leggauss(nodes)
     accC = np.zeros(6); accR = np.eye(6)
@@ -415,10 +509,15 @@ def radiation_integrals(ring, nodes=8):
         if not (volt > u0 > 0 and harm > 0):                        # ВЧ не покрывает потери (или её нет):
             out.update(Qs=float("nan"), phi_s=float("nan"), Sz0=float("nan"), rf_below_U0=True)
             return out                                              #   синхронной фазы и сепаратрисы нет
-        phi_s = math.pi - math.asin(u0 / volt)                      # выше перехода: синхронная фаза тупая
-        qs = math.sqrt(harm * out["alphac"] * volt * abs(math.cos(phi_s)) / (2 * math.pi * en.beta2E(ring.design_mev)))
-        out.update(Qs=qs, phi_s=math.degrees(phi_s),
-                   Sz0=out["alphac"] * ring.circumference * out["Sdelta0"] / (2 * math.pi * qs))
+        eta = out["alphac"] - 1.0 / gamma ** 2                      # фазовое скольжение η = αc − 1/γ²
+        if eta == 0.0:                                              # критическая энергия: синхротронной частоты нет
+            out.update(Qs=float("nan"), phi_s=float("nan"), Sz0=float("nan"), eta=eta)
+            return out
+        # синхронная фаза — по знаку η, как longitudinal.bucket: выше перехода тупая, ниже — острая
+        phi_s = math.pi - math.asin(u0 / volt) if eta > 0 else math.asin(u0 / volt)
+        qs = math.sqrt(harm * abs(eta) * volt * abs(math.cos(phi_s)) / (2 * math.pi * en.beta2E(ring.design_mev)))
+        out.update(Qs=qs, phi_s=math.degrees(phi_s), eta=eta,
+                   Sz0=abs(eta) * ring.circumference * out["Sdelta0"] / (2 * math.pi * qs))
     return out
 
 
@@ -430,8 +529,14 @@ def closed_orbit(one_turn_C, one_turn_R):
 
 
 def twiss(ring, lm=None):
-    """Функции Твисса и частоты по перемноженным матрицам (тот же разбор, что у матриц из трекинга)."""
+    """Функции Твисса и частоты по перемноженным матрицам (тот же разбор, что у матриц из трекинга). Открытая
+    линия — от начальных twiss0 (ra.optics_from_matrices), «орбита» — вход пучка (ra.line_start)."""
     lm = lm or line_matrices(ring)
+    if ra.is_line(ring):
+        tw = ra.optics_from_matrices(ring, lm["R"])
+        tw["closed_orbit"] = ra.line_start(ring)
+        tw["C"] = lm["C"]
+        return tw
     tw = ra.twiss_from_matrices(lm["R"], lm["s"], ring.circumference)
     tw["closed_orbit"] = closed_orbit(lm["one_turn_C"], lm["one_turn_R"])
     tw["C"] = lm["C"]

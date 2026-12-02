@@ -218,6 +218,7 @@ class NSGA2:
 
     def run(self, generations: int) -> NSGA2Result:
         v = self.vocs
+        self._arch, self._seen = [], 0                       # архив гиперобъёма — на записи ЭТОГО прогона
         U0 = []
         if self.initial is not None:
             U0 = list(np.clip(v.to_unit(self.initial), 0.0, 1.0))

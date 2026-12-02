@@ -146,6 +146,33 @@ def _pad_cat(parts: List[np.ndarray]) -> np.ndarray:
     return np.concatenate(out)
 
 
+def _width(shape) -> int:
+    return int(shape[1]) if len(shape) > 1 else 1
+
+
+def _complete(data: Dict[str, np.ndarray], old_shapes: Dict[str, tuple]) -> Dict[str, np.ndarray]:
+    """Довести кусок data до набора полей прежних отсчётов канала (old_shapes: {поле: форма стека}): длина поля
+    сменилась между кусками — len_<поле> (как при разной длине внутри куска); поле было, а в куске его нет —
+    заполнитель (NaN; у len_<поле> — длина по стеку куска). Ряды полей остаются той же длины, что step."""
+    n1 = len(data["step"])
+    for k in [k for k in data if k in old_shapes and not k.startswith("len_")]:
+        if len(old_shapes[k]) > 1 and int(old_shapes[k][1]) != data[k].shape[1] \
+                and "len_" + k not in data and "len_" + k not in old_shapes:
+            data["len_" + k] = np.full(n1, data[k].shape[1], np.int64)
+    for k, shp in old_shapes.items():
+        if k not in data:
+            data[k] = (np.full(n1, _width(data[k[4:]].shape) if k[4:] in data else 0, np.int64)
+                       if k.startswith("len_") else np.full((n1,) + tuple(shp[1:]), np.nan))
+    return data
+
+
+def _front(k: str, v: np.ndarray, n0: int, old_shapes: Dict[str, tuple]) -> np.ndarray:
+    """Заполнитель поля k на n0 прежних отсчётов, где его не было (поле появилось не в первом куске)."""
+    if k.startswith("len_"):
+        return np.full(n0, _width(old_shapes[k[4:]]) if k[4:] in old_shapes else 0, np.int64)
+    return np.full((n0,) + v.shape[1:], np.nan)
+
+
 def safe_name(name: str) -> str:
     return "".join(c if c.isalnum() or c in "-_.:" else "_" for c in name).replace(":", "~")
 
@@ -355,14 +382,23 @@ class H5Run(ReadMixin):
             old = {k: g[k][()] for k in g.keys()} if "step" in g else {}
             for k in list(g.keys()):
                 del g[k]
-            data = {k: _pad_cat([old[k], v]) if k in old else v for k, v in data.items()}
+            if old and len(old["step"]):
+                shapes, n0 = {k: v.shape for k, v in old.items()}, len(old["step"])
+                data = _complete(data, shapes)
+                data = {k: _pad_cat([old[k] if k in old else _front(k, v, n0, shapes), v]) for k, v in data.items()}
             data = {k: v[-keep:] for k, v in data.items()}
             for k, v in data.items():
                 g.create_dataset(k, data=v, maxshape=(None,) + v.shape[1:], chunks=True)
             self.manifest["channels"][name]["n"] = int(len(data["step"]))
             return
+        shapes = {k: tuple(g[k].shape) for k in g.keys()}
+        n0 = int(shapes["step"][0]) if "step" in shapes else 0
+        if n0:
+            data = _complete(data, shapes)
         for k, v in data.items():
             if k not in g:
+                if n0:                                               # поле появилось не в первом куске
+                    v = np.concatenate([_front(k, v, n0, shapes), v])
                 fill = np.nan if v.dtype.kind == "f" else 0
                 kw = dict(compression="gzip", compression_opts=4) if v.ndim > 1 else {}
                 g.create_dataset(k, data=v, maxshape=(None,) + (None,) * (v.ndim - 1), chunks=True, fillvalue=fill,
@@ -548,7 +584,14 @@ class MemoryRun(ReadMixin):
         self._events.append(dict(name=name, step=step, t=t, **fields))
 
     def artifact(self, name, arrays, meta=""):
-        self._art[name] = {k: np.asarray(v) for k, v in arrays.items() if v is not None and not isinstance(v, dict)}
+        out = {}
+        for k, v in arrays.items():
+            if isinstance(v, dict):                              # вложенный словарь (напр. спектр) — плоско, как Run
+                for k2, v2 in v.items():
+                    out[f"{k}.{k2}"] = np.asarray(v2)
+            elif v is not None:
+                out[k] = np.asarray(v)
+        self._art[name] = out
         self.manifest.setdefault("artifacts", {})[name] = {"path": None, "meta": str(meta)}
         return name
 

@@ -43,10 +43,37 @@ def src_bands(src, tau=30.0):
     return src_rms(s[sl]) * 1e6, src_rms(ema[sl]) * 1e6, src_rms((s - ema)[sl]) * 1e6
 
 
-def build_response():
+VIB_BW_HZ = 2.0                                         # полуширина линии вибрации, Гц (предположение)
+
+
+def vib_ar2(f_hz, dt, bw_hz=VIB_BW_HZ):
+    """Узкополосная вибрация f_hz — резонатор AR(2): x_k = c1·x_{k−1} + c2·x_{k−2} + g·σ·ξ_k, c1 = 2r·cos(2πf·dt),
+    c2 = −r², r = exp(−π·bw·dt); g — стационарное СКО x равно σ. Возврат (c1, c2, g). (AR(1) с ρ = cos(2πf·dt),
+    как было до 2026-12-02, — это НЧ-шум с углом ~f²·π·dt, а не линия на f.)"""
+    r = float(np.exp(-np.pi * bw_hz * dt))
+    c1, c2 = 2.0 * r * float(np.cos(2 * np.pi * f_hz * dt)), -r * r
+    var = (1 - c2) / ((1 + c2) * ((1 - c2) ** 2 - c1 ** 2))          # стац. дисперсия AR(2) при единичном ξ
+    return c1, c2, float(1.0 / np.sqrt(var))
+
+
+def _ring26():
     inf = dict(fr.info_of(26)); inf["_id"] = 26
-    r = fr._ring(inf, nsl=8)
-    corr = oc.cached_response_matrix(r, 26)["corr"]; mon = oi.monitor_rows(r)
+    return fr._ring(inf, nsl=8)
+
+
+def current_optics():
+    """Подпись оптики машины, на которой строится отклик (orbit_correct.optics_signature) — для проверки кэша."""
+    r = _ring26()
+    try:
+        return oc.optics_signature(r)
+    finally:
+        r.close()
+
+
+def build_response():
+    r = _ring26()
+    sig = oc.optics_signature(r)
+    corr =oc.cached_response_matrix(r, 26)["corr"]; mon = oi.monitor_rows(r)
     quads = oi.quad_indices(r, kinds=("quad",))
     K1L = np.array([float(r.mags[q].k1) * float(r.mags[q].Leff) for q in quads])
     SIDX, DVEC = oi.id_sources(r)   # источники — центры ондуляторов (DVEC — дрейф до pivot, ≤ ~1 см): положение орбиты в центре ИД
@@ -82,7 +109,8 @@ def build_response():
     r.apply_perturb(); r.close()
     out = dict(Hc=Hc, hc=hc, Hq=Hq, hq=hq, Hcy=Hcy, hcy=hcy, Hqy=Hqy, hqy=hqy, K1L=K1L,
                mon=np.asarray(mon, int), rows=np.array(oi.ROWS_TAG),   # строки мониторов + метка соглашения
-               src=np.asarray(SIDX, int), src_tag=np.array(oi.SOURCE_TAG))   # строки ИД-источников + метка отбора
+               src=np.asarray(SIDX, int), src_tag=np.array(oi.SOURCE_TAG),   # строки ИД-источников + метка отбора
+               optics=np.array(sig))                                         # подпись оптики (силы, срезы)
     np.savez(CACHE, **out)
     print(f"сохранено: {CACHE} (обе плоскости)", flush=True)
     return out
@@ -100,6 +128,9 @@ if __name__ == "__main__":
         elif np.ndim(R.get("hc")) != 2:                     # источник — скалярное среднее (до 2026-11-27)
             print("кэш отклика: источник — среднее по ИД, нужен отклик по каждому — пересобираю ...", flush=True)
             R = build_response()
+        elif str(R.get("optics", "")) != current_optics():  # другая оптика (проектные K, срезы) той же раскладки
+            print("кэш отклика снят на другой оптике — пересобираю ...", flush=True)
+            R = build_response()
     Hc, hc, Hq, hq, K1L = R["Hc"], R["hc"], R["Hq"], R["hq"], R["K1L"]
     nmon, ncorr = Hc.shape; nquad = Hq.shape[1]; nsrc = hc.shape[0]
     print(f"отклик: {nmon} мониторов, {ncorr} корректоров, {nquad} квадруполей, {nsrc} источников; "
@@ -113,7 +144,7 @@ if __name__ == "__main__":
         from plotly.subplots import make_subplots
         Px = np.linalg.pinv(Hc, rcond=1e-2); Py = np.linalg.pinv(Hcy, rcond=1e-2)
         FREV = 2.99792458e8 / 1110.0; DT = 135 / FREV              # такт ≈ 0.5 мс (2 кГц)
-        RS, SS = 0.99999, 0.5e-6; FV = 50.0; SF = 30e-9; RF = float(np.cos(2 * np.pi * FV * DT))
+        RS, SS = 0.99999, 0.5e-6; FV = 50.0; SF = 30e-9; VC1, VC2, VG = vib_ar2(FV, DT)   # вибрация — линия 50 Гц
         NOISE, GF, ALPHA, LD = 0.1e-6, 0.5, 0.1, 1
         T1, T2, T = 1000, 3000, 5000                               # ВЫКЛ / ВКЛ / +ступень
         rng = np.random.default_rng(7)
@@ -122,14 +153,15 @@ if __name__ == "__main__":
         def sim():
             rng = np.random.default_rng(1)
             dsx = np.zeros(nquad); dvx = np.zeros(nquad); dsy = np.zeros(nquad); dvy = np.zeros(nquad)
+            dvx1 = np.zeros(nquad); dvy1 = np.zeros(nquad)            # вибрация на прошлом такте (AR(2))
             thx = np.zeros(ncorr); thy = np.zeros(ncorr); tax = np.zeros(ncorr); tay = np.zeros(ncorr)
             bx = [np.zeros(ncorr) for _ in range(LD)]; by = [np.zeros(ncorr) for _ in range(LD)]
             sx = np.empty((T, nsrc)); sy = np.empty((T, nsrc))
             for k in range(T):
                 dsx = RS * dsx + np.sqrt(1 - RS ** 2) * SS * rng.standard_normal(nquad)
-                dvx = RF * dvx + np.sqrt(1 - RF ** 2) * SF * rng.standard_normal(nquad)
+                dvx, dvx1 = VC1 * dvx + VC2 * dvx1 + VG * SF * rng.standard_normal(nquad), dvx
                 dsy = RS * dsy + np.sqrt(1 - RS ** 2) * SS * rng.standard_normal(nquad)
-                dvy = RF * dvy + np.sqrt(1 - RF ** 2) * SF * rng.standard_normal(nquad)
+                dvy, dvy1 = VC1 * dvy + VC2 * dvy1 + VG * SF * rng.standard_normal(nquad), dvy
                 qx = K1L * (dsx + dvx); qy = -K1L * (dsy + dvy)
                 if k >= T2:
                     qx = qx + K1L * STX; qy = qy - K1L * STY        # ступень
@@ -240,7 +272,7 @@ if __name__ == "__main__":
         # X-ray BPM — по одному на КАЖДЫЙ источник (n_src строк веса WSRC), шум у каждого свой.
         FREV = 2.99792458e8 / 1110.0; TACT_F = 135 / FREV
         SIG_S, RHO_S = 0.5e-6, 0.99999
-        FVIB = 50.0; SIG_F = 30e-9; RHO_F = float(np.cos(2 * np.pi * FVIB * TACT_F))
+        FVIB = 50.0; SIG_F = 30e-9; VC1, VC2, VG = vib_ar2(FVIB, TACT_F)   # вибрация — линия 50 Гц (AR(2))
         NOISE, GF, T, WSRC = 0.1e-6, 0.5, 40000, 200.0
 
         def setup(pl):
@@ -251,11 +283,11 @@ if __name__ == "__main__":
 
         def run_g(P, targeted, sig_x, seed=1):
             H, h, Hq_, hq_, fd = P["H"], P["h"], P["Hq_"], P["hq_"], P["fd"]
-            rng = np.random.default_rng(seed); ds = np.zeros(nquad); dv = np.zeros(nquad)
+            rng = np.random.default_rng(seed); ds = np.zeros(nquad); dv = np.zeros(nquad); dv1 = np.zeros(nquad)
             th = np.zeros(ncorr); src = np.empty((T, nsrc))
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
-                dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
+                dv, dv1 = VC1 * dv + VC2 * dv1 + VG * SIG_F * rng.standard_normal(nquad), dv
                 kq = fd * (ds + dv); st = h @ th + hq_ @ kq; src[k] = st
                 m_bpm = H @ th + Hq_ @ kq + NOISE * rng.standard_normal(nmon)
                 if targeted:
@@ -286,10 +318,10 @@ if __name__ == "__main__":
         # Обе плоскости, у каждой своя цель (до 2026-11-27 считалась только x, а сравнивалась с целью y).
         FREV = 2.99792458e8 / 1110.0; TACT_F = 135 / FREV           # FOFB такт ≈ 0.5 мс (2 кГц)
         SIG_S, RHO_S = 0.5e-6, 0.99999                              # дрейф квадруполей ~0.5 мкм, минуты
-        FVIB = 50.0; SIG_F = 30e-9; RHO_F = float(np.cos(2 * np.pi * FVIB * TACT_F))  # вибрация ~30 нм, 50 Гц
+        FVIB = 50.0; SIG_F = 30e-9; VC1, VC2, VG = vib_ar2(FVIB, TACT_F)  # вибрация ~30 нм, линия 50 Гц (AR(2))
         NOISE = 0.1e-6; MSOFB = 200; GF = 0.5; ALPHA = 0.1; LD = 1  # BPM шум; SOFB 10 Гц; лаг БП+вихр.токи
         TGT = {"x": 1.5e-6, "y": 0.1e-6}; T = 40000                 # цели ~10% σ: σ_x≈15 мкм, σ_y≈1 мкм (предполож.)
-        print(f"активных мод {na}/{len(S)} (x); вибрация 50 Гц → ρ_f={RHO_F:.4f}; "
+        print(f"активных мод {na}/{len(S)} (x); вибрация {FVIB:g} Гц ± {VIB_BW_HZ:g} Гц (AR(2)); "
               f"цели: x {TGT['x']*1e6:.2f}, y {TGT['y']*1e6:.2f} мкм", flush=True)
 
         GS = 0.5                                                    # усиление SOFB (медленный интеграл)
@@ -297,23 +329,24 @@ if __name__ == "__main__":
         def run_full(P, sofb, fofb, stroke=np.inf, seed=1):
             H, h, Hq_, hq_, fd, rp = P["H"], P["h"], P["Hq_"], P["hq_"], P["fd"], P["rp"]
             rng = np.random.default_rng(seed)
-            ds = np.zeros(nquad); dv = np.zeros(nquad)
+            ds = np.zeros(nquad); dv = np.zeros(nquad); dv1 = np.zeros(nquad)
             th_s = np.zeros(ncorr); thf = np.zeros(ncorr); thf_act = np.zeros(ncorr)
             qbuf = [np.zeros(ncorr) for _ in range(LD)]; acc = np.zeros(nmon); nacc = 0; sat = 0.0
             src = np.empty((T, nsrc))
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
-                dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
+                dv, dv1 = VC1 * dv + VC2 * dv1 + VG * SIG_F * rng.standard_normal(nquad), dv
                 kq = fd * (ds + dv); th = thf_act + th_s
                 src[k] = h @ th + hq_ @ kq
                 m = H @ th + Hq_ @ kq + NOISE * rng.standard_normal(nmon)
                 if fofb:                                            # быстрый интеграл + лаг привода + ход
-                    thf = thf - GF * rp(m); ud = thf
+                    thf = thf - GF * rp(m)
+                    if np.isfinite(stroke):                         # ход — на самом интеграторе (анти-windup, как offload):
+                        cl = np.clip(thf, -stroke, stroke); sat += float(np.mean(cl != thf)); thf = cl   # иначе уставка
+                    ud = thf                                        # копится за ходом и петля «залипает» в насыщении
                     if LD:
                         qbuf.append(thf.copy()); ud = qbuf.pop(0)
                     thf_act = ALPHA * thf_act + (1 - ALPHA) * ud
-                    if np.isfinite(stroke):
-                        cl = np.clip(thf_act, -stroke, stroke); sat += float(np.mean(cl != thf_act)); thf_act = cl
                 if sofb:                                            # медленный интеграл по усреднённой орбите
                     acc += m; nacc += 1
                     if (k + 1) % MSOFB == 0:
@@ -324,10 +357,10 @@ if __name__ == "__main__":
             """Спрос хода быстрого корректора: медиана max|θ| FOFB-only (ход ∞) по второй половине опыта."""
             H, Hq_, fd, rp = P["H"], P["Hq_"], P["fd"], P["rp"]
             rng = np.random.default_rng(1); thf = np.zeros(ncorr); ds = np.zeros(nquad); dv = np.zeros(nquad)
-            dem = []
+            dv1 = np.zeros(nquad); dem = []
             for k in range(T):
                 ds = RHO_S * ds + np.sqrt(1 - RHO_S ** 2) * SIG_S * rng.standard_normal(nquad)
-                dv = RHO_F * dv + np.sqrt(1 - RHO_F ** 2) * SIG_F * rng.standard_normal(nquad)
+                dv, dv1 = VC1 * dv + VC2 * dv1 + VG * SIG_F * rng.standard_normal(nquad), dv
                 thf = thf - GF * rp(H @ thf + Hq_ @ (fd * (ds + dv)) + NOISE * rng.standard_normal(nmon))
                 if k > T // 2:
                     dem.append(np.max(np.abs(thf)))

@@ -181,6 +181,9 @@ class Gateway:
         self.source_map = dict(source_map or {})
         self.publish_every = max(1, int(publish_every))
         self.obs_ids = list(observables) if observables is not None else sorted(self.state.observables)
+        self.obs_ids = [k for k in self.obs_ids                           # пустой вектор в PV не выразить — без PV
+                        if np.size(self.state.observables.get(k, [0.0])) > 0]
+        self._tw_used = None                                              # калибровка twin, с которой шёл такт
         self.act_ids = list(actuators) if actuators is not None else list(self.state.schema.ids)
         self._lock = threading.Lock()
         self._pending: Dict[str, float] = {}
@@ -274,9 +277,10 @@ class Gateway:
             return self
         from caproto.threading.client import Context
         self._client = Context()
+        has = lambda addr: bool(self.source) or addr in self.source_map    # без префикса источника — только адреса карты
         want = {self._src(f"act.{a}") + ("" if f"act.{a}" in self.source_map else ":RB"): ("act", a)
-                for a in self.act_ids}
-        want.update({self._src(f"obs.{k}"): ("obs", k) for k in self.obs_ids})
+                for a in self.act_ids if has(f"act.{a}")}
+        want.update({self._src(f"obs.{k}"): ("obs", k) for k in self.obs_ids if has(f"obs.{k}")})
         names = list(want)
         pvs = self._client.get_pvs(*names, timeout=timeout)
         for pv in pvs:
@@ -375,8 +379,12 @@ class Gateway:
                 out[self.pv(f"obs.{k}") + ":RMS"] = float(np.sqrt(np.mean(v * v)))
         tw = st.target_slots.get("twin")
         g = st.slot("gateway")
+        # RB = actual − калибровка, С КОТОРОЙ посчитан actual (до _twin_update этого такта; как mirror_error) —
+        # иначе на каждом такте калибровки RB отличался бы от источника на её приращение
+        used = self._tw_used if self.tick else (None if tw is None else tw.v)
+        sch = st.schema
         for aid in self.act_ids:
-            rb = float(st.actual[aid]) - (float(tw[aid]) if tw is not None else 0.0)
+            rb = float(st.actual[aid]) - (float(used[sch.index(aid)]) if used is not None else 0.0)
             out[self.pv(f"act.{aid}") + ":RB"] = rb
             out[self.pv(f"act.{aid}") + ":SP"] = float(st.config[aid]) + float(g[aid])
         for stg in self.stages_i:

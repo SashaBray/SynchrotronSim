@@ -85,8 +85,8 @@ def node_optics(ring, nodes=4, R=None, orbit=None, feeddown=True, kinds=None):
     R, orbit — матрицы до выходов и замкнутая орбита (ra.transfer_matrices); по умолчанию считаются тут.
     kinds — только элементы этих видов (None — все). Возврат dict массивов по узлам: elem, s, w (вес = длина),
     betax, alphax, psix, betay, alphay, psiy, etax, etay, x0, y0, K1, K1v, K2, K3, Ks; и nux, nuy (полные),
-    плюс оптика выходов элементов: exit_psix/exit_psiy/exit_betax/exit_betay (строка j = выход элемента j,
-    последняя — оборот), circumference."""
+    плюс оптика выходов элементов: exit_psix/exit_psiy/exit_betax/exit_betay и их s — exit_s (строка j = выход
+    элемента j, последняя — оборот), circumference."""
     if not mt.SECTOR:
         raise RuntimeError("части тел описаны для секторного режима ядра: нужен SS_SECTOR=1 до импорта")
     if R is None:
@@ -112,12 +112,17 @@ def node_optics(ring, nodes=4, R=None, orbit=None, feeddown=True, kinds=None):
         use = L > 0 and bool(field[j]) and (kinds is None or m.kind in kinds)
         if use:
             _, Jn = rm.junction_matrix(prev, m)
-            Rin = (Jn @ R[j - 1]) if j > 0 else (Jn @ np.eye(6))
+            # строки R — в опорной рамке (проектный крен снят), стык и тело — в рамках элементов: крен
+            # предыдущего возвращается перед стыком, узел переводится в опорную рамку креном своего элемента
+            tp = float(getattr(prev, "row_tilt", 0.0) or 0.0) if j > 0 else 0.0
+            Rin = Jn @ (rm.tilt_matrix(-tp) @ R[j - 1] if tp else R[j - 1]) if j > 0 else (Jn @ np.eye(6))
+            tj = float(getattr(m, "row_tilt", 0.0) or 0.0)
+            Qj = rm.tilt_matrix(tj) if tj else np.eye(6)
             e1 = rm._edges(m)[0] if getattr(m, "sector", False) else np.eye(6)
             o_out = orb_s[j]
             for uu, ww in zip(u_n, w_n):
                 t = 0.5 * (uu + 1.0) * L
-                stack.append(_part_body(m, t) @ e1 @ Rin); is_node.append(True)
+                stack.append(Qj @ _part_body(m, t) @ e1 @ Rin); is_node.append(True)
                 fr = t / L                                # орбита в узле — линейно между входом и выходом
                 meta.append((j, t, 0.5 * ww * L, (1 - fr) * o_prev[0] + fr * o_out[0],
                              (1 - fr) * o_prev[2] + fr * o_out[2]))
@@ -129,7 +134,8 @@ def node_optics(ring, nodes=4, R=None, orbit=None, feeddown=True, kinds=None):
     tw = ra.twiss_from_matrices(np.array(stack), s_stack, ring.circumference)
     sel = np.array(is_node, bool)
     ex = ~sel
-    out = dict(nux=float(tw["nux"]), nuy=float(tw["nuy"]), circumference=float(ring.circumference))
+    out = dict(nux=float(tw["nux"]), nuy=float(tw["nuy"]), circumference=float(ring.circumference),
+               exit_s=np.append(np.asarray(ring.s_out, float), float(ring.circumference)))   # s строк выходов
     for k in ("betax", "alphax", "psix", "betay", "alphay", "psiy", "etax", "etay"):
         out[k] = np.asarray(tw[k])[sel]
         out["exit_" + k] = np.asarray(tw[k])[ex]
@@ -213,7 +219,12 @@ def driving_terms(ring=None, names=None, nodes=4, opt=None, at=None, feeddown=Tr
             psx = np.asarray(opt["exit_psix"])[at]; psy = np.asarray(opt["exit_psiy"])[at]
             # узел до точки s: набег до него «через оборот» — множитель e^{2πi q}
             node_s = opt["s"]
-            s_at = np.append(np.asarray(ring.s_out, float), C)[at] if ring is not None else None
+            # s строк выходов: из opt (без кольца — opt из node_optics), иначе по кольцу
+            s_ex = opt.get("exit_s") if "exit_s" in opt else (
+                np.append(np.asarray(ring.s_out, float), C) if ring is not None else None)
+            if s_ex is None:
+                raise ValueError("driving_terms(at=…): нужны s выходов — opt[\"exit_s\"] (node_optics) или ring")
+            s_at = np.asarray(s_ex, float)[at]
             out = np.empty(len(at), complex)
             for i in range(len(at)):
                 shift = np.exp(-1j * ((j - k) * psx[i] + (l - m) * psy[i]))

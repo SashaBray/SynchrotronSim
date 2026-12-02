@@ -16,6 +16,7 @@
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("SS_SECTOR", "1")
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -68,7 +69,7 @@ def _render(art, dt_s):
         f"картина @ {art['gap_end_mm'][0]:.1f} мм (E₁={art['energy_end_keV'][0]:.1f} кэВ)",
         "привод: зазор(t) с ограничением скорости"))
     for col, key in ((1, "ideal_start"), (2, "ideal_end")):
-        fig.add_trace(go.Heatmap(z=art[key], colorscale="Inferno", showscale=False), row=1, col=col)
+        fig.add_trace(go.Heatmap(z=np.asarray(art[key]).T, colorscale="Inferno", showscale=False), row=1, col=col)
         fig.update_xaxes(title_text="мм", row=1, col=col); fig.update_yaxes(title_text="мм", row=1, col=col)
     if ser.size:
         fig.add_trace(go.Scatter(x=t, y=ser[:, 1], mode="lines+markers", name="зазор",

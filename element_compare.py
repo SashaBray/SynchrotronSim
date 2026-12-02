@@ -291,6 +291,8 @@ class _KickServer:
         out = []
         for _ in probes:
             ln = self.p.stdout.readline().split()
+            if ln and ln[0] == "ERR":                                # ошибка запроса: ответ одной строкой
+                raise RuntimeError("MatrixTracker --serve: " + " ".join(ln[1:]))
             if not ln or ln[0] == "LOST":
                 out.append(None); continue
             n = int(ln[0]); out.append(np.asarray(ln[1:], float).reshape(n, 3))

@@ -98,9 +98,11 @@ class _StoreHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._send(401, enc({"ok": False, "error": "AuthError", "message": "нет доступа (токен)"}), ctype)
         try:
-            n = int(self.headers.get("Content-Length", "0"))
+            n = max(0, int(self.headers.get("Content-Length", "0")))   # отрицательная длина — не читать до конца потока
             raw = self.rfile.read(n)
             msg = jw.loads(raw) if js else wire.decode(raw)
+            if not isinstance(msg, dict):
+                raise StoreError("тело запроса — словарь {\"op\", \"args\", \"kw\"}")
             op = msg.get("op")
             if op == "info":
                 res = server_info("store", self.server.store_info())

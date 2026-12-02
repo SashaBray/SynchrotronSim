@@ -181,9 +181,13 @@ struct Ring {
 
     explicit Ring(const mc::RingModel& m) : R(m) {}
 
-    Ring* clone() {                                  // независимая копия: магниты, возмущения, ВЧ, номер запроса
+    // Независимая копия: магниты, возмущения, ВЧ. Номер запроса (зерно ISR) — с нуля, как у копии-процесса сервера
+    // (pipe): копии обоих бэкендов дают одни числа и в режиме quantum.
+    Ring* clone() {
         std::lock_guard<std::mutex> g(mu);
-        return new Ring(R);
+        Ring* c = new Ring(R);
+        c->R.requests = 0;
+        return c;
     }
     Snapshot* snapshot() {
         std::lock_guard<std::mutex> g(mu);

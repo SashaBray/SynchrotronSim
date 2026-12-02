@@ -166,13 +166,15 @@ class Transfer:
         self.jitter = None if jitter is None else np.asarray(jitter, float)
         self.energy_mev = energy_mev
 
-    def apply(self, b, seed=0):
+    def apply(self, b, seed=0, index=0):
+        """index — номер канала среди каналов цепочки (свой поток дрожания у каждого; первый — как раньше)."""
         Z = b.Z.copy()
         if self.R is not None:
             Z = Z @ self.R.T
         shift = self.offset.copy()
         if self.jitter is not None and np.any(self.jitter):
-            shift = shift + np.random.default_rng([int(seed), 0x6A74]).normal(0.0, 1.0, 6) * self.jitter
+            key = [int(seed), 0x6A74] + ([int(index)] if index else [])
+            shift = shift + np.random.default_rng(key).normal(0.0, 1.0, 6) * self.jitter
         Z = Z + shift
         out = Beam(Z, b.E_mev, b.charge_nc, b.t_s, b.n0, self.name)
         if self.energy_mev is not None and float(self.energy_mev) != b.E_mev:
@@ -262,6 +264,7 @@ class Complex:
     def run(self, seed=0, run=None, verbose=False):
         res = ComplexResult()
         b = None
+        n_tr = 0                                             # номер канала — зерно его дрожания
         for i, st in enumerate(self.stages):
             if isinstance(st, Source):
                 if i:
@@ -269,7 +272,8 @@ class Complex:
                 b = st.build(seed)
                 extra = {}
             elif isinstance(st, Transfer):
-                b, extra = st.apply(b, seed)
+                b, extra = st.apply(b, seed, n_tr)
+                n_tr += 1
             elif isinstance(st, RingStage):
                 prog = (lambda k, n, nm=st.name: print(f"  {nm}: {k}/{n}", flush=True)) if verbose else None
                 b, rec = st.run(b, progress=prog)

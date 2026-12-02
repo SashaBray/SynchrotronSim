@@ -329,7 +329,9 @@ def touschek_life(M, res, delta_rf, lma_d):
     return tk.lifetime(s[idx], Rp, Rm, circumference=M["C"])
 
 
-def sila26(coupling=0.1, current_total=0.2, Rs=8e6, df=15e3, da_x=5e-3):
+def sila26(coupling=0.1, current_total=0.2, Rs=16e6, df=36e3, da_x=5e-3):
+    """Проектный режим реш. 26. Rs, df — шунт и расстройка нормально проводящего пассивного резонатора (режим
+    passive_nc, Q = 31000); сверхпроводящий passive_sc — свои фиксированные параметры. da_x не используется."""
     M = machine()
     base, rad, opt = M["base"], M["rad"], M["opt"]
     nb = int(RF_H)
@@ -355,7 +357,7 @@ def sila26(coupling=0.1, current_total=0.2, Rs=8e6, df=15e3, da_x=5e-3):
     ib = current_total / nb * 1e3
     N = ibs.bunch_population(ib, M["C"])
     configs = (("single", "single", None, None, None), ("active", "active", None, None, None),
-               ("passive_nc", "passive", 16e6, 31000.0, 36e3), ("passive_sc", "passive", 1e10, 2e8, 4.17e3))
+               ("passive_nc", "passive", float(Rs), 31000.0, float(df)), ("passive_sc", "passive", 1e10, 2e8, 4.17e3))
     for key, mode, Rs_, Q_, df_ in configs:
         lf, cache = _length_factor(base, mode, rad["sp0"], current_total, Rs=Rs_, Q=Q_, df=df_)
         r_ = ibs.equilibrium(opt, rad, N, 6000.0, coupling=coupling, length_factor=lf)
@@ -382,8 +384,10 @@ def main():
     ap.add_argument("--exp", default="all", help="validate | scan | sila26 | all")
     ap.add_argument("--coupling", type=float, default=0.1)
     ap.add_argument("--current", type=float, default=0.2, help="ток пучка, А (равномерно по h корзинам)")
-    ap.add_argument("--rs", type=float, default=8e6, help="шунт пассивного резонатора (схемный), Ом")
-    ap.add_argument("--detune", type=float, default=15e3, help="расстройка пассивного резонатора, Гц")
+    ap.add_argument("--rs", type=float, default=16e6,
+                    help="шунт нормально проводящего пассивного резонатора (sila26, режим passive_nc), Ом")
+    ap.add_argument("--detune", type=float, default=36e3,
+                    help="расстройка нормально проводящего пассивного резонатора (sila26, режим passive_nc), Гц")
     ap.add_argument("--da", type=float, default=5e-3, help="(не используется: ЛИМА — трекингом, lma_*.json)")
     a = ap.parse_args()
     exps = ["validate", "scan", "lma", "sila26"] if a.exp == "all" else a.exp.split(",")

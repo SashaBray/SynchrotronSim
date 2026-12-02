@@ -261,10 +261,12 @@ class SqliteStore(WorkingCopyStore):
 
     # ---------------------------------------------------------------------------------- прогоны (этап 3: с вычислителя)
     def put_run(self, run_id: str, bundle: bytes, manifest: Dict[str, Any]) -> str:
-        """Прогон целиком (zip папки прогона) — блобом; ревизия = sha256 содержимого."""
+        """Прогон целиком (zip папки прогона) — блобом; ревизия = sha256 содержимого. Повторная загрузка того же
+        прогона (дописан, закончен, выгружен заново) — новая ревизия поверх прежней, а не конфликт."""
         rev = hashlib.sha256(bundle).hexdigest()
+        parent = self.head("run", str(run_id))
         with self._db() as c:
-            self._insert(c, "run", str(run_id), rev, bundle, None, manifest.get("note", ""),
+            self._insert(c, "run", str(run_id), rev, bundle, parent, manifest.get("note", ""),
                          fingerprint=(manifest.get("machine") or {}).get("fingerprint"),
                          refs={"status": manifest.get("status"), "kind": manifest.get("kind"),
                                "machine": (manifest.get("machine") or {}).get("ref"),

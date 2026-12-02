@@ -213,6 +213,10 @@ class Repository:
     _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
     OV_MACHINES_MAX = 2
 
+    def _machine_cache(self):
+        """(кэш машин, предел записей или None — без предела): основные таблицы — без предела, overlay — LRU."""
+        return (self._ov_machines, self.OV_MACHINES_MAX) if self.overlay_dir else (self._machines, None)
+
     def _signature(self, lat: int) -> tuple:
         from .machines import LATTICE_INFO
         sig = []
@@ -230,17 +234,17 @@ class Repository:
         lat = int(lattice_id)
         key = (self.tables_dir, self.overlay_dir, lat)
         sig = self._signature(lat)
-        cache = self._ov_machines if self.overlay_dir else self._machines
+        cache, limit = self._machine_cache()
         hit = cache.get(key)
         if hit and hit[0] == sig:
-            if self.overlay_dir:
+            if limit:
                 cache.move_to_end(key)
             return hit[1]
         m = self._build_machine(lat)
         cache[key] = (sig, m)
-        if self.overlay_dir:
+        if limit:
             cache.move_to_end(key)
-            while len(cache) > self.OV_MACHINES_MAX:
+            while len(cache) > limit:
                 cache.popitem(last=False)
         return m
 
@@ -514,6 +518,13 @@ class MemoryRepository(Repository):
     CSV, без файлов. tables — {имя: {"header": [...], "rows": [[...]]}}; passport — {lattice_id: паспорт} (как в
     LATTICE_INFO; паспорт хранится в ревизии — не зависит от кода machines.py); label — уникальная метка
     содержимого (ключ кэша машин, источник Machine.source)."""
+    # Машины из памяти — в своём ОГРАНИЧЕННОМ кэше (LRU): метка у каждого содержимого своя, и общий кэш рос на
+    # машину за каждую решётку скана/подгонки (Lattice.machine) и каждую ревизию хранилища.
+    _mem_machines: "OrderedDict[tuple, tuple]" = OrderedDict()
+    MEM_MACHINES_MAX = 16
+
+    def _machine_cache(self):
+        return self._mem_machines, self.MEM_MACHINES_MAX
 
     def __init__(self, tables: Dict[str, dict], passport: Optional[Dict[int, dict]] = None, label: str = "memory"):
         self.workspace = None

@@ -325,10 +325,11 @@ def load_kickers(lattice, exp_id):
 
 
 # ---------------- положение плоскости в линии и путь старт → финиш ----------------
-def locate_plane(mags, center, normal):
+def locate_plane(mags, center, normal, rays=True):
     """(slot, along): slot k — промежуток ПОСЛЕ mags[k] (k = N−1 — шов кольца или луч после последнего
     элемента), slot −1 — луч ДО первого элемента; along — путь от выхода mags[k] (у −1 — от входа mags[0],
-    ≤ 0) до точки пересечения опорной прямой с плоскостью."""
+    ≤ 0) до точки пересечения опорной прямой с плоскостью. rays — искать и на лучах (только у ОТКРЫТОЙ линии;
+    у кольца путь — одни промежутки, луч дал бы место вне его), как locatePlane C++."""
     n = np.asarray(normal, float); n = n / np.linalg.norm(n); c = np.asarray(center, float)
     N = len(mags); best = None
     for i in range(N):                                      # промежутки (включая шов) — как прежний поиск
@@ -345,7 +346,7 @@ def locate_plane(mags, center, normal):
             dist = float(np.linalg.norm(A + t * AB - c))
             if best is None or dist < best[2]:
                 best = (i, t * L, dist)
-    if best is None:                                        # открытая линия: лучи до первого / после последнего
+    if best is None and rays:                               # открытая линия: лучи до первого / после последнего
         for slot, P, ax, sign in ((-1, mags[0].entry, mags[0].axis, -1), (N - 1, mags[-1].exit, mags[-1].axis, +1)):
             d = float(n @ ax)
             if d <= 1e-12:
@@ -398,8 +399,9 @@ def build_path(mags, start, finish=None, cavities=(), settings=None, kickers=())
     st = settings or mt.Settings()
     N = len(mags)
     plane = PlaneMagnet(*start)
-    ks, a_s = locate_plane(mags, *start)
     closed = finish is None or same_plane(start, finish, st)
+    rays = not closed                                        # лучи линии — только у открытого пути (как C++)
+    ks, a_s = locate_plane(mags, *start, rays=rays)
     fin = plane if closed else PlaneMagnet(*finish)
     if closed:
         if not seam_is_drift(mags):
@@ -407,7 +409,7 @@ def build_path(mags, start, finish=None, cavities=(), settings=None, kickers=())
         order = [(ks + 1 + i) % N for i in range(N)]
         kf, a_f = ks, a_s
     else:
-        kf, a_f = locate_plane(mags, *finish)
+        kf, a_f = locate_plane(mags, *finish, rays=rays)
         if kf > ks or (kf == ks and a_f > a_s):
             order = list(range(ks + 1, kf + 1))
         else:
@@ -425,7 +427,7 @@ def build_path(mags, start, finish=None, cavities=(), settings=None, kickers=())
             return "end"
         if not closed and same_plane(cpl, start, st):
             return "begin"
-        kc, a_c = locate_plane(mags, *cpl)
+        kc, a_c = locate_plane(mags, *cpl, rays=rays)
         for g, slot in enumerate(slot_of_gap):
             if slot != kc:
                 continue
@@ -437,9 +439,12 @@ def build_path(mags, start, finish=None, cavities=(), settings=None, kickers=())
 
     ins = {}; end_share = None; skipped = []
     for cv in cavities:
-        where = place((cv["center"], cv["normal"]))
+        try:
+            where = place((cv["center"], cv["normal"]))
+        except ValueError as e:                              # как buildPath C++: ошибка места называет резонатор
+            raise ValueError(f"резонатор {cv['cavity_id']}: {e}") from None
         if where == "end":
-            if any(cv.get(k) is not None for k in ("volt_mv", "phase_deg", "harmonic")):
+            if any(cv.get(k) is not None for k in ("volt_mv", "phase_deg", "harmonic", "crab_deg")):
                 raise ValueError(f"резонатор {cv['cavity_id']} со своими параметрами стоит в плоскости наблюдения — "
                                  f"сдвиньте его с плоскости (или старт)")
             end_share = (end_share or 0.0) + cv["share"]; continue
@@ -447,10 +452,13 @@ def build_path(mags, start, finish=None, cavities=(), settings=None, kickers=())
             skipped.append(cv["cavity_id"]); continue
         ins.setdefault(where[0], []).append(
             (where[1], CavityNode(cv["center"], cv["normal"], cv["cavity_id"], cv["share"], cv.get("volt_mv"),
-                                  cv.get("phase_deg"), cv.get("harmonic"))))
+                                  cv.get("phase_deg"), cv.get("harmonic"), cv.get("crab_deg"))))
     kick_begin = []; kick_end = []; kick_skipped = []
     for kk in kickers:
-        where = place((kk["center"], kk["normal"]))
+        try:
+            where = place((kk["center"], kk["normal"]))
+        except ValueError as e:                              # как buildPath C++: ошибка места называет кикер
+            raise ValueError(f"кикер {kk['kicker_id']}: {e}") from None
         node = KickerNode(kk["center"], kk["normal"], kk)
         if where == "end":
             kick_end.append(node); continue

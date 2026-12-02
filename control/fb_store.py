@@ -54,7 +54,18 @@ def write_artifact(fb_exp_id, signal, arrays, meta=""):
     d = os.path.join(RES, str(fb_exp_id))
     os.makedirs(d, exist_ok=True)
     npz = os.path.join(d, f"{signal}.npz")
-    np.savez(npz, **{k: np.asarray(v) for k, v in arrays.items()})
+    flat = {}
+    for k, v in arrays.items():
+        if v is None:
+            continue                                         # отсутствующее значение не пишем
+        if isinstance(v, dict):                              # вложенный словарь (спектр) → k__поле
+            for kk, vv in v.items():
+                if vv is not None:
+                    flat[f"{k}__{kk}"] = np.asarray(vv)
+            continue
+        flat[k] = np.asarray(v)
+    arrays = flat
+    np.savez(npz, **arrays)
     rel = os.path.relpath(npz, ROOT).replace(os.sep, "/")
     shape = _clean(", ".join(f"{k}{tuple(np.asarray(v).shape)}" for k, v in arrays.items()))
     path = os.path.join(TB, "fb_artifacts.csv")

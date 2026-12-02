@@ -261,10 +261,12 @@ class Scene:
         sc[..., 2] *= self.scale
         return global_points(sc, self.Drows)
 
-    def _particle_path(self, p, arc_pts=6):
+    def _particle_path(self, p, arc_pts=6, gaps=False):
         """Путь частицы p: старт → (вход, [дуга], выход) каждого элемента → … по оборотам. Вход — выход прошлого
         элемента, продолженный дрейфом по px/py (стык ядра — тот же дрейф); внутри изгиба отклонение
-        интерполируется линейно от входа к выходу (только для рисунка). Возврат (XYZ (m, 3), подписи)."""
+        интерполируется линейно от входа к выходу (только для рисунка). Возврат (XYZ (m, 3), подписи).
+        gaps=True — у ОТКРЫТОЙ линии между проходами вставляется точка-разрыв NaN (портал финиш → старт не
+        рисуется хордой через всю линию); у кольца разрывов нет."""
         D, k = self.Drows, self.scale
         fin, fout = np.asarray(D["fr_in"], float), np.asarray(D["fr_out"], float)
         s_in, s_out = np.asarray(self.ring.s_in, float), np.asarray(self.ring.s_out, float)
@@ -275,10 +277,15 @@ class Scene:
         T = self.states.shape[1] if self._turns is None else min(self._turns, self.states.shape[1])
         pts, lab = [], []
         put = lambda fr, x, y: fr[0] + k * x * fr[2] + k * y * fr[3]
+        if gaps:
+            import ring_analysis as ra
+            gaps = bool(ra.is_line(self.ring))
         for t in range(T):
             z0 = self.starts[p, t]
             if not np.all(np.isfinite(z0)):
                 break
+            if gaps and t:                                      # линия: новый проход — новая ломаная
+                pts.append(np.full(3, np.nan)); lab.append((t, "портал", None))
             pts.append(put(pl, z0[0], z0[2])); lab.append((t, "старт", z0))
             prev, s_prev = z0, 0.0
             for j in range(n):
@@ -309,9 +316,12 @@ class Scene:
             return []
         out = []
         for p in range(self.states.shape[0]):
-            P, _ = self._particle_path(p)
-            if len(P) >= 2:
-                out.append((p, P))
+            P, _ = self._particle_path(p, gaps=True)
+            cut = np.flatnonzero(~np.isfinite(P).all(1)) if len(P) else []
+            for seg in np.split(P, cut):                        # линия: по ломаной на проход (разрывы NaN)
+                seg = seg[np.isfinite(seg).all(1)]
+                if len(seg) >= 2:
+                    out.append((p, seg))
         return out
 
     # ---- pyvista ----
@@ -329,14 +339,19 @@ class Scene:
             faces = np.hstack([np.full((len(part["F"]), 1), 3), part["F"]]).ravel()
             pl.add_mesh(pv.PolyData(part["V"], faces), color=part["color"], show_edges=False,
                         opacity=opacity if part["opacity"] is None else part["opacity"], label=lab)
+        named = set()
         for p, pts in self._polylines():
             if len(pts) < 2:
                 continue
             line = pv.lines_from_points(pts)
+            lab_p = f"P{p}" if p < 8 and p not in named else None       # подпись — у первой ломаной частицы
             pl.add_mesh(line, color=PARTICLE_COLORS[p % len(PARTICLE_COLORS)], line_width=beam_width,
-                        label=f"P{p}" if p < 8 else None)          # шрифт VTK без кириллицы
+                        label=lab_p)                                    # шрифт VTK без кириллицы
+            if lab_p:
+                named.add(p)
         pl.add_axes()
-        pl.add_legend(bcolor="white", size=(0.16, 0.22))
+        if self.boxes or named or any(lab for lab in legend):   # пустая сцена: легенда без подписей — ошибка pyvista
+            pl.add_legend(bcolor="white", size=(0.16, 0.22))
         return pl
 
     def show(self, **kw):
@@ -397,7 +412,7 @@ class Scene:
                                     hoverinfo="text", flatshading=True))
         if self.states is not None:
             for p in range(self.states.shape[0]):
-                P, lab = self._particle_path(p)
+                P, lab = self._particle_path(p, gaps=True)        # NaN-точка рвёт линию plotly между проходами
                 txt = [f"оборот {t + 1}, {nm}" + (f"<br>x = {z[0] * 1e3:.4g} мм, px = {z[1] * 1e3:.4g} мрад<br>"
                                                   f"y = {z[2] * 1e3:.4g} мм, py = {z[3] * 1e3:.4g} мрад"
                                                   if z is not None else "") for t, nm, z in lab]

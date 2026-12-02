@@ -65,6 +65,16 @@ def _frames(ring):
     ax = np.array([m.fr_out[1] for m in M] + [ring.plane.fr_in[1]], float)
     u = np.array([m.fr_out[2] for m in M] + [ring.plane.fr_in[2]], float)
     v = np.array([m.fr_out[3] for m in M] + [ring.plane.fr_in[3]], float)
+    # строки track_elements/track_bpm у CppRing — в ОПОРНОЙ рамке (проектный крен ψ снят: x' = c·x − s·y,
+    # y' = s·x + c·y), поэтому и орты строк — опорные: u' = c·u − s·v, v' = s·u + c·v. Без крена — как было.
+    psi = np.zeros(len(M) + 1)
+    rt = getattr(ring, "row_tilt", None)
+    if rt is not None and len(rt) == len(M):
+        psi[:len(M)] = np.asarray(rt, float)
+        psi[len(M)] = float(getattr(ring, "end_tilt", 0.0) or 0.0)
+    if np.any(psi):
+        c, s_ = np.cos(psi)[:, None], np.sin(psi)[:, None]
+        u, v = c * u - s_ * v, s_ * u + c * v
     st = tuple(np.asarray(ring.plane.fr_out[q], float) for q in (1, 2, 3))
     s_mid = ax_in + ax
     return ax, u, v, st, s_mid / np.linalg.norm(s_mid, axis=1, keepdims=True)
@@ -251,7 +261,10 @@ class SpinRing:
         w, vec = np.linalg.eig(R)
         i = int(np.argmin(np.abs(w - 1.0)))
         n0 = np.real(vec[:, i]); n0 /= np.linalg.norm(n0)
-        if n0[1] < 0:
+        # знак: вертикальная компонента > 0; у горизонтальной n0 (кольцо в вертикальной плоскости) она — шум,
+        # тогда положительной делается наибольшая по модулю компонента
+        k_sign = 1 if abs(n0[1]) >= 1e-6 else int(np.argmax(np.abs(n0)))
+        if n0[k_sign] < 0:
             n0 = -n0
         m0 = np.array([1.0, 0.0, 0.0]) - n0[0] * n0
         if np.linalg.norm(m0) < 1e-6:

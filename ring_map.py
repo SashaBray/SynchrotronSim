@@ -237,26 +237,62 @@ def _csbend_fields(da, X, Y, b1, b2, b3, h):
     return Fx, Fy
 
 
-def field_sector(da, h, b1, b2, b3):
-    """Векторное поле секторного тела ядра (порт CSBEND): точный криволинейный дрейф + кик поля."""
+def _mpoly(da, mp, X, Y):
+    """S = Σ (Bₙ + i·Aₙ)(X + iY)ⁿ Горнером над рядами (Element::mpoly); mp = (B, A) — прекэш mpB/mpA."""
+    B, A = mp
+    N = len(B) - 1
+    re, im = da.const(B[N]), da.const(A[N])
+    for n in range(N - 1, -1, -1):
+        re, im = (da.mul(re, X) - da.mul(im, Y) + da.const(B[n]),
+                  da.mul(im, X) + da.mul(re, Y) + da.const(A[n]))
+    return re, im
+
+
+def _extra_force(da, X, Y, ks, mp):
+    """Сила сверх нормальных k1…k3: скью-квадруполь ks и полином мультиполей (Δpx = −ks·y − Re S,
+    Δpy = −ks·x + Im S на единицу длины, как кик-тело ядра). Возврат (fx, fy) или None."""
+    if not ks and not mp:
+        return None
+    fx, fy = -ks * Y, -ks * X
+    if mp:
+        re, im = _mpoly(da, mp, X, Y)
+        fx, fy = fx - re, fy + im
+    return fx, fy
+
+
+def field_sector(da, h, b1, b2, b3, ks=0.0, mp=None):
+    """Векторное поле секторного тела ядра (порт CSBEND): точный криволинейный дрейф + кик поля.
+    ks, mp — скью-квадруполь и полином мультиполей с множителем кривизны 1 + h·x (как _body_sector_symplectic)."""
     X, QX, Y, QY, T, D = da.identity()
     one = da.const(1.0) + D
     ps = da.sqrt(da.mul(one, one) - da.mul(QX, QX) - da.mul(QY, QY))
     ips = da.inv(ps)
     hx = da.const(1.0) + h * X
     Fx, Fy = _csbend_fields(da, X, Y, b1, b2, b3, h)
-    return [da.mul(hx, da.mul(QX, ips)), h * ps - h * da.mul(hx, Fy), da.mul(hx, da.mul(QY, ips)),
-            h * da.mul(hx, Fx), da.mul(hx, da.mul(one, ips)), da.const(0.0)]
+    fpx, fpy = h * ps - h * da.mul(hx, Fy), h * da.mul(hx, Fx)
+    ex = _extra_force(da, X, Y, ks, mp)
+    if ex is not None:
+        fpx, fpy = fpx + da.mul(hx, ex[0]), fpy + da.mul(hx, ex[1])
+    return [da.mul(hx, da.mul(QX, ips)), fpx, da.mul(hx, da.mul(QY, ips)),
+            fpy, da.mul(hx, da.mul(one, ips)), da.const(0.0)]
 
 
-def field_multipole(da, k1, k1v, k2, k3):
-    """Векторное поле прямого мультиполя ядра (KQUAD/KSEXT/KOCT): точный дрейф + сила."""
+def field_multipole(da, k1, k1v, k2, k3, ks=0.0, cx=0.0, cy=0.0, mp=None):
+    """Векторное поле прямого мультиполя ядра (KQUAD/KSEXT/KOCT): точный дрейф + сила. ks — скью-квадруполь,
+    cx, cy — постоянная сила на единицу длины (θ0 прямого элемента и кик коррекции, распределённо), mp — полином."""
     X, QX, Y, QY, T, D = da.identity()
     one = da.const(1.0) + D
     ips = da.inv(da.sqrt(da.mul(one, one) - da.mul(QX, QX) - da.mul(QY, QY)))
     x2, y2 = da.mul(X, X), da.mul(Y, Y)
     fpx = -k1 * X - 0.5 * k2 * (x2 - y2) - (k3 / 6.0) * (da.mul(x2, X) - 3.0 * da.mul(X, y2))
     fpy = k1v * Y + k2 * da.mul(X, Y) + (k3 / 6.0) * (3.0 * da.mul(x2, Y) - da.mul(y2, Y))
+    ex = _extra_force(da, X, Y, ks, mp)
+    if ex is not None:
+        fpx, fpy = fpx + ex[0], fpy + ex[1]
+    if cx:
+        fpx = fpx + da.const(cx)
+    if cy:
+        fpy = fpy + da.const(cy)
     return [da.mul(QX, ips), fpx, da.mul(QY, ips), fpy, da.mul(one, ips), da.const(0.0)]
 
 
@@ -267,7 +303,7 @@ def flow(da, f, L):
     return [E @ da.var(v) for v in range(da.nv)]
 
 
-def sector_slices(da, L, h, b1, b2, b3, nsl, dk):
+def sector_slices(da, L, h, b1, b2, b3, nsl, dk, ks=0.0, mp=None):
     """Тело секторного изгиба СРЕЗОВЫМ интегратором ядра (body_sector без излучения и краёв: nsl срезов,
     схема Йошиды dk = (доли дрейфа, доли кика)) над рядами — коэффициенты = точные производные отображения
     интегратора. Опорная частица при конечных срезах с дуги сходит: у ряда есть свободный член."""
@@ -301,11 +337,27 @@ def sector_slices(da, L, h, b1, b2, b3, nsl, dk):
             hx = da.const(1.0) + h * X
             QX = QX - (ds * h) * da.mul(hx, Fy)
             QY = QY + (ds * h) * da.mul(hx, Fx)
+            ex = _extra_force(da, X, Y, ks, mp)                       # скью ks и полином (× (1 + X/ρ))
+            if ex is not None:
+                QX = QX + ds * da.mul(hx, ex[0])
+                QY = QY + ds * da.mul(hx, ex[1])
     return [X, QX, Y, QY, T + dist, DP]
 
 
-def multipole_slices(da, L, k1, k1v, k2, k3, nsl, dk):
-    """Тело прямого мультиполя СРЕЗОВЫМ интегратором ядра (body_kick: дрейф по слопу + кик, схема Йошиды)."""
+def kicker_slices(da, L, cx, cy, nsl):
+    """Корректор («ящик», body_kicker): nsl раз дрейф(ds/2) → кик θ/nsl → дрейф(ds/2); cx, cy — полный кик."""
+    st = da.identity()
+    ds = L / nsl
+    for _ in range(nsl):
+        st = drift(da, st, ds / 2.0)
+        st = [st[0], st[1] + da.const(cx / nsl), st[2], st[3] + da.const(cy / nsl), st[4], st[5]]
+        st = drift(da, st, ds / 2.0)
+    return st
+
+
+def multipole_slices(da, L, k1, k1v, k2, k3, nsl, dk, ks=0.0, cx=0.0, cy=0.0, mp=None):
+    """Тело прямого мультиполя СРЕЗОВЫМ интегратором ядра (body_kick: дрейф по слопу + кик, схема Йошиды).
+    ks, cx, cy, mp — как у field_multipole."""
     dfrac, kfrac = dk
     ds = L / nsl
     st = da.identity()
@@ -319,6 +371,13 @@ def multipole_slices(da, L, k1, k1v, k2, k3, nsl, dk):
             x2, y2 = da.mul(x, x), da.mul(y, y)
             px = px + kf * (-k1 * x - 0.5 * k2 * (x2 - y2) - (k3 / 6.0) * (da.mul(x2, x) - 3.0 * da.mul(x, y2)))
             py = py + kf * (k1v * y + k2 * da.mul(x, y) + (k3 / 6.0) * (3.0 * da.mul(x2, y) - da.mul(y2, y)))
+            ex = _extra_force(da, x, y, ks, mp)
+            if ex is not None:
+                px, py = px + kf * ex[0], py + kf * ex[1]
+            if cx:
+                px = px + da.const(kf * cx)
+            if cy:
+                py = py + da.const(kf * cy)
             st = [x, px, y, py, t, d]
     return st
 
@@ -357,53 +416,101 @@ class RingMap:
         """Ряды тела магнита (кэш по параметрам: одинаковые магниты считаются один раз)."""
         L = float(m.Leff)
         sl = None if self.slices is None else self._slicing(m)
+        ks = float(getattr(m, "ks", 0.0) or 0.0)
+        mp = ((tuple(m.mpB), tuple(m.mpA)) if getattr(m, "mp_on", False) else None)
         if getattr(m, "sector", False):
             rho0 = -L / m.theta0; h = 1.0 / rho0
-            key = ("s", L, h, m.k1, m.k2, m.k3, sl)
+            key = ("s", L, h, m.k1, m.k2, m.k3, ks, mp, sl)
             if key not in self._body:
                 b = (m.k1 * rho0, m.k2 * rho0, m.k3 * rho0)
-                self._body[key] = (flow(self.da, field_sector(self.da, h, *b), L) if sl is None
-                                   else sector_slices(self.da, L, h, *b, *sl))
+                self._body[key] = (flow(self.da, field_sector(self.da, h, *b, ks=ks, mp=mp), L) if sl is None
+                                   else sector_slices(self.da, L, h, *b, *sl, ks=ks, mp=mp))
             return self._body[key]
-        key = ("k", L, m.k1, m.k1v, m.k2, m.k3, sl)
+        # кик-тело: θ0 прямого элемента и кик коррекции hkick/vkick — постоянная сила по длине (как body_kick)
+        cx = (float(m.theta0 or 0.0) + float(getattr(m, "hkick", 0.0) or 0.0)) / L
+        cy = float(getattr(m, "vkick", 0.0) or 0.0) / L
+        key = ("k", L, m.k1, m.k1v, m.k2, m.k3, ks, cx, cy, mp, sl)
         if key not in self._body:
-            self._body[key] = (flow(self.da, field_multipole(self.da, m.k1, m.k1v, m.k2, m.k3), L) if sl is None
-                               else multipole_slices(self.da, L, m.k1, m.k1v, m.k2, m.k3, *sl))
+            self._body[key] = (flow(self.da, field_multipole(self.da, m.k1, m.k1v, m.k2, m.k3, ks, cx, cy, mp), L)
+                               if sl is None
+                               else multipole_slices(self.da, L, m.k1, m.k1v, m.k2, m.k3, *sl, ks=ks, cx=cx, cy=cy,
+                                                     mp=mp))
         return self._body[key]
+
+    def _kicker_map(self, m):
+        """Корректор («ящик», body_kicker): θ0 (у Python-кольца ring_cpp в нём уже hkick) и vkick — распределённо."""
+        L = float(m.Leff)
+        cx, cy = float(m.theta0 or 0.0), float(getattr(m, "vkick", 0.0) or 0.0)
+        nsl = int(getattr(m, "nsl", 0) or 40) if self.slices == "ring" else (
+            None if self.slices is None else int(self.slices))
+        key = ("b", L, cx, cy, nsl)
+        if key not in self._body:
+            self._body[key] = (flow(self.da, field_multipole(self.da, 0.0, 0.0, 0.0, 0.0, 0.0, cx / L, cy / L), L)
+                               if nsl is None else kicker_slices(self.da, L, cx, cy, nsl))
+        return self._body[key]
+
+    def _warn_unsupported(self):
+        """Предупреждение один раз на кольцо: грани изгибов 2-го порядка (edge_order = 2) рядами не разложены —
+        линейная часть верна (совпадает с гранью 1-го порядка), нелинейные члены граней — как у edge_order = 1."""
+        r = self.ring
+        eo = int(getattr(r, "edge_order", 1) or 1)
+        if eo < 2:
+            eo = max([int(getattr(m, "edge_order", 1) or 1) for m in r.mags if getattr(m, "sector", False)] or [1])
+        if eo >= 2:
+            import warnings
+            warnings.warn("ring_map: грани изгибов 2-го порядка (edge_order=2) не разложены — нелинейные члены граней "
+                          "взяты как у edge_order=1 (линейная часть верна)", stacklevel=3)
+
+    def _kick_out(self, st, m):
+        """Кик коррекции hkick/vkick на выходе тела (изгиб и тела со своей физикой — Element::withKick C++);
+        нулевые кики — ряды не трогаются (бит-в-бит прежнее)."""
+        hk, vk = float(getattr(m, "hkick", 0.0) or 0.0), float(getattr(m, "vkick", 0.0) or 0.0)
+        if not (hk or vk):
+            return st
+        x, px, y, py, t, d = st
+        return [x, px + self.da.const(hk), y, py + self.da.const(vk), t, d]
 
     def element(self, st, m):
         da = self.da
         if getattr(m, "mat", None) is not None:
-            return self._matrix(st, m)
+            return self._kick_out(self._matrix(st, m), m)
         if getattr(m, "sol_ks", 0.0):
-            return self._solenoid(st, m)
+            return self._kick_out(self._solenoid(st, m), m)
         if getattr(m, "bb6", None) is not None:
             raise ValueError("ring_map: 6D встречный пучок (буст + срезы) рядами не разлагается — используйте трекинг "
                              "(ra.one_turn_matrix) или ring_matrix")
         if getattr(m, "lens", None) is not None:
-            return self._lens(st, m)
+            return self._kick_out(self._lens(st, m), m)
         if getattr(m, "esep", None) is not None:        # сепаратор — точное решение рядами
             import lens_field as lf
             Ex, Ey, E0 = m.esep
-            return lf.esep_track(st, Ex, Ey, float(m.Leff), E0, ops=da)
+            return self._kick_out(lf.esep_track(st, Ex, Ey, float(m.Leff), E0, ops=da), m)
         f = float(getattr(m, "matter_f", 1.0))
         if f != 1.0:                                    # вещество — Element::body_matter без шума
             x, px, y, py, t, d = drift(da, st, float(m.Leff))
-            return [x, f * px, y, f * py, t, f * d + da.const(f - 1.0)]
+            return self._kick_out([x, f * px, y, f * py, t, f * d + da.const(f - 1.0)], m)
         if getattr(m, "mp_on", False) and float(m.Leff) == 0.0:
             return self._thin(st, m)
         if getattr(m, "sector", False):
             rinv = getattr(m, "rinv", 0.0)
             st = edge(st, m.kEdge1, da, getattr(m, "edge1", 0.0), getattr(m, "psi1", 0.0), rinv)
             st = da.compose(self._body_map(m), st)
-            return edge(st, m.kEdge2, da, getattr(m, "edge2", 0.0), getattr(m, "psi2", 0.0), rinv)
+            st = edge(st, m.kEdge2, da, getattr(m, "edge2", 0.0), getattr(m, "psi2", 0.0), rinv)
+            return self._kick_out(st, m)                # кик изгиба — на выходе тела, как в ядре
         if getattr(m, "kick_sector", False):
             fr = int(getattr(m, "qfringe", 0) or 0) if m.k1 else 0
             if fr & 1:
                 st = self._qfringe(st, m.k1, 1.0)
             st = da.compose(self._body_map(m), st)
             return self._qfringe(st, m.k1, -1.0) if fr & 2 else st
-        return drift(da, st, float(m.Leff))
+        L = float(m.Leff)
+        th, vk = float(getattr(m, "theta0", 0.0) or 0.0), float(getattr(m, "vkick", 0.0) or 0.0)
+        if th or vk:                                    # корректор («ящик»): кик распределён по длине
+            if L == 0.0:
+                x, px, y, py, t, d = st
+                return [x, px + da.const(th), y, py + da.const(vk), t, d]
+            return da.compose(self._kicker_map(m), st)
+        return drift(da, st, L)
 
     # ---- новые тела (ядро: src/matrix_core.h) ----
     def _one_plus(self, d):
@@ -544,12 +651,16 @@ class RingMap:
         """Ряды отображения оборота: плоскость → стык → магнит → … → стык → плоскость."""
         r, da = self.ring, self.da
         st = state or da.identity()
+        if not getattr(self, "_warned", False):
+            self._warned = True
+            self._warn_unsupported()
         prev = r.plane
         for m in r.mags:
             st = junction(da, st, prev.fr_out, m.fr_in, getattr(m, "same_plane_as_prev", False))
             st = self.element(st, m)
             prev = m
-        return junction(da, st, prev.fr_out, r.plane.fr_in, False)
+        import ring_matrix as rm                        # открытая линия — до финиша, кольцо — снова плоскость старта
+        return junction(da, st, prev.fr_out, rm._finish(r).fr_in, False)
 
     # ---- производные показатели
     def closed_orbit_series(self, M):

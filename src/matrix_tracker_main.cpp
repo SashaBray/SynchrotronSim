@@ -78,7 +78,13 @@ static int runElement(int argc, char* argv[]) {
     // необязательный хвост [lf1 lf2] — длины зоны спада торцов L_f (фриндж HGAP/FINT), м
     double lf1 = (argc >= 22) ? std::stod(argv[20]) : 0.0, lf2 = (argc >= 22) ? std::stod(argv[21]) : 0.0;
     // nsl_box = nsl: «ящик» корректора режет на те же N, что box-тело Python (n_slices строки) — паритет теста
-    mc::Element el = mc::Element::make(kind, Leff, B, G, Gv, S, O, e1, e2, nsl, design, sr, 4, false, nsl, lf1, lf2);
+    mc::Element el;
+    try {                                       // make бросает на недопустимом элементе (nsl < 1, mat_G/S/O при L = 0)
+        el = mc::Element::make(kind, Leff, B, G, Gv, S, O, e1, e2, nsl, design, sr, 4, false, nsl, lf1, lf2);
+    } catch (const std::exception& e) {
+        std::printf("ERR %s\n", e.what());
+        return 1;
+    }
     try {
         printState(el.body(st));
     } catch (const mc::ParticleLost&) {
@@ -107,7 +113,12 @@ static int runServe() {
             std::printf("ERR parse\n"); std::fflush(stdout); continue;
         }
         double sL = Leff / M;                                       // длина суб-среза (как build_matrix_magnet L/M)
-        mc::Element sub = mc::Element::make(kind, sL, B, G, Gv, S, O, e1, e2, nsl, design, srI != 0);
+        mc::Element sub;
+        try {                                                       // недопустимый элемент — ответ ERR, сервер жив
+            sub = mc::Element::make(kind, sL, B, G, Gv, S, O, e1, e2, nsl, design, srI != 0);
+        } catch (const std::exception& e) {
+            std::printf("ERR %s\n", e.what()); std::fflush(stdout); continue;
+        }
         std::vector<std::pair<double, double>> probes(nprobe);
         for (int i = 0; i < nprobe; ++i) is >> probes[i].first >> probes[i].second;
         const int nsub = 8;                                         // подшаги дрейфа (track_matrix drift_rec n=8)

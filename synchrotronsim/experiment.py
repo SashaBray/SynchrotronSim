@@ -280,7 +280,9 @@ class Experiment:
         """Текстовая форма TOML (без потерь: from_toml(to_toml()) ≡ опыт). path — записать в файл и вернуть путь,
         иначе — вернуть текст."""
         from .textform import dumps
-        text = dumps(self.to_dict(), header=self.TOML_HEADER, keep_none=("plant.kwargs", "noise", "drive_profile"))
+        text = dumps(self.to_dict(), header=self.TOML_HEADER,       # свободные словари: None значим (kernel:
+                     keep_none=("plant.kwargs", "noise", "drive_profile",   # apertures = None — «без камер»)
+                                "kernel", "beam", "setup", "program", "loops.params"))
         if path is None:
             return text
         with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -431,15 +433,15 @@ class Experiment:
             from .store import open_store
             ref = self.machine_ref()
             machine = open_store(root=root).get("machine", ref.id, ref.rev or None)
+        import copy
         m = machine
         devs = set(m.devices)
-        exp = self
+        exp = copy.copy(self)
+        exp.machine_file = ""                                    # машина пакета — machine.ssd, а не файл рядом с опытом
         ms = self.model_set()
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             if ms is not None:                                   # 3D-модели: набор + сетки в models/
-                import copy
                 import tempfile
-                exp = copy.copy(self)
                 with tempfile.TemporaryDirectory(prefix="ss_models_") as tmp:
                     ms.pack(tmp, sub="models").save(os.path.join(tmp, "models", "models.toml"))
                     for fn in sorted(os.listdir(os.path.join(tmp, "models"))):

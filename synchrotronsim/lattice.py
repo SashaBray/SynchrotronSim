@@ -61,6 +61,7 @@ X0_M = {"Be": 0.3528, "C": 0.1932, "Al": 0.08897, "Si": 0.0937, "Ti": 0.0356, "F
         "air": 303.9}
 _FRINGE = {False: 0, None: 0, True: 3, "entry": 1, "exit": 2, "both": 3}
 NOT_MAGNETS = ("drift", "cavity", "srot")      # не становятся магнитами Machine (srot — поворот рамки, геометрия)
+_NO_MERGE = ("matrix", "matter", "lens", "esep", "kickmap")   # их нельзя склеить в один магнит (действие не сумма)
 TILT_SIGN = 1.0           # roll ядра = TILT_SIGN·TILT: квадруполь с TILT = π/4 ⇒ J₁ = −K₁ (сверено с MAD-X, тест)
 
 
@@ -806,6 +807,7 @@ class Lattice:
         if with_tilt:                                   # проектный крен — отдельным столбцом (строки — в опорной рамке)
             lc_head = lc_head + ["tilt"]
         iid = 0
+        last = None                                     # (ключ склейки x, y, z, вид; элемент; параметры) прошлой строки
         iid_of: Dict[int, int] = {}                     # индекс элемента в self.elements → instance_id
         geo: Dict[int, Pose] = {}                       # индекс → поза
         for k_el, ps in enumerate(self.survey()):
@@ -817,7 +819,14 @@ class Lattice:
                 opt = lambda v: "" if v is None else f(v)
                 pos = ([f(xc), f(yc), "0.0", f(math.cos(yaw)), f(math.sin(yaw)), "0.0"] if ps.planar else
                        [*(f(c) for c in ps.center), *(f(c) for c in ps.axis)])
-                cav.append([f"{e.name}_{len(cav) + 1}", lid, *pos, "", e.name,
+                cid = getattr(e, "_cav_id", None)          # id готовой машины (from_machine) — как есть, если свободен
+                used = {r[0] for r in cav}
+                if not cid or cid in used:
+                    k_c = len(cav) + 1
+                    while f"{e.name}_{k_c}" in used:
+                        k_c += 1
+                    cid = f"{e.name}_{k_c}"
+                cav.append([cid, lid, *pos, "", e.name,
                             f(e.volt_mv) if e.cav_own else "", opt(e.phase_deg) if e.cav_own else "",
                             opt(e.harmonic) if e.cav_own else ""])
                 cav[-1].append((e.volt_mv, e.cav_own))  # временно: доля считается ниже (среди общих)
@@ -868,6 +877,18 @@ class Lattice:
             if e.fringe:
                 prm["fringe"] = float(e.fringe)
             prm.update(e.params)
+            mkey = (lc[-1][3], lc[-1][4], lc[-1][5], kind)
+            if last is not None and mkey == last[0]:       # склейка с предыдущим (как обмотки, Repository._elements)
+                pe, pprm = last[1], last[2]
+                why = ("матрица/вещество/линза/сепаратор/кик-карта не складываются" if kind in _NO_MERGE else
+                       "разные камеры" if pe.aperture != e.aperture else
+                       "разный крен TILT" if pe.tilt != e.tilt else
+                       "кик-карта" if (pe.kickmap is not None or e.kickmap is not None) else
+                       "разные параметры элемента" if pprm != prm else None)
+                if why:
+                    raise ValueError(f"{pe.name} и {e.name}: элементы нулевой длины одного вида в одной точке "
+                                     f"склеиваются в один магнит (как обмотки), а {why} — разнесите их дрейфом")
+            last = (mkey, e, dict(prm))
             for key, v in prm.items():
                 prm_rows.append([lid, str(iid), key, f(v)])
             cn.append([lid, str(iid), e.dev, str(iid - 1) if iid > 1 else "", ""])
@@ -946,6 +967,11 @@ class Lattice:
                                          "dist_m", "extract_mrad", "los_h_mrad", "los_v_mrad", "tilt_h_mrad",
                                          "tilt_v_mrad", "roll_mrad"],
                               "rows": [self._screen_row(sc, groups, iid_of, geo, lid) for sc in self.screens]}
+        from .machines import COLUMNS as M_COLS, _PROBES   # паспорт (энергия, ВЧ, порталы линии) — строка machines:
+        ps = self.passport()                                # без неё write_tables → open_db давали машину без паспорта
+        out["machines"] = {"header": list(M_COLS), "rows": [[
+            lid, ps["label"], f(ps["energy_mev"]), f(ps["rf"][0]), str(int(ps["rf"][1])), str(int(ps["superperiods"]))]
+            + [f(ps[k]) if k in ps else "" for k in _PROBES]]}
         return out
 
     def _groups(self, iid_of, geo, lid):
@@ -1130,8 +1156,27 @@ class Lattice:
         return from_machine(machine, name=name, nsl=nsl)
 
     def magnets(self) -> List[Element]:
-        """Элементы, ставшие магнитами Machine (без дрейфов и резонаторов): индекс j — номер элемента ядра."""
+        """Элементы, ставшие строками Machine (без дрейфов и резонаторов). Номер элемента ядра j — индекс в
+        machine_members() (элементы нулевой длины одного вида в одной точке склеиваются в один магнит)."""
         return [e for e in self.elements if e.kind not in NOT_MAGNETS]
+
+    def machine_members(self) -> List[List[Element]]:
+        """Элементы решётки по магнитам Machine (индекс — номер элемента ядра j): подряд идущие элементы нулевой
+        длины одного вида в одной точке (тот же текст x, y, z строк tables()) — один магнит, как обмотки."""
+        f = lambda v: repr(float(v))
+        out, last = [], None
+        for ps in self.survey():
+            e = ps.element
+            if e.kind in NOT_MAGNETS:
+                continue
+            kind = "dq" if (e.kind == "dipole" and e.k1) else e.kind
+            key = (f(ps.center[0]), f(ps.center[1]), "0.0" if ps.planar else f(ps.center[2]), kind)
+            if key == last:
+                out[-1].append(e)
+            else:
+                out.append([e])
+            last = key
+        return out
 
     def apply_match(self, result, deltas: Optional[Dict[str, float]] = None) -> "Lattice":
         """Перенести найденные подгонкой (`synchrotronsim.match`) приращения в элементы решётки. Ручки —
@@ -1141,13 +1186,14 @@ class Lattice:
         import re as _re
         d = dict(deltas if deltas is not None else result.deltas)
         mags = self.magnets()
+        members = self.machine_members()                   # #j — номер элемента ядра (с учётом склейки)
         for name, dv in d.items():
             m = _re.fullmatch(r"element\.(.+)\.([A-Za-z_]\w*)", name)
             if not m:
                 raise ValueError(f"ручка {name}: в решётку переносятся только element.<тип|#j>.<атр>")
             sel, attr = m.group(1), m.group(2)
             if sel.startswith("#"):
-                targets = [mags[int(sel[1:])]]
+                targets = [members[int(sel[1:])][0]]      # склеенный магнит — сила суммарная: Δ первому
             else:
                 targets = list({id(e): e for e in mags if e.dev == sel}.values())
                 if not targets:
@@ -1192,6 +1238,41 @@ _KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", 
             "marker": "marker"}
 
 
+def _bend_angles_from_rows(machine) -> Dict[int, float]:
+    """Углы изгибов ПО ГЕОМЕТРИИ строк плоской машины (yaw центров ящиков): yaw_{j+1} − yaw_j = −(α_j + α_{j+1})/2,
+    у прямых элементов α = 0 (дрейфы между ними прямые). {j: α} — где угол определён (цепочка изгибов опирается на
+    прямой элемент); неплоская машина (наклоны, крен изгиба, проектный крен) — {}. Нужно, чтобы отличить угол от
+    статического кика диполя (оба входят в mat_B)."""
+    import numpy as np
+    E = machine.elements
+    n = len(E)
+    bend = [str(E.kind[j]) in ("dipole", "dq") and float(E.eff_length[j]) > 0 for j in range(n)]
+    tl = getattr(machine, "tilts", None)
+    if not any(bend) or (tl is not None and np.any(np.asarray(tl, float) != 0.0)):
+        return {}
+    if np.any(np.abs(np.asarray(E.pitch, float)) > 1e-12) or np.any(np.abs(np.asarray(E.z, float)) > 1e-9):
+        return {}
+    if any(bend[j] and abs(float(E.roll[j])) > 1e-12 for j in range(n)):
+        return {}
+    yaw = np.asarray(E.yaw, float)
+    meta = getattr(machine, "meta", None)
+    ring = not (meta is not None and meta.is_line)
+
+    def dyaw(a, b):
+        d = float(yaw[b] - yaw[a])
+        return math.atan2(math.sin(d), math.cos(d))
+    al: List[Optional[float]] = [None if bend[j] else 0.0 for j in range(n)]
+    for _ in range(2):                                     # вперёд (кольцо — с переходом через конец)
+        for j in range(n):
+            p = j - 1 if j > 0 else (n - 1 if ring else None)
+            if al[j] is None and p is not None and al[p] is not None:
+                al[j] = -2.0 * dyaw(p, j) - al[p]
+    for j in range(n - 2, -1, -1):                         # назад (линия, начинающаяся изгибами)
+        if al[j] is None and al[j + 1] is not None:
+            al[j] = -2.0 * dyaw(j, j + 1) - al[j + 1]
+    return {j: float(al[j]) for j in range(n) if bend[j] and al[j] is not None}
+
+
 def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice":
     """Машина (решётка БД, конструктора, документ .ssmachine) → решётка конструктора: элементы с силами MAD-X
     (K = QP·поле, угол изгиба = −QP·mat_B·L, грани −edge, фриндж, крен roll = TILT, мультиполи и скью — knl/ksl),
@@ -1221,7 +1302,26 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         tilts = machine.element_tilts() if getattr(machine, "tilts", None) is not None else None
         pdicts = machine.element_param_dicts() if hasattr(machine, "element_param_dicts") else [{}] * len(E)
         jumps = ring.frame_rolls() if tilts is not None else None   # плоскости поворота: скачок перед элементом j
+        geo_ang = _bend_angles_from_rows(machine)          # углы изгибов по геометрии строк (плоская машина)
         gaps = [float(s_in[0])] + [float(s_in[j] - s_out[j - 1]) for j in range(1, n)] + [C - float(s_out[-1])]
+        kicked = {}                                        # изгиб с киком в mat_B: рамки ядра — по θ0 (угол + кик),
+        for j, a in geo_ang.items():                       # концы дуги — по углу геометрии строк (плоская машина)
+            Lj = float(E.eff_length[j])
+            if abs(a + QP * float(E.mat_B[j]) * Lj) > 1e-9:
+                yw, t2 = float(E.yaw[j]), -a / 2.0
+                c = np.array([float(E.x[j]), float(E.y[j]), 0.0])
+                O = c + (Lj / -a) * np.array([-math.sin(yw), math.cos(yw), 0.0])
+                rz = lambda w, t: np.array([w[0] * math.cos(t) - w[1] * math.sin(t),
+                                            w[0] * math.sin(t) + w[1] * math.cos(t), 0.0])
+                kicked[j] = (O + rz(c - O, -t2), O + rz(c - O, t2))
+        if kicked:                                         # промежутки у таких изгибов — по истинным концам дуги
+            p_in = lambda j: kicked[j][0] if j in kicked else np.asarray(D["fr_in"][j][0], float)
+            p_out = lambda j: kicked[j][1] if j in kicked else np.asarray(D["fr_out"][j][0], float)
+            for g in range(n + 1):
+                if g in kicked or (g - 1) in kicked:
+                    A = np.asarray(D["plane_fr_out"][0], float) if g == 0 else p_out(g - 1)
+                    B = p_in(g) if g < n else np.asarray(D.get("finish_fr_in", D["plane_fr_in"])[0], float)
+                    gaps[g] = float(np.linalg.norm(B - A))
         cav_at: Dict[int, list] = {}                      # промежуток g (перед элементом g; n — хвост) → резонаторы
         volt = float(inf["rf"][0])
         for c in machine.cavities:
@@ -1257,6 +1357,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                                                              else float(c.volt_share) * volt),
                                   phase_deg=c.phase_deg if own else None, harmonic=c.harmonic if own else None,
                                   own=own, crab_deg=getattr(c, "crab_deg", None)))
+                out[-1]._cav_id = str(c.cavity_id)            # tables() сохранит id (без суффикса _N: RF_1 ≠ RF_1_1)
                 pos = u * Lg
             if Lg - pos > 1e-12:
                 out.append(Drift(Lg - pos))
@@ -1293,6 +1394,10 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                     ksl[k_] = QP * v
             if kind == "dipole":
                 kw["angle"] = -QP * matB * L if L > 0 else 0.0
+                a_geo = geo_ang.get(j)                     # mat_B = изгиб + статический кик: угол — по геометрии
+                if a_geo is not None and abs(a_geo - kw["angle"]) > 1e-9:   # строк, остаток θ0 — кик hkick
+                    kw["hkick"] = QP * matB * L + a_geo    # θ0 = −угол + hkick
+                    kw["angle"] = a_geo
             elif matB:
                 kw["hkick"] = QP * matB * L if L > 0 else QP * matB
             if kind in ("kicker",) and 0 in knl:
@@ -1353,10 +1458,39 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             else:
                 lat.set_aperture(r.match, r.shape, r.ax, r.ay, r.dx, r.dy)
         for g in getattr(machine, "groups", ()) or ():     # опоры (girder) — снова опорами
-            if str(getattr(g, "kind", "")) == "girder":
-                ks = sorted({el_of_j[j_of[i]] for i in g.instance_ids if i in j_of and j_of[i] in el_of_j})
+            gk = str(getattr(g, "kind", "") or "undulator")
+            ks = sorted({el_of_j[j_of[i]] for i in g.instance_ids if i in j_of and j_of[i] in el_of_j})
+            if gk == "girder":
                 if ks:
                     lat.add_girder(ks, name=g.group_id)
+            elif gk == "undulator" and ks:                 # ондулятор — group у его полюсов (und_NN, как прежде)
+                for k in ks:
+                    out[k].group = str(g.group_id)
+            else:
+                lat.report[f"группа {g.group_id} вида {gk} — не переносится"] = 1
+        iid_new, cnt = {}, 0                               # индекс в out → instance_id, который даст tables()
+        for k, e in enumerate(out):
+            if e.kind not in NOT_MAGNETS:
+                cnt += 1
+                iid_new[k] = cnt
+        for sc in getattr(machine, "screens", ()) or ():   # экраны: ондулятор — по группе, изгиб — по новому id
+            src = str(sc.source_ref)
+            if sc.mode == "bend":
+                j = j_of.get(src)
+                if j is None or j not in el_of_j:
+                    lat.report[f"экран {sc.screen_id}: нет изгиба {src} — не перенесён"] = 1
+                    continue
+                src = str(iid_new[el_of_j[j]])
+            lat.screen(sc.screen_id, src, float(sc.dist), width_mm=float(sc.width) * 1e3,
+                       height_mm=float(sc.height) * 1e3, mode=sc.mode,
+                       extract_mrad=float(sc.extract) * 1e3 if sc.mode == "bend" else None,
+                       los_h_mrad=float(sc.los_h) * 1e3, los_v_mrad=float(sc.los_v) * 1e3,
+                       tilt_h_mrad=float(sc.tilt_h) * 1e3, tilt_v_mrad=float(sc.tilt_v) * 1e3,
+                       roll_mrad=float(sc.roll) * 1e3)
+        for what, items in (("датчики BPM (bpm_config)", getattr(machine, "bpms", ())),
+                            ("импульсные кикеры (pulsed_kickers)", getattr(machine, "kickers", ()))):
+            if items:                                      # в конструкторе их нет — честно в report
+                lat.report[f"{what}: {len(items)} шт. не переносятся"] = len(items)
         return lat
     finally:
         ring.close()
@@ -1408,7 +1542,7 @@ def read_lte(path: str):
         if not t:
             continue
         d = {"type": t.group(1).upper()}
-        for kv in re.finditer(r"([A-Za-z0-9_]+)\s*=\s*(-?[\d.]+(?:[eE][-+]?\d+)?)", body):
+        for kv in re.finditer(r"([A-Za-z0-9_]+)\s*=\s*([-+]?[\d.]+(?:[eE][-+]?\d+)?)", body):   # и «+1.5»
             d[kv.group(1).upper()] = float(kv.group(2))
         strs = {k.upper(): v for k, v in re.findall(r'([A-Za-z0-9_]+)\s*=\s*"([^"]*)"', body)}
         if strs:
@@ -1417,8 +1551,9 @@ def read_lte(path: str):
     return elems, lines, order
 
 
-def expand_line(name: str, lines: Dict[str, list], depth: int = 0) -> List[str]:
-    """Развёртка линии: вложенные LINE, `n*ИМЯ`, `-ИМЯ` (обратный порядок)."""
+def expand_line(name: str, lines: Dict[str, list], depth: int = 0, signed: bool = False) -> List[str]:
+    """Развёртка линии: вложенные LINE, `n*ИМЯ`, `-ИМЯ` (обратный порядок). signed — элементы, пройденные в
+    обратную сторону (нечётное число «-» над ними), с префиксом «-»: у них elegant меняет местами грани (E1↔E2…)."""
     if depth > 50:
         raise RuntimeError(f"линия {name}: вложенность глубже 50 — похоже на цикл")
     out = []
@@ -1431,9 +1566,11 @@ def expand_line(name: str, lines: Dict[str, list], depth: int = 0) -> List[str]:
         if m:
             n, t = int(m.group(1)), m.group(2).strip()
         t = t.strip("()").strip('"').upper()
-        piece = expand_line(t, lines, depth + 1) if t in lines else [t]
+        piece = expand_line(t, lines, depth + 1, signed) if t in lines else [t]
         if rev:
             piece = piece[::-1]
+            if signed:
+                piece = [s[1:] if s.startswith("-") else "-" + s for s in piece]
         out += piece * n
     return out
 
@@ -1457,7 +1594,8 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         if k not in _USED and k not in own and k not in _HARMLESS and k not in ("type", "_str") and v:
             report[f"{typ}.{k}"] += 1
     for k in (p.get("_str") or {}):
-        report[f"{typ}.{k} (файл)"] += 1
+        if not (typ == "SCRAPER" and k == "INSERT_FROM"):   # INSERT_FROM скрепера переносится (ниже)
+            report[f"{typ}.{k} (файл)"] += 1
     L = float(p.get("L", 0.0))
     nsl = int(p.get("N_SLICES", p.get("N_KICKS", 0)) or 0)
     tilt = float(p.get("TILT", 0.0))
@@ -1477,6 +1615,11 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
     if kind == "collimator":                              # ECOL/RCOL: полуоси (0 — без ограничения), DX/DY; SCRAPER
         if typ == "SCRAPER":
             d = int(float(p.get("DIRECTION", 0) or 0))
+            ins = (p.get("_str") or {}).get("INSERT_FROM", "").strip().lower()
+            if ins:                                       # elegant: INSERT_FROM (+x, -x, +y, -y) главнее DIRECTION
+                if ins not in ("+x", "x", "+y", "y", "-x", "-y"):
+                    raise ValueError(f"{name}: SCRAPER INSERT_FROM {ins!r} (+x, -x, +y, -y)")
+                d = {"+x": 0, "x": 0, "+y": 1, "y": 1, "-x": 2, "-y": 3}[ins]
             if d not in (0, 1, 2, 3):
                 raise ValueError(f"{name}: SCRAPER DIRECTION {d} (0 +x, 1 +y, 2 −x, 3 −y)")
             return Scraper(name, float(p.get("POSITION", 0.0) or 0.0), ("+x", "+y", "-x", "-y")[d], L=L)
@@ -1531,6 +1674,8 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         e1, e2 = float(p.get("E1", 0.0)), float(p.get("E2", 0.0))
         if typ in ("RBEN", "RBEND"):                      # прямоугольный: грани + ANGLE/2 (как elegant RBEN)
             e1 += ang / 2.0; e2 += ang / 2.0
+            if ang:                                       # L у RBEN — хорда; дуга = L·(θ/2)/sin(θ/2) (сверено с elegant)
+                L = L * (ang / 2.0) / math.sin(ang / 2.0)
             report["RBEN→сектор с гранями ANGLE/2"] += 1
         lf1, lf2 = mt.lte_fringe_lengths(p)
         if float(p.get("EDGE1_EFFECTS", 1.0)) == 0.0:
@@ -1609,47 +1754,57 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
             line = order[-1] if order else None
     if line is None or line.upper() not in lines:
         raise ValueError(f"линия {line!r} не найдена; есть: {', '.join(sorted(lines)) or '—'}")
-    seq = expand_line(line.upper(), lines)
+    signed = expand_line(line.upper(), lines, signed=True)
+    seq = [t[1:] if t.startswith("-") else t for t in signed]
     report = collections.Counter()
     out = []
     amp = None                                            # MAXAMP: камера всем следующим элементам-строкам
-    for t in seq:
+    for t, ts in zip(seq, signed):
         p = elems.get(t)
         if p is None:
             raise ValueError(f"элемент {t} встречается в линии, но не объявлен")
         if p["type"] == "MAXAMP":
             ax, ay = (float(p.get(k, 0.0) or 0.0) or float("inf") for k in ("X_MAX", "Y_MAX"))
-            ell = int(float(p.get("ELLIPTICAL", 1) or 0))
+            ell = int(float(p.get("ELLIPTICAL", 0) or 0))   # elegant: по умолчанию прямоугольник (сверено)
             amp = None if (ax == ay == float("inf")) else ("ellipse" if ell else "rect", ax, ay, 0.0, 0.0)
             for k, v in p.items():
                 if k not in ("type", "_str", "X_MAX", "Y_MAX", "ELLIPTICAL") and v:
                     report[f"MAXAMP.{k}"] += 1
             continue
         e = element_from_lte(t, p, report, keep_markers, energy_mev=energy_mev)
+        if e is not None and ts.startswith("-") and e.kind == "dipole":   # обращённый (-ИМЯ, -ЛИНИЯ): грани
+            e.e1, e.e2, e.lf1, e.lf2 = e.e2, e.e1, e.lf2, e.lf1               # меняются местами, как у elegant
         if e is not None:
             if amp is not None and e.aperture is None and e.kind not in NOT_MAGNETS:
                 e.aperture = amp
             out.append(e)
     lat = Lattice(name or f"{os.path.basename(path)}:{line}", out, energy_mev=energy_mev, rf=rf,
                   superperiods=superperiods, report=dict(report))
-    if rf is None:
-        cav = [elems[t] for t in seq if _KICKIFY.get(elems[t]["type"]) == "cavity"]
-        if cav:
-            freq = float(cav[0].get("FREQ", 0.0))           # основная частота — первого резонатора
-            main = [c for c in cav if float(c.get("FREQ", 0.0) or 0.0) == freq]
-            volt = sum(float(c.get("VOLT", 0.0)) for c in main) * 1e-6
-            harm = int(round(freq * lat.length / 299792458.0)) if freq else 0
-            lat.rf = (volt, harm)
-        for e in lat.elements:                              # краб: кратность ТОЧНО FREQUENCY·C/c (не округляем:
-            f_c = getattr(e, "_lte_crab_freq", None)        # наклон удара ∝ k = 2πf/c, а линия бывает короткой)
-            if f_c:
-                e.harmonic = f_c * lat.length / 299792458.0
-        for e in lat.elements:                              # резонатор на ИНОЙ частоте (гармонический) — свои
-            f_e = getattr(e, "_lte_freq", None)             # параметры: кратность FREQ·C/c, фаза PHASE, VOLT
-            if e.kind == "cavity" and f_e and cav and f_e != float(cav[0].get("FREQ", 0.0)):
-                e.cav_own = True
-                e.harmonic = float(round(f_e * lat.length / 299792458.0))
-                e.phase_deg = float(getattr(e, "_lte_phase", 0.0))
-                lat.report["RFCA на своей частоте → резонатор со своими параметрами"] = \
-                    lat.report.get("RFCA на своей частоте → резонатор со своими параметрами", 0) + 1
+    c_light = 299792458.0
+    # ускоряющие резонаторы (RFCA…; ВЧ-дефлекторы RFDF/CRABCAVITY — не основная ВЧ)
+    cav = [elems[t] for t in seq if _KICKIFY.get(elems[t]["type"]) == "cavity"
+           and elems[t]["type"] not in ("RFDF", "CRABCAVITY")]
+    freq = float(cav[0].get("FREQ", 0.0) or 0.0) if cav else 0.0   # основная частота — первого RFCA
+    if rf is None and cav:
+        main = [c for c in cav if float(c.get("FREQ", 0.0) or 0.0) == freq]
+        volt = sum(float(c.get("VOLT", 0.0)) for c in main) * 1e-6
+        harm = int(round(freq * lat.length / c_light)) if freq else 0
+        lat.rf = (volt, harm)
+    for e in lat.elements:                                  # краб: кратность ТОЧНО FREQUENCY·C/c (не округляем:
+        f_c = getattr(e, "_lte_crab_freq", None)            # наклон удара ∝ k = 2πf/c, а линия бывает короткой)
+        if f_c:
+            e.harmonic = f_c * lat.length / c_light
+    f_main = None if rf is not None else freq               # rf задан — основная ВЧ на кратности h паспорта
+    for e in lat.elements:                                  # резонатор на ИНОЙ частоте (гармонический) — свои
+        f_e = getattr(e, "_lte_freq", None)                 # параметры: кратность FREQ·C/c, фаза PHASE, VOLT
+        if e.kind != "cavity" or not f_e:
+            continue
+        h_e = round(f_e * lat.length / c_light)
+        other = (f_e != f_main) if rf is None else (bool(rf[1]) and h_e != int(rf[1]))
+        if other:
+            e.cav_own = True
+            e.harmonic = float(h_e)
+            e.phase_deg = float(getattr(e, "_lte_phase", 0.0))
+            lat.report["RFCA на своей частоте → резонатор со своими параметрами"] = \
+                lat.report.get("RFCA на своей частоте → резонатор со своими параметрами", 0) + 1
     return lat

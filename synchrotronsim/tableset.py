@@ -22,13 +22,15 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 MACHINE_TABLES = ("lattice_configs", "element_connectivity", "element_groups", "rf_cavities", "pulsed_kickers",
-                  "bpm_config", "screens", "apertures")
+                  "bpm_config", "screens", "apertures", "multipoles", "element_params", "kick_maps")
 LIBRARY_TABLES = ("hardware_library", "element_transforms", "field_maps")
 # ключ строки для разницы (по нему строки сопоставляются между ревизиями)
 ROW_KEY = {"lattice_configs": ("instance_id",), "element_connectivity": ("instance_id",),
            "element_groups": ("group_id",), "rf_cavities": ("cavity_id",), "pulsed_kickers": ("kicker_id",),
            "bpm_config": ("id_sensor",), "screens": ("screen_id",), "hardware_library": ("device_type_id",),
-           "element_transforms": ("device_type_id",), "field_maps": ("map_id",), "apertures": ("match",)}
+           "element_transforms": ("device_type_id",), "field_maps": ("map_id",), "apertures": ("match",),
+           "multipoles": ("instance_id", "order"), "element_params": ("instance_id", "key"),
+           "kick_maps": ("instance_id",)}
 SLICE_FORMAT = "synchrotronsim.tables/1"
 
 

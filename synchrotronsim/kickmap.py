@@ -45,6 +45,10 @@ class KickMap:
         self.L = float(L)
         if self.kx.shape != (len(self.y), len(self.x)) or self.ky.shape != self.kx.shape:
             raise ValueError("кик-карта: таблицы должны быть (ny, nx)")
+        if (self.kx1 is None) != (self.ky1 is None):
+            raise ValueError("кик-карта: таблицы первого порядка kx1, ky1 задаются обе или ни одной")
+        if self.kx1 is not None and (self.kx1.shape != self.kx.shape or self.ky1.shape != self.kx.shape):
+            raise ValueError("кик-карта: таблицы первого порядка kx1, ky1 должны быть (ny, nx)")
         if np.any(np.diff(self.x) <= 0) or np.any(np.diff(self.y) <= 0):
             raise ValueError("кик-карта: оси должны возрастать")
 

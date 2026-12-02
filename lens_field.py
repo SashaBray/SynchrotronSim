@@ -109,7 +109,9 @@ def round_frac_over_r2_du(r2, prof, R1, R2):
 
 def dn_fprime(z):
     """f′(ζ) = (arcsin ζ + ζ√(1−ζ²))/(1−ζ²)^{3/2} — производная потенциала Данилова–Нагайцева."""
-    S = cmath.sqrt(1 - z * z)
+    # −(z² − 1), а не 1 − z²: до Python 3.14 «вещественное − комплексное» теряет знак нуля мнимой части, и на
+    # разрезе (y = 0, x > c) корень брался с другой ветви, чем arcsin (Re f′ неверен); так — предел y → ±0
+    S = cmath.sqrt(-(z * z - 1))
     return (cmath.asin(z) + z * S) / (S * S * S)
 
 
@@ -165,7 +167,7 @@ def kick_jacobian(p, x, y, t=0.0):
         J[0, 2] -= K * dg * X * Ix; J[1, 2] -= K * dg * Y * Iy
     if p["nk"]:
         z = complex(x, y) / p["nc"]
-        S = cmath.sqrt(1 - z * z)
+        S = cmath.sqrt(-(z * z - 1))                           # ветвь — как dn_fprime
         A = cmath.asin(z)
         fpp = 2 / (S * S) + 3 * z * (A + z * S) / S ** 5       # f″(ζ)
         c = p["nk"] / p["nc"] ** 2
@@ -309,7 +311,7 @@ def _ser_inv(u, n):
 def dn_fprime_series(z0, n):
     """Коэффициенты c_k: f′(z0 + w) = Σ c_k w^k, k ≤ n (w — в единицах c)."""
     u = np.zeros(n + 2, complex)
-    u[0], u[1] = 1 - z0 * z0, -2 * z0
+    u[0], u[1] = -(z0 * z0 - 1), -2 * z0                   # ветвь корня — как dn_fprime
     if n + 1 >= 2:
         u[2] = -1.0
     S = _ser_sqrt(u, n + 1)

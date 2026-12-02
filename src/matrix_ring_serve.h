@@ -19,7 +19,7 @@
 //   PIECES n             + n·6           → OK m + n·(n_pieces+1)·6 (старт + после каждого куска)
 //   JUNCTION n           + 24 + n·6      → OK m + n·6 (стык плоскостей A→B: p, axis, u, v каждой)
 //   PIECEMETA / INFO                     → OK k + k текстовых строк
-//   DESCRIBE                             → OK m + описание узлов (DESCRIBE_COLS × n_mag + 24 числа плоскости)
+//   DESCRIBE                             → OK m + описание узлов (DESCRIBE_COLS × n_mag + 48 чисел плоскостей)
 //   KICK j theta | VKICK j theta | YAW j alpha | DK j dk | DKV j dk | DSK j dk | DK2 j dk | DK3 j dk | RESET → OK 0
 //     (DK — k1 и k1v вместе, как возбуждение квадруполя; DKV — только вертикальный k1v)
 //   BSCALE j f → OK 0: угол и грани изгиба j = f × исходные, рамки заново (живой зазор: поле полюсов ИД ∝ K)
@@ -104,12 +104,12 @@ struct Piece { int mag; bool junction; Element el; };
 // ОПИСАНИЕ УЗЛОВ (команда DESCRIBE, модуль: Ring.describe_flat) — ТЕКУЩЕЕ состояние ядра для Python-описания
 // магнитов (ring_cpp.CppRing.mags/plane): аналитика видит ровно то кольцо, которое трекает ядро, со всеми
 // возмущениями, без второй сборки решётки. Плоский массив: n_mag строк по столбцам DESCRIBE_COLS («имя:ширина»,
-// ширина 1 опускается; рамка — p, axis, u, v по 3), затем 24 числа плоскости наблюдения (fr_in, fr_out).
-// Разбор — ring_cpp.parse_describe. Флаги и целые — как double.
+// ширина 1 опускается; рамка — p, axis, u, v по 3), затем 48 чисел: плоскость наблюдения и конец оборота
+// (fr_in, fr_out каждой). Разбор — ring_cpp.parse_describe. Флаги и целые — как double.
 constexpr const char* DESCRIBE_COLS =
     "center:3 axis:3 uhat:3 vhat:3 entry:3 exit:3 fr_in:12 fr_out:12 Leff theta0 k1 k1v k2 k3 ks hkick vkick "
     "edge1 edge2 kEdge1 kEdge2 psi1 psi2 rinv rad_coef isr_coef lf1 lf2 theta0_0 edge1_0 edge2_0 "
-    "sector kick same_plane_as_prev nsl nsl_box";
+    "sector kick same_plane_as_prev nsl nsl_box fse";
 
 struct RingModel {
     RingConfig cfg;
@@ -205,9 +205,9 @@ struct RingModel {
         if (!std::isnan(d) && !(d >= 0.0)) throw std::runtime_error("FINISH: расстояние до финиша ≥ 0 (nan — кольцо)");
         double old = cfg.finish;
         cfg.finish = d;
-        try { placePlanes(); } catch (...) { cfg.finish = old; placePlanes(); throw; }
-        updateRf();
-        setupEvents();
+        // сбой (плоскости или события на новом пути) — модель целиком прежняя: финиш, длина оборота, события
+        try { placePlanes(); updateRf(); setupEvents(); }
+        catch (...) { cfg.finish = old; placePlanes(); updateRf(); setupEvents(); throw; }
         pieces_stale = true;
     }
     // KMAP: кик-карта на магните j (элемент без поля: дрейф, корректор, полюс ИД после BSCALE 0); пусто — снять.
@@ -218,7 +218,9 @@ struct RingModel {
             if (e.sector || e.kick) throw std::runtime_error("KMAP: кик-карта — только на элементе без поля "
                                                              "(полюса ИД сперва BSCALE 0)");
             if (k->x.size() < 2 || k->y.size() < 2 || k->kx.size() != k->x.size() * k->y.size()
-                || k->ky.size() != k->kx.size() || k->nslice < 1)
+                || k->ky.size() != k->kx.size() || k->nslice < 1
+                // таблицы первого порядка: обе или ни одной, того же размера (иначе body_kickmap читает за границей)
+                || k->kx1.size() != k->ky1.size() || (!k->kx1.empty() && k->kx1.size() != k->kx.size()))
                 throw std::runtime_error("KMAP: размеры таблиц");
             kmaps[j] = k;
         } else {
@@ -242,6 +244,8 @@ struct RingModel {
         if (!path.kick_skipped.empty() || !path.kick_begin.empty())
             throw std::runtime_error("кикер " + (path.kick_skipped.empty() ? std::string("?") : path.kick_skipped[0])
                                      + ": плоскость не на кольце");
+        if (path.closed && !path.skipped.empty())     // у кольца путь — все промежутки: резонатор мимо — ошибка места
+            throw std::runtime_error("резонатор " + path.skipped[0] + ": плоскость не на кольце");
         size_t j = 0;
         for (const Node& nd : path.ordered) {
             if (nd.cavity || nd.kicker) { if (j < mags.size()) ev_before[j].push_back(nd); else ev_tail.push_back(nd); }
@@ -260,9 +264,14 @@ struct RingModel {
             if (p.shape == 1 && (p.rise < 0 || 2.0 * p.rise > p.D)) throw std::runtime_error("кикер " + p.id + ": фронт вне [0; D/2]");
             if (p.period > 0 && !(p.period >= p.D)) throw std::runtime_error("кикер " + p.id + ": период короче импульса");
             if (!(norm(p.pl.n) > 0)) throw std::runtime_error("кикер " + p.id + ": нулевая нормаль");
+            const double num[] = { p.D, p.rise, p.thx, p.thy, p.delay, p.period, p.pl.c.x, p.pl.c.y, p.pl.c.z,
+                                   p.pl.n.x, p.pl.n.y, p.pl.n.z, p.amp_jit, p.time_jit };
+            for (double v : num)                     // NaN/inf молча испортили бы трек (NaN у всех частиц)
+                if (!std::isfinite(v)) throw std::runtime_error("кикер " + p.id + ": нечисловой параметр");
         }
+        auto old = kick_spec;                        // сбой размещения — прежние кикеры и события, не «без событий»
         kick_spec = k.empty() ? nullptr : std::make_shared<const std::vector<KickerPulse>>(std::move(k));
-        setupEvents();
+        try { setupEvents(); } catch (...) { kick_spec = old; setupEvents(); throw; }
     }
     bool kickOn() const { return !kickers.empty(); }
     bool rfModOn() const { return cfg.rf && rfmod.on(); }
@@ -359,10 +368,10 @@ struct RingModel {
         return pieces;
     }
 
-    // Раскладка — DESCRIBE_COLS (70 чисел на узел) + 24 числа плоскости.
+    // Раскладка — DESCRIBE_COLS (71 число на узел) + 48 чисел плоскостей (наблюдения и конца оборота).
     std::vector<double> describeFlat() const {
         std::vector<double> out;
-        out.reserve(mags.size() * 70 + 24);
+        out.reserve(mags.size() * 71 + 48);
         auto v3 = [&](const Vec3& v) { out.push_back(v.x); out.push_back(v.y); out.push_back(v.z); };
         auto fr = [&](const Frame& f) { v3(f.p); v3(f.axis); v3(f.u); v3(f.v); };
         for (const Node& nd : mags) {
@@ -373,7 +382,7 @@ struct RingModel {
                                  e.kEdge1, e.kEdge2, e.psi1, e.psi2, e.rinv, e.rad_coef, e.isr_coef, e.lf1, e.lf2,
                                  nd.theta0_0, nd.edge1_0, nd.edge2_0,
                                  e.sector ? 1.0 : 0.0, e.kick ? 1.0 : 0.0, nd.same_plane_as_prev ? 1.0 : 0.0,
-                                 (double)e.nsl, (double)e.nsl_box };
+                                 (double)e.nsl, (double)e.nsl_box, e.fse };
             out.insert(out.end(), std::begin(s), std::end(s));
         }
         fr(plane.fr_in); fr(plane.fr_out);
@@ -429,8 +438,9 @@ struct RingModel {
         bool hit = false;
         for (auto& c : cav) if (c.id == id) { c.volt = v; c.phase = ph; c.harm = hc; hit = true; }
         if (!hit) throw std::runtime_error("CAV: нет резонатора " + id);
+        auto old = cav_spec;                         // сбой (свой резонатор в плоскости наблюдения) — прежние события
         cav_spec = std::make_shared<const std::vector<CavitySpec>>(std::move(cav));
-        setupEvents();
+        try { setupEvents(); } catch (...) { cav_spec = old; setupEvents(); throw; }
     }
 
     static bool finite(const State& s) {
@@ -628,6 +638,7 @@ struct RingModel {
     // ---- пакетные запросы ------------------------------------------------------------------------
     // turn0 — номер первого оборота от начала отсчёта часов кикеров (T = turn0·clockLen() + t); без кикеров не влияет.
     std::vector<double> track(const std::vector<State>& in, int turns, long turn0 = 0) {
+        if (turns < 0) throw std::runtime_error("TRACK: turns < 0");
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         std::vector<double> out(in.size() * 6, NaN);
@@ -643,6 +654,7 @@ struct RingModel {
     }
 
     std::vector<double> tbt(const std::vector<State>& in, int turns, double limit, long turn0 = 0) {
+        if (turns < 0) throw std::runtime_error("TBT: turns < 0");   // иначе строка (turns+1)·6 ≤ 0 — запись за границу
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         size_t row = (size_t)(turns + 1) * 6;
@@ -670,6 +682,7 @@ struct RingModel {
     // плоскость после остатка оборота (turnFrom), далее — полные обороты. Как tbt: NaN после потери/выхода за limit.
     std::vector<double> tbtFrom(const std::vector<State>& in, size_t k, double t0, int turns, double limit,
                                 long turn0 = 0) {
+        if (turns < 0) throw std::runtime_error("TBT_FROM: turns < 0");
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         size_t row = (size_t)(turns + 2) * 6;
@@ -699,6 +712,7 @@ struct RingModel {
     // Трек с учётом потерь: на частицу 11 чисел — финал (6; NaN у потерянных), оборот потери (turn0 + номер; −1 —
     // жива), магнит (n_mag — плоскость; −1), где (Loss::where), x, y в момент потери. limit > 0 — порог у плоскости.
     std::vector<double> trackLoss(const std::vector<State>& in, int turns, double limit, long turn0 = 0) {
+        if (turns < 0) throw std::runtime_error("LOSS: turns < 0");   // иначе живые помечены потерянными
         ++requests;
         const double NaN = std::numeric_limits<double>::quiet_NaN();
         const size_t W = 11;
@@ -978,9 +992,15 @@ struct RingModel {
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("BSCALE: нет магнита");
         Node& nd = mags[j];
         if (nd.kind != "dipole" && nd.kind != "dq") throw std::runtime_error("BSCALE: не изгиб");
+        if (nd.yaw_a != 0.0 && f * nd.theta0_0 != 0.0)   // полюс снова изгиб, а поворот (YAW) у сектора не поддержан
+            throw std::runtime_error("BSCALE: магнит повёрнут YAW — поворот секторного изгиба не поддержан");
+        Element was = nd.phys;
         nd.phys.setBend(f * nd.theta0_0, f * nd.edge1_0, f * nd.edge2_0, cfg.design_mev, cfg.sr || cfg.isr, cfg.isr);
+        // параметры, заданные полюсу при BSCALE 0 (fringe…), у вернувшегося изгиба молча не теряем — ошибка и откат
+        try { nd.phys.checkParams(); } catch (...) { nd.phys = was; throw; }
         nd.sector = nd.phys.sector;
         setFrames(nd);                                // опорная дуга следует за полем: рамки заново
+        if (nd.yaw_a != 0.0) applyYaw(nd, nd.yaw_a);  // YAW (не сектор) — поверх новых рамок
         pieces_stale = true;
     }
     void dsk(int j, double dq) {                       // коррекция связи: транзитно изменить скью-градиент ks
@@ -1043,10 +1063,8 @@ struct RingModel {
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("YAW: нет магнита");
         Node& m = mags[j];
         if (m.phys.sector) throw std::runtime_error("YAW: поворот секторного изгиба не поддержан");
-        Vec3 P = m.fr_in.p, ax = m.fr_in.axis, u = m.fr_in.u, v = m.fr_in.v;
-        Vec3 ax2 = rot(ax, v, alpha), u2 = rot(u, v, alpha);
-        m.fr_in = { P, ax2, u2, v };
-        m.fr_out = { P + ax2 * m.phys.Leff, ax2, u2, v };
+        m.yaw_a += alpha;                            // угол хранится: DX…DROLL/BSCALE пересобирают рамки и вернут его
+        applyYaw(m, alpha);
     }
 };
 
@@ -1134,27 +1152,40 @@ inline int serveRing(RingModel& R) {
                 sendDoubles(R.bpmMoments(st, turns, rows, turn0));
             } else if (cmd == "PULSES") {                     // импульсные кикеры: n строк, см. шапку
                 long n; is >> n;
+                if (is.fail() || n < 0) throw std::runtime_error("PULSES: ожидается число кикеров n ≥ 0");
                 std::vector<KickerPulse> ks;
                 char pl[1024]; bool ok = true;
-                for (long i = 0; i < n; ++i) {
+                std::string err;                              // первая ошибка; запрос дочитывается до конца (иначе
+                for (long i = 0; i < n; ++i) {                // хвост строк и сигналов ушёл бы следующими командами)
                     if (!std::fgets(pl, sizeof(pl), stdin)) { ok = false; break; }
-                    std::istringstream ps(pl); KickerPulse k;
-                    ps >> k.id >> k.shape >> k.D >> k.rise >> k.thx >> k.thy >> k.delay >> k.period
-                       >> k.pl.c.x >> k.pl.c.y >> k.pl.c.z >> k.pl.n.x >> k.pl.n.y >> k.pl.n.z;
-                    if (ps.fail()) throw std::runtime_error("PULSES: строка кикера — id shape D rise θx θy delay period cx cy cz nx ny nz");
-                    if (!(k.period > 0)) k.period = -1.0;
-                    double seed = 0; long nw = 0;
-                    if (ps >> k.amp_jit >> k.time_jit >> seed >> nw) {          // шум и сигнал (необязательно)
-                        k.jit_seed = (uint64_t)seed;
-                        if (nw > 0) {
-                            std::vector<double> wb((size_t)nw);
-                            if (std::fread(wb.data(), sizeof(double), wb.size(), stdin) != wb.size()) { ok = false; break; }
-                            k.wave = waveFromFlat(wb.data(), wb.size());
-                        }
-                    } else { k.amp_jit = 0.0; k.time_jit = 0.0; }
-                    ks.push_back(k);
+                    std::vector<std::string> tok;             // 18-й токен — число точек двоичного сигнала за строкой
+                    { std::istringstream ts(pl); std::string w; while (ts >> w) tok.push_back(w); }
+                    long nw = 0;
+                    if (tok.size() > 17) {
+                        char* e = nullptr; nw = std::strtol(tok[17].c_str(), &e, 10);
+                        if (*e != '\0' || nw < 0) { nw = 0; if (err.empty()) err = "PULSES: число точек сигнала — целое ≥ 0"; }
+                    }
+                    std::vector<double> wb((size_t)nw);
+                    if (nw > 0 && std::fread(wb.data(), sizeof(double), wb.size(), stdin) != wb.size()) { ok = false; break; }
+                    if (!err.empty()) continue;
+                    try {
+                        std::istringstream ps(pl); KickerPulse k;
+                        ps >> k.id >> k.shape >> k.D >> k.rise >> k.thx >> k.thy >> k.delay >> k.period
+                           >> k.pl.c.x >> k.pl.c.y >> k.pl.c.z >> k.pl.n.x >> k.pl.n.y >> k.pl.n.z;
+                        if (ps.fail()) throw std::runtime_error("PULSES: строка кикера — id shape D rise θx θy delay period cx cy cz nx ny nz");
+                        if (!(k.period > 0)) k.period = -1.0;
+                        double seed = 0; long nw2 = 0;
+                        if (tok.size() > 14) {                // шум и сигнал (необязательно): заданы — обязаны читаться
+                            if (!(ps >> k.amp_jit >> k.time_jit >> seed >> nw2))
+                                throw std::runtime_error("PULSES: хвост строки кикера — aj tj seed nw");
+                            k.jit_seed = (uint64_t)seed;
+                            if (nw > 0) k.wave = waveFromFlat(wb.data(), wb.size());
+                        } else { k.amp_jit = 0.0; k.time_jit = 0.0; }
+                        ks.push_back(k);
+                    } catch (const std::exception& e) { err = e.what(); }
                 }
                 if (!ok) break;
+                if (!err.empty()) throw std::runtime_error(err);
                 R.setKickers(std::move(ks)); sendText({});
             } else if (cmd == "PIECES") {
                 long n; is >> n;
@@ -1200,28 +1231,46 @@ inline int serveRing(RingModel& R) {
                 }
                 sendText(out);
             } else if (cmd == "KICK") {
-                int j; double th; is >> j >> th; R.kick(j, th); sendText({});
+                int j; double th; is >> j >> th;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.kick(j, th); sendText({});
             } else if (cmd == "VKICK") {
-                int j; double th; is >> j >> th; R.vkick(j, th); sendText({});
+                int j; double th; is >> j >> th;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.vkick(j, th); sendText({});
             } else if (cmd == "YAW") {
-                int j; double a; is >> j >> a; R.yaw(j, a); sendText({});
+                int j; double a; is >> j >> a;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.yaw(j, a); sendText({});
             } else if (cmd == "DX" || cmd == "DY" || cmd == "DZ" || cmd == "DYAW" || cmd == "DPITCH" || cmd == "DROLL") {
                 int j; double v; is >> j >> v;                // живое рассогласование элемента (задать компоненту)
                 if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v");
                 int c = cmd == "DX" ? 0 : cmd == "DY" ? 1 : cmd == "DZ" ? 2 : cmd == "DYAW" ? 3 : cmd == "DPITCH" ? 4 : 5;
                 R.misalign(j, c, v); sendText({});
             } else if (cmd == "DK") {                        // транзитно изменить градиент квадруполя (для BBA)
-                int j; double dk; is >> j >> dk; R.dk(j, dk); sendText({});
+                int j; double dk; is >> j >> dk;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.dk(j, dk); sendText({});
             } else if (cmd == "DKV") {                       // только вертикальный градиент (фокус ИД от зазора)
-                int j; double dk; is >> j >> dk; R.dkv(j, dk); sendText({});
+                int j; double dk; is >> j >> dk;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.dkv(j, dk); sendText({});
             } else if (cmd == "BSCALE") {                    // масштаб изгиба полюса (живой зазор ондулятора)
-                int j; double f; is >> j >> f; R.bscale(j, f); sendText({});
+                int j; double f; is >> j >> f;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.bscale(j, f); sendText({});
             } else if (cmd == "DSK") {                       // транзитно изменить скью-градиент (коррекция связи)
-                int j; double dk; is >> j >> dk; R.dsk(j, dk); sendText({});
+                int j; double dk; is >> j >> dk;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.dsk(j, dk); sendText({});
             } else if (cmd == "DK2") {                       // транзитно изменить секступольную силу (нелин. тюнер)
-                int j; double dk; is >> j >> dk; R.dk2(j, dk); sendText({});
+                int j; double dk; is >> j >> dk;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.dk2(j, dk); sendText({});
             } else if (cmd == "DK3") {                       // транзитно изменить октупольную силу (нелин. тюнер)
-                int j; double dk; is >> j >> dk; R.dk3(j, dk); sendText({});
+                int j; double dk; is >> j >> dk;
+                if (is.fail()) throw std::runtime_error(cmd + ": ожидается j v (число; nan/inf — нет)");
+                R.dk3(j, dk); sendText({});
             } else if ((cmd.rfind("DMN", 0) == 0 || cmd.rfind("DMS", 0) == 0) && cmd.size() > 3) {   // DMN<n>/DMS<n> j Δ
                 char* end = nullptr; long n = std::strtol(cmd.c_str() + 3, &end, 10);
                 if (*end != '\0' || n < 0) throw std::runtime_error(cmd + ": порядок — целое ≥ 0 (DMN3, DMS0…)");

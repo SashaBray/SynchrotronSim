@@ -82,17 +82,19 @@ class BayesOpt:
         G = v.constraint_matrix(recs) if v.constraints else np.zeros((len(recs), 0))
         err = np.array([bool(r.get("_error")) for r in recs], bool)
 
-        def fill(y, bad):                                  # нет значения → худшее наблюдённое + запас
+        def fill(y, bad, violated=False):                  # нет значения → худшее наблюдённое + запас
             y = y.copy()
             fin = np.isfinite(y) & ~bad
             if fin.any():
                 lo, hi = np.min(y[fin]), np.max(y[fin])
-                y[~fin] = hi + 0.2 * max(hi - lo, 1e-9)
+                gap = 0.2 * max(hi - lo, 1e-9)
+                # ограничение: точка без значения (ошибка оценки) — НАРУШЕНИЕ, g > 0, даже когда все наблюдённые g < 0
+                y[~fin] = max(hi + gap, gap) if violated else hi + gap
             else:
                 y[:] = 1.0
             return y
         f = fill(f, err)
-        G = np.column_stack([fill(G[:, j], err) for j in range(G.shape[1])]) if G.shape[1] else G
+        G = np.column_stack([fill(G[:, j], err, True) for j in range(G.shape[1])]) if G.shape[1] else G
         return U, f, G
 
     def _models(self, U, f, G):

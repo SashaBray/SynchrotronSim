@@ -164,15 +164,21 @@ class ElementKnob(_Base):
 
     def _put(self, target: np.ndarray) -> None:
         t = np.asarray(target, float)
-        if self.mp is not None:
-            from ring_cpp import mp_command
-            cmd = mp_command(*self.mp)
-            d = t - self._abs()
-            cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, d) if x != 0.0]
-        elif self.attr in ADD_CHANNELS:
-            cmd = ADD_CHANNELS[self.attr][0]
-            d = t - self._abs()
-            cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, d) if x != 0.0]
+        if self.mp is not None or self.attr in ADD_CHANNELS:
+            if self.mp is not None:
+                from ring_cpp import mp_command
+                cmd = mp_command(*self.mp)
+            else:
+                cmd = ADD_CHANNELS[self.attr][0]
+            # ядро прибавляет разность t − текущее; при далёком шаге она округляется, и значение встаёт на 1 ulp
+            # мимо цели (reset — не бит в бит). Повтор добирает остаток: он мал и представим точно.
+            for _ in range(4):
+                d = t - self._abs()
+                cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, d) if x != 0.0]
+                if not cmds:
+                    break
+                self.ring.push_perturb(cmds)
+            return
         else:
             cmd = SET_CHANNELS[self.attr][0]
             cmds = [(cmd, int(j), float(x)) for j, x in zip(self.members, t)]

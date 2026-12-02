@@ -807,6 +807,9 @@ def _obs_from_addr(s, idx, out):
         if area == "obs":
             if attr not in ("ebpm.x", "ebpm.y"):
                 raise ValueError(f"{s}: из obs.* поддержаны obs.ebpm.x и obs.ebpm.y (прочие — orbit.*, optics.*)")
+            if sel:                                          # obs.ebpm.* — всегда все BPM; по месту — orbit.x@<сел>
+                raise ValueError(f"{s}: у obs.ebpm.* селектора нет (все BPM, как у контуров) — "
+                                 f"орбита по месту: orbit.{attr[-1]}@{sel}")
             r = idx.monitors(); c = 0 if attr.endswith("x") else 2
             out.append(Observable(s, (lambda ctx, r=r, c=c: ctx.orbit[r, c]), "м", idx.labels(r), orbit=(r, c)))
         elif area == "orbit":
@@ -1085,6 +1088,7 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
     if method == "auto":
         method = "analytic"
     state0 = ring.save_state()
+    cav0 = _cav_state(ring)                                    # свои параметры резонаторов (ручки rf.<резонатор>.*)
     base_state = state0 if around == "current" else dict(base=[], transient=[], rf=state0["rf"], mev=state0["mev"])
     try:
         ring.restore_state(base_state)
@@ -1139,6 +1143,7 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
             res = {}
             for m in oo:
                 r.restore_state(base_state)
+                _cav_restore(r, cav0)
                 v = m * k.step
                 d = delta
                 if k.context == "delta":
@@ -1158,6 +1163,7 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
         else:
             outs = _parallel(ring, tasks, column, nw)
         ring.restore_state(base_state)
+        _cav_restore(ring, cav0)
         # ---- сборка
         n_rows = f0.size
         Rm = np.zeros((n_rows, len(K)))
@@ -1192,6 +1198,26 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
         return res
     finally:
         ring.restore_state(state0)
+        _cav_restore(ring, cav0)
+
+
+def _cav_state(ring):
+    """Снимок своих параметров резонаторов кольца (CppRing.set_cavity): save_state их не содержит."""
+    return dict(getattr(ring, "_cav_over", None) or {})
+
+
+def _cav_restore(ring, saved):
+    """Вернуть свои параметры резонаторов к снимку _cav_state: ручка rf.<резонатор>.volt|phase|harmonic ставит их
+    set_cavity, а restore_state их не откатывает (иначе сдвиг остаётся в следующих столбцах и после вызова)."""
+    cur = dict(getattr(ring, "_cav_over", None) or {})
+    if cur == saved:
+        return
+    mach = {c.cavity_id: (c.volt_mv, c.phase_deg, c.harmonic) for c in getattr(ring.machine, "cavities", ())}
+    for cid, now in cur.items():
+        want = saved.get(cid, mach.get(cid))
+        if want is not None and tuple(want) != tuple(now):
+            ring.set_cavity(cid, *want)                        # None — общий ВЧ кольца
+    ring._cav_over = dict(saved)                               # и сам набор — как был (резонатор без своих — без записи)
 
 
 def _ratio(curv, lin, blocks):

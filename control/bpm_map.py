@@ -11,6 +11,7 @@
 """
 import argparse
 import json
+import numbers
 import os
 import sys
 
@@ -94,8 +95,8 @@ class BpmMap:
 
     def index(self, key):
         """Индекс в векторе: по имени `SP03.BPM02`, по `sensor_id`, или сам int (пропускается)."""
-        if isinstance(key, int):
-            return key
+        if isinstance(key, numbers.Integral) and not isinstance(key, bool):
+            return int(key)
         if key in self._by_name:
             return self._by_name[key]
         if key in self._by_sid:

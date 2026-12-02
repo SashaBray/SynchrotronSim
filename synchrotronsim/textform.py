@@ -58,12 +58,13 @@ def _inline(d: Dict[str, Any], keep_none: bool) -> str:
     return "{" + ", ".join(items) + "}"
 
 
-def _table_body(d: Dict[str, Any], keep_none: bool) -> List[str]:
+def _table_body(d: Dict[str, Any], keep_none: bool, sub=None) -> List[str]:
+    """sub(ключ) → bool — сохранять ли None внутри значения этого ключа (путь «строки.ключ» в keep_none)."""
     out = []
     for k, v in d.items():
         if v is None:
             continue
-        out.append(f"{_key(k)} = {_value(v, keep_none)}")
+        out.append(f"{_key(k)} = {_value(v, keep_none or (sub is not None and sub(k)))}")
     nones = [k for k, v in d.items() if v is None]
     if nones and keep_none:
         out.append(f"{NONE_KEY} = " + _value([str(k) for k in nones], False))
@@ -96,7 +97,7 @@ def dumps(d: Dict[str, Any], header: str = "", keep_none: Iterable[str] = ()) ->
             for x in v:
                 lines.append("")
                 lines.append(f"[[{_key(k)}]]")
-                lines.extend(_table_body(x, keeps(str(k))))
+                lines.extend(_table_body(x, keeps(str(k)), sub=lambda kk, k=k: keeps(f"{k}.{kk}")))
     return "\n".join(lines) + "\n"
 
 

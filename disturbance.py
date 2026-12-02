@@ -20,7 +20,11 @@
   ФОРМА:   tone — A·sin(2πf·t+φ);   walk — случайная ломаная (кусочно-пост. скорость, рывок с частотой f).
   КОРРЕЛЯЦИЯ: independent — независимо по магнитам; girder — общая на опору (s-близость); ground — гладкая
     пространственная волна (сейсмика); common — синфазно по всем магнитам мишени (общий источник питания).
-Амплитуда: position — метры; field — ОТНОСИТЕЛЬНАЯ (доля номинала, = доля ряби тока). Спек:
+  ПЛОСКОСТЬ (plane, для position): x | y | both (пусто = both) — в both x и y НЕЗАВИСИМЫЕ реализации (свой паттерн
+    и своя эволюция у каждой плоскости).
+Амплитуда: position — метры; field — ОТНОСИТЕЛЬНАЯ (доля номинала, = доля ряби тока). У формы walk amplitude — СКО
+СКОРОСТИ ломаной (м/с; у field — доля/с; у ВЧ — °/с или доля/с; у circumference — м/с): за время t смещение растёт
+~amplitude·t, частота f — темп рывков (смен скорости). Спек:
 workspace/tables/disturbance_spec.csv (разделитель «;», точка — десятичная). См. load_spec.
 """
 import csv, os
@@ -113,45 +117,56 @@ class Disturbance:
                                       rng=rng))
                 continue
             tgt = target_mask(ring, c["target"], kinds)
-            # пространственный паттерн (RMS=1 на мишени)
-            if c["correlation"] == "girder":
-                p = rng.standard_normal(ng)[gid]
-            elif c["correlation"] == "ground":
-                p = _ground_wave(scenter, 4, rng)
-            elif c["correlation"] == "common":
-                p = np.ones(self.n)                          # синфазно (общий источник)
-            else:
-                p = rng.standard_normal(self.n)
-            p = p * tgt
-            rms = np.sqrt(np.mean(p[tgt] ** 2)) if tgt.any() else 0.0
-            if rms > 0:
-                p = p / rms
             q = c["quantity"]
-            if q.startswith("field:"):                       # масштаб = номинал компоненты (skew → абс., ном=1)
-                comp = q.split(":", 1)[1]
-                scale = p * (nom[comp] if comp in nom else np.ones(self.n))
-                apply_key = _FKEY.get(comp, "dks")
-            else:
-                scale = p; apply_key = None                  # позиция (метры)
-            # единицы временной эволюции: walk independent → по магниту; walk girder → по опоре; иначе 1 (ког.)
-            if c["form"] == "walk" and c["correlation"] == "independent":
-                idx = np.where(tgt)[0]; B = np.zeros((self.n, len(idx)))
-                for u, i in enumerate(idx):
-                    B[i, u] = scale[i]
-                nu = len(idx)
-            elif c["form"] == "walk" and c["correlation"] == "girder":
-                B = np.zeros((self.n, ng))
-                for i in range(self.n):
-                    if tgt[i]:
-                        B[i, gid[i]] = scale[i]
-                nu = ng
-            else:
-                B = scale.reshape(-1, 1); nu = 1
-            comp_d = dict(name=c["name"], plane=c["plane"], form=c["form"], amp=c["amplitude"],
-                          f=c["freq_hz"], ph=np.radians(c["phase_deg"]), B=B, nu=nu, apply_key=apply_key,
-                          w=np.zeros(nu), v=(rng.normal(0, c["amplitude"], nu) if c["form"] == "walk" else None),
-                          rng=rng)
-            (self.fld if apply_key else self.pos).append(comp_d)
+            pl = c["plane"] if c["plane"] in ("x", "y") else "both"
+            if not q.startswith("field:") and pl == "both":    # позиция в обеих плоскостях: y — НЕЗАВИСИМАЯ реализация
+                self.pos.append(self._component(c, "x", rng, tgt, ng, gid, scenter, nom))     # (свой поток RNG),
+                self.pos.append(self._component(c, "y", np.random.default_rng([seed, 1000 * (k + 1), 1]),  # x — как
+                                                tgt, ng, gid, scenter, nom))                  # раньше бит в бит
+                continue
+            comp_d = self._component(c, c["plane"], rng, tgt, ng, gid, scenter, nom)
+            (self.fld if comp_d["apply_key"] else self.pos).append(comp_d)
+
+    def _component(self, c, plane, rng, tgt, ng, gid, scenter, nom):
+        """Компонента позиции/поля: пространственный паттерн, единицы эволюции и стартовые скорости из rng."""
+        # пространственный паттерн (RMS=1 на мишени)
+        if c["correlation"] == "girder":
+            p = rng.standard_normal(ng)[gid]
+        elif c["correlation"] == "ground":
+            p = _ground_wave(scenter, 4, rng)
+        elif c["correlation"] == "common":
+            p = np.ones(self.n)                          # синфазно (общий источник)
+        else:
+            p = rng.standard_normal(self.n)
+        p = p * tgt
+        rms = np.sqrt(np.mean(p[tgt] ** 2)) if tgt.any() else 0.0
+        if rms > 0:
+            p = p / rms
+        q = c["quantity"]
+        if q.startswith("field:"):                       # масштаб = номинал компоненты (skew → абс., ном=1)
+            comp = q.split(":", 1)[1]
+            scale = p * (nom[comp] if comp in nom else np.ones(self.n))
+            apply_key = _FKEY.get(comp, "dks")
+        else:
+            scale = p; apply_key = None                  # позиция (метры)
+        # единицы временной эволюции: walk independent → по магниту; walk girder → по опоре; иначе 1 (ког.)
+        if c["form"] == "walk" and c["correlation"] == "independent":
+            idx = np.where(tgt)[0]; B = np.zeros((self.n, len(idx)))
+            for u, i in enumerate(idx):
+                B[i, u] = scale[i]
+            nu = len(idx)
+        elif c["form"] == "walk" and c["correlation"] == "girder":
+            B = np.zeros((self.n, ng))
+            for i in range(self.n):
+                if tgt[i]:
+                    B[i, gid[i]] = scale[i]
+            nu = ng
+        else:
+            B = scale.reshape(-1, 1); nu = 1
+        return dict(name=c["name"], plane=plane, form=c["form"], amp=c["amplitude"],
+                    f=c["freq_hz"], ph=np.radians(c["phase_deg"]), B=B, nu=nu, apply_key=apply_key,
+                    w=np.zeros(nu), v=(rng.normal(0, c["amplitude"], nu) if c["form"] == "walk" else None),
+                    rng=rng)
 
     def _u(self, c, t, dt):
         if c["form"] == "tone":

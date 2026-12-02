@@ -266,7 +266,18 @@ class Runner:
 
     def reset_model(self) -> None:
         """Новый проход с нуля: штатный reset plant'а, модельное время и такт — в ноль, вклады контуров прошлого
-        прохода — в ноль; при включённой записи — новый прогон."""
+        прохода — в ноль, состояние регуляторов, уставки контуров и действующие значения актуаторов — как у
+        свежего прохода; при включённой записи — новый прогон."""
+        for spec in self.sch.loops.values():
+            rs = getattr(spec.controller, "reset", None)
+            if callable(rs):
+                rs()
+        self.state.refs.clear()
+        cfg = getattr(self.state, "config", None)
+        if cfg is not None and getattr(cfg, "v", None) is not None:
+            self.state.actual.v = np.array(cfg.v, float, copy=True)
+        else:
+            self.state.actual.v[:] = 0.0
         self.plant.reset(self.state)
         self.state.t = 0.0
         self.sch.tick = 0
@@ -451,6 +462,7 @@ def _checkpoint(run, recs, t_win, step, prog=None) -> None:
     tmp = os.path.join(run.path, "checkpoint.tmp.npz")
     np.savez(tmp, **out)
     os.replace(tmp, os.path.join(run.path, "checkpoint.npz"))
+    run.flush()                                            # адресные каналы самописца (Watch) — signals.npz и паспорт
 
 
 class Simulation:
@@ -557,7 +569,7 @@ class Simulation:
                     break
             for rec in recs:
                 rec.finalize(S.state, S.plant)
-            fin = _ctx(n_steps, final=True)
+            fin = _ctx(step + 1, final=True)                # сделано шагов (лимит оборотов — раньше n_steps)
             for r_ in recorders_:
                 r_.sample(fin)
                 r_.close()
@@ -592,6 +604,11 @@ class Simulation:
             status = "stopped"
             raise
         finally:
+            if status != "done" and self.recorder is not None:   # свой самописец — закрыть и при сбое/останове
+                try:                                             # (иначе файл .h5 остаётся открытым и несброшенным)
+                    self.recorder.close(status)
+                except Exception:                                # noqa: BLE001 — не заслонять исходную ошибку
+                    pass
             R.end_pass(status)
             if close:
                 S.close()

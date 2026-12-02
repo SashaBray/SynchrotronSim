@@ -116,8 +116,9 @@ class Resonator:
             for i, x in np.ndenumerate(t):
                 if x > 0:
                     g = np.linspace(0, x, 2001)
-                    out[i] = np.trapezoid(self.wake(g[1:]), g[1:]) if hasattr(np, "trapezoid") else np.trapz(
-                        self.wake(g[1:]), g[1:])
+                    w = self.wake(g)
+                    w[0] = 2.0 * w[0]                           # W(0+): wake(0) продольного — половина, поперечного — 0
+                    out[i] = _trap(w, g)
             return out
         wb = math.sqrt(wr * wr - a * a)
         s = -a + 1j * wb
@@ -294,10 +295,34 @@ def poles_wake(poles, t):
 
 
 # ============================================================================== частотные интегралы
-def _wgrid(sigma_t, fmax=None, n=200001):
-    """Сетка по ω в переменной v = √ω (ω = v², dω = 2v·dv): гасит особенность ω^{−½} резистивной стенки у нуля."""
+def _res_nodes(imp, plane, w_lo, w_hi, step_at):
+    """Узлы по ω вокруг узкополосных резонаторов (пик ширины ω_r/Q): где равномерная сетка даёт меньше 50 шагов
+    step_at(ω_r) на полуширину α = ω_r/(2Q), добавляются узлы ω_r + α·sh(t), t — равномерно (сгущение к пику,
+    симметрично относительно ω_r — нечётная часть Im Z⊥ гасится точно), до ±200 шагов сетки, где хвост пика
+    ей уже разрешён."""
+    out = []
+    for c in imp.of(plane):
+        if not isinstance(c, Resonator) or not (w_lo < c.wr < w_hi):
+            continue
+        hw, st = c.alpha, step_at(c.wr)
+        if hw >= 50.0 * st:
+            continue
+        tm = math.asinh(200.0 * st / hw)
+        w = c.wr + hw * np.sinh(np.linspace(-tm, tm, 2 * int(math.ceil(tm / 2e-3)) + 1))
+        out.append(w[(w > w_lo) & (w < w_hi)])
+    return np.concatenate(out) if out else np.zeros(0)
+
+
+def _wgrid(sigma_t, fmax=None, n=200001, imp=None, plane="z"):
+    """Сетка по ω в переменной v = √ω (ω = v², dω = 2v·dv): гасит особенность ω^{−½} резистивной стенки у нуля.
+    imp — модель: вокруг узкополосных резонаторов плоскости plane сетка сгущается (_res_nodes)."""
     wmax = 2 * math.pi * (fmax or 8.0 / (2 * math.pi * sigma_t))
     v = np.linspace(0.0, math.sqrt(wmax), n)
+    if imp is not None:
+        dv = v[1] - v[0]
+        extra = _res_nodes(imp, plane, 0.0, wmax, lambda w: 2.0 * math.sqrt(w) * dv)
+        if extra.size:
+            v = np.unique(np.concatenate([v, np.sqrt(extra)]))
     return v, v * v
 
 
@@ -307,7 +332,7 @@ def _trap(y, x):
 
 def loss_factor(imp: Impedance, sigma_t, fmax=None):
     """k_loss [В/Кл] гауссова сгустка σ_t: (1/π)∫₀^∞ Re Z(ω)·e^{−ω²σ²}dω; потеря энергии Q²·k."""
-    v, w = _wgrid(sigma_t, fmax)
+    v, w = _wgrid(sigma_t, fmax, imp=imp, plane="z")
     Z = imp.impedance(w / (2 * math.pi), "z")
     y = np.real(Z) * np.exp(-(w * sigma_t) ** 2) * 2 * v
     return _trap(y, v) / math.pi
@@ -316,7 +341,7 @@ def loss_factor(imp: Impedance, sigma_t, fmax=None):
 def kick_factor(imp: Impedance, sigma_t, plane="x", fmax=None):
     """k⊥ [В/Кл] (β-взвешенный, В/Кл/м · м): (1/π)∫₀^∞ Im(ΣβZ⊥)·e^{−ω²σ²}dω. Сдвиг моды 0 жёсткого сгустка
     Δν = −Q·k⊥/(4π·E/e) (k⊥ уже содержит β)."""
-    v, w = _wgrid(sigma_t, fmax)
+    v, w = _wgrid(sigma_t, fmax, imp=imp, plane=plane)
     f = w / (2 * math.pi)
     f[0] = f[1] * 1e-6
     Z = imp.impedance(f, plane)
@@ -457,6 +482,16 @@ def z_over_n_effective(imp: Impedance, sigma_t, f0, fmax=None):
     """|Z/n|_эфф гауссова сгустка: Σ (Im Z(ω)/n)·h(ω)/Σ h(ω), h = e^{−ω²σ²} (Чжоу/Ченг), n = ω/ω0 — для
     широкополосной части (Im Z индуктивный)."""
     f = np.linspace(0.0, fmax or 8.0 / (2 * math.pi * sigma_t), 200001)[1:]
+    extra = _res_nodes(imp, "z", 2 * math.pi * f[0], 2 * math.pi * f[-1], lambda w: 2 * math.pi * (f[1] - f[0]))
+    if extra.size:
+        # узкополосный резонатор: суммы → интегралы от ω = 0 на сгущённой сетке v = √ω (как loss_factor). Его
+        # Im Z/n почти нечётен около f_r и вклад — малый остаток; отрезок [0, f₁] равномерной суммы (Im Z/n там
+        # ≈ Rs·f0/(Q·f_r)) давал ошибку ∝ f₁·σ_f/f_r²: 6 % вклада резонатора на 0,3 ГГц при σ_t = 10 пс
+        v, w = _wgrid(sigma_t, fmax, imp=imp, plane="z")
+        f = w / (2 * math.pi)
+        f[0] = f[1] * 1e-6                                   # узел ω = 0: вес 2v = 0, лишь бы без деления на 0
+        h = np.exp(-(w * sigma_t) ** 2) * 2 * v
+        return _trap(np.imag(imp.impedance(f, "z")) / (f / f0) * h, v) / _trap(h, v)
     w = 2 * math.pi * f
     h = np.exp(-(w * sigma_t) ** 2)
     Z = imp.impedance(f, "z")

@@ -16,7 +16,9 @@
 
 Отпечаток (`fingerprint`) — sha256 канонической кодировки содержимого (порядок важен: это порядок пучка).
 В него входят строки решётки, использованные типы устройств, группы и устройства на кольце; производная
-ElementTable в отпечаток не входит (она однозначно следует из строк).
+ElementTable в отпечаток не входит (она следует из строк). Исключение — склейка обмоток: она идёт по ТЕКСТУ ячеек
+x, y, z (как C++), и если число обмоток магнитов не следует из ЧИСЕЛ строк («0.0» и «0.00» — разные магниты), оно
+входит в отпечаток (`member_count`); у обычных таблиц отпечаток прежний.
 """
 from __future__ import annotations
 
@@ -439,6 +441,24 @@ class MultipoleTable(_Columns):
                    normal=np.array([], dtype=float), skew=np.array([], dtype=float))
 
 
+def float_members(instances: InstanceTable) -> List[int]:
+    """Число обмоток магнитов при склейке по ЧИСЛАМ x, y, z (правило вида — как Repository._elements: пустой kind —
+    как у соседа, разные непустые — разные магниты). Сверка для отпечатка: склейка разбора идёт по тексту ячеек."""
+    x, y, z = instances.x.tolist(), instances.y.tolist(), instances.z.tolist()
+    kind = [str(k or "").strip() for k in instances.kind.tolist()]
+    out, n, i = [], len(x), 0
+    while i < n:
+        j, kk = i + 1, kind[i]
+        while j < n and x[j] == x[i] and y[j] == y[i] and z[j] == z[i]:
+            if kind[j] and kk and kind[j] != kk:
+                break
+            kk = kk or kind[j]
+            j += 1
+        out.append(j - i)
+        i = j
+    return out
+
+
 def element_multipoles(instances: InstanceTable, elements: ElementTable, table: Optional[MultipoleTable]):
     """Мультиполи по физическим магнитам (обмотки сложены) — CSR в единицах mat_*: (mp_ptr (n+1), mp_n, mp_s),
     элемент k — порядки 0..len−1 в mp_n/mp_s[mp_ptr[k]:mp_ptr[k+1]]. Нет мультиполей ⇒ (None, None, None).
@@ -543,6 +563,9 @@ class Machine:
             parts.append(("params", self.params))
         if self.kickmaps:                           # то же правило: без кик-карт — прежний
             parts.append(("kickmaps", self.kickmaps))
+        mc = np.asarray(self.elements.member_count).tolist()
+        if mc != float_members(self.instances):     # склейка обмоток не следует из чисел строк (текст x, y, z разный)
+            parts.append(("members", np.asarray(mc, np.int64)))
         return fingerprint_of("Machine/1", *parts)
 
     def element_param_dicts(self) -> List[Dict[str, float]]:

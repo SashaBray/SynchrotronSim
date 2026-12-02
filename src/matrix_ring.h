@@ -103,6 +103,7 @@ struct Node {
     double theta0_0 = 0, edge1_0 = 0, edge2_0 = 0;   // исходные угол/грани изгиба (база BSCALE — живой зазор ИД)
     Vec3   center_0, axis_0, uhat_0, vhat_0;         // номинальный «ящик» (база живых сдвигов/поворотов DX…DROLL)
     double mis[6] = {0, 0, 0, 0, 0, 0};              // живое рассогласование в своей рамке: dx dy dz dyaw dpitch droll
+    double yaw_a = 0;                                // накопленный поворот рамок YAW (вокруг v входа; не секторный)
     bool   cavity = false;                           // узел-резонатор пути (плоскость, кик делает трекер ВЧ)
     double cav_share = 0, s_c = 0;                   // доля напряжения, опорная дуга от старт-плоскости
     // свои параметры резонатора: напряжение (МВ), фаза (°), кратность; NaN — общие ВЧ (V·доля, φ, h)
@@ -210,6 +211,14 @@ inline void setFrames(Node& nd) {
     }
 }
 
+// Поворот рамок стыковки на alpha вокруг v входа (YAW, ring_analysis.yaw_element): ящик не трогается.
+inline void applyYaw(Node& nd, double alpha) {
+    Vec3 P = nd.fr_in.p, ax = nd.fr_in.axis, u = nd.fr_in.u, v = nd.fr_in.v;
+    Vec3 ax2 = rot(ax, v, alpha), u2 = rot(u, v, alpha);
+    nd.fr_in = { P, ax2, u2, v };
+    nd.fr_out = { P + ax2 * nd.phys.Leff, ax2, u2, v };
+}
+
 // Живое рассогласование элемента (DX/DY/DZ/DYAW/DPITCH/DROLL): от НОМИНАЛЬНОГО ящика, в его собственной рамке —
 // ровно как errors.perturbed_workspace: центр += dx·u + dy·v + dz·ось; повороты вокруг центра — рыскание вокруг v,
 // тангаж вокруг u, крен вокруг оси (в этом порядке, каждый — вокруг уже повёрнутой тройки); рамки заново.
@@ -225,6 +234,7 @@ inline void applyMisalign(Node& nd) {
     nd.entry = nd.center - a * (0.5 * nd.phys.Leff);
     nd.exit  = nd.center + a * (0.5 * nd.phys.Leff);
     setFrames(nd);
+    if (nd.yaw_a != 0.0 && !nd.sector) applyYaw(nd, nd.yaw_a);   // YAW живёт в рамках — вернуть поверх новых
 }
 
 // ---- ОПИСАНИЕ ЛИНИИ: магниты в порядке пучка, обмотки уже сложены ------------------------------------
@@ -1005,7 +1015,9 @@ struct KickClock {
 
 // Положение плоскости в линии — beam_injection.locate_plane: slot k — промежуток ПОСЛЕ mags[k] (N−1 — шов
 // или луч после последнего), −1 — луч ДО первого; along — путь от выхода mags[k] (у −1 — от входа mags[0]).
-inline void locatePlane(const std::vector<Node>& mags, const PlaneSpec& pl, int& slot, double& along) {
+// use_rays — искать и на лучах (только у ОТКРЫТОЙ линии; у кольца путь — одни промежутки, луч дал бы место вне его).
+inline void locatePlane(const std::vector<Node>& mags, const PlaneSpec& pl, int& slot, double& along,
+                        bool use_rays = true) {
     Vec3 n = normalize(pl.n), c = pl.c;
     int N = (int)mags.size(); bool found = false; double bdist = 0;
     for (int i = 0; i < N; ++i) {
@@ -1021,7 +1033,7 @@ inline void locatePlane(const std::vector<Node>& mags, const PlaneSpec& pl, int&
             if (!found || dist < bdist) { found = true; bdist = dist; slot = i; along = t * L; }
         }
     }
-    if (!found) {                                                  // открытая линия: лучи
+    if (!found && use_rays) {                                          // открытая линия: лучи
         struct Ray { int slot; Vec3 P, ax; int sign; };
         Ray rays[2] = { { -1, mags[0].entry, mags[0].axis, -1 }, { N - 1, mags[N - 1].exit, mags[N - 1].axis, +1 } };
         for (auto& ry : rays) {
@@ -1076,8 +1088,9 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
     int N = (int)mags.size();
     Injection inj;
     inj.plane = makePlane(ep.start.c, ep.start.n);
-    int ks = 0; double as = 0; locatePlane(mags, ep.start, ks, as);
     inj.closed = !ep.has_finish || samePlane(ep.start, ep.finish, stg);
+    const bool rays = !inj.closed;                                     // лучи линии — только у открытого пути
+    int ks = 0; double as = 0; locatePlane(mags, ep.start, ks, as, rays);
     std::vector<int> order; int kf = ks; double af = as;
     if (inj.closed) {
         if (!seamIsDrift(mags)) throw std::runtime_error("финиш не задан (кольцо), но линия решётки не замкнута");
@@ -1085,7 +1098,7 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
         for (int i = 0; i < N; ++i) order.push_back(((ks + 1 + i) % N + N) % N);
     } else {
         inj.finish = makePlane(ep.finish.c, ep.finish.n);
-        locatePlane(mags, ep.finish, kf, af);
+        locatePlane(mags, ep.finish, kf, af, rays);
         if (kf > ks || (kf == ks && af > as)) {
             for (int i = ks + 1; i <= kf; ++i) order.push_back(i);
         } else {
@@ -1104,7 +1117,7 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
     auto place = [&](const PlaneSpec& pl, double& along) -> long {
         if (samePlane(pl, inj.closed ? ep.start : ep.finish, stg)) return -2;
         if (!inj.closed && samePlane(pl, ep.start, stg)) return -3;
-        int kc = 0; double ac = 0; locatePlane(mags, pl, kc, ac);
+        int kc = 0; double ac = 0; locatePlane(mags, pl, kc, ac, rays);
         for (size_t g = 0; g <= G; ++g) {
             if (slot_of_gap[g] != kc) continue;
             double lo = (g == 0) ? as : -INFINITY, hi = (g == G) ? af : INFINITY;
@@ -1114,7 +1127,9 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
     };
     if (rf && cav.empty()) inj.end_share = 1.0;                        // прежнее правило: ВЧ в конце пролёта
     for (auto& cv : cav) {
-        double ac = 0; long hit = place(cv.pl, ac);
+        double ac = 0; long hit;
+        try { hit = place(cv.pl, ac); }
+        catch (const std::exception& e) { throw std::runtime_error("резонатор " + cv.id + ": " + e.what()); }
         if (hit == -2) {
             if (cv.own())
                 throw std::runtime_error("резонатор " + cv.id + " со своими параметрами стоит в плоскости наблюдения — "
@@ -1128,7 +1143,9 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
         ins[hit].push_back({ ac, nd });
     }
     for (auto& kp : kick) {
-        double ak = 0; long hit = place(kp.pl, ak);
+        double ak = 0; long hit;
+        try { hit = place(kp.pl, ak); }
+        catch (const std::exception& e) { throw std::runtime_error("кикер " + kp.id + ": " + e.what()); }
         if (hit == -1) { inj.kick_skipped.push_back(kp.id); continue; }
         int idx = (int)inj.kickers.size(); inj.kickers.push_back(kp);
         if (hit == -2) { inj.kick_end.push_back(idx); continue; }

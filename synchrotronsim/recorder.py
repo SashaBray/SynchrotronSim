@@ -134,6 +134,8 @@ def resolve(ch: Channel, ctx: Context):
     if ring is None:
         raise ValueError(f"{addr}: нет ни доски прогона, ни кольца в контексте")
     body, red = AD.split_reducer(addr)
+    if body in ("act.rf.freq", "act.rf.phase"):           # rf.freq / rf.phase — псевдонимы act.rf.* (addresses.
+        area, body = "rf", body[4:]                       # canonical); без доски — живая ручка кольца, как rf.volt
     if area in _RING_KNOBS:
         if ch._knob is None:
             ch._knob = ring.knob(body)
@@ -321,7 +323,10 @@ class Recorder:
 
     def close(self, status: str = "done", final: Optional[Context] = None, **final_kw):
         """Финальный отсчёт (каналы at="end"; контекст — final или ключами), видео каналов video=True, завершение
-        своей записи (чужую — только сброс на носитель). Возврат записи."""
+        своей записи (чужую — только сброс на носитель). Возврат записи. Запись уже завершена (её закрыл
+        Simulation или прежний close) — ничего не делает."""
+        if self.sink is not None and not getattr(self.sink, "writable", True):
+            return self.sink
         if final is not None or final_kw:
             ctx = final or Context(**final_kw)
             ctx.final = True

@@ -133,6 +133,9 @@ def ring_fingerprint(ring):
         meta = None                                          # не-CppRing: отпечаток по конфигу+геометрии
     cav = tuple(getattr(ring, "rf_cavities", ()) or ())     # резонаторы установки — только если есть (кэши без них целы)
     key = (cfg, geom, meta, cav) if cav else (cfg, geom, meta)
+    fp = getattr(ring, "fingerprint", None)
+    if callable(fp):                                         # состояние ядра: сдвиги, крены, скью, кики, кик-карты —
+        key = key + (fp(),)                                  # иначе машина с ошибками брала кэш идеальной
     return hashlib.md5(repr(key).encode()).hexdigest()[:16]
 
 

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.machinery
 import importlib.util
 import inspect
 import io
@@ -199,13 +200,16 @@ def pack(target, entry: Optional[str] = None, include: Iterable[str] = (), name:
         while todo:
             m = todo.pop()
             for imp in _imports(modules[m]):
-                if imp in modules:
-                    continue
-                p = _local_file(imp, root)
-                if p is not None and imp not in modules:
-                    with io.open(p, encoding="utf-8") as f:
-                        modules[imp] = f.read()
-                    todo.append(imp)
+                parts = imp.split(".")
+                for k in range(1, len(parts) + 1):               # «a.b» — и сам модуль, и пакет-родитель «a»
+                    mn = ".".join(parts[:k])                     # не «name»: это аргумент pack (имя связки)
+                    if mn in modules:
+                        continue
+                    p = _local_file(mn, root)
+                    if p is not None:
+                        with io.open(p, encoding="utf-8") as f:
+                            modules[mn] = f.read()
+                        todo.append(mn)
     for p in include:
         with io.open(p, encoding="utf-8") as f:
             modules[os.path.splitext(os.path.basename(p))[0]] = f.read()
@@ -355,6 +359,40 @@ def _check_api(b: CodeBundle):
         warnings.warn(f"code:{b.sha[:12]}: API контура {want}, платформа {have} (младшая версия другая)")
 
 
+def _is_pkg(m: str, modules) -> bool:
+    return any(x.startswith(m + ".") for x in modules)
+
+
+def _mod_file(folder: str, m: str, modules) -> str:
+    """Файл модуля связки в кэше: пакет (есть подмодули в связке) — <имя>/__init__.py, иначе <имя>.py."""
+    base = os.path.join(folder, *m.split("."))
+    return os.path.join(base, "__init__.py") if _is_pkg(m, modules) else base + ".py"
+
+
+def _load_order(helpers: List[str], modules: Dict[str, str]) -> List[str]:
+    """Вспомогательные модули в порядке зависимостей: импортируемый (и его пакет-родитель) исполняется раньше
+    импортирующего — иначе «from beta import X» в alpha видит ещё пустой модуль beta."""
+    hs, seen, out = set(helpers), set(), []
+
+    def visit(m):
+        if m in seen:
+            return
+        seen.add(m)
+        deps = [m.rpartition(".")[0]] if "." in m else []
+        deps += _imports(modules[m])
+        for d in deps:
+            parts = d.split(".")
+            for k in range(1, len(parts) + 1):
+                p = ".".join(parts[:k])
+                if p in hs:
+                    visit(p)
+        out.append(m)
+
+    for m in sorted(helpers, key=lambda s: (s.count("."), s)):
+        visit(m)
+    return out
+
+
 def load(ref, store=None, trust: Optional[bool] = None):
     """Класс точки входа связки. trust=True — доверить на этот процесс; None — по списку доверенных."""
     if isinstance(ref, CodeBundle):
@@ -375,34 +413,49 @@ def load(ref, store=None, trust: Optional[bool] = None):
         return _LOADED[sha]
     _check_api(b)
     folder = os.path.join(_code_dir(store), "modules", sha)
-    for m, src in b.modules.items():
-        p = os.path.join(folder, *m.split(".")) + ".py"
-        if not os.path.exists(p):
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with io.open(p + ".part", "w", encoding="utf-8", newline="\n") as f:
-                f.write(_norm(src))
-            os.replace(p + ".part", p)
     stem, _, cls_name = b.entry.partition(":")
     helpers = [m for m in b.modules if m != stem]
-    saved = {m: sys.modules.pop(m) for m in helpers if m in sys.modules}    # чужие одноимённые — на время загрузки
+    files = {m: (os.path.join(folder, stem + ".py") if m == stem else _mod_file(folder, m, helpers)) for m in b.modules}
+    for m, src in b.modules.items():
+        p, data = files[m], _norm(src).encode("utf-8")
+        cur = None
+        if os.path.exists(p):
+            with io.open(p, "rb") as f:
+                cur = f.read()
+        if cur != data:                                                     # нет файла ИЛИ он не тот, что в связке
+            os.makedirs(os.path.dirname(p), exist_ok=True)                  # (правка/порча кэша): исполняется только
+            with io.open(p + ".part", "wb") as f:                           # текст с проверенным отпечатком
+                f.write(data)
+            os.replace(p + ".part", p)
+    order = _load_order(helpers, b.modules)
+    parents = sorted({m.rsplit(".", k)[0] for m in helpers for k in range(1, m.count(".") + 1)} - set(b.modules))
+    names = helpers + parents                                               # parents — пакеты без __init__ в связке
+    saved = {m: sys.modules.pop(m) for m in names if m in sys.modules}      # чужие одноимённые — на время загрузки
     loaded = {}
     try:
-        for m in sorted(helpers, key=lambda s: s.count(".")):              # пакеты раньше подмодулей
-            spec = importlib.util.spec_from_file_location(m, os.path.join(folder, *m.split(".")) + ".py")
+        for m in parents:                                                   # пустой пакет-родитель (пространство имён)
+            pk = importlib.util.module_from_spec(importlib.machinery.ModuleSpec(m, None, is_package=True))
+            sys.modules[m] = loaded[m] = pk
+        for m in order:
+            spec = importlib.util.spec_from_file_location(
+                m, files[m], submodule_search_locations=[os.path.dirname(files[m])] if _is_pkg(m, helpers) else None)
             mod = importlib.util.module_from_spec(spec)
             sys.modules[m] = mod
             loaded[m] = mod
-        for m in sorted(helpers, key=lambda s: s.count(".")):
+        for m in names:                                                     # подмодуль — атрибутом пакета (pkg.sub.f())
+            if "." in m and m.rpartition(".")[0] in loaded:
+                setattr(loaded[m.rpartition(".")[0]], m.rpartition(".")[2], loaded[m])
+        for m in order:                                                     # по зависимостям: импортируемые раньше
             loaded[m].__spec__.loader.exec_module(loaded[m])
         uname = f"_sscode_{sha[:12]}_{stem}"
-        spec = importlib.util.spec_from_file_location(uname, os.path.join(folder, stem + ".py"))
+        spec = importlib.util.spec_from_file_location(uname, files[stem])
         mod = importlib.util.module_from_spec(spec)
         if b.package:
             mod.__package__ = b.package                                     # относительные импорты платформы
         sys.modules[uname] = mod
         spec.loader.exec_module(mod)
     finally:
-        for m in helpers:                                                   # имена вспомогательных — освободить
+        for m in names:                                                     # имена вспомогательных — освободить
             sys.modules.pop(m, None)
         sys.modules.update(saved)
     for m, mm in loaded.items():

@@ -83,7 +83,8 @@ def setup(ideal, corr_step=5, quad_kinds=("quad",), skew_step=4):
 
 def _key(ideal, sel, extra):
     h = hashlib.sha1(repr((ideal.n_mag, round(ideal.circumference, 9), ideal.nsl, sorted(ideal.nsl_dev.items()),
-                           list(sel["corr"]), list(sel["rows"]), list(sel["quads"]), list(sel["skews"]), extra))
+                           list(sel["corr"]), list(sel["rows"]), list(sel["quads"]), list(sel["skews"]), extra,
+                           oc.optics_signature(ideal)))                  # силы элементов (другие K той же раскладки)
                      .encode()).hexdigest()[:12]
     return h
 

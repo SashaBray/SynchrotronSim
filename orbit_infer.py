@@ -58,12 +58,15 @@ def shift_basis(ideal, elems=None, bpm=None, theta=1e-5, lattice=None, nsl=None,
     path = os.path.join(CACHE, f"shift_basis_exp{int(lattice)}_nsl{nsl}.pkl") if lattice is not None else None
     elems = quad_indices(ideal) if elems is None else list(elems)
     bpm = np.arange(ideal.n_mag + 1) if bpm is None else np.asarray(bpm)
+    from orbit_correct import optics_signature
+    sig = optics_signature(ideal)                       # подпись оптики: другие K/срезы той же раскладки — пересчёт
     if path and not rebuild and os.path.exists(path):
         try:
             with open(path, "rb") as f:
                 b = pickle.load(f)
             if (b.get("elems") == elems and np.array_equal(b.get("bpm", []), bpm)
-                    and b.get("rows") == ROWS_TAG and b.get("n_mag") == ideal.n_mag and "k1" in b):
+                    and b.get("rows") == ROWS_TAG and b.get("n_mag") == ideal.n_mag and "k1" in b
+                    and b.get("optics") == sig):
                 return b
         except Exception:
             pass
@@ -91,7 +94,8 @@ def shift_basis(ideal, elems=None, bpm=None, theta=1e-5, lattice=None, nsl=None,
     for k, (bx, by) in enumerate(parallel_columns(ideal, len(elems_l), column)):
         Bx[:, k] = bx; By[:, k] = by
     ideal.apply_perturb()
-    b = dict(elems=elems, bpm=bpm, Bx=Bx, By=By, k1l=k1l, k1=k1, n_mag=ideal.n_mag, nsl=nsl, rows=ROWS_TAG)
+    b = dict(elems=elems, bpm=bpm, Bx=Bx, By=By, k1l=k1l, k1=k1, n_mag=ideal.n_mag, nsl=nsl, rows=ROWS_TAG,
+             optics=sig)
     if path:
         os.makedirs(CACHE, exist_ok=True)
         with open(path, "wb") as f:

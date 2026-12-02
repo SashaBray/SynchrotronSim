@@ -122,10 +122,16 @@ def element_list(ring, gap_tol=1e-9):
                             k1=float(m.k1), k2=float(m.k2), k3=float(m.k3), ks=float(m.ks), K=K, J=J,
                             fint1=float(m.lf1) / fg, fint2=float(m.lf2) / fg, gap=fg, nsl=nsl, j=j, kind=m.kind,
                             tilt=float(tilt[j])))
-        elif L == 0.0 and getattr(m, "mp_on", False):
+            continue
+        if L == 0.0 and getattr(m, "mp_on", False):
             out.append(dict(type="thin", name=name, L=0.0, K=K, J=J, k1=K[1], k2=K[2], k3=K[3], ks=-J[1],
                             nsl=1, j=j, kind=m.kind, tilt=float(tilt[j])))
-        elif m.kick_sector or getattr(m, "mp_on", False) or any((m.k1, m.k2, m.k3, m.ks)):
+            continue
+        th0 = float(getattr(m, "theta0", 0.0) or 0.0) if L > 0 and m.kind not in ("dipole", "dq") else 0.0
+        if th0:                                       # статический кик прямого элемента (Kicker(hkick), HKICK у
+            K = list(K)                               # квадруполя): Δpx = θ0 ⇒ дипольный член MAD-X K₀ = −θ0/L
+            K[0] -= th0 / L
+        if m.kick_sector or getattr(m, "mp_on", False) or any((m.k1, m.k2, m.k3, m.ks)) or th0:
             if m.k1v != m.k1:
                 raise ValueError(f"{name}: K1v ≠ K1 — несимметричный градиент нельзя передать мультиполем")
             out.append(dict(type="mult", name=name, L=L, k1=float(m.k1), k2=float(m.k2), k3=float(m.k3),
@@ -236,6 +242,9 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
         elif e["type"] == "solenoid":                          # pyAT: K = Bs/(Bρ) = ks (сверено), линейный проход
             els.append(at.Element(e["name"], Length=e["L"], K=e["ks"], PassMethod="SolenoidLinearPass"))
         elif e["type"] == "matrix":                            # pyAT: (x, px, y, py, δ, ct); только линейная часть
+            if np.any(e["C"]) or (e["T"] is not None and np.any(e["T"])):
+                import warnings
+                warnings.warn(f"pyAT: M66 — только линейная часть: у {e['name']} сдвиг C и второй порядок T потеряны")
             P = [0, 1, 2, 3, 5, 4]
             m66 = e["R"][np.ix_(P, P)]
             el = at.M66(e["name"], m66=m66)
@@ -372,18 +381,28 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
             if lost:
                 lines.append(f"! {nm}: мультиполи изгиба {', '.join(lost)} в MAD-X не передаются")
         else:
-            lost = [f"K{n}={K[n]!r}" for n in range(len(K)) if K[n] and n not in (1, 2, 3)]
-            lost += [f"J{n}={J[n]!r}" for n in range(len(J)) if J[n] and n != 1]
-            if lost:
-                lines.append(f"! {nm}: мультиполи {', '.join(lost)} толстого элемента в MAD-X не передаются")
+            only_dip = not any(K[n] for n in range(1, len(K))) and not any(J[n] for n in range(1, len(J)))
+            if only_dip:                                             # только дипольный член (статический кик
+                kw = []                                              # прямого элемента): толстый KICKER MAD-X,
+                if K[0]:                                             # Δpx = hkick = −K₀·L, Δpy = vkick = J₀·L
+                    kw.append(f", hkick={-K[0] * e['L']!r}")
+                if J[0]:
+                    kw.append(f", vkick={J[0] * e['L']!r}")
+                lines.append(f"{nm}: kicker, l={e['L']!r}{''.join(kw)}{tl};")
+                seq_items.append(f"  {nm}, at={s!r};")
+                s += e["L"]
+                continue
             if e["k3"] and not (e["k1"] or e["k2"]):
-                lines.append(f"{nm}: octupole, l={e['L']!r}, k3={e['k3']!r}{tl};")
+                body, kept = f"octupole, l={e['L']!r}, k3={e['k3']!r}", (3,)
             elif e["k2"] and not e["k1"]:
-                lines.append(f"{nm}: sextupole, l={e['L']!r}, k2={e['k2']!r}{tl};")
+                body, kept = f"sextupole, l={e['L']!r}, k2={e['k2']!r}", (2,)
             else:
-                lines.append(f"{nm}: quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={-e['ks']!r}{tl};")   # k1s = J₁ = −ks
-                if e["k2"] or e["k3"]:
-                    lines.append(f"! {nm}: K2/K3 при градиенте в квадруполе MAD-X не передаются")
+                body, kept = f"quadrupole, l={e['L']!r}, k1={e['k1']!r}, k1s={-e['ks']!r}", (1,)   # k1s = J₁ = −ks
+            lost = [f"K{n}={K[n]!r}" for n in range(len(K)) if K[n] and n not in kept]
+            lost += [f"J{n}={J[n]!r}" for n in range(len(J)) if J[n] and not (n == 1 and kept == (1,))]
+            if lost:                                                 # всё, что не вошло в тип MAD-X (в т. ч. скью
+                lines.append(f"! {nm}: мультиполи {', '.join(lost)} толстого элемента в MAD-X не передаются")
+            lines.append(f"{nm}: {body}{tl};")                       #  J₁ у секступоля/октуполя, K₀ кика)
         seq_items.append(f"  {nm}, at={s!r};")
         s += e["L"]
     if rf:

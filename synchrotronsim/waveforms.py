@@ -270,15 +270,22 @@ def ar1_noise(sigma, corr_s, dt, duration, seed=0, t0=0.0):
     return Wave(table=(float(t0), float(dt), v, False))
 
 
-def psd_noise(freqs, psd, dt, duration, seed=0, t0=0.0):
+def psd_noise(freqs, psd, dt, duration, seed=0, t0=0.0, sigma=None):
     """Гауссов шум с заданной ОДНОСТОРОННЕЙ спектральной плотностью S(f) (ед²/Гц; freqs, psd — опорные точки,
-    между ними линейно, вне — 0): дисперсия = ∫S df. Синтез — случайные фазы и рэлеевские амплитуды по БПФ."""
+    между ними линейно, вне — 0): дисперсия = ∫S df. Синтез — случайные фазы и рэлеевские амплитуды по БПФ.
+    sigma — нормировать на заданное СКО по линиям сетки частот (у узкой полосы сумма S·df по сетке ≠ ∫S df).
+    Спектр задан, а на сетке частот (шаг ≈ 1/duration) нет ни одной линии с S > 0 — ValueError, а не нулевой шум."""
     n = int(math.floor(float(duration) / float(dt))) + 1
     m = 1 << int(math.ceil(math.log2(max(2, n))))
     f = np.fft.rfftfreq(m, float(dt))
     S = np.interp(f, np.asarray(freqs, float), np.asarray(psd, float), left=0.0, right=0.0)
     S[0] = 0.0
     df = 1.0 / (m * float(dt))
+    if not np.any(S > 0.0) and np.any(np.asarray(psd, float) > 0.0):
+        raise ValueError(f"шум по спектру: на сетке частот (шаг {df:g} Гц при длительности {float(duration):g} с) нет "
+                         f"линий с S > 0 — полоса уже шага; увеличьте duration")
+    if sigma is not None and np.any(S > 0.0):
+        S = S * (float(sigma) ** 2 / (float(np.sum(S)) * df))
     rng = np.random.default_rng(int(seed))
     # x_n = 2·Re Σ c_k e^{2πikn/m}: E|c_k|² = S·df/2 ⇒ вклад линии в дисперсию 4·(S·df/2)/2 = S·df
     c = (rng.standard_normal(len(f)) + 1j * rng.standard_normal(len(f))) * np.sqrt(S * df / 4.0)
@@ -290,7 +297,7 @@ def band_noise(sigma, f_lo, f_hi, dt, duration, seed=0, t0=0.0):
     """Шум с плоским спектром в полосе [f_lo, f_hi] Гц и СКО sigma."""
     S = float(sigma) ** 2 / (float(f_hi) - float(f_lo))
     eps = 1e-9 * float(f_hi)
-    return psd_noise([f_lo - eps, f_lo, f_hi, f_hi + eps], [0.0, S, S, 0.0], dt, duration, seed, t0)
+    return psd_noise([f_lo - eps, f_lo, f_hi, f_hi + eps], [0.0, S, S, 0.0], dt, duration, seed, t0, sigma=sigma)
 
 
 def spectrum(w, t0, t1, dt):

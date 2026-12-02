@@ -18,10 +18,12 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -115,7 +117,35 @@ class LocalCsvStore(Store):
         return os.path.join(self.dir, "machine", str(id))
 
     def _edir(self, id: str) -> str:
-        return os.path.join(self.dir, "experiment", _safe(id))
+        """Папка ревизий опыта. Имя — _safe(id); разные id с одним безопасным именем («ФОС тест» и «ФОС_тест») не
+        делят папку: владелец записан в файле ID, второму id — папка с суффиксом ~<sha8 id>. Папки без файла ID
+        (созданные раньше) остаются за тем, кто первым в них пишет."""
+        id = str(id)
+        d = os.path.join(self.dir, "experiment", _safe(id))
+        owner = os.path.join(d, "ID")
+        if os.path.exists(owner) and _read_id(owner) != id:
+            d += "~" + hashlib.sha256(id.encode("utf-8")).hexdigest()[:8]
+        return d
+
+    @contextlib.contextmanager
+    def _edir_locked(self, id: str):
+        """Папка опыта под замком на время записи (проверка родителя → ревизия → указатель — одним куском)."""
+        for _ in range(3):
+            d = self._edir(id)
+            with _dir_lock(d):
+                owner = os.path.join(d, "ID")
+                if not os.path.exists(owner):
+                    with open(owner, "w", encoding="utf-8", newline="") as f:
+                        f.write(str(id))
+                if _read_id(owner) == str(id):
+                    yield d
+                    return
+        raise StoreError(f"опыт {id!r}: папку ревизий занял другой опыт")
+
+    @staticmethod
+    def _write_exp(doc, path: str):
+        doc.to_json(path + ".part")                              # целиком или никак: обрыв не оставит полфайла ревизии
+        os.replace(path + ".part", path)
 
     # ---- чтение ----
     def get(self, kind: str, id, rev: Optional[str] = None):
@@ -192,7 +222,9 @@ class LocalCsvStore(Store):
                 for name in sorted(os.listdir(d)):
                     head = os.path.join(d, name, "HEAD")
                     if os.path.exists(head):
-                        out.append({"id": name, "source": "store", "rev": _read_text(head)})
+                        owner = os.path.join(d, name, "ID")       # настоящий id (имя папки — безопасная форма)
+                        out.append({"id": _read_id(owner) if os.path.exists(owner) else name, "source": "store",
+                                    "rev": _read_text(head)})
             return out
         if kind == "run":
             from .run import list_runs
@@ -241,12 +273,11 @@ class LocalCsvStore(Store):
         if isinstance(doc, Experiment):
             eid = str(id or doc.name)
             rev = experiment_fingerprint(doc)
-            d = self._edir(eid)
-            path = os.path.join(d, f"{rev}.json")
-            if not os.path.exists(path):
-                os.makedirs(d, exist_ok=True)
-                doc.to_json(path)
-                self._append_index(d, {"rev": rev, "created": now_iso(), "note": note, "parent": None})
+            with self._edir_locked(eid) as d:
+                path = os.path.join(d, f"{rev}.json")
+                if not os.path.exists(path):
+                    self._write_exp(doc, path)
+                    self._append_index(d, {"rev": rev, "created": now_iso(), "note": note, "parent": None})
             return Ref("experiment", eid, rev)
         raise StoreError(f"pin: документы машины и опыта, не {type(doc).__name__}")
 
@@ -258,21 +289,20 @@ class LocalCsvStore(Store):
         if kind != "experiment":
             raise StoreError(f"commit: машина или опыт, не {kind!r}")
         from .documents import now_iso
-        d = self._edir(id)
-        head_p = os.path.join(d, "HEAD")
-        head = _read_text(head_p) if os.path.exists(head_p) else None
-        if head is not None and (not parent or not head.startswith(parent)):
-            raise ConflictError(f"опыт {id}: последняя ревизия {head[:12]}, а правка сделана поверх "
-                                f"{(parent or 'ничего')[:12]} — перенесите правку на последнюю ревизию")
-        rev = experiment_fingerprint(doc)
-        path = os.path.join(d, f"{rev}.json")
-        os.makedirs(d, exist_ok=True)
-        if not os.path.exists(path):
-            doc.to_json(path)
-        self._append_index(d, {"rev": rev, "created": now_iso(), "note": note, "parent": head})
-        with open(head_p + ".part", "w", encoding="utf-8") as f:
-            f.write(rev)
-        os.replace(head_p + ".part", head_p)
+        with self._edir_locked(id) as d:                         # два писателя — по очереди: второй увидит новый HEAD
+            head_p = os.path.join(d, "HEAD")
+            head = _read_text(head_p) if os.path.exists(head_p) else None
+            if head is not None and (not parent or not head.startswith(parent)):
+                raise ConflictError(f"опыт {id}: последняя ревизия {head[:12]}, а правка сделана поверх "
+                                    f"{(parent or 'ничего')[:12]} — перенесите правку на последнюю ревизию")
+            rev = experiment_fingerprint(doc)
+            path = os.path.join(d, f"{rev}.json")
+            if not os.path.exists(path):
+                self._write_exp(doc, path)
+            self._append_index(d, {"rev": rev, "created": now_iso(), "note": note, "parent": head})
+            with open(head_p + ".part", "w", encoding="utf-8") as f:
+                f.write(rev)
+            os.replace(head_p + ".part", head_p)
         return Ref("experiment", id, rev)
 
     # ---- блобы ----
@@ -300,9 +330,47 @@ def _read_text(path: str) -> str:
         return f.read().strip()
 
 
+def _read_id(path: str) -> str:
+    """Файл ID папки опыта — id как есть (без strip: «a» и «a » — разные опыты с одним безопасным именем)."""
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
 def _safe(id: str) -> str:
     s = re.sub(r"[^\w.\-]+", "_", str(id), flags=re.UNICODE).strip("._")
     return s or "_"
+
+
+@contextlib.contextmanager
+def _dir_lock(d: str, timeout: float = 30.0, stale: float = 120.0):
+    """Замок папки на время записи: файл LOCK, созданный исключительно (O_EXCL) — работает между потоками и
+    процессами. Замок старше stale секунд считается брошенным (писатель упал) и снимается; не дождались за
+    timeout — StoreError."""
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "LOCK")
+    t0 = time.monotonic()
+    while True:
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):               # PermissionError — Windows: файл в момент удаления
+            try:
+                if time.time() - os.path.getmtime(p) > stale:
+                    os.remove(p)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() - t0 > timeout:
+                raise StoreError(f"хранилище {d}: занято другим писателем дольше {timeout:.0f} с (файл LOCK)")
+            time.sleep(0.01)
+    try:
+        os.close(fd)
+        yield
+    finally:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 _STORES: Dict[tuple, Store] = {}

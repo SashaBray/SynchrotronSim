@@ -227,6 +227,12 @@ struct Element {
                         double S, double O, double edge1, double edge2, int nsl,
                         double design_mev, bool sr, int order = 4, bool isr = false, int nsl_box = 40,
                         double lf1 = 0.0, double lf2 = 0.0) {
+        // nsl < 1: циклы срезов не выполнялись бы — тело молча превращалось в «только края» с нулевым путём
+        if (nsl < 1) throw std::runtime_error("элемент «" + kind + "»: число срезов сектор/кик-тела (nsl) должно быть ≥ 1");
+        // силы на единицу длины у элемента нулевой длины не действуют (кик-тело — только при Leff > 0): молча не теряем
+        if (Leff == 0.0 && (G != 0.0 || Gv != 0.0 || S != 0.0 || O != 0.0))
+            throw std::runtime_error("элемент «" + kind + "» нулевой длины с ненулевыми mat_G/mat_Gv/mat_S/mat_O: "
+                                     "тонкий мультиполь задаётся таблицей multipoles (интегральные Kₙ, Jₙ)");
         Element e; e.kind = kind; e.Leff = Leff; e.nsl = nsl; e.ys = Yoshida(order); e.nsl_box = nsl_box;
         // ЕДИНАЯ КОНВЕНЦИЯ: все mat_* абсолютные у любого вида (у «dipole» доли mat_B отменены) — matrix_tracker.py
         double b = B, g = G, gv = Gv, s = S, o = O;
@@ -363,6 +369,10 @@ struct Element {
     // Согласованность параметров (после установки всех ключей элемента и после каждой живой команды): линза с силой —
     // σ гаусса > 0 / радиусы профиля; НЛ-линза — cnll > 0. В теле не проверяется (бросок из цикла трекинга).
     void checkParams() const {
+        // края квадруполя (Ли-Уайтинг) применяет только кик-тело; секторное тело их не знает — молча не теряем
+        if (qfringe != 0 && sector)
+            throw std::runtime_error("fringe: жёсткие края квадруполя — только у прямого элемента (кик-тело); "
+                                     "у секторного изгиба с K1 не поддержаны");
         if (lens_on) {
             if (lens_prof == 0 && !(lens_sx > 0.0 && lens_sy > 0.0))
                 throw std::runtime_error("линза: σx, σy гаусса (lens_sx, lens_sy) должны быть > 0 — задайте их до силы");
@@ -510,19 +520,32 @@ struct Element {
             if (!K.kx1.empty()) { K.at(K.kx1, p.x, p.y, bx); K.at(K.ky1, p.x, p.y, by); }
             p.px += (ax / (1.0 + p.delta) + bx) / n;
             p.py += (ay / (1.0 + p.delta) + by) / n;
+            // корректор под картой: кик коррекции hkick/vkick и статический θ0 — распределённо, как body_kicker
+            // (раньше карта их молча съедала); нулевые — путь бит-в-бит прежний
+            if (hkick != 0.0 || theta0 != 0.0) p.px += (hkick + theta0) / n;
+            if (vkick != 0.0) p.py += vkick / n;
             p = drift(p, l / 2.0);
         }
         return p;
     }
 
     // Карта действует, пока у элемента нет поля: вернули полю полюса (снят BSCALE 0) — тело снова полюс, карта ждёт.
+    // Кик коррекции hkick/vkick у тел со своей физикой (матрица, соленоид, линзы, вещество, сепаратор) — на выходе
+    // тела, как у секторного изгиба (раньше KICK/VKICK на таких элементах принимались и молча не действовали).
+    // Нулевые кики — состояние не трогается (бит-в-бит прежнее).
+    State withKick(State o) const {
+        if (hkick != 0.0) o.px += hkick;
+        if (vkick != 0.0) o.py += vkick;
+        return o;
+    }
+
     State body(const State& st, IsrRng* rng = nullptr) const {
-        if (mat_on) return body_matrix(st);
-        if (solenoid) return body_solenoid(st);
-        if (bb6_on) return body_bb6(st);
-        if (lens_on || nl_on) return body_lens(st);
-        if (matter_on) return body_matter(st, rng);
-        if (es_on) return body_esep(st);
+        if (mat_on) return withKick(body_matrix(st));
+        if (solenoid) return withKick(body_solenoid(st));
+        if (bb6_on) return withKick(body_bb6(st));
+        if (lens_on || nl_on) return withKick(body_lens(st));
+        if (matter_on) return withKick(body_matter(st, rng));
+        if (es_on) return withKick(body_esep(st));
         if (mp_on && Leff == 0.0) return body_thin(st);
         if (kmap && !sector && !kick) return body_kickmap(st);
         // полевой-свободный корректор (kind=kicker) — отдельным путём дрейф–кик–дрейф: кик коррекции hkick/vkick
@@ -547,9 +570,13 @@ private:
     // которого нет у линзы первого порядка; MAD-X и pyAT Exact его учитывают). Обратный изгиб (h < 0) —
     // зеркалом x → −x, как elegant (угол > 0, e1 → −e1). which = −1 — вход, +1 — выход. Не симплектична в 3-м
     // порядке (как у elegant).
-    void applyEdge2(double& x, double& px, double& y, double& py, double d, double kE, double kv, int which) const {
+    // fs = 1 + fse: поле ×fs при неподвижной геометрии ≡ номинальная грань для импульса (1+δ)/fs — кривизна
+    // траектории ×fs, tg E и n = −K1/h² прежние (kE, kv приходят уже ×fs). Так у elegant (ρ_actual): совпадение
+    // до 1e-17; fs = 1 — бит-в-бит прежнее.
+    void applyEdge2(double& x, double& px, double& y, double& py, double d, double kE, double kv, int which,
+                    double fs = 1.0) const {
         const double sg = (h < 0.0) ? -1.0 : 1.0;
-        const double ha = std::fabs(h);
+        const double ha0 = std::fabs(h), ha = ha0 * fs;
         if (ha == 0.0) return;
         double pz2 = (1.0 + d) * (1.0 + d) - px * px - py * py;
         if (pz2 <= 0.0) throw ParticleLost("sector edge: p_perp>p");
@@ -557,7 +584,7 @@ private:
         double x0 = sg * x, xp0 = sg * px / pz, y0 = y, yp0 = py / pz;
         double hh = ha / (1.0 + d);                                  // кривизна траектории с импульсом
         double t = kE / ha, t2 = t * t, s2 = 1.0 + t2;               // tg и sec² угла грани (из kE = tg E·h)
-        double n = -k1 / (ha * ha);                                  // показатель спада поля
+        double n = -k1 / (ha0 * ha0);                                // показатель спада поля (номинальный)
         double e = (double)which, h2 = hh * hh;
         double R21 = kE / (1.0 + d), R43 = -kv / (1.0 + d);          // = h_δ·tgE и −h_δ·tg(E − ψ) ядра
         double T111 = e * hh / 2.0 * t2, T133 = -e * hh / 2.0 * s2;
@@ -581,7 +608,7 @@ private:
         const double fs = 1.0 + fse;               // FSE: поле (и краевые линзы — ∝ 1/ρ поля) ×(1+fse), геометрия та же
         if (fse != 0.0) {
             double kE = kEdge1 * fs, kv = edge_kv(edge1, psi1 * fs, kEdge1, d) * fs;
-            if (edge_order >= 2) applyEdge2(x, px, y, py, d, kE, kv, -1);
+            if (edge_order >= 2) applyEdge2(x, px, y, py, d, kE, kv, -1, fs);
             else { px += kE * x; py -= kv * y; }
         } else if (edge_order >= 2) {
             applyEdge2(x, px, y, py, d, kEdge1, edge_kv(edge1, psi1, kEdge1, d), -1);
@@ -642,7 +669,7 @@ private:
         x = X; px = QX; y = Y; py = QY; d = DP;
         if (fse != 0.0) {
             double kE = kEdge2 * fs, kv = edge_kv(edge2, psi2 * fs, kEdge2, d) * fs;
-            if (edge_order >= 2) applyEdge2(x, px, y, py, d, kE, kv, +1);
+            if (edge_order >= 2) applyEdge2(x, px, y, py, d, kE, kv, +1, fs);
             else { px += kE * x; py -= kv * y; }
         } else if (edge_order >= 2) {
             applyEdge2(x, px, y, py, d, kEdge2, edge_kv(edge2, psi2, kEdge2, d), +1);

@@ -129,13 +129,17 @@ def main():
         kick.append(dict(kicker_id=f"K{i + 1}", center=pt, normal=nrm, shape="trapezoid", duration=3e-6, rise=0.0,
                          theta_x=float(th), theta_y=0.0, delay=0.0, period=None))
     co = np.asarray(ra.closed_orbit(r, dims=4), float)
-    bx0, ax0 = float(tw["betax"][0]), float(tw["alphax"][0])
+    # Твисс у СТАРТА (там рождается пучок и меряется остаток): последняя строка — после полного оборота;
+    # строка 0 — выход элемента 0
+    bx0, ax0 = float(tw["betax"][-1]), float(tw["alphax"][-1])
     rng = np.random.default_rng(3)
     Z = np.zeros((64, 6))
     Z[:, 0] = co[0] + math.sqrt(EPS * bx0) * rng.standard_normal(64)
     Z[:, 1] = co[1] + math.sqrt(EPS / bx0) * rng.standard_normal(64) - ax0 / bx0 * (Z[:, 0] - co[0])
-    out = dict(best=best, n_pairs=len(rows), s_sep=s_sep, beta_sep=float(np.dot(Psep[0], Psep[0])),
-               cases={})
+    # βx у септума — перенос Твисса старта матрицей Psep: β = M11²·β0 − 2·M11·M12·α0 + M12²·γ0
+    g0 = (1.0 + ax0 * ax0) / bx0
+    beta_sep = float(Psep[0, 0] ** 2 * bx0 - 2 * Psep[0, 0] * Psep[0, 1] * ax0 + Psep[0, 1] ** 2 * g0)
+    out = dict(best=best, n_pairs=len(rows), s_sep=s_sep, beta_sep=beta_sep, cases={})
     lims = (best["K"][0][2], best["K"][3][2])
     in_bump = lambda j: lims[0] < s_out[j] < lims[1]
     print("кикеры:", [(names[j], round(s, 3)) for j, d, s in best["K"]], "септум s =", round(s_sep, 3), flush=True)

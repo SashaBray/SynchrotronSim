@@ -307,7 +307,7 @@ def remove_timing(exp_id, kicker_id):
 # ---------------- просмотр ----------------
 def _where(mags, plane, arcs):
     ring, lead, s_in, s_out, C = arcs
-    slot, along = bi.locate_plane(mags, *plane)
+    slot, along = bi.locate_plane(mags, *plane, rays=not ring)   # у кольца лучей нет — только промежутки
     N = len(mags)
     if slot < 0:
         return f"до первого элемента {mags[0].dev} (s = {s_in[0] + along:.6f} м)"

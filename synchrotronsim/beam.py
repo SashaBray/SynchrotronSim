@@ -144,8 +144,16 @@ def from_spec(spec: dict, ring=None, orbit=None, seed: int = 0):
                 raise ValueError("пучок twiss: задайте twiss или кольцо")
             import ring_analysis as ra
             t = ra.twiss(ring)
-            tw = dict(betax=float(t["betax"][-1]), alphax=float(t["alphax"][-1]), betay=float(t["betay"][-1]),
-                      alphay=float(t["alphay"][-1]), etax=float(t["etax"][-1]), etapx=float(t["etaxp"][-1]))
+            if ra.is_line(ring):                           # линия: пучок — у СТАРТА (её twiss0); строка [-1] — финиш
+                t0 = t["twiss0"]
+                tw = dict(betax=float(t0["beta_x"]), alphax=float(t0["alpha_x"]), betay=float(t0["beta_y"]),
+                          alphay=float(t0["alpha_y"]), etax=float(t0.get("eta_x", 0.0)),
+                          etapx=float(t0.get("eta_xp", 0.0)), etay=float(t0.get("eta_y", 0.0)),
+                          etapy=float(t0.get("eta_yp", 0.0)))
+            else:                                          # кольцо: плоскость конца оборота = старт
+                tw = dict(betax=float(t["betax"][-1]), alphax=float(t["alphax"][-1]), betay=float(t["betay"][-1]),
+                          alphay=float(t["alphay"][-1]), etax=float(t["etax"][-1]), etapx=float(t["etaxp"][-1]),
+                          etay=float(t["etay"][-1]), etapy=float(t["etayp"][-1]))
         return twiss_gaussian(int(s["n"]), tw, float(s["emit_x"]), float(s["emit_y"]), float(s.get("sigma_delta", 0)),
                               float(s.get("sigma_t", 0)), center=c, seed=seed)
     if kind == "matched":

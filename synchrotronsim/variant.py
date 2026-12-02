@@ -209,7 +209,9 @@ class MachineVariant:
     # ---- наложение на кольцо -------------------------------------------------------------------------
     def commands(self, ring) -> list:
         """Команды ядра [(cmd, j, v)]: поза — DX…DROLL (значение); поле — FSE δ у секторного изгиба, у прочих —
-        DK δ·k1, DKV δ·(k1v − k1), DK2 δ·k2, DK3 δ·k3 от проектных сил машины (k = QP·поле, как сборка ядра)."""
+        DK δ·k1, DKV δ·(k1v − k1), DK2 δ·k2, DK3 δ·k3 от проектных сил машины (k = QP·поле, как сборка ядра),
+        DMN<n>/DMS<n> δ·Kₙ/δ·Jₙ мультиполей сверх mat_* (тонкие элементы, скью, высшие порядки) и DMN0 −δ·θ0/L —
+        статический кик прямого элемента."""
         from synchrotronsim.edits import strengths
         m = ring.machine
         if int(m.lattice_id) != self.lattice_id:
@@ -220,6 +222,9 @@ class MachineVariant:
             for iid in m.instances.instance_id[E.members(j)]:
                 j_of[str(iid)] = j
         D = ring.describe()
+        import matrix_tracker as mt
+        qp = float(mt.QP)
+        ptr, mpn, mps = m.element_multipoles()
         sector = np.asarray(D["sector"], float) != 0.0
         theta0 = np.asarray(D["theta0_0"], float)
         out = []
@@ -238,12 +243,22 @@ class MachineVariant:
                 if sector[j]:
                     out.append(("FSE", j, float(fd)))
                 else:
-                    if theta0[j] != 0.0:
+                    th = float(theta0[j])
+                    if th != 0.0 and str(E.kind[j]) in ("dipole", "dq"):
                         raise ValueError(f"вариант: ошибка поля у несекторного изгиба #{j} не поддержана")
                     k1, k1v, k2, k3 = strengths(m, j)
                     for cmd, k in (("DK", k1), ("DKV", k1v - k1), ("DK2", k2), ("DK3", k3)):
                         if k:
                             out.append((cmd, j, float(fd) * float(k)))
+                    if th != 0.0:                            # статический кик прямого элемента (Kicker, HKICK
+                        out.append(("DMN0", j, -float(fd) * th / float(D["Leff"][j])))   # квадруполя): K₀ = −θ0/L
+                    if ptr is not None:                      # мультиполи сверх mat_* (тонкие, скью, высшие
+                        for n in range(int(ptr[j + 1] - ptr[j])):   # порядки): δ·Kₙ, δ·Jₙ — как сборка ядра
+                            a, b = float(mpn[ptr[j] + n]), float(mps[ptr[j] + n])
+                            if a:
+                                out.append((f"DMN{n}", j, float(fd) * (-qp * a if n == 0 else qp * a)))
+                            if b:
+                                out.append((f"DMS{n}", j, float(fd) * qp * b))
         return out
 
     def apply(self, ring) -> "MachineVariant":

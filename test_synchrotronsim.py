@@ -10377,7 +10377,7 @@ class TestLatticeBuilder(unittest.TestCase):
             self.assertIsNone(lat.report.get("MAXAMP"))                   # MAXAMP переносится (фаза 6): камера
             qs = [e for e in lat.elements if e.kind == "quad"]             # следующим элементам, Y_MAX нет — ∞
             self.assertIsNone(qs[0].aperture)
-            self.assertEqual(qs[-1].aperture[:3], ("ellipse", 0.01, math.inf))
+            self.assertEqual(qs[-1].aperture[:3], ("rect", 0.01, math.inf))     # без ELLIPTICAL — прямоугольник (elegant)
             self.assertEqual(lat.report.get("QUAD.DX"), 16)               # по позициям в линии
             self.assertEqual(lat.nsl_dev(), {"QF": 8})
             self.assertEqual(lat.rf[0], 1.0)
@@ -12653,8 +12653,8 @@ class TestLenses(unittest.TestCase):
         self.assertGreater(xi[1], 1e-3)
         self.assertAlmostEqual(nu1[0] - nu0[0], xi[0], delta=0.1 * abs(xi[0]))   # ξ — первый порядок
         # симплектичность (смещённая линза + НЛ-линза): удар из потенциала
-        r2, _ = self._ring({0: [lt.GaussLens("BB", K, sx, sy, x0=3e-5), lt.NonlinearLens("NL", 1e-7, 1e-2),
-                                lt.Drift(0.5)]}, 2623)
+        r2, _ = self._ring({0: [lt.GaussLens("BB", K, sx, sy, x0=3e-5), lt.Drift(0.1),   # линзы в одной точке
+                                lt.NonlinearLens("NL", 1e-7, 1e-2), lt.Drift(0.4)]}, 2623)   # склеились бы
         _, M = ra.one_turn_matrix(r2, orbit=np.array([1e-4, 0, -5e-5, 0, 0, 0]))
         J = np.zeros((4, 4)); J[0, 1] = J[2, 3] = 1.0; J[1, 0] = J[3, 2] = -1.0
         self.assertLess(np.abs(M[:4, :4].T @ J @ M[:4, :4] - J).max(), 1e-7)      # шум разностей шага σ/100

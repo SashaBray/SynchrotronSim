@@ -80,6 +80,21 @@ def _misalign_cmds(channels):
     return out
 
 
+def _i32(v, name):
+    """Целое для строки команды сервера: int/long ядра 32-битные (Windows) — вне диапазона сервер молча взял бы 0."""
+    v = int(v)
+    if not -2 ** 31 <= v < 2 ** 31:
+        raise ValueError(f"{name} = {v}: вне 32-битного целого ядра")
+    return v
+
+
+def _check_finite(cmds):
+    """Значения команд возмущений — числа: NaN/inf ядро ext приняло бы (NaN у всех частиц), а сервер pipe не разобрал."""
+    for cmd, j, v in cmds:
+        if not math.isfinite(float(v)):
+            raise ValueError(f"{cmd} {j}: значение {v!r} — не конечное число")
+
+
 # Срезы для ЛИНЕЙНОЙ ОПТИКИ (тюны, β, η) — как паспорт facility_report. Дефолт 5 (ниже) — конвенция паритета
 # с elegant (N_SLICES=5 в .lte); он смещает тюн СИЛА-26 на ~0,03 (νy 33,367 вместо 33,398, ошибка ∝ 1/N⁴,
 # в основном DQ1B/D с √|K1|·L = 1,43) и ηx у ондуляторов на ~4%. Кто считает оптику — передаёт nsl явно.
@@ -113,10 +128,10 @@ def choose_backend(backend=None, timeout=None):
 
 
 # Раскладка описания узлов — DESCRIBE_COLS в src/matrix_ring_serve.h (команда DESCRIBE, Ring.describe_flat);
-# совпадение строки с C++ проверяет тест. «имя:ширина», ширина 1 опускается; затем 24 числа плоскости.
+# совпадение строки с C++ проверяет тест. «имя:ширина», ширина 1 опускается; затем 48 чисел плоскостей.
 DESCRIBE_COLS = ("center:3 axis:3 uhat:3 vhat:3 entry:3 exit:3 fr_in:12 fr_out:12 Leff theta0 k1 k1v k2 k3 ks "
                  "hkick vkick edge1 edge2 kEdge1 kEdge2 psi1 psi2 rinv rad_coef isr_coef lf1 lf2 theta0_0 edge1_0 "
-                 "edge2_0 sector kick same_plane_as_prev nsl nsl_box")
+                 "edge2_0 sector kick same_plane_as_prev nsl nsl_box fse")
 
 
 _MP_RE = re.compile(r"^DM([NS])(\d+)$")
@@ -183,7 +198,10 @@ def parse_describe(flat, n):
         cols.append((name, int(w or 1)))
     width = sum(w for _, w in cols)
     flat = np.asarray(flat, float)
-    if flat.size not in (n * width + 24, n * width + 48):
+    old_fse = flat.size != n * width + 48 and flat.size == n * (width - 1) + 48
+    if old_fse:                                         # ядро, собранное до столбца fse (до пересборки): fse = 0
+        cols, width = cols[:-1], width - 1
+    elif flat.size not in (n * width + 24, n * width + 48):
         raise RuntimeError(f"DESCRIBE: {flat.size} чисел, ожидалось {n}×{width}+48 — раскладка C++ и Python разошлась")
     rows = flat[: n * width].reshape(n, width)
     out, c = {}, 0
@@ -191,6 +209,8 @@ def parse_describe(flat, n):
         a = rows[:, c:c + w]
         out[name] = a.reshape(n, 4, 3) if w == 12 else (a if w > 1 else a[:, 0].copy())
         c += w
+    if old_fse:
+        out["fse"] = np.zeros(n)
     out["plane_fr_in"] = flat[n * width:n * width + 12].reshape(4, 3)
     out["plane_fr_out"] = flat[n * width + 12:n * width + 24].reshape(4, 3)
     if flat.size == n * width + 48:                     # конец оборота (у кольца = плоскость, у линии — финиш)
@@ -365,26 +385,26 @@ class _PipeBackend:
                 w.cancel()
 
     def track(self, a, n_turns, turn0=0):
-        return self._doubles(f"TRACK {len(a)} {int(n_turns)} {int(turn0)}", a).reshape(len(a), 6)
+        return self._doubles(f"TRACK {len(a)} {_i32(n_turns, 'n_turns')} {_i32(turn0, 'turn0')}", a).reshape(len(a), 6)
 
     def track_tbt(self, a, n_turns, lim, turn0=0):
-        return self._doubles(f"TBT {len(a)} {int(n_turns)} {lim!r} {int(turn0)}", a).reshape(len(a), int(n_turns) + 1, 6)
+        return self._doubles(f"TBT {len(a)} {_i32(n_turns, 'n_turns')} {lim!r} {_i32(turn0, 'turn0')}", a).reshape(len(a), int(n_turns) + 1, 6)
 
     def track_elements(self, a, turn0=0):
-        return self._doubles(f"ELEM {len(a)} {int(turn0)}", a).reshape(len(a), self.n_mag + 1, 6)
+        return self._doubles(f"ELEM {len(a)} {_i32(turn0, 'turn0')}", a).reshape(len(a), self.n_mag + 1, 6)
 
     def track_loss(self, a, n_turns, lim, turn0=0):
-        return self._doubles(f"LOSS {len(a)} {int(n_turns)} {lim!r} {int(turn0)}", a).reshape(len(a), 11)
+        return self._doubles(f"LOSS {len(a)} {_i32(n_turns, 'n_turns')} {lim!r} {_i32(turn0, 'turn0')}", a).reshape(len(a), 11)
 
     def track_bpm(self, a, n_turns, rows, turn0=0):
         k = len(rows)
         pay = np.concatenate([np.asarray(rows, float), np.ascontiguousarray(a, float).ravel()])
-        return self._doubles(f"BPMTBT {len(a)} {int(n_turns)} {k} {int(turn0)}", pay).reshape(len(a), int(n_turns), k, 6)
+        return self._doubles(f"BPMTBT {len(a)} {_i32(n_turns, 'n_turns')} {k} {_i32(turn0, 'turn0')}", pay).reshape(len(a), int(n_turns), k, 6)
 
     def track_bpm_moments(self, a, n_turns, rows, turn0=0):
         k = len(rows)
         pay = np.concatenate([np.asarray(rows, float), np.ascontiguousarray(a, float).ravel()])
-        return self._doubles(f"BPMMOM {len(a)} {int(n_turns)} {k} {int(turn0)}", pay).reshape(int(n_turns), k, 28)
+        return self._doubles(f"BPMMOM {len(a)} {_i32(n_turns, 'n_turns')} {k} {_i32(turn0, 'turn0')}", pay).reshape(int(n_turns), k, 28)
 
     def apertures(self, arr):
         a = np.ascontiguousarray(arr, dtype="<f8").reshape(-1, 5)
@@ -399,7 +419,9 @@ class _PipeBackend:
                 w.cancel()
 
     def track_pieces(self, a):
-        return self._doubles(f"PIECES {len(a)}", a).reshape(len(a), self.n_pieces + 1, 6)
+        # число срезов — по ответу: BSCALE 0 (полюс ИД — не изгиб) и NSL меняют его после READY
+        out = self._doubles(f"PIECES {len(a)}", a)
+        return out.reshape(len(a), -1, 6) if len(a) else out.reshape(0, self.n_pieces + 1, 6)
 
     def piece_meta(self):
         out = []
@@ -575,6 +597,16 @@ class CppRing:
         # None — по номеру решётки из таблиц (ws ⇒ overlay), как раньше
         if machine is not None and self.backend == "pipe" and str(machine.source).startswith("document:"):
             raise ValueError("CppRing: бэкенд pipe (сервер) читает таблицы сам; машина из документа — только ext")
+        if machine is not None and self.backend == "pipe":
+            # сервер строит решётку из таблиц ws по номеру: машина допустима, только если она и есть эти таблицы
+            # (source — папка таблиц ws), иначе молча трекалась бы другая решётка БД с тем же номером
+            from synchrotronsim.db import Repository
+            rp = Repository(overlay=ws)
+            want = os.path.normcase(os.path.abspath(rp.overlay_dir or rp.tables_dir))
+            src = str(getattr(machine, "source", "") or "")
+            if not (src and os.path.isdir(src) and os.path.normcase(os.path.abspath(src)) == want):
+                raise ValueError(f"CppRing: бэкенд pipe читает таблицы {want} сам, а машина — из {src or '?'}; "
+                                 "машина из памяти (конструктор, правки) — только backend='ext'")
         self.lattice = int(machine.lattice_id) if machine is not None else int(lattice)
         self._machine = machine
         # открытая линия (порталы): старт в start_before_first_m перед первым магнитом, финиш в finish_m за последним;
@@ -860,6 +892,10 @@ class CppRing:
         момент потери и s — место по опорной орбите."""
         from synchrotronsim.apertures import losses
         raw = self._be.track_loss(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
+        e = self.end_tilt
+        if e:                                               # финал на финише линии — в опорной рамке, как track
+            raw = np.array(raw, float, copy=True)          # (x, y места потери — в рамке, где сработала камера)
+            raw[:, :6] = self._rot_xy(raw[:, :6], math.cos(e), math.sin(e))
         return losses(raw, self.s_in, self.s_out, self.circumference)
 
     def set_kickers(self, kickers):
@@ -908,6 +944,7 @@ class CppRing:
         return f if f > 0 else self.rf["harmonic"] * 299792458.0 / self.circumference
 
     def _replay(self, perturb):
+        _check_finite(perturb)                       # до первой команды: ядро не остаётся с половиной набора
         for cmd, j, v in perturb:
             self._be.cmd(cmd, j, v)
 
@@ -937,7 +974,17 @@ class CppRing:
         return out
 
     def track_tbt(self, states, n_turns, limit=None, turn0=0):
-        return self._be.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
+        out = self._be.track_tbt(self._states(states), int(n_turns), float(limit) if limit else 0.0, int(turn0))
+        return self._finish_to_ref(out, 1)
+
+    def _finish_to_ref(self, Z, k0):
+        """Строки Z[:, k0:] — состояния на финише линии → опорная рамка (как track); строки до k0 — старт и прочее."""
+        e = self.end_tilt
+        if not e:
+            return Z
+        Z = np.array(Z, float, copy=True)
+        Z[:, k0:] = self._rot_xy(Z[:, k0:], math.cos(e), math.sin(e))
+        return Z
 
     # ---- строки в опорной рамке: проектный крен элемента (TILT) снимается -----------------------------------
     @property
@@ -1061,8 +1108,9 @@ class CppRing:
         st = self._states(states)
         if np.any(self.row_tilt) and 0 <= int(k) < self.n_mag and self.row_tilt[int(k)]:
             st = np.ascontiguousarray(self._rows_to_ref(st[:, None, :], [int(k)], sign=-1.0)[:, 0, :])
-        return self._be.track_tbt_from(st, int(k), int(n_turns), float(limit) if limit else 0.0, float(t0),
-                                       int(turn0))
+        out = self._be.track_tbt_from(st, int(k), int(n_turns), float(limit) if limit else 0.0, float(t0),
+                                      int(turn0))
+        return self._finish_to_ref(out, 1)                  # строки 1… — финиш линии (строка 0 — старт с выхода k)
 
     def track_elements(self, states, turn0=0):
         out = self._be.track_elements(self._states(states), int(turn0))
@@ -1168,6 +1216,8 @@ class CppRing:
             th = float(D["theta0"][j])
             m.k1, m.k1v, m.k2, m.k3 = (float(D[k][j]) for k in ("k1", "k1v", "k2", "k3"))
             m.ks, m.hkick, m.vkick = float(D["ks"][j]), float(D["hkick"][j]), float(D["vkick"][j])
+            m.fse = float(D["fse"][j])                      # ошибка поля изгиба (FSE): поле ×(1+fse), геометрия та же
+            m.edge_order = self.edge_order                  # грани изгибов 1 | 2 — как у ядра (EDGE)
             m.mpK, m.mpJ = [float(v) for v in MP[j][0]], [float(v) for v in MP[j][1]]
             m._mp_precache()                                # полином мультиполей (несвёрнутая часть) — как ядро
             m._bend0 = (float(D["theta0_0"][j]), float(D["edge1_0"][j]), float(D["edge2_0"][j]))
@@ -1213,8 +1263,9 @@ class CppRing:
             m.xref = m.xref_in = m.xref_out = None
             if not boxed and th and any((m.k1, m.k1v, m.k2, m.k3, m.kEdge1, m.kEdge2)):
                 m.xref, m.xref_in, m.xref_out = m._ref_bow()
+            # верт. кик корректора (VKICK) «ящик» не кладёт в θ0 — он тоже включает тело (иначе дрейф без кика)
             m.nonzero = m.mp_on or any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
-                                                            m.kEdge2, m.wkfoc)) or bool(m.sol_ks) or m.mat is not None \
+                                                            m.kEdge2, m.wkfoc, m.vkick)) or bool(m.sol_ks) or m.mat is not None \
                 or m.lens is not None or m.matter_f != 1.0 or m.esep is not None or m.bb6 is not None
             mags.append(m)
         r = object.__new__(ra.Ring)
@@ -1422,8 +1473,24 @@ class CppRing:
         D = self._be.describe()
         h = hashlib.md5()
         for k in sorted(D):
+            if k == "fse" and not np.any(D[k]):          # без FSE — прежний отпечаток (кэши откликов те же)
+                continue
             h.update(k.encode())
             h.update(np.ascontiguousarray(np.asarray(D[k], float)).tobytes())
+        # то, чего нет в описании ядра, — только когда задано (машины без этого: отпечаток прежний):
+        prm = self.element_params()                     # параметры элементов (машина + set_param + PARAM:)
+        if any(prm):
+            h.update(b"PARAMS" + repr([sorted((k, repr(float(v))) for k, v in d.items()) for d in prm]).encode())
+        cav = getattr(self, "_cav_over", {})            # свои параметры резонаторов (set_cavity)
+        if cav:
+            h.update(b"CAV" + repr(sorted(cav.items())).encode())
+        if self._kmaps:                                 # содержимое кик-карт ИД, не только номера магнитов
+            h.update(b"KMAPS")
+            for j in sorted(self._kmaps):
+                tables, ns = self._kmaps[j]
+                h.update(repr((j, ns)).encode())
+                for a in tables:
+                    h.update(b"-" if a is None else np.ascontiguousarray(np.asarray(a, float)).tobytes())
         MP = self._be.multipoles()
         if any(len(K) for K, _ in MP):                   # без мультиполей — прежний отпечаток (кэши откликов те же)
             h.update(b"MPOLES")
@@ -1492,6 +1559,7 @@ class CppRing:
         if (cmd not in ("KICK", "VKICK", "DK", "DKV", "DSK", "DK2", "DK3", "BSCALE", "FSE") and cmd not in MISALIGN
                 and mp_cmd(cmd) is None):
             raise ValueError(f"add_base: {cmd} не базовое возмущение")
+        _check_finite([(cmd, j, v)])
         self._perturb.append((cmd, int(j), float(v)))
         self._be.cmd(cmd, int(j), float(v))
         self._py = None

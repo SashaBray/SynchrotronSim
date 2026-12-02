@@ -58,7 +58,8 @@ def bucket(V_mv: float, U0_mev: float, E_mev: float, h: float, alphac: float, ph
     a, b = (phis, phis + 0.5) if phiu < phis else (phis - 0.5, phis)
     step = 0.05 if phiu < phis else -0.05
     p = phis
-    while lo - 1e-9 <= p <= hi + 1e-9 and g(p) < 0:
+    g0 = g(phis)                                            # внутри ямы знак g — как в центре (η > 0: g < 0, η < 0: g > 0)
+    while lo - 1e-9 <= p <= hi + 1e-9 and g(p) * g0 > 0:
         p += step
     a, b = (p - step, p) if step > 0 else (p, p - step)
     for _ in range(60):                                     # бисекция

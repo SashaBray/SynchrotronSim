@@ -12,9 +12,11 @@ HTTP: GET /v1/ping — служба и протокол; POST /v1/call — те�
 по умолчанию base64 ("arrays": "list" в запросе — вложенные списки, null вместо NaN). Порядок — C (строки).
 
 Операции (session — номер сеанса из open; сеанс = кольцо ядра в памяти сервера):
-  open      машина → сеанс. Источник — один из: lattice_id (решётка хранилища/БД) | lte (текст .lte) [+ line,
-            energy_mev, rf: [МВ, кратность], superperiods] | elements: [{type, name, L, k1, angle, …}] (конструктор
-            synchrotronsim.lattice: drift, bend, quad, sext, oct, multipole, kicker, monitor, marker, cavity).
+  open      машина → сеанс. Источник — один из: lattice_id (решётка хранилища/БД) | lte (текст .lte) [+ line_name —
+            имя линии файла (то же — line строкой); по умолчанию RING/…/последняя] | elements: [{type, name, L, k1,
+            angle, …}] (конструктор synchrotronsim.lattice: drift, bend, quad, sext, oct, multipole, kicker, monitor,
+            marker, cavity). У lte и elements — паспорт: energy_mev, superperiods, rf_passport: [МВ, кратность]
+            (то же — rf списком; ВЧ в ядре он НЕ включает — для этого rf: true вместе с rf_passport).
             Параметры ядра: nsl, order, radiation (off|mean|quantum), rf (true — ВЧ паспорта), line (true/false —
             открытая линия с порталами; по умолчанию по геометрии), twiss0, orbit0 (вход пучка линии).
             → session, n_elements, names, kinds, s_in, s_out, length, line, fingerprint
@@ -102,13 +104,16 @@ def _machine(req):
         with tempfile.NamedTemporaryFile("w", suffix=".lte", delete=False, encoding="utf-8") as f:
             f.write(str(req["lte"]))
             path = f.name
-        try:
-            lat = lt.from_lte(path, line=req.get("line_name"), name=req.get("name", "json"), **kw)
+        line_name = req.get("line_name") or (req["line"] if isinstance(req.get("line"), str) else None)
+        try:                                                       # line строкой — ИМЯ линии .lte (не «открытая линия»)
+            lat = lt.from_lte(path, line=line_name, name=req.get("name", "json"), **kw)
         finally:
             os.unlink(path)
     else:
+        if isinstance(req.get("line"), str):
+            raise ApiError("open: line — true/false (открытая линия); имя линии есть только у источника lte")
         lat = lt.Lattice(req.get("name", "json"), _elements(req["elements"]), **kw)
-    if "line" in req and req["line"] is not None:
+    if req.get("line") is not None and not isinstance(req["line"], str):
         lat.line = bool(req["line"])
     return lat.machine(int(req.get("as_lattice_id", 990)))
 
@@ -172,13 +177,23 @@ class SimService:
         vals = req.get("values") or {}
         if not isinstance(vals, dict) or not vals:
             raise ApiError("set: values — {адрес: значение}")
-        out = {}
-        for addr, v in vals.items():
+        todo = []                                                     # сначала разобрать ВСЕ адреса и значения —
+        for addr, v in vals.items():                                  # ошибка в одном не оставит применённым другое
             k = s.knobs.get(addr)
-            if k is None:
-                k = s.knobs[addr] = s.ring.knob(addr)
-            k.set(jw.array(v) if isinstance(v, (list, np.ndarray)) else float(v))
-            out[addr] = np.asarray(k.get(), float)
+            todo.append((addr, k if k is not None else s.ring.knob(addr),
+                         jw.array(v) if isinstance(v, (list, np.ndarray)) else float(v)))
+        out, done = {}, []
+        try:
+            for addr, k, v in todo:
+                old = np.array(k.get(), float)
+                k.set(v)
+                done.append((k, old))
+                s.knobs.setdefault(addr, k)
+                out[addr] = np.asarray(k.get(), float)
+        except Exception:
+            for k, old in reversed(done):                             # отказ посреди набора — вернуть уже поставленное
+                k.set(old)
+            raise
         return out
 
     def op_get(self, s, req):
@@ -189,6 +204,8 @@ class SimService:
         return out
 
     def op_reset(self, s, req):
+        for k in reversed(list(s.knobs.values())):                    # ручки вне apply_perturb (ВЧ: rf.freq, rf.volt,
+            k.reset()                                                 # rf.phase…) — к значениям до первого set
         s.ring.apply_perturb()
         s.knobs.clear()
         return True
@@ -298,7 +315,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(401, {"ok": False, "error": "AuthError", "message": "нет доступа (токен)"})
         arrays = "b64"
         try:
-            n = int(self.headers.get("Content-Length", "0"))
+            n = max(0, int(self.headers.get("Content-Length", "0")))   # отрицательная длина — не читать до конца потока
             req = jw.loads(self.rfile.read(n))
             if not isinstance(req, dict):
                 raise ApiError("тело — JSON-объект {\"op\": …}")

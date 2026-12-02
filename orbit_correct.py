@@ -38,6 +38,23 @@ import ring_analysis as ra
 
 RESP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workspace", "results")
 
+_OPTICS_ATTRS = ("Leff", "k1", "k1v", "k2", "k3", "ks")
+
+
+def optics_signature(ring):
+    """Подпись оптики кольца для ключей кэшей откликов: хэш сил всех элементов (Leff, k1, k1v, k2, k3, ks; изгиб и
+    грани — проектные _bend0, без уставок корректоров) и срезов по элементам nsl_dev. Новые проектные K той же
+    раскладки (n_mag/периметр те же) меняют подпись — кэш пересчитывается, а не подменяется тихо откликом прежней
+    оптики."""
+    import hashlib
+    vals = [[float(getattr(m, a, 0.0) or 0.0) for a in _OPTICS_ATTRS]
+            + [float(v or 0.0) for v in getattr(m, "_bend0", None) or
+               (getattr(m, "theta0", 0.0), getattr(m, "edge1", 0.0), getattr(m, "edge2", 0.0))]
+            for m in ring.mags]
+    h = hashlib.sha1(np.asarray(vals, float).tobytes())
+    h.update(repr(sorted((str(k), str(v)) for k, v in dict(getattr(ring, "nsl_dev", None) or {}).items())).encode())
+    return h.hexdigest()[:16]
+
 
 def corrector_indices(ring):
     """Индексы корректоров (kind=kicker) среди магнитов кольца."""
@@ -157,6 +174,7 @@ def cached_response_matrix(ideal, lattice, theta=1e-5, rebuild=False):
     nsl = int(getattr(ideal, "nsl", 40))
     path = os.path.join(RESP_DIR, f"orbit_resp_exp{int(lattice)}_nsl{nsl}.pkl")
     corr = corrector_indices(ideal)
+    sig = optics_signature(ideal)
     if not rebuild and os.path.exists(path):
         try:
             with open(path, "rb") as f:
@@ -164,13 +182,14 @@ def cached_response_matrix(ideal, lattice, theta=1e-5, rebuild=False):
             if (r.get("n_mag") == ideal.n_mag and abs(r.get("circ", -1) - ideal.circumference) < 1e-6
                     and r.get("corr") == list(corr) and r.get("nsl") == nsl and "Tx" in r
                     and r.get("rows") == ROWS_TAG and np.array_equal(r.get("bpm"), np.arange(ideal.n_mag + 1))
-                    and r.get("method") == "analytic"):         # прежний кэш (односторонняя разность) — пересчитать
+                    and r.get("method") == "analytic"          # прежний кэш (односторонняя разность) — пересчитать
+                    and r.get("optics") == sig):                # другая оптика/срезы той же раскладки — пересчитать
                 return r
         except Exception:
             pass
     r = response_matrix(ideal, corr=corr, theta=theta)
     r["Tx"], r["Ty"] = threading_response(ideal, corr, r["bpm"], theta=theta)   # для протяжки
-    r["n_mag"] = ideal.n_mag; r["circ"] = ideal.circumference; r["nsl"] = nsl; r["rows"] = ROWS_TAG
+    r["n_mag"] = ideal.n_mag; r["circ"] = ideal.circumference; r["nsl"] = nsl; r["rows"] = ROWS_TAG; r["optics"] = sig
     os.makedirs(RESP_DIR, exist_ok=True)
     with open(path, "wb") as f:
         pickle.dump(r, f)
@@ -206,6 +225,10 @@ def _closed_orbit_seeded(ring, seed=None, eps=1e-8, tol=1e-12, max_iter=20):
             z = z - np.linalg.solve(J - np.eye(4), F)
         except np.linalg.LinAlgError:
             return None
+    else:                                               # итерации кончились без сходимости — проверить невязку оборота
+        fin = ring.track([np.r_[z, 0.0, 0.0]])[:, :4]
+        if not np.all(np.isfinite(fin)) or np.max(np.abs(fin[0] - z)) > 1e-9:
+            return None                                 # неподвижной точки нет (или не найдена) — не выдавать «орбиту»
     co = np.r_[z, 0.0, 0.0]
     return co if np.all(np.isfinite(co)) else None
 

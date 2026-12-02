@@ -174,25 +174,31 @@ class RingScaling:
                        / (2 * math.pi * _en.beta2E(E)))
 
     def delta_max(self, E, V, U):
-        """Полувысота сепаратрисы по δ; NaN, если V ≤ U (ускорение невозможно)."""
-        E = np.asarray(E, float); V = np.asarray(V, float); U = np.asarray(U, float)
+        """Полувысота сепаратрисы по δ; NaN, если V ≤ |U| (сепаратрисы нет). U < 0 — замедление (спуск энергии):
+        формула чётна по U; U = 0 — стационарная сепаратриса, δ_max² = 2V/(π·h·η·β²E)."""
+        E = np.asarray(E, float); V = np.asarray(V, float); U = np.abs(np.asarray(U, float))
         with np.errstate(invalid="ignore", divide="ignore"):
             q = V / U
             F = np.sqrt(q * q - 1.0) - np.arccos(1.0 / q)
             d2 = 2 * U / (math.pi * self.h * self.eta(E) * _en.beta2E(E)) * F
+            d2 = np.where(U == 0.0, 2 * V / (math.pi * self.h * self.eta(E) * _en.beta2E(E)), d2)
         return np.where(q > 1.0, np.sqrt(np.maximum(d2, 0.0)), np.nan)
 
     def volt_for_acceptance(self, E, U, delta):
-        """Напряжение (МВ), при котором полувысота сепаратрисы = delta."""
+        """Напряжение (МВ), при котором полувысота сепаратрисы = delta (U < 0 — замедление: по |U|)."""
         from scipy.optimize import brentq
-        need = float(delta) ** 2 * math.pi * self.h * float(self.eta(E)) * float(_en.beta2E(E)) / (2 * float(U))
+        U = abs(float(U))
+        k = float(delta) ** 2 * math.pi * self.h * float(self.eta(E)) * float(_en.beta2E(E)) / 2
+        if U == 0.0:                                         # стационарная сепаратриса
+            return k
+        need = k / U
         q = brentq(lambda q: math.sqrt(q * q - 1.0) - math.acos(1.0 / q) - need, 1.0 + 1e-15, 1e9, xtol=1e-14)
-        return q * float(U)
+        return q * U
 
 
 class RfProgram:
-    """Программа ВЧ: ровно одно из volt (МВ: число или функция V(t)), overvoltage (q: V = q·U, U = U0(E) + ΔE за
-    оборот), acceptance (полувысота сепаратрисы δ_rf — V подбирается). phase: "follow" — синхронная фаза ведётся
+    """Программа ВЧ: ровно одно из volt (МВ: число или функция V(t)), overvoltage (q: V = q·|U|, U = U0(E) + ΔE за
+    оборот; U < 0 — спуск энергии), acceptance (полувысота сепаратрисы δ_rf — V подбирается). phase: "follow" — синхронная фаза ведётся
     программой (синхронная частица на t = 0 ядра), число — фиксированная фаза ядра, градусы."""
 
     def __init__(self, volt=None, overvoltage=None, acceptance=None, phase="follow"):
@@ -206,7 +212,7 @@ class RfProgram:
             v = self.volt_spec(t) if callable(self.volt_spec) else self.volt_spec
             return float(v)
         if self.q is not None:
-            return float(self.q) * float(U)
+            return float(self.q) * abs(float(U))
         if scal is None:
             raise ValueError("RfProgram(acceptance=…): нужны константы решётки (RingScaling)")
         return scal.volt_for_acceptance(E, U, self.acc)
@@ -247,7 +253,10 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
         A = E * float(eps_z0) / C_LIGHT
     else:
         sd = float(sigma_delta0)
-        st = (sigma_z0 / C_LIGHT) if sigma_z0 is not None else sd * float(scal.eta(E)) * T0 / (2 * math.pi * nus)
+        if sigma_z0 is not None:
+            st = sigma_z0 / C_LIGHT
+        else:                                               # V ≤ |U| (ν_s = 0) — сепаратрисы нет, длины нет
+            st = sd * float(scal.eta(E)) * T0 / (2 * math.pi * nus) if nus > 0 else math.nan
         A = E * sd * st
     out_idx = set(np.linspace(0, len(ts) - 1, int(n_out)).round().astype(int).tolist())
     rec = {k: [] for k in ("t", "E", "V", "U0", "U", "phi_s", "nu_s", "delta_max", "tau_x", "tau_y", "tau_d",
@@ -261,14 +270,17 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
     def put(t, E, u0, U, V, ex, ey, A):
         nus = float(scal.nu_s(E, V, U))
         tx, ty, td = taus(E)
-        sd = math.sqrt(A * 2 * math.pi * nus / (E * float(scal.eta(E)) * T0))
-        st = A / (E * sd)
+        if nus > 0:
+            sd = math.sqrt(A * 2 * math.pi * nus / (E * float(scal.eta(E)) * T0))
+            st = A / (E * sd)
+        else:                                               # V ≤ |U| — сепаратрисы нет: размеров нет, пучок потерян
+            sd = st = math.nan
         dm = float(scal.delta_max(E, V, U))
         xi = dm * dm / (2 * sd * sd) if np.isfinite(dm) else 0.0
         tq = (td / 2) * math.exp(xi) / xi if 0 < xi < 700 else (math.inf if xi >= 700 else 0.0)
         tq = tq if radiation else math.inf
         for k, v in (("t", t), ("E", E), ("V", V), ("U0", u0), ("U", U),
-                     ("phi_s", 180.0 - math.degrees(math.asin(min(U / V, 1.0)))), ("nu_s", nus), ("delta_max", dm),
+                     ("phi_s", 180.0 - math.degrees(math.asin(max(min(U / V, 1.0), -1.0)))), ("nu_s", nus), ("delta_max", dm),
                      ("tau_x", tx), ("tau_y", ty), ("tau_d", td), ("eps_x_eq", float(scal.eps_x_eq(E))),
                      ("sigma_delta_eq", float(scal.sigma_delta_eq(E))), ("eps_x", ex), ("eps_y", ey),
                      ("sigma_delta", sd), ("sigma_z", st * C_LIGHT), ("tau_q", tq), ("survival", math.exp(-loss))):
@@ -294,10 +306,11 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
                 ey = new
         nus = float(scal.nu_s(E, V, U))
         sdq = float(scal.sigma_delta_eq(E))
-        Aeq = E * sdq * sdq * float(scal.eta(E)) * T0 / (2 * math.pi * nus)
-        A = Aeq + (A - Aeq) * math.exp(-2.0 * dt / td)
+        if nus > 0:
+            Aeq = E * sdq * sdq * float(scal.eta(E)) * T0 / (2 * math.pi * nus)
+            A = Aeq + (A - Aeq) * math.exp(-2.0 * dt / td)
         sd = math.sqrt(A * 2 * math.pi * nus / (E * float(scal.eta(E)) * T0))
-        dm = float(scal.delta_max(E, V, U)) if U > 0 else math.inf
+        dm = float(scal.delta_max(E, V, U))                    # NaN — сепаратрисы нет (V ≤ |U|); U < 0 — спуск
         if not radiation:
             pass
         elif np.isfinite(dm):
@@ -445,6 +458,7 @@ def track_ramp(ring, program, Z, rf=None, t_start=0.0, n_turns=None, turn0=0, re
     V = float(ring.rf["volt_mv"]) if ring.rf else 0.0
     ph = float(ring.rf["phase_deg"]) if ring.rf else 0.0
     E_now = None
+    En = float(program(t_start))                            # нет оборотов (n_turns = 0) — энергия старта
     for k in range(int(n_turns)):
         t = t_start + k * T
         E = float(program(t)); En = float(program(t + T))

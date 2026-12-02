@@ -683,11 +683,18 @@ def chromaticity(ring, deltas=None, order=3):
     for d in deltas:
         _, M = one_turn_matrix(ring, d)
         qx, qy = tunes_from_matrix(M); nx.append(qx); ny.append(qy)
-    nx = np.unwrap(np.array(nx) * 2 * np.pi) / (2 * np.pi)
-    ny = np.unwrap(np.array(ny) * 2 * np.pi) / (2 * np.pi)
     fac = np.array([math.factorial(k) for k in range(order + 1)])
-    return dict(delta=deltas, nux=nx, nuy=ny,
-                xi_x=np.polyfit(deltas, nx, order)[::-1] * fac, xi_y=np.polyfit(deltas, ny, order)[::-1] * fac)
+
+    def fit(nu):
+        # неустойчивые точки (NaN из tunes_from_matrix) не участвуют: развёртка и подгонка — по конечным;
+        # их меньше order + 1 — ряд не определён (NaN)
+        nu = np.array(nu, float); ok = np.isfinite(nu)
+        if ok.sum() > order:
+            nu[ok] = np.unwrap(nu[ok] * 2 * np.pi) / (2 * np.pi)
+            return nu, np.polyfit(deltas[ok], nu[ok], order)[::-1] * fac
+        return nu, np.full(order + 1, np.nan)
+    nx, xi_x = fit(nx); ny, xi_y = fit(ny)
+    return dict(delta=deltas, nux=nx, nuy=ny, xi_x=xi_x, xi_y=xi_y)
 
 
 def element_matrices(ring, delta=0.0, orbit=None):
@@ -711,6 +718,8 @@ def _bend_slices(m):
         c.kEdge2 = m.kEdge2 if i == N - 1 else 0.0
         c.psi1 = getattr(m, "psi1", 0.0) if i == 0 else 0.0           # фриндж-поправка грани — тоже только на крайних
         c.psi2 = getattr(m, "psi2", 0.0) if i == N - 1 else 0.0
+        if i != N - 1:                                                 # кик изгиба — на выходе тела: только у последнего
+            c.hkick = 0.0; c.vkick = 0.0                               # среза (как buildPieces C++), иначе он вошёл бы N раз
         out.append(c)
     return out
 
@@ -801,12 +810,22 @@ def equilibrium_moments(M, B):
     for i in (0, 2, 4):
         J[i, i + 1] = 1.0; J[i + 1, i] = -1.0
     lam, vec = np.linalg.eig(S @ J)
-    em = np.zeros(3)                                         # (εx, εy, εz) — мода по наибольшей доле вектора
-    for k in range(6):
-        if lam[k].imag <= 0:
-            continue
-        w = [np.sum(np.abs(vec[i:i + 2, k]) ** 2) for i in (0, 2, 4)]
-        em[int(np.argmax(w))] = abs(lam[k].imag)
+    # (εx, εy, εz): мода → плоскость по симплектическому весу w_p = |Im(v_pᴴ·J₂·v_p)| (действие моды в плоскости,
+    # как eigen_tunes; евклидова доля вектора путает плоскости при разных масштабах координат), назначение
+    # взаимно однозначное — перестановка с наибольшей суммой долей (две моды не делят одну плоскость)
+    import itertools
+    J2 = np.array([[0.0, 1.0], [-1.0, 0.0]])
+    up = [k for k in range(6) if lam[k].imag > 0]
+    W = np.zeros((len(up), 3))
+    for a, k in enumerate(up):
+        v = vec[:, k]
+        w = np.array([abs((np.conj(v[i:i + 2]) @ J2 @ v[i:i + 2]).imag) for i in (0, 2, 4)])
+        W[a] = w / w.sum() if w.sum() > 0 else w
+    em = np.zeros(3)
+    best = max(itertools.permutations(range(3), len(up)), key=lambda p: sum(W[a, p[a]] for a in range(len(up))),
+               default=())
+    for a, pl in enumerate(best):
+        em[pl] = abs(lam[up[a]].imag)
     return S, em
 
 
@@ -885,11 +904,17 @@ def tbt_tunes(tbt, beta=(1.0, 1.0), alpha=(0.0, 0.0), orbit=None, n_lines=4, tol
     for (i, b, a) in ((0, beta[0], alpha[0]), (2, beta[1], alpha[1])):
         x = tbt[:, i]; px = tbt[:, i + 1]
         if not np.all(np.isfinite(x)) or np.max(np.abs(x)) == 0:
-            return (np.nan, np.nan)
+            lines.append(None)                          # нет колебаний (или потеря) — NaN только у этой плоскости
+            continue
         f, amp = naff((x - 1j * (a * x + b * px)) / math.sqrt(b), n_lines)
         lines.append((f, np.abs(amp)))
-    first = 0 if lines[0][1][0] >= lines[1][1][0] else 1
     nu = [np.nan, np.nan]
+    if lines[0] is None or lines[1] is None:
+        for k in (0, 1):
+            if lines[k] is not None:
+                nu[k] = float(lines[k][0][0])
+        return tuple(nu)
+    first = 0 if lines[0][1][0] >= lines[1][1][0] else 1
     nu[first] = float(lines[first][0][0])
     other = 1 - first
     ref = nu[first]

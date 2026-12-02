@@ -250,7 +250,10 @@ inline double roundFracOverR2(double r2, int prof, double R1, double R2) {
 // по y меняет знак — там берётся среднее двух сторон (0), как у MAD-X.
 inline void dnGrad(double x, double y, double c, double& ux, double& uy) {
     const std::complex<double> z(x / c, y / c);
-    const std::complex<double> S = std::sqrt(1.0 - z * z);
+    // −(z² − 1), а не 1 − z²: знак нуля мнимой части у «double − complex» зависит от реализации библиотеки (libstdc++
+    // даёт −0, по букве стандарта +0) — на разрезе (y = 0, x > c) от него зависит ветвь корня. Так — предел y → ±0
+    // при любой библиотеке; под libstdc++ значение бит в бит прежнее.
+    const std::complex<double> S = std::sqrt(-(z * z - 1.0));
     const std::complex<double> fp = (std::asin(z) + z * S) / (S * S * S);
     ux = fp.real();
     uy = (y == 0.0) ? 0.0 : -fp.imag();

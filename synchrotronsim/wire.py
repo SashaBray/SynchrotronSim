@@ -70,16 +70,19 @@ def decode(data: bytes) -> Any:
     mv = memoryview(data)
     if bytes(mv[:4]) != MAGIC:
         raise ValueError("wire: не сообщение SynchrotronSim (нет метки SSW1)")
-    nh, na = struct.unpack_from("<II", mv, 4)
-    pos = 12
-    head = json.loads(bytes(mv[pos:pos + nh]).decode("utf-8"))
-    pos += nh
-    att = []
-    for _ in range(na):
-        (n,) = struct.unpack_from("<Q", mv, pos)
-        pos += 8
-        att.append(bytes(mv[pos:pos + n]))
-        pos += n
+    try:
+        nh, na = struct.unpack_from("<II", mv, 4)
+        pos = 12
+        head = json.loads(bytes(mv[pos:pos + nh]).decode("utf-8"))
+        pos += nh
+        att = []
+        for _ in range(na):
+            (n,) = struct.unpack_from("<Q", mv, pos)
+            pos += 8
+            att.append(bytes(mv[pos:pos + n]))
+            pos += n
+    except struct.error as e:                                # обрезанное сообщение — та же ошибка разбора, что и мусор
+        raise ValueError(f"wire: сообщение обрезано ({e})") from None
 
     def dec(o):
         if isinstance(o, list):
@@ -123,8 +126,24 @@ def _recv_exact(sock, n: int) -> bytes:
     return bytes(buf)
 
 
-def recv_frame(sock) -> Any:
+def recv_frame(sock, check=None, head_max: int = 1 << 20) -> Any:
+    """Кадр потока → объект. check(заголовок) — проверка JSON-заголовка ДО чтения вложений (первый кадр соединения:
+    токен): заголовок длиннее head_max — ConnectionError, check вернул ложь — PermissionError; вложения (документ
+    машины и т.п.) читаются только после неё — без токена сервер не держит в памяти больше head_max байт."""
     (n,) = struct.unpack("<Q", _recv_exact(sock, 8))
     if n > MAX_FRAME:
         raise ConnectionError(f"wire: кадр {n} байт — больше предела")
-    return decode(_recv_exact(sock, n))
+    if check is None:
+        return decode(_recv_exact(sock, n))
+    if n < 12:
+        raise ValueError("wire: кадр короче заголовка")
+    pre = _recv_exact(sock, 12)
+    if pre[:4] != MAGIC:
+        raise ValueError("wire: не сообщение SynchrotronSim (нет метки SSW1)")
+    (nh,) = struct.unpack_from("<I", pre, 4)
+    if nh > head_max or 12 + nh > n:
+        raise ConnectionError(f"wire: заголовок первого кадра {nh} байт — больше предела")
+    head = _recv_exact(sock, nh)
+    if not check(json.loads(head.decode("utf-8"))):
+        raise PermissionError("wire: кадр отклонён проверкой заголовка")
+    return decode(pre + head + _recv_exact(sock, n - 12 - nh))

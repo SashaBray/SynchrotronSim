@@ -27,6 +27,9 @@ from typing import Any, Callable, Dict, List, Optional
 from . import wire
 
 STATES = ("queued", "running", "done", "failed", "cancelled")
+HELLO_MAX = 1 << 23                         # JSON-заголовок первого кадра (до проверки токена; у живого сеанса в нём
+#                                             словарь опыта) — не больше 8 МБ вместо общего предела кадра 2 ГБ
+HELLO_TIMEOUT = 10.0                        # первый кадр — не дольше 10 с на чтение
 
 
 class ComputeError(RuntimeError):
@@ -52,7 +55,9 @@ class _Job:
         self.finished: Optional[float] = None
 
     def public(self) -> Dict[str, Any]:
-        return {"job": self.id, "state": self.state, "progress": list(self.progress[-200:]), "run_id": self.run_id,
+        prog = list(self.progress)                              # один снимок: хвост и общее число согласованы
+        return {"job": self.id, "state": self.state, "progress": prog[-200:], "progress_total": len(prog),
+                "run_id": self.run_id,
                 "error": self.error, "created": self.created, "started": self.started, "finished": self.finished,
                 "experiment": self.exp.get("name"), "machine": self.machine_ref}
 
@@ -61,13 +66,21 @@ class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
         srv: "ComputeServer" = self.server.owner
         sock = self.request
-        try:
-            hello = wire.recv_frame(sock)
-        except (ConnectionError, ValueError):
+        sock.settimeout(HELLO_TIMEOUT)                          # до токена — таймаут и только JSON-заголовок кадра
+        try:                                                    # (≤ HELLO_MAX): вложения читаются после проверки
+            hello = wire.recv_frame(sock, head_max=HELLO_MAX, check=lambda h: isinstance(h, dict)
+                                    and h.get("op") == "hello" and srv._auth(h.get("token")))
+        except PermissionError:
+            try:
+                wire.send_frame(sock, {"ok": False, "error": "AuthError", "message": "нет доступа (токен)"})
+            except OSError:
+                pass
             return
-        if hello.get("op") != "hello" or not srv._auth(hello.get("token")):
-            wire.send_frame(sock, {"ok": False, "error": "AuthError", "message": "нет доступа (токен)"})
+        except Exception as e:                                  # noqa: BLE001 — обрыв, таймаут, мусор вместо кадра
+            if not isinstance(e, (ConnectionError, OSError)):
+                srv.log(f"соединение {self.client_address[0]}: первый кадр не разобран — {type(e).__name__}: {e}")
             return
+        sock.settimeout(None)                                   # дальше — как прежде (блокирующее чтение)
         if hello.get("protocol") != wire.PROTOCOL:
             wire.send_frame(sock, {"ok": False, "error": "ProtocolError",
                                    "message": f"протокол {hello.get('protocol')} ≠ {wire.PROTOCOL}"})
@@ -79,9 +92,14 @@ class _Handler(socketserver.BaseRequestHandler):
         while True:
             try:
                 msg = wire.recv_frame(sock)
-            except (ConnectionError, OSError, ValueError):
+            except (ConnectionError, OSError):
+                return
+            except Exception as e:                              # noqa: BLE001 — мусор вместо кадра: поток не восстановить
+                srv.log(f"соединение {self.client_address[0]}: кадр не разобран — {type(e).__name__}: {e}")
                 return
             try:
+                if not isinstance(msg, dict):
+                    raise ComputeError("запрос — словарь {\"op\": …}")
                 res = srv.dispatch(msg)
                 out = {"ok": True, "result": res}
             except Exception as e:                              # noqa: BLE001 — ошибку отдаём клиенту
@@ -157,6 +175,8 @@ class ComputeServer:
             return server_info("compute", {"store_url": self.store_url, "queue": self._q.qsize(),
                                            "jobs": len(self._jobs), "root": self.root, "live": self.live_sessions})
         if op == "submit":
+            if not isinstance(msg.get("experiment"), dict):     # до очереди: иначе задание-мусор ломает jobs всем
+                raise ComputeError("submit: experiment — словарь опыта (Experiment.to_dict)")
             with self._lock:
                 jid = f"job-{time.strftime('%Y%m%d-%H%M%S')}-{next(self._ids)}"
                 job = _Job(jid, msg["experiment"], msg.get("machine_ref"), msg.get("machine_doc"), msg.get("steps"),
@@ -179,6 +199,8 @@ class ComputeServer:
             return {"state": j.state if j else None}
         if op == "run_bundle":                                  # прогон с диска вычислителя (нет сервера хранилища)
             rid = str(msg.get("run_id"))
+            if rid in ("", ".", "..") or os.path.basename(rid) != rid or ":" in rid:   # имя прогона, не путь:
+                raise ComputeError(f"run_bundle: run_id {rid!r} — имя прогона, а не путь")   # иначе отдали бы любую папку
             if hasattr(self.store, "run_bundle"):
                 try:
                     return self.store.run_bundle(rid)
@@ -186,7 +208,11 @@ class ComputeServer:
                     pass
             from .run import Run
             from .store_sqlite import pack_run
-            return pack_run(Run.open(rid, root=self.root))
+            ws = self.root if os.path.isdir(os.path.join(self.root, "tables")) else os.path.join(self.root, "workspace")
+            p = os.path.join(ws, "runs", rid)                   # строго папка прогонов вычислителя
+            if not os.path.isfile(os.path.join(p, "manifest.json")):
+                raise ComputeError(f"нет прогона {rid}")
+            return pack_run(Run.open(p))
         raise ComputeError(f"неизвестная операция {op!r}")
 
     # ---- исполнение
@@ -209,6 +235,7 @@ class ComputeServer:
         while True:
             job = self._q.get()
             if job.state == "cancelled":
+                job.machine_doc = None
                 continue
             job.state, job.started = "running", time.time()
             try:
@@ -217,6 +244,7 @@ class ComputeServer:
             except Exception as e:                              # noqa: BLE001
                 job.state, job.error = "failed", f"{type(e).__name__}: {e}"
                 self.log(f"задание {job.id}: ОШИБКА {job.error}\n{traceback.format_exc()}")
+            job.machine_doc = None                              # документ машины (МБ) заданию больше не нужен
             job.finished = time.time()
 
     def _execute(self, job: _Job):
@@ -255,8 +283,12 @@ def connect(url: str, token: Optional[str], mode: str = "rpc", timeout: float = 
         sock = socket.create_connection((host, port), timeout=timeout)
     except OSError as e:
         raise ComputeError(f"вычислитель {url} недоступен: {e}") from None
-    wire.send_frame(sock, dict(hello, op="hello", token=token or "", protocol=wire.PROTOCOL, mode=mode))
-    ans = wire.recv_frame(sock)
+    try:
+        wire.send_frame(sock, dict(hello, op="hello", token=token or "", protocol=wire.PROTOCOL, mode=mode))
+        ans = wire.recv_frame(sock)
+    except BaseException:                                       # сокет не оставлять открытым
+        sock.close()
+        raise
     if not ans.get("ok"):
         sock.close()
         raise ComputeError(ans.get("message") or "отказ вычислителя")
@@ -337,10 +369,12 @@ class RemoteCompute:
         while True:
             j = self.job(jid)
             lines = j.get("progress") or []
-            if progress:
-                for s in lines[seen:]:
+            total = int(j.get("progress_total", len(lines)))    # сервер отдаёт хвост (200 строк) и общее число строк
+            new = total - seen
+            if progress and new > 0:
+                for s in lines[-new:] if new <= len(lines) else lines:
                     progress(s)
-            seen = len(lines)
+            seen = total
             if j["state"] in ("done", "failed", "cancelled"):
                 return j
             if timeout and time.time() - t0 > timeout:

@@ -276,6 +276,8 @@ class IonRing:
         M = self.buckets.size
         self.ux = np.zeros(M); self.px = np.zeros(M); self.uy = np.zeros(M); self.py = np.zeros(M)
         ex, ey = eps if eps is not None else (ring.eps_x, ring.eps_y)
+        if not (ex > 0 and ey > 0):                           # LumpedRing.from_ring даёт eps_y = 0 — нужен eps=
+            raise ValueError(f"IonRing: эмиттансы пучка должны быть > 0 (εx = {ex}, εy = {ey}) — задайте eps=(εx, εy)")
         self.eps = (ex, ey)
         gamma = ring.E / ME_EV
         self.rates = ion_rates(mix or MIXES["CO"], P_ntorr, gamma, T)
@@ -287,8 +289,8 @@ class IonRing:
             p["sx"], p["sy"] = sx, sy
             self.ip.append(make_point(sx, sy, L, gamma, self.rates, n_macro, clear_nsig, seed + 7919 * k, backend))
         self.fb = list(feedback)
-        self._fbhist = {f.plane: np.zeros((f.delay + len(f.taps), M)) for f in self.fb}
-        self._fbrng = {f.plane: np.random.default_rng(f.seed) for f in self.fb}
+        self._fbhist = {i: np.zeros((f.delay + len(f.taps), M)) for i, f in enumerate(self.fb)}   # своя у каждой ОС
+        self._fbrng = {i: np.random.default_rng(f.seed) for i, f in enumerate(self.fb)}
         self.radiation = radiation
         self.turn = 0
         self.mu_x = 2 * math.pi * ring.nux
@@ -314,13 +316,13 @@ class IonRing:
             self.ux, self.px = self._rot(self.ux, self.px, dmx)
             self.uy, self.py = self._rot(self.uy, self.py, dmy)
         # раз в оборот, в точке 0: ОС и затухание
-        for f in self.fb:
+        for i, f in enumerate(self.fb):
             beta = self.points[0]["betay" if f.plane == "y" else "betax"]
             u = self.uy if f.plane == "y" else self.ux
             x = math.sqrt(beta) * u
             if f.noise:
-                x = x + f.noise * self._fbrng[f.plane].standard_normal(x.size)
-            H = self._fbhist[f.plane]
+                x = x + f.noise * self._fbrng[i].standard_normal(x.size)
+            H = self._fbhist[i]
             H[1:] = H[:-1]; H[0] = x
             taps = np.asarray(f.taps)
             kick = np.clip(-f.gain * (taps @ H[f.delay:f.delay + taps.size]), -f.max_kick, f.max_kick)

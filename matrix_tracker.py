@@ -228,12 +228,13 @@ def _edge_kv(edge, psi, rinv, k_edge, d):
     return math.tan(edge - psi / (1.0 + d)) * rinv if psi else k_edge
 
 
-def _edge2(x, px, y, py, d, h, k1, kE, kv, which):
+def _edge2(x, px, y, py, d, h, k1, kE, kv, which, fs=1.0):
     """Грань изгиба ВТОРОГО ПОРЯДКА (SS_EDGE_ORDER=2) — ровно C++ Element::edge2 (elegant apply_edge_effects,
     EDGE_ORDER=2, TRANSPORT): декартовы наклоны грани, ρ = (1+δ)ρ0, n = −K1/h²; первый порядок — коэффициенты ядра
-    kE (x) и kv (y, с фринджем); обратный изгиб — зеркалом x → −x; which = −1 вход, +1 выход."""
+    kE (x) и kv (y, с фринджем); обратный изгиб — зеркалом x → −x; which = −1 вход, +1 выход.
+    fs = 1 + fse: кривизна траектории ×fs, tg E и n прежние (kE, kv уже ×fs) — как applyEdge2 C++ (≡ elegant)."""
     sg = -1.0 if h < 0.0 else 1.0
-    ha = abs(h)
+    ha0 = abs(h); ha = ha0 * fs
     if ha == 0.0:
         return x, px, y, py
     pz2 = (1.0 + d) * (1.0 + d) - px * px - py * py
@@ -243,7 +244,7 @@ def _edge2(x, px, y, py, d, h, k1, kE, kv, which):
     x0 = sg * x; xp0 = sg * px / pz; y0 = y; yp0 = py / pz
     hh = ha / (1.0 + d)
     t = kE / ha; t2 = t * t; s2 = 1.0 + t2
-    n = -k1 / (ha * ha)
+    n = -k1 / (ha0 * ha0)
     e = float(which); h2 = hh * hh
     R21 = kE / (1.0 + d); R43 = -kv / (1.0 + d)
     T111 = e * hh / 2.0 * t2; T133 = -e * hh / 2.0 * s2
@@ -392,6 +393,7 @@ class Magnet:
     ks = 0.0
     hkick = 0.0
     vkick = 0.0
+    fse = 0.0                                             # ошибка поля изгиба (Element::fse): поле ×(1+fse), геометрия та же
     mpK = mpJ = mpB = mpA = ()
     mp_on = False
 
@@ -413,6 +415,8 @@ class Magnet:
         self.kind = r0.get("kind") or _tr.get("kind") or ""
         # срезов тела (drift-kick-drift): приоритет у элемента, затем у типа, затем параметр прогона
         self.nsl = int(r0.get("n_slices") or _tr.get("n_slices") or (settings or Settings()).n_slices)
+        if self.nsl <= 0:                                  # «0» в таблице = не задано (как nsl_box ≤ 0 ⇒ 40 у C++)
+            self.nsl = int((settings or Settings()).n_slices)
         self.edge1 = float(r0.get("edge1") or 0.0)             # краевые углы E1/E2 (.lte); физика края — Фаза 3
         self.edge2 = float(r0.get("edge2") or 0.0)
         # длины зоны спада поля на торцах L_f = ∫b(1−b)ds = 2·HGAP·FINT (м), вход/выход; пусто ⇒ 0 (жёсткий край)
@@ -432,6 +436,11 @@ class Magnet:
             B += float(r.get("mat_B") or 0); G += float(r.get("mat_G") or 0)
             Gv += float(r.get("mat_Gv") or r.get("mat_G") or 0)   # дефолт = mat_G ⇒ гармонич. (совместимо)
             S += float(r.get("mat_S") or 0); O += float(r.get("mat_O") or 0)
+        # силы на единицу длины у элемента нулевой длины не действуют (кик-тело — только при Leff > 0): молча не
+        # теряем — как Element::make C++
+        if self.Leff == 0.0 and (G != 0.0 or Gv != 0.0 or S != 0.0 or O != 0.0):
+            raise ValueError(f"элемент «{self.kind}» нулевой длины с ненулевыми mat_G/mat_Gv/mat_S/mat_O: тонкий "
+                             "мультиполь задаётся таблицей multipoles (интегральные Kₙ, Jₙ)")
         # ЕДИНАЯ КОНВЕНЦИЯ: все mat_* АБСОЛЮТНЫЕ у любого вида (у «dipole» раньше были доли mat_B — отменено,
         # это давало ошибку импорта CSBEND с K2 без K1). Мультиполи — свойство поля, а не вида: kind задаёт
         # только геометрию тела (изгиб = сектор, прочее = прямой элемент), см. kick_sector ниже.
@@ -562,6 +571,8 @@ class Magnet:
             # N срезов и порядок Йошиды = как elegant (N_SLICES=5, INTEGRATION_ORDER=4); env перекрывает.
             self._nsl_sector = int(os.environ.get("SS_SECTOR_NSL", "") or _SECTOR_NSLICES)
             self._nsl_sector = _nsl_by_dev().get(self.dev, self._nsl_sector)   # SS_NSL_DEV по типу устройства
+            if self._nsl_sector < 1:                           # иначе тело — «только края» с нулевым путём
+                raise ValueError(f"число срезов сектор/кик-тела (SS_SECTOR_NSL) должно быть ≥ 1, не {self._nsl_sector}")
             self._yoshida_dk = _yoshida(int(os.environ.get("SS_SECTOR_ORDER", "") or 4))
             self.edge_order = int(os.environ.get("SS_EDGE_ORDER", "") or 1)   # грани изгибов: 1 | 2 (как C++ edge_order)
         if self.sector:
@@ -660,7 +671,16 @@ class Magnet:
         b1 = self.k1 * rho0; b2 = self.k2 * rho0; b3 = self.k3 * rho0; b4 = 0.0   # b_n = k_n·ρ (норм. мультиполи)
         N = self._nsl_sector; s = self.Leff / N
         dfrac, kfrac = self._yoshida_dk
-        if getattr(self, "edge_order", 1) >= 2:
+        # FSE (Element::fse): поле и краевые линзы (∝ 1/ρ поля) ×(1+fse), геометрия та же — порядок операций C++
+        fse = self.fse; fs = 1.0 + fse
+        if fse != 0.0:
+            kE = self.kEdge1 * fs
+            kv = _edge_kv(self.edge1, self.psi1 * fs, self.rinv, self.kEdge1, d) * fs
+            if getattr(self, "edge_order", 1) >= 2:
+                x, px, y, py = _edge2(x, px, y, py, d, h, self.k1, kE, kv, -1, fs)
+            else:
+                px += kE * x; py -= kv * y
+        elif getattr(self, "edge_order", 1) >= 2:
             x, px, y, py = _edge2(x, px, y, py, d, h, self.k1, self.kEdge1,
                                   _edge_kv(self.edge1, self.psi1, self.rinv, self.kEdge1, d), -1)
         else:
@@ -698,6 +718,8 @@ class Magnet:
                 if self.mp_on:                                 # полином MAD-X (без поправок кривизны, как pyAT)
                     re, im = self._mpoly(X, Y)
                     Fy += rho0 * re; Fx += rho0 * im
+                if fse != 0.0:
+                    Fx *= fs; Fy *= fs
                 QX += -ds * (1.0 + X / rho0) * Fy / rho0
                 QY += ds * (1.0 + X / rho0) * Fx / rho0
                 if self.rad_coef or self.isr_coef:            # -- РАДИАЦИЯ (SR): порт elegant integrate_csbend_ordn --
@@ -721,7 +743,14 @@ class Magnet:
                                * math.sqrt(ds_isr * ds_factor) * float(_ISR_RNG.standard_normal()))
                     QX *= (1.0 + DP); QY *= (1.0 + DP)         # наклон → канонич. при НОВОЙ энергии (импульс упал)
         x, px, y, py, d = X, QX, Y, QY, DP
-        if getattr(self, "edge_order", 1) >= 2:
+        if fse != 0.0:
+            kE = self.kEdge2 * fs
+            kv = _edge_kv(self.edge2, self.psi2 * fs, self.rinv, self.kEdge2, d) * fs
+            if getattr(self, "edge_order", 1) >= 2:
+                x, px, y, py = _edge2(x, px, y, py, d, h, self.k1, kE, kv, +1, fs)
+            else:
+                px += kE * x; py -= kv * y
+        elif getattr(self, "edge_order", 1) >= 2:
             x, px, y, py = _edge2(x, px, y, py, d, h, self.k1, self.kEdge2,
                                   _edge_kv(self.edge2, self.psi2, self.rinv, self.kEdge2, d), +1)
         else:
@@ -781,11 +810,20 @@ class Magnet:
             return (x, px, y, py, t, d)
         if self.sector:                                        # изгиб в секторном режиме
             if _SECTOR_LINEAR:                                 # SS_SECTOR_LINEAR=1 — линейная карта (сверка/чистый диполь)
-                return self._body_sector(st)
-            return self._body_sector_symplectic(st)            # по умолчанию — точный симплектический интегратор
+                out = self._body_sector(st)
+            else:
+                out = self._body_sector_symplectic(st)         # по умолчанию — точный симплектический интегратор
+            # hkick/vkick на ИЗГИБЕ — доп. дипольный кик на выходе тела, как Element::body C++ (у срезов изгиба —
+            # только на последнем: ring_analysis._bend_slices обязан обнулять их у остальных, как buildPieces)
+            if self.hkick != 0.0 or self.vkick != 0.0:
+                x, px, y, py, t, d = out
+                out = (x, px + self.hkick, y, py + self.vkick, t, d)
+            return out
         if self.kick_sector and not _SECTOR_LINEAR:            # прямой мультиполь — симплектика KQUAD/KSEXT/KOCT
             return self._body_kick_symplectic(st)              # (при SS_SECTOR_LINEAR=1 падает на box-модель ниже)
-        if not self.nonzero:                                   # выключенный — дрейф (нулевой элемент)
+        # ящик: кроме «nonzero» (θ0, нормальные мультиполи, края) его включают верт. кик корректора, скью-квадруполь
+        # и полином — иначе они молча терялись (nonzero их не знает)
+        if not (self.nonzero or self.vkick != 0.0 or self.ks != 0.0):   # выключенный — дрейф (нулевой элемент)
             return _drift(st, self.L)
         th, k1, k1v, k2, k3, kE = self.theta0, self.k1, self.k1v, self.k2, self.k3, self.kEdge
         N = self.nsl
@@ -803,6 +841,13 @@ class Magnet:
             # + слабая секторная фокусировка −(1/ρ²)·u (гор., опыт SS_WEAK_FOCUS)
             px += th / N - self.wkfoc * u * dsf - k1 * u * dsf - 0.5 * k2 * (u * u - y * y) * dsf - (k3 / 6.0) * (u ** 3 - 3 * u * y * y) * dsf
             py += k1v * y * dsf + k2 * u * y * dsf + (k3 / 6.0) * (3 * u * u * y - y ** 3) * dsf - (kE / N) * y
+            if self.ks != 0.0:                                 # скью-квадруполь — как кик-тело (−ks·y, −ks·x)
+                px -= self.ks * y * dsf; py -= self.ks * u * dsf
+            if self.mp_on:                                     # полином MAD-X: Δpx = −Re S, Δpy = +Im S (как кик-тело)
+                re, im = self._mpoly(u, y)
+                px -= re * dsf; py += im * dsf
+            if self.vkick != 0.0:                              # верт. кик корректора — распределённо, как body_kicker C++
+                py += self.vkick / N                           # (гор. hkick «ящика» ring_cpp кладёт в θ0)
             st = _drift((x, px, y, py, t, d), dsg / 2.0)
         if self.kEdge2 or self.psi2:                           # краевая линза на ВЫХОДЕ
             x, px, y, py, t, d = st
@@ -964,7 +1009,10 @@ def modified_drift(st, A, B):
     bP, bAx, bU, bV = B.fr_in
     x, px, y, py, t, d = st
     P = aP + x * aU + y * aV                                   # глоб. позиция на выходной плоскости A
-    ps = math.sqrt((1.0 + d) ** 2 - px * px - py * py)
+    arg = (1.0 + d) ** 2 - px * px - py * py
+    if arg <= 0.0:                                             # удар тела вывел p⊥ за p — потеря, а не ValueError
+        raise ParticleLost(f"p⊥>p на стыке к {getattr(B, 'dev', '?')}: px={px:+.3f} py={py:+.3f} δ={d:+.3f}")
+    ps = math.sqrt(arg)
     dir_ = (px * aU + py * aV + ps * aAx) / (1.0 + d)          # единичное направление импульса (глоб.)
     if getattr(B, "same_plane_as_prev", False):
         Q = P                                                 # стык «в упор» — пролёта нет

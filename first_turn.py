@@ -185,7 +185,7 @@ def ft_response(ideal, corr, rows, theta=1e-5):
 
 def cached_ft_response(ideal, lattice, rows, tag="", rebuild=False):
     """ft_response с кэшем workspace/results/ft_resp_exp{N}_nsl{nsl}{tag}.pkl (инвалидация: n_mag, периметр,
-    корректоры, строки, излучение). Только идеальная машина: кольцо с рабочей папкой ошибок (ws) — ошибка, иначе
+    корректоры, строки, излучение, срезы, подпись оптики). Только идеальная машина: кольцо с рабочей папкой ошибок (ws) — ошибка, иначе
     кэш тихо подменился бы откликом машины с ошибками."""
     if getattr(ideal, "ws", None):
         raise ValueError("cached_ft_response: отклик — только на идеальной машине (у кольца задан ws)")
@@ -194,7 +194,8 @@ def cached_ft_response(ideal, lattice, rows, tag="", rebuild=False):
     corr = oc.corrector_indices(ideal)
     rows = np.asarray(rows, int)
     key = dict(n_mag=ideal.n_mag, circ=round(float(ideal.circumference), 9), corr=list(corr), rows=rows.tolist(),
-               rad=str(getattr(ideal, "radiation", "")), nsl_dev=sorted(getattr(ideal, "nsl_dev", {}).items()), v=2)
+               rad=str(getattr(ideal, "radiation", "")), nsl_dev=sorted(getattr(ideal, "nsl_dev", {}).items()), v=2,
+               optics=oc.optics_signature(ideal))              # силы элементов: другие K той же раскладки — пересчёт
     if not rebuild and os.path.exists(path):
         try:
             with open(path, "rb") as f:
@@ -283,10 +284,13 @@ def first_turn(ring, inj, R, diag=None, max_steps=100, max_shots=3000, rcond=5e-
         else:
             stall += 1
         if stall >= wiggle_after and r < nb:
-            thx, thy, nbst, found = _wiggle(shoot, R, thx, thy, best, reach_of, 1, n_cm, wiggle_steps, wiggle_range)
+            # покачивание — у ТЕКУЩЕГО места потери (охват r при нынешних уставках), успех — охват больше r (как
+            # stitch); исторический best мог быть достигнут другими уставками, и у его BPM пучка сейчас нет
+            thx, thy, nbst, found = _wiggle(shoot, R, thx, thy, r, reach_of, 1, n_cm, wiggle_steps, wiggle_range)
             wig += 1; stall = 0
+            best = nbst                                              # опора застоя — от нынешнего охвата
             if found:
-                best, n_cm = nbst, 1
+                n_cm = 1
                 continue
             for _ in range(3):                                       # не помогло: три шага коррекции и шире
                 o = shoot(thx, thy); r = _reach(o["x"][0], o["y"][0]); hist.append(r)

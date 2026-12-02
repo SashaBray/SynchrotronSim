@@ -128,9 +128,9 @@ def main():
     if "screen" in art:
         s = art["screen"]; ext = s["extent"].tolist() if "extent" in s else None
         zl = "ф/с/мрад²/0.1%BW"
-        e0 = float(s["energy_keV"][0]) if "energy_keV" in s else 0.0
+        e0 = float(s["energy_end_keV"][0]) if "energy_end_keV" in s else 0.0
         jx, jy = (s["jitter_urad"].tolist() if "jitter_urad" in s else [0.0, 0.0])
-        for key, title in (("ideal", "Идеал (стабильный пучок)"), ("measured", "С измеренным джиттером пучка")):
+        for key, title in (("ideal_end", "Идеал (стабильный пучок)"), ("measured", "С измеренным джиттером пучка")):
             if key in s:
                 body.append(f'<h2>Интерференция — {title}</h2><div class="pic">'
                             f'{rep.fig_div(rep.heatmap(np.asarray(s[key]), ext, zl))}'

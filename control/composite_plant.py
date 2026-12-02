@@ -151,7 +151,11 @@ class CompositePlant:
         o = obs[0]
         if o not in self._R:
             raise ValueError(f"CompositePlant: наблюдаемая {observables} не поддержана")
-        R = self._R[o]
+        fam = list(self._fam[o])
+        miss = [a for a in actuators if a not in fam]
+        if miss:
+            raise ValueError(f"CompositePlant: у {o} нет отклика на {miss[:4]}")
+        R = self._R[o][:, [fam.index(a) for a in actuators]]
         rows = [f"{o}.{i}" for i in range(R.shape[0])]
         return ResponseMatrix(R, rows, list(actuators))                    # оптический отклик (кэш на диске)
 

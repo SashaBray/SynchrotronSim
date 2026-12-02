@@ -147,8 +147,8 @@ class LumpedRing:
                   xi_x=tuple(float(v) for v in ch["xi_x"][1:chrom_order + 1]),
                   xi_y=tuple(float(v) for v in ch["xi_y"][1:chrom_order + 1]),
                   axx=axx, axy=axy, ayy=ayy,
-                  betax=float(tw["betax"][0]), betay=float(tw["betay"][0]),
-                  alphax=float(tw["alphax"][0]), alphay=float(tw["alphay"][0]),
+                  betax=float(tw["betax"][-1]), betay=float(tw["betay"][-1]),    # последняя строка — плоскость
+                  alphax=float(tw["alphax"][-1]), alphay=float(tw["alphay"][-1]),
                   tau_x=float(ri["taux"]) / sc ** 3, tau_y=float(ri["tauy"]) / sc ** 3,
                   tau_z=float(ri["taudelta"]) / sc ** 3,
                   eps_x=float(ri["ex0"]) * sc ** 2, eps_y=0.0, sigma_delta=float(ri["Sdelta0"]) * sc, name=name)
@@ -327,10 +327,10 @@ class Tracker:
         self.fb = list(feedback)
         self._fbhist = {}
         self._fbrng = {}
-        for f in self.fb:
+        for i, f in enumerate(self.fb):                           # своя история у каждой ОС (не по плоскости)
             L = f.delay + len(f.taps)
-            self._fbhist[f.plane] = np.zeros((L, beam.n_bunches))
-            self._fbrng[f.plane] = np.random.default_rng(f.seed)
+            self._fbhist[i] = np.zeros((L, beam.n_bunches))
+            self._fbrng[i] = np.random.default_rng(f.seed)
         self.kicks = list(kicks)
         self.last = {}
 
@@ -408,15 +408,15 @@ class Tracker:
     def _feedback(self):
         b, r = self.b, self.r
         c = b.centroids()
-        for f in self.fb:
+        for i, f in enumerate(self.fb):
             if f.plane == "x":
                 beta, uc = r.betax, c[0]
             else:
                 beta, uc = r.betay, c[2]
             x = math.sqrt(beta) * uc
             if f.noise:
-                x = x + f.noise * self._fbrng[f.plane].standard_normal(x.size)
-            H = self._fbhist[f.plane]
+                x = x + f.noise * self._fbrng[i].standard_normal(x.size)
+            H = self._fbhist[i]
             H[1:] = H[:-1]
             H[0] = x
             taps = np.asarray(f.taps)
@@ -488,13 +488,15 @@ def uniform_fill(h, I0, T0, n=None, start=0):
     if h % n:
         raise ValueError("n должно делить h")
     fill = np.zeros(h)
-    fill[start::h // n] = I0 * T0 / n
+    fill[(start + np.arange(n) * (h // n)) % h] = I0 * T0 / n     # по кругу: ровно n сгустков при любом start
     return fill
 
 
 def train_fill(h, I0, T0, n_filled, start=0):
+    if not 0 < n_filled <= h:
+        raise ValueError("train_fill: нужно 0 < n_filled ≤ h")
     fill = np.zeros(h)
-    fill[start:start + n_filled] = I0 * T0 / n_filled
+    fill[(start + np.arange(n_filled)) % h] = I0 * T0 / n_filled   # цуг по кругу (как beamloading.train_fill)
     return fill
 
 
