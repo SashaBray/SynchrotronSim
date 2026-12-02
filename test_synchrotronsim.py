@@ -14743,5 +14743,504 @@ class TestParticleRadiationEnv(unittest.TestCase):
         self.assertIsNone(mt._rad_particle(g({"particle_mass_mev": repr(pt.M_E_MEV)})))
 
 
+# ==================================================================== время жизни и светимость (2026-12-03)
+
+class TestLifetimeFormulas(unittest.TestCase):
+    """Формулы против литературы, предельных случаев и независимого численного интегрирования."""
+
+    def test_radiation_length_vs_pdg(self):
+        from synchrotronsim import lifetime as lf
+        for k, v in lf.X0_PDG_G_CM2.items():
+            self.assertAlmostEqual(lf.radiation_length({k: 1}) * 0.1 / v, 1.0, delta=5e-4, msg=k)
+        # смесь: 1/X0 аддитивна по массе
+        x_mix = lf.radiation_length({"H2": 0.8, "CO": 0.2})
+        m_h2, m_co = 2 * 1.008, 12.011 + 15.999
+        w_h2 = 0.8 * m_h2 / (0.8 * m_h2 + 0.2 * m_co)
+        x_co = lf.radiation_length({"CO": 1})
+        self.assertAlmostEqual(1 / x_mix, w_h2 / lf.radiation_length({"H2": 1}) + (1 - w_h2) / x_co, delta=1e-9 / x_mix)
+
+    def test_loss_cross_section_vs_2d_integral(self):
+        import lifetime_check as lc
+        from synchrotronsim import lifetime as lf
+        a2 = float(lf.rutherford_a2(7, 6000.0))
+        for tx, ty, mu, shape, up in [(1e-4, 3e-4, 5e-5, "ellipse", None), (1e-4, 3e-4, 5e-5, "rect", None),
+                                      (1e-4, 3e-4, 0.0, "ellipse", 2e-4), (1e-4, 3e-4, 3e-5, "rect", 2e-4)]:
+            m = mu * mu
+            if up is None and shape == "ellipse":
+                mod = math.pi * a2 / m * (1 - 1 / math.sqrt((1 + m / tx ** 2) * (1 + m / ty ** 2)))
+            else:
+                mod = 0.5 * a2 * float(lf._phi_integral(np.array([tx * tx]), np.array([ty * ty]), np.array([m]),
+                                                         np.array([np.inf if up is None else up * up]), shape)[0])
+            ref = lc.rutherford_2d(a2, tx, ty, m, shape, up)
+            self.assertAlmostEqual(mod / ref, 1.0, delta=1e-8, msg=(shape, up))
+
+    def test_limits_leduff_and_screening(self):
+        from synchrotronsim import lifetime as lf
+        g = lf.kin(6000.0)["gamma"]
+        s0 = float(lf.elastic_cross_section(7, 1e-4, 3e-4, 6000.0, shape="ellipse", screening=False))
+        self.assertAlmostEqual(s0 / (2 * math.pi * 49 * lf.R_E_M ** 2 / g ** 2 * (1e8 + 1e8 / 9)), 1.0, delta=1e-6)
+        s1 = float(lf.elastic_cross_section(7, 1e-4, 3e-4, 6000.0, shape="ellipse", screening=True))
+        self.assertLess(abs(s1 / s0 - 1), 1e-3)                    # при ГэВ экранирование пренебрежимо
+        self.assertLess(s1, s0)
+        # одна плоскость: эллипс ≡ прямоугольник ≡ πa²/(2θx²)·… — сечение 2πZ²r²/γ²/θx²
+        sx = float(lf.elastic_cross_section(7, 1e-4, np.inf, 6000.0, shape="rect", screening=False))
+        self.assertAlmostEqual(sx / (2 * math.pi * 49 * lf.R_E_M ** 2 / g ** 2 * 1e8), 1.0, delta=1e-7)   # β⁻⁴ − 1 = 2/γ²
+        # прямоугольник ≤ эллипса; равные пороги: rect/ellipse = (4/π)(π/4+1/2)/2 = 1/2 + 1/π
+        e = float(lf.elastic_cross_section(7, 2e-4, 2e-4, 6000.0, shape="ellipse", screening=False))
+        r = float(lf.elastic_cross_section(7, 2e-4, 2e-4, 6000.0, shape="rect", screening=False))
+        self.assertAlmostEqual(r / e, 0.5 + 1 / math.pi, delta=1e-9)
+        # частица: протон 6 ГэВ/c — a ∝ 1/(pβ)
+        ap = float(lf.rutherford_a2(1, 1000.0, "proton")); k = lf.kin(1000.0, "proton")
+        self.assertAlmostEqual(ap, (2 * lf.R_E_M * lf.M_E_MEV / (1000.0 * k["beta"])) ** 2, delta=1e-12 * ap)
+
+    def test_brems_and_moller(self):
+        from scipy import integrate
+        from synchrotronsim import lifetime as lf
+        for d in (0.01, 0.05):
+            v, _ = integrate.quad(lambda y: (4 / 3 - 4 / 3 * y + y * y) / y, d, 1.0)
+            self.assertAlmostEqual(float(lf.brems_shape(d)), v, delta=1e-10)
+        for Z in (6, 7, 8, 18):
+            self.assertLess(abs(float(lf.brems_cross_section_approx(Z, 0.03) / lf.brems_cross_section(Z, 0.03)) - 1), 0.01)
+        g = lf.kin(6000.0)["gamma"]
+        se = float(lf.electron_inelastic_cross_section(0.03, 6000.0))
+        self.assertAlmostEqual(se / (2 * math.pi * lf.R_E_M ** 2 / (g * 0.03)), 1 - 180.0 / lf.t_max(6000.0), delta=2e-4)
+        self.assertAlmostEqual(lf.t_max(6000.0), lf.kin(6000.0)["E"] - lf.M_E_MEV, delta=1e-9)   # e: T_max = E_кин
+        # протон: T_max ≈ 2m_e β²γ² при γ ≪ M/m_e
+        k = lf.kin(1000.0, "proton")
+        self.assertAlmostEqual(lf.t_max(1000.0, "proton") / (2 * lf.M_E_MEV * (k["beta"] * k["gamma"]) ** 2), 1.0, delta=2e-3)
+
+    def test_gas_and_other_channels(self):
+        from synchrotronsim import lifetime as lf
+        g = lf.gas("H2:0.8,CO:0.2", 1.0, unit="nTorr", temperature_k=300.0)
+        n = float(g.molecule_density(0.0))
+        self.assertAlmostEqual(n, 1e-9 * 101325 / 760 / (lf.K_BOLTZMANN * 300.0), delta=1e-6 * n)
+        at = g.atoms()
+        self.assertAlmostEqual(at[1][1], 1.6); self.assertAlmostEqual(at[6][1], 0.2); self.assertAlmostEqual(at[8][1], 0.2)
+        # профиль давления — периодическая интерполяция
+        gp = lf.gas({"N2": 1}, [1.0, 3.0], unit="Pa", s_points=[0.0, 50.0], circumference=100.0)
+        self.assertAlmostEqual(float(gp.pressure_at(25.0)), 2.0)
+        self.assertAlmostEqual(float(gp.pressure_at(75.0)), 2.0)
+        self.assertAlmostEqual(gp.mean_pressure(), 2.0, delta=1e-6)
+        with self.assertRaises(ValueError):
+            lf.gas({"XX": 1}, 1.0)
+        # ядерное: p+C ≈ 231 мб (PDG), лептон — 0; ион больше протона
+        self.assertAlmostEqual(lf.nuclear_cross_section(6, 12.011, "proton") / (231 * lf.MB_M2), 1.0, delta=0.05)
+        self.assertEqual(lf.nuclear_cross_section(7, 14.0, None), 0.0)
+        from synchrotronsim import particles as pt
+        self.assertGreater(lf.nuclear_cross_section(7, 14.0, pt.ion(208, 82)), lf.nuclear_cross_section(7, 14.0, "p"))
+        self.assertAlmostEqual(lf.decay_lifetime(3000.0, "mu-"), lf.kin(3000.0, "mu-")["gamma"] * 2.1969811e-6)
+        self.assertEqual(lf.decay_lifetime(3000.0, "proton"), math.inf)
+        # Сэндс
+        self.assertAlmostEqual(lf.quantum_lifetime(2.0, 5.0), 1.0 * math.exp(5) / 5)
+        self.assertEqual(lf.quantum_lifetime(1.0, 800.0), math.inf)
+
+    def test_rutherford_sampling(self):
+        from synchrotronsim import lifetime as lf
+        rng = np.random.default_rng(5)
+        tx, ty = lf.sample_rutherford(200000, 1e-4, rng)
+        th = np.hypot(tx, ty)
+        for t in (2e-4, 5e-4):
+            self.assertAlmostEqual(np.mean(th > t), (1e-4 / t) ** 2, delta=4 * math.sqrt((1e-4 / t) ** 2 / 2e5))
+        self.assertTrue(np.all(th >= 1e-4 * (1 - 1e-12)))
+
+
+class TestLifetimeToyRing(unittest.TestCase):
+    """Игрушечное кольцо конструктора с коллиматором: аксептанс против трекинга ядра, МК упругого, сводка."""
+
+    def test_grid_and_kick_threshold(self):
+        import lifetime_check as lc
+        from synchrotronsim import lifetime as lf
+        r = lc.toy_ring()
+        self.addCleanup(r.close)
+        G = lf.ring_grid(r)
+        self.assertAlmostEqual(float(G["nodes"]["w"].sum()), r.circumference, delta=1e-9)
+        acc = lf.acceptance(G)
+        self.assertEqual(str(r.mags[acc["where_x"]["elem"]].dev), "COL")
+        self.assertEqual(str(r.mags[acc["where_y"]["elem"]].dev), "COL")
+        self.assertEqual(lf.auto_shape(G, acc), "rect")
+        tw = G["tw"]
+        rows = np.array([0, 5, 20, 27])
+        for pl in ("x", "y"):
+            th = lf.kick_threshold(r, rows, pl, turns=200, theta_grid=np.geomspace(1e-5, 1e-2, 80), fine=30)
+            pred = np.sqrt(acc["A" + pl] / tw["beta" + pl][rows])
+            np.testing.assert_allclose(th, pred, rtol=5e-3, err_msg=pl)
+        # динамический аксептанс ограничивает сверху
+        acc2 = lf.acceptance(G, dynamic=(1e-6, None))
+        self.assertEqual(acc2["Ax"], 1e-6); self.assertEqual(acc2["Ay"], acc["Ay"])
+        # закон 1/A: вдвое меньший аксептанс — вдвое большая скорость (без экранирования, без электронов)
+        g = lf.gas({"N2": 1}, 1e-6)
+        r1 = lf.gas_rates(G, g, 3000.0, acc=acc, screening=False, electrons=False)["rates"]["elastic"]
+        acc_h = dict(acc, Ax=acc["Ax"] / 2, Ay=acc["Ay"] / 2)
+        r2 = lf.gas_rates(G, g, 3000.0, acc=acc_h, shape="rect", screening=False, electrons=False)["rates"]["elastic"]
+        self.assertAlmostEqual(r2 / r1, 2.0, delta=1e-9)
+
+    def test_elastic_monte_carlo(self):
+        import lifetime_check as lc
+        res = lc.elastic_mc(n_kicks=3000, turns=60, seed=11)
+        self.assertEqual(res["shape"], "rect")
+        self.assertLess(abs(res["rate_mc"] - res["formula"]["auto"]), 4 * res["err"])
+
+    def test_budget_and_scan(self):
+        import lifetime_check as lc
+        import ring_matrix as rm
+        from synchrotronsim import lifetime as lf
+        rf = dict(volt_mv=6.0, harmonic=20, phase_deg=150.0)
+        r = lc.toy_ring(rf_mv=6.0, ring=dict(rf=rf, radiation="mean"))
+        self.addCleanup(r.close)
+        ri = rm.radiation_integrals(r)
+        g = lf.gas({"H2": 0.8, "CO": 0.2}, 1.0, unit="nTorr")
+        b = lf.budget(r, g, ri=ri, coupling=0.1, bunch_current_a=1e-3)
+        for k in ("touschek", "elastic", "elastic_e", "brems", "inelastic_e"):
+            self.assertTrue(math.isfinite(b["rates"][k]) and b["rates"][k] > 0, k)
+        self.assertEqual(b["rates"]["nuclear"], 0.0); self.assertEqual(b["rates"]["decay"], 0.0)
+        self.assertAlmostEqual(b["rate"], sum(b["rates"].values()), delta=1e-12 * b["rate"])
+        self.assertIn("ИТОГО", lf.table(b))
+        sc = lf.scan(b, pressure_factors=(1.0, 2.0), bunch_currents_a=[1e-3, 2e-3])
+        gas_r = sum(b["rates"][c] for c in lf.GAS_CHANNELS)
+        row = [x for x in sc if x["P_factor"] == 2.0 and x["I_b"] == 2e-3][0]
+        self.assertAlmostEqual(1 / row["tau_s"], b["rate"] + gas_r + b["rates"]["touschek"], delta=1e-9 * b["rate"])
+        # газ ∝ P: удвоенное давление — удвоенные газовые скорости
+        b2 = lf.budget(r, g.scaled(2.0), ri=ri, coupling=0.1, touschek_s=1.0)
+        for c in lf.GAS_CHANNELS:
+            self.assertAlmostEqual(b2["rates"][c], 2 * b["rates"][c], delta=1e-9 * max(b["rates"][c], 1e-30))
+        # протон на той же решётке: тормозного нет, ядерное есть; мюон — распад
+        bp = lf.budget(r, g, ri=ri, coupling=0.1, particle="proton", touschek_s=math.inf)
+        self.assertEqual(bp["rates"]["brems"], 0.0); self.assertGreater(bp["rates"]["nuclear"], 0.0)
+        bm = lf.budget(r, g, ri=ri, coupling=0.1, particle="mu-", touschek_s=math.inf)
+        self.assertGreater(bm["rates"]["decay"], 0.0)
+
+
+class TestLifetimeQuantum(unittest.TestCase):
+    """Квантовое время жизни (Сэндс) против трекинга ядра radiation=quantum: x-коллиматор и мелкая ВЧ-яма."""
+
+    def test_quantum_x_vs_tracking(self):
+        import lifetime_check as lc
+        res = lc.quantum_check("x", (2.5,), n=500, relax=1200, run=1800)[0]
+        self.assertGreater(res["lost"], 60)
+        self.assertLess(abs(math.log(res["tau_track_turns"] / res["tau_sands_turns"])), math.log(1.4))
+
+    def test_quantum_s_vs_tracking(self):
+        import lifetime_check as lc
+        res = lc.quantum_check("s", (3.0,), n=1000, relax=500, run=1500)[0]
+        self.assertGreater(res["lost"], 100)
+        # мелкая яма (V/U0 ≈ 1,1) нелинейна: Сэндс — оценка порядка (трекинг ×1,2–1,7)
+        self.assertLess(abs(math.log(res["tau_track_turns"] / res["tau_sands_turns"])), math.log(2.5))
+
+
+class TestLifetimeSila26(unittest.TestCase):
+    """СИЛА-26 с камерами БД: аксептанс и сводка (Тушек — готовым числом)."""
+
+    def test_sila26_acceptance_and_budget(self):
+        import ring_cpp as rc
+        import ring_matrix as rm
+        from synchrotronsim import lifetime as lf
+        r = rc.CppRing(lattice=26, design_mev=6000.0, radiation="off", rf=dict(volt_mv=8.0, harmonic=1296, phase_deg=165.0))
+        self.addCleanup(r.close)
+        G = lf.ring_grid(r)
+        acc = lf.acceptance(G)
+        if not np.isfinite(acc["Ay"]):
+            self.skipTest("нет камер решётки 26 в apertures.csv")
+        self.assertAlmostEqual(acc["where_y"]["a"], 2.4e-3, delta=1e-6)               # ИД ±2,4 мм (допущение БД)
+        self.assertTrue(str(r.mags[acc["where_y"]["elem"]].dev).startswith("und_"))
+        ri = rm.radiation_integrals(r)
+        g = lf.gas({"N2": 1}, 1.0, unit="nTorr")
+        b = lf.budget(r, g, grid=G, ri=ri, coupling=0.1, delta_acc=0.03, touschek_s=20 * 3600.0)
+        # Le Duff вручную (без экранирования и электронов, прямоугольная граница ≈ сумма по плоскостям):
+        N = G["nodes"]
+        n_at = 2 * float(g.molecule_density(0.0))
+        gam = lf.kin(6000.0)["gamma"]
+        led = lf.C_LIGHT * n_at * 2 * math.pi * 49 * lf.R_E_M ** 2 / gam ** 2 * float(
+            np.sum(N["w"] * (N["betax"] / acc["Ax"] + N["betay"] / acc["Ay"])) / G["C"])
+        el = lf.gas_rates(G, g, 6000.0, acc=acc, shape="ellipse", screening=False, electrons=False)["rates"]["elastic"]
+        self.assertAlmostEqual(el / led, 1.0, delta=1e-7)                             # β ≠ 1: 2/γ² ≈ 1,5e-8
+        self.assertLess(b["rates"]["elastic"], el)                                    # rect < ellipse
+        self.assertGreater(b["rates"]["elastic"], 0.6 * el)
+        self.assertEqual(b["rates"]["quantum_x"], 0.0)                               # ξ ~ 10³ — квантовых потерь нет
+        tau_h = b["tau_s"] / 3600
+        self.assertTrue(5 < tau_h < 20, tau_h)
+
+
+class TestLumiClosedForms(unittest.TestCase):
+    """Замкнутые формы ≡ численному интегралу перекрытия ∫ρ1ρ2 и предельные случаи."""
+
+    def test_head_on_and_unequal(self):
+        from synchrotronsim import luminosity as lu
+        b = lu.Bunch(2e10, 1e-5, 1e-6, 1e-2)
+        L0 = lu.lumi0(2e10, 2e10, 1e4, 1e-5, 1e-6, 3)
+        self.assertAlmostEqual(L0, 3 * 1e4 * 4e20 / (4 * math.pi * 1e-11), delta=L0 * 1e-15)
+        for meth in ("gaussian", "numeric"):
+            self.assertAlmostEqual(lu.luminosity(b, b, 1e4, 3, method=meth) / L0, 1.0, delta=1e-12)
+        b1, b2 = lu.Bunch(1, 1.3e-5, 2e-6, 1e-2), lu.Bunch(1, 0.7e-5, 1e-6, 3e-2)
+        Lu = lu.lumi_head_on(1, 1, 1, 1.3e-5, 2e-6, 0.7e-5, 1e-6)
+        self.assertAlmostEqual(lu.overlap_gaussian(b1, b2) / Lu, 1.0, delta=1e-13)
+        self.assertAlmostEqual(lu.overlap_numeric(b1, b2) / Lu, 1.0, delta=1e-12)
+        # равные пучки: формула разных пучков → L0
+        self.assertAlmostEqual(lu.lumi_head_on(1, 1, 1, 1e-5, 1e-6) / lu.lumi0(1, 1, 1, 1e-5, 1e-6), 1.0, delta=1e-15)
+
+    def test_piwinski_exact(self):
+        """1/√(1+Φ²), Φ = σz·tg φ/σx — точно (вывод из интеграла) при любых Φ, в т. ч. разные σ и σz."""
+        from synchrotronsim import luminosity as lu
+        b = lu.Bunch(1, 1e-5, 1e-6, 1e-2)
+        L0 = lu.lumi0(1, 1, 1, 1e-5, 1e-6)
+        for phi in (1e-4, 1e-3, 0.015, 0.1, 0.3):
+            S = lu.crossing_factor(phi, 1e-2, 1e-5)
+            self.assertAlmostEqual(lu.overlap_gaussian(b, b, phi) / (L0 * S), 1.0, delta=1e-12)
+            self.assertAlmostEqual(lu.overlap_numeric(b, b, phi) / (L0 * S), 1.0, delta=1e-11)
+            self.assertAlmostEqual(lu.geometric_factor(1e-5, 1e-6, 1e-2, phi) / S, 1.0, delta=1e-10)
+        # кинематический множитель 2cos²φ (и v < c: лоб — β1 + β2)
+        self.assertAlmostEqual(lu.kinematic_factor(0.2), 2 * math.cos(0.2) ** 2, delta=1e-15)
+        self.assertAlmostEqual(lu.kinematic_factor(0.0, 0.6, 0.8), 1.4, delta=1e-15)
+        b1, b2 = lu.Bunch(1, 1.2e-5, 2e-6, 8e-3), lu.Bunch(1, 0.8e-5, 1e-6, 1.3e-2)
+        Phi = lu.piwinski_angle(0.01, 8e-3, 1.2e-5, 0.0, 1.3e-2, 0.8e-5)
+        ref = lu.lumi_head_on(1, 1, 1, 1.2e-5, 2e-6, 0.8e-5, 1e-6) / math.sqrt(1 + Phi ** 2)
+        self.assertAlmostEqual(lu.overlap_numeric(b1, b2, 0.01) / ref, 1.0, delta=1e-11)
+        # вертикальное пересечение ≡ горизонтальному с переставленными x и y
+        bv = lu.Bunch(1, 1e-6, 1e-5, 1e-2)
+        self.assertAlmostEqual(lu.overlap_numeric(bv, bv, 0.01, plane="y") / lu.overlap_numeric(b, b, 0.01), 1.0,
+                               delta=1e-13)
+
+    def test_crab_and_offsets(self):
+        """Краб: Φ → σz(tg φ − tg θc)/σx, θc = φ — L = L0 точно; смещения exp(−d²/(2Σx²(1+Φ²)) − dy²/(2Σy²))."""
+        from synchrotronsim import luminosity as lu
+        L0 = lu.lumi0(1, 1, 1, 1e-5, 1e-6)
+        full = lu.Bunch(1, 1e-5, 1e-6, 1e-2, crab=0.02)
+        self.assertAlmostEqual(lu.overlap_gaussian(full, full, 0.02) / L0, 1.0, delta=1e-12)
+        self.assertAlmostEqual(lu.overlap_numeric(full, full, 0.02) / L0, 1.0, delta=1e-11)
+        half = lu.Bunch(1, 1e-5, 1e-6, 1e-2, crab=0.01)
+        self.assertAlmostEqual(lu.overlap_numeric(half, half, 0.02) / L0,
+                               lu.crossing_factor(0.02, 1e-2, 1e-5, crab=0.01), delta=1e-11)
+        b1 = lu.Bunch(1, 1.2e-5, 2e-6, 8e-3, dx=3e-6, dy=1e-6, crab=0.004)
+        b2 = lu.Bunch(1, 0.8e-5, 1e-6, 1.3e-2, dx=-2e-6, dy=-5e-7, crab=0.004)
+        Phi = lu.piwinski_angle(0.01, 8e-3, 1.2e-5, 0.004, 1.3e-2, 0.8e-5)
+        ref = (lu.lumi_head_on(1, 1, 1, 1.2e-5, 2e-6, 0.8e-5, 1e-6) / math.sqrt(1 + Phi ** 2)
+               * lu.offset_factor(5e-6, 1.5e-6, 1.2e-5, 2e-6, 0.8e-5, 1e-6, Phi))
+        self.assertAlmostEqual(lu.overlap_gaussian(b1, b2, 0.01) / ref, 1.0, delta=1e-12)
+        self.assertAlmostEqual(lu.overlap_numeric(b1, b2, 0.01) / ref, 1.0, delta=1e-11)
+        # лобовое смещение: exp(−d²/(4σ²)) у равных пучков
+        bo1, bo2 = lu.Bunch(1, 1e-5, 1e-6, 1e-2, dx=5e-6), lu.Bunch(1, 1e-5, 1e-6, 1e-2, dx=-5e-6)
+        self.assertAlmostEqual(lu.overlap_gaussian(bo1, bo2) / L0, math.exp(-1e-10 / 4e-10), delta=1e-13)
+        # продольный сдвиг без угла светимость не меняет; с углом — сдвигает точку встречи по x
+        bz = lu.Bunch(1, 1e-5, 1e-6, 1e-2, dz=5e-3)
+        b0 = lu.Bunch(1, 1e-5, 1e-6, 1e-2)
+        self.assertAlmostEqual(lu.overlap_numeric(bz, b0) / L0, 1.0, delta=1e-11)
+        self.assertLess(lu.overlap_numeric(bz, b0, 0.002), lu.overlap_numeric(b0, b0, 0.002))
+
+    def test_hourglass(self):
+        """Песочные часы: erfc (βx = βy) и K0 (одна плоскость) ≡ численному; угол+часы+смещения — 1D ≡ 3D."""
+        from synchrotronsim import luminosity as lu
+        L0 = lu.lumi0(1, 1, 1, 1e-5, 1e-6)
+        for t in (0.2, 1.0, 4.0):
+            r = lu.overlap_numeric(lu.Bunch(1, 1e-5, 1e-6, 1e-2, t * 1e-2, t * 1e-2),
+                                   lu.Bunch(1, 1e-5, 1e-6, 1e-2, t * 1e-2, t * 1e-2)) / L0
+            self.assertAlmostEqual(r / lu.hourglass_round(t), 1.0, delta=1e-9)
+            f = lu.overlap_numeric(lu.Bunch(1, 1e-5, 1e-6, 1e-2, 0.0, t * 1e-2),
+                                   lu.Bunch(1, 1e-5, 1e-6, 1e-2, 0.0, t * 1e-2)) / L0
+            self.assertAlmostEqual(f / lu.hourglass_flat(t), 1.0, delta=1e-9)
+            self.assertAlmostEqual(lu.hourglass_factor(1e-2, t * 1e-2, t * 1e-2), lu.hourglass_round(t), delta=1e-15)
+        # пределы: t → ∞ — 1; t → 0: R ≈ √π·t (круглый)
+        self.assertAlmostEqual(lu.hourglass_round(1e3), 1.0, delta=1e-6)
+        self.assertAlmostEqual(lu.hourglass_round(1e-4) / (math.sqrt(math.pi) * 1e-4), 1.0, delta=2e-4)
+        # разные β по плоскостям: интеграл hourglass_factor ≡ численному
+        r = lu.overlap_numeric(lu.Bunch(1, 1e-5, 1e-6, 1e-2, 0.03, 0.005), lu.Bunch(1, 1e-5, 1e-6, 1e-2, 0.03, 0.005))
+        self.assertAlmostEqual(r / L0 / lu.hourglass_factor(1e-2, 0.03, 0.005), 1.0, delta=1e-9)
+        bh1 = lu.Bunch(1.0, 1e-5, 1e-7, 1e-2, 0.05, 1e-3, dx=2e-6, dy=3e-8)
+        bh2 = lu.Bunch(1.0, 1e-5, 1e-7, 1e-2, 0.05, 1e-3, dx=-2e-6, dy=-3e-8)
+        L0y = lu.lumi0(1, 1, 1, 1e-5, 1e-7)
+        for phi in (0.0, 0.005, 0.02):
+            n = lu.overlap_numeric(bh1, bh2, phi) / L0y
+            g = lu.geometric_factor(1e-5, 1e-7, 1e-2, phi, 0.05, 1e-3, dx=4e-6, dy=6e-8)
+            self.assertAlmostEqual(n / g, 1.0, delta=1e-6)       # 1D: σ(l) в l = z·cos φ (x·sin φ ≪ β*)
+        # сходимость сетки и α* ≠ 0 (талия вне точки встречи — меньше часов в обе стороны симметрично)
+        ba = lu.Bunch(1, 1e-5, 1e-6, 1e-2, 0.02, 0.004, 0.3, -0.5)
+        a, b = lu.overlap_numeric(ba, ba, 0.01), lu.overlap_numeric(ba, ba, 0.01, refine=2.0)
+        self.assertAlmostEqual(a / b, 1.0, delta=1e-10)
+
+    def test_crab_waist(self):
+        """Crab waist (талия y в l = −x/tg 2φ) повышает L при часах по y; знак — проверка геометрии."""
+        from synchrotronsim import luminosity as lu
+        base = dict(n_particles=1.0, sigma_x=1e-5, sigma_y=5e-8, sigma_z=1e-2, beta_x=0.1, beta_y=3e-4)
+        L = {cw: lu.overlap_numeric(lu.Bunch(**base, crab_waist=cw), lu.Bunch(**base, crab_waist=cw), 0.015)
+             for cw in (-1.0, 0.0, 1.0)}
+        self.assertGreater(L[1.0], 1.05 * L[0.0])
+        self.assertLess(L[-1.0], L[0.0])
+        Lg = lu.overlap_gaussian(lu.Bunch(1, 1e-5, 5e-8, 1e-2), lu.Bunch(1, 1e-5, 5e-8, 1e-2), 0.015)
+        self.assertLess(L[1.0], Lg)                              # геометрический предел без часов не превышен
+        # без часов по y crab waist ничего не меняет
+        nb = dict(base, beta_y=0.0)
+        self.assertAlmostEqual(lu.overlap_numeric(lu.Bunch(**nb, crab_waist=1.0), lu.Bunch(**nb, crab_waist=1.0), 0.015)
+                               / lu.overlap_numeric(lu.Bunch(**nb), lu.Bunch(**nb), 0.015), 1.0, delta=1e-12)
+
+
+class TestLumiParticles(unittest.TestCase):
+    """Светимость по макрочастицам ≡ интегралу (статистика), Ричардсон снимает смещение оценки плотности."""
+
+    def test_particles_vs_integral(self):
+        from synchrotronsim import luminosity as lu
+        sx, sy, sz, bx, by = 1e-5, 1e-6, 1e-2, 0.05, 5e-3
+        ex, ey = sx * sx / bx, sy * sy / by
+        for phi, ax, seed in ((0.0, 0.0, 1), (0.002, 0.5, 3)):
+            b = lu.Bunch(1.0, sx, sy, sz, bx, by, ax, 0.0)
+            Ln = lu.luminosity(b, b, 1.0, phi=phi)
+            P1 = lu.gaussian_bunch(1500, ex, bx, ey, by, sz, alpha_x=ax, seed=seed)
+            P2 = lu.gaussian_bunch(1500, ex, bx, ey, by, sz, alpha_x=ax, seed=seed + 1)
+            r = lu.luminosity_from_particles(P1, P2, 1.0, 1.0, 1.0, phi=phi, kappa=0.2)
+            self.assertLess(abs(r["L"] - Ln), 3.0 * r["err"], msg=f"φ={phi}")
+            self.assertLess(r["err"] / Ln, 0.04)
+            self.assertLess(r["L_h"], Ln)                        # без Ричардсона — занижено (σ² + h²)
+        # координаты z/lag: одно и то же
+        P1 = lu.gaussian_bunch(300, ex, bx, ey, by, sz, seed=7)
+        P2 = lu.gaussian_bunch(300, ex, bx, ey, by, sz, seed=8)
+        Q1, Q2 = P1.copy(), P2.copy()
+        Q1[:, 4] *= -1; Q2[:, 4] *= -1
+        a = lu.luminosity_from_particles(P1, P2, 1, 1, 1, phi=0.003)
+        b = lu.luminosity_from_particles(Q1, Q2, 1, 1, 1, phi=0.003, lag=False)
+        self.assertAlmostEqual(a["L"] / b["L"], 1.0, delta=1e-12)
+
+
+class TestBeamBeamEffects(unittest.TestCase):
+    """ξ (угол, разные частицы), связь L–ξ, точная линейная частота, бимштралунг (тождества и опубликованные числа)."""
+
+    def test_xi(self):
+        from synchrotronsim import luminosity as lu, lenses, particles as pt
+        N, E = 1.7e11, 45600.0
+        sx, sy, sz, bx, by, phi = 6.364e-6, 2.828e-8, 12.1e-3, 0.15, 0.8e-3, 0.015
+        ex, ey = lu.xi(N, E, bx, by, sx, sy, sz, phi)
+        g = pt.ELECTRON.gamma(E)
+        Phi = sz * math.tan(phi) / sx
+        sxe = sx * math.sqrt(1 + Phi ** 2)
+        self.assertAlmostEqual(ey / (N * pt.R_E_M * by / (2 * math.pi * g * sy * (sxe + sy))), 1.0, delta=1e-8)
+        self.assertAlmostEqual(ex / (N * pt.R_E_M * bx / (2 * math.pi * g * sxe * (sxe + sy))), 1.0, delta=1e-8)
+        # вертикальное пересечение ≡ горизонтальному с переставленными плоскостями
+        a = lu.xi(N, E, bx, by, sx, sy, sz, phi)
+        b = lu.xi(N, E, by, bx, sy, sx, sz, phi, plane="y")
+        self.assertAlmostEqual(a[0], b[1], delta=1e-15); self.assertAlmostEqual(a[1], b[0], delta=1e-15)
+        # краб снимает угол
+        self.assertEqual(lu.xi(N, E, bx, by, sx, sy, sz, phi, crab=phi), lu.xi(N, E, bx, by, sx, sy))
+        # pp (LHC): ξ = −N·r_p/(4π·εn) у круглого пучка
+        Ep, Np = 7e6, 1.15e11
+        gp = pt.PROTON.gamma(Ep)
+        eps = 3.75e-6 / math.sqrt(gp * gp - 1)
+        s = math.sqrt(eps * 0.55)
+        xp = lu.xi(Np, Ep, 0.55, 0.55, s, s, particle="proton", opposing_particle="proton")
+        self.assertAlmostEqual(xp[0] / (-Np * pt.PROTON.classical_radius / (4 * math.pi * 3.75e-6)), 1.0, delta=1e-8)
+        # p p̄ — фокусирует (античастица по умолчанию)
+        self.assertGreater(lu.xi(Np, Ep, 0.55, 0.55, s, s, particle="proton")[0], 0.0)
+        # связь L ↔ ξ: L по ξy ≡ L0·S (без часов)
+        f, nb = 3066.8, 16640
+        L = lu.lumi0(N, N, f, sx, sy, nb) / math.sqrt(1 + Phi ** 2)
+        self.assertAlmostEqual(lu.lumi_from_xi(ey, by, N, f, E, nb, sy / sxe) / L, 1.0, delta=1e-10)
+
+    def test_tune_from_xi(self):
+        from synchrotronsim import luminosity as lu
+        self.assertAlmostEqual(lu.tune_from_xi(0.25, 1e-6) / 1e-6, 1.0, delta=1e-5)   # первый порядок при sin μ = 1
+        d = lu.tune_from_xi(0.9, 0.01)
+        self.assertGreater(d, 0.0)
+        mu = 2 * math.pi * (0.9 + d)
+        self.assertAlmostEqual(math.cos(mu), math.cos(2 * math.pi * 0.9) - 2 * math.pi * 0.01 * math.sin(2 * math.pi * 0.9),
+                               delta=1e-14)
+        with self.assertRaises(ValueError):
+            lu.tune_from_xi(0.49, 0.2)
+
+    def test_beamstrahlung(self):
+        """Тождества Yokoya–Chen (классические пределы) и ILC 500 ГэВ (TDR: Υ_av 0,062, D_y 24,6) — согласованность
+        формул, а не точные цифры (TDR — симуляция с пинчем)."""
+        from synchrotronsim import luminosity as lu, particles as pt
+        E, N, sx, sy, sz = 250e3, 2e10, 474e-9, 5.9e-9, 300e-6
+        bs = lu.beamstrahlung(N, E, sx, sy, sz)
+        g = pt.ELECTRON.gamma(E)  # ƛ = ħc/m и α = 1/137,0359895 (как ядро) согласованы до 7e-8
+        re, a = pt.R_E_M, pt.ALPHA_FS
+        ups = 5 / 6 * N * re * re * g / (a * sz * (sx + sy))
+        self.assertAlmostEqual(bs["upsilon"] / ups, 1.0, delta=1e-6)
+        self.assertAlmostEqual(bs["n_gamma"] / (2.54 * 5 / 6 * a * re * N / (sx + sy) * lu.U0(ups)), 1.0, delta=1e-6)
+        self.assertAlmostEqual(2.54 * 5 / 6, 2.12, delta=0.005)                   # «2,12·α·r_e·N/(σx+σy)»
+        self.assertAlmostEqual(bs["delta_B"] / (1.24 * 25 / 36 * re ** 3 * N * N * g / (sz * (sx + sy) ** 2)
+                                                * lu.U1(ups)), 1.0, delta=1e-6)
+        self.assertAlmostEqual(1.24 * 25 / 36, 0.86, delta=0.005)                 # «0,86·r_e³N²γ/(σz(σx+σy)²)»
+        self.assertAlmostEqual(bs["upsilon"] / 0.062, 1.0, delta=0.02)
+        self.assertAlmostEqual(bs["D_y"] / 24.6, 1.0, delta=0.02)
+        # D = 4π·ξ·σz/β (лоб): ξy с β = σz → D_y = 4π·ξy
+        ex, ey = lu.xi(N, E, sz, sz, sx, sy)
+        self.assertAlmostEqual(bs["D_y"] / (4 * math.pi * ey), 1.0, delta=1e-6)
+        # угол: длина взаимодействия σz/√(1+Φ²), n_γ ∝ N/(σx√(1+Φ²)) в классическом пределе
+        b2 = lu.beamstrahlung(1.7e11, 45600.0, 6.364e-6, 2.828e-8, 12.1e-3, 0.015)
+        Phi = 12.1e-3 * math.tan(0.015) / 6.364e-6
+        self.assertAlmostEqual(b2["l_int"], 12.1e-3 / math.sqrt(1 + Phi * Phi), delta=1e-15)
+        cl = 2.54 * 5 / 6 * a * re * 1.7e11 / ((6.364e-6 + 2.828e-8) * math.sqrt(1 + Phi * Phi))
+        self.assertAlmostEqual(b2["n_gamma"] / (cl * lu.U0(b2["upsilon"])), 1.0, delta=1e-6)
+        # мюон: r и ƛ по массе — Υ ∝ (m_e/m)² при той же γ·…: проверка масштаба через частицу
+        bm = lu.beamstrahlung(N, E * pt.M_MU_MEV / pt.M_E_MEV, sx, sy, sz, particle="mu-")
+        self.assertAlmostEqual(bm["upsilon"] / bs["upsilon"], (pt.M_E_MEV / pt.M_MU_MEV) ** 2, delta=1e-6)
+
+
+def _lumi_toy_ring(phi, n_slices, N, lid, tilt=0.0, rf=True, E=3000.0, sx=2e-4, sy=5e-5, sz=1e-2):
+    import ring_cpp as rc
+    from synchrotronsim import lattice as lt
+    ang = 2 * math.pi / 16
+    lat = lt.Lattice("lumi_toy", energy_mev=E, rf=(1.0, 20) if rf else None)
+    for i in range(8):
+        c = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.2), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+             lt.Quad("QD", 0.2, -2.2), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.5)]
+        if i == 0:
+            c = [lt.BeamBeam6D("IP", N, sx, sy, sz, energy_mev=E, phi=phi, n_slices=n_slices, tilt=tilt)] + c
+        if i == 4 and rf:
+            c = [lt.Drift(0.25), lt.Cavity("RF", volt_mv=1.0), lt.Drift(0.25)] + c[1:]
+        lat.extend(c)
+    return rc.CppRing(machine=lat.machine(lid), design_mev=E, nsl=8, apertures=None, backend="ext",
+                      rf=dict(volt_mv=1.0, harmonic=20, phase_deg=180.0) if rf else None)
+
+
+class TestLumiRing(unittest.TestCase):
+    """Связь с ядром: параметры из BeamBeam6D, оптика ra.twiss; сдвиг частот трекингом ≡ точной линейной формуле
+    (≤ 1 %) и ξ (первый порядок, ≤ 5 % при ξ ≤ 0,05), без и с углом Пивинского Φ = 1."""
+
+    def test_from_ring_and_tracking(self):
+        from synchrotronsim import luminosity as lu, lenses
+        for k, (phi, ns, N) in enumerate(((0.0, 1, 1e9), (0.02, 61, 3e9))):
+            r = _lumi_toy_ring(phi, ns, N, 7300 + k)
+            self.addCleanup(r.close)
+            K0 = r.element_params(0)["bb6_K"]
+            res = lu.from_ring(r)
+            p = res["params"]
+            self.assertEqual(r.element_params(0)["bb6_K"], K0)                 # сила восстановлена
+            self.assertAlmostEqual(p["strong"].n_particles / N, 1.0, delta=1e-12)
+            self.assertAlmostEqual(res["Phi"], 1e-2 * math.tan(phi) / 2e-4 / math.sqrt(1.0), delta=1e-12)
+            # L из параметров ≡ luminosity по тем же сгусткам; равные пучки без часов — L0·S
+            self.assertAlmostEqual(res["L"] / (lu.lumi0(N, N, res["f_rev"], 2e-4, 5e-5) * res["S"]), 1.0, delta=1e-10)
+            self.assertAlmostEqual(res["f_rev"] * r.circumference / 299792458.0, p["weak"].velocity, delta=1e-15)
+            self.assertEqual(res["xi_lenses"], (res["xi_x"], res["xi_y"]))
+            tr = lu.tune_shift_tracking(r, n_turns=1024)
+            xs = (res["xi_x"], res["xi_y"])
+            for i in (0, 1):
+                lin = lu.tune_from_xi(tr["nu0"][i], xs[i])
+                self.assertAlmostEqual(tr["dnu"][i] / lin, 1.0, delta=0.01, msg=f"φ={phi} {'xy'[i]}")
+                self.assertAlmostEqual(tr["dnu"][i] / xs[i], 1.0, delta=0.05, msg=f"φ={phi} {'xy'[i]}")
+                self.assertAlmostEqual(tr["dnu_matrix"][i] / lin, 1.0, delta=0.005)
+            self.assertIn("beamstrahlung", res)
+
+    def test_vertical_crossing_and_checks(self):
+        """Крен π/2 — вертикальное пересечение: размеры в лаборатории переставлены, Φ — по σy; ошибки входа."""
+        from synchrotronsim import luminosity as lu
+        import warnings
+        r = _lumi_toy_ring(0.005, 21, 1e9, 7310, tilt=math.pi / 2)
+        self.addCleanup(r.close)
+        p = lu.ip_params(r)
+        self.assertEqual(p["plane"], "y")
+        self.assertEqual((p["strong"].sigma_x, p["strong"].sigma_y), (5e-5, 2e-4))     # элемент: sx = 2e-4 вдоль y
+        res = lu.from_ring(r)
+        self.assertAlmostEqual(res["Phi"], 1e-2 * math.tan(0.005) / 2e-4, delta=1e-12)
+        self.assertAlmostEqual(res["xi_x"], lu.xi(1e9, 3000.0, p["twiss"]["betax"], p["twiss"]["betay"], 5e-5, 2e-4,
+                                                  1e-2, 0.005, plane="y")[0], delta=1e-15)
+        with self.assertRaises(ValueError):
+            lu.ip_params(r, element="NOPE")
+        with self.assertRaises(ValueError):                    # pp-встречный против e− кольца — знак силы
+            lu.ip_params(r, opposing_particle="electron")
+        r2 = _lumi_toy_ring(0.02, 5, 1e9, 7311, rf=False)
+        self.addCleanup(r2.close)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            lu.tune_shift_tracking(r2, n_turns=64)
+        self.assertTrue(any("ВЧ" in str(x.message) for x in w))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
