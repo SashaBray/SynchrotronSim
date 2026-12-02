@@ -48,8 +48,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
 
 KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot",
-         "solenoid", "matrix")
+         "solenoid", "matrix", "lens")
 _MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
+_LENS_KEYS = ("lens_K", "lens_sx", "lens_sy", "lens_x0", "lens_y0", "lens_prof", "lens_r1", "lens_r2", "lens_sz",
+              "lens_z0", "nl_k", "nl_c")
 _FRINGE = {False: 0, None: 0, True: 3, "entry": 1, "exit": 2, "both": 3}
 NOT_MAGNETS = ("drift", "cavity", "srot")      # не становятся магнитами Machine (srot — поворот рамки, геометрия)
 TILT_SIGN = 1.0           # roll ядра = TILT_SIGN·TILT: квадруполь с TILT = π/4 ⇒ J₁ = −K₁ (сверено с MAD-X, тест)
@@ -155,6 +157,72 @@ def Matrix(name, L=0.0, R=None, C=None, T=None, **kw) -> Element:
         for i, j, k in zip(*np.nonzero(T)):
             prm[f"T{i + 1}{j + 1}{k + 1}"] = float(T[i, j, k])
     return Element(name, "matrix", L, params=prm, **kw)
+
+
+def GaussLens(name, K, sigma_x, sigma_y=None, x0=0.0, y0=0.0, sigma_z=0.0, z0=0.0, L=0.0, **kw) -> Element:
+    """Линза-пучок с эллиптическим гауссовым профилем — общий вид встречного пучка, электронной линзы и замороженного
+    пространственного заряда: Δp = −K·g(τ)·(X·I_x, Y·I_y), X = x − x0, Y = y − y0 (интеграл Бассетти–Эрскина ядра;
+    круглый: Δp_r = −K·(1 − e^{−r²/2σ²})/r). K, м: > 0 фокусирует (притяжение). sigma_z > 0 — модуляция
+    g(τ) = exp(−(τ − z0)²/2σz²). L > 0 — срезы дрейф·удар·дрейф. Силы из физики — synchrotronsim.lenses.
+    Ручки element.<имя>.lens_K|lens_sx|lens_sy|lens_x0|lens_y0|lens_sz|lens_z0."""
+    sy = sigma_x if sigma_y is None else sigma_y
+    p = {"lens_K": float(K), "lens_sx": float(sigma_x), "lens_sy": float(sy)}
+    for k, v in (("lens_x0", x0), ("lens_y0", y0), ("lens_sz", sigma_z), ("lens_z0", z0)):
+        if v:
+            p[k] = float(v)
+    return Element(name, "lens", L, params=p, **kw)
+
+
+def RoundLens(name, K, r2, r1=0.0, x0=0.0, y0=0.0, L=0.0, **kw) -> Element:
+    """Круглая линза однородного тока: r1 = 0 — диск радиуса r2 (внутри линейная, снаружи 1/r), r1 > 0 — полое
+    кольцо r1…r2 (полая электронная линза для коллимации: внутри r1 поля нет). Δp = −K·(X, Y)·f(r)/r², f — доля тока
+    внутри r. K, м — как у GaussLens."""
+    p = {"lens_K": float(K), "lens_prof": 2.0 if r1 else 1.0, "lens_r2": float(r2)}
+    if r1:
+        p["lens_r1"] = float(r1)
+    for k, v in (("lens_x0", x0), ("lens_y0", y0)):
+        if v:
+            p[k] = float(v)
+    return Element(name, "lens", L, params=p, **kw)
+
+
+def BeamBeam(name, n_particles, sigma_x, sigma_y=None, energy_mev=None, x0=0.0, y0=0.0, opposing_charge=1.0,
+             opposing_energy_mev=None, particle_charge=-1.0, **kw) -> Element:
+    """Встречный пучок (слабый–сильный, 4D, тонкий удар в точке встречи): жёсткий гауссов сгусток n_particles
+    частиц заряда opposing_charge (e; +1 — позитроны: притягивают электроны кольца), размеры σx, σy, центр (x0, y0).
+    K = −2·r_e·q·q_o·N·(1+ββ_o)/(γβ(β+β_o)) — synchrotronsim.lenses.beam_beam_K; energy_mev — опорная энергия
+    решётки (обязательна: K ∝ 1/γ). Сверено с MAD-X beambeam и elegant BEAMBEAM."""
+    if energy_mev is None:
+        raise ValueError(f"{name}: BeamBeam — нужна энергия решётки energy_mev (сила ∝ 1/γ)")
+    from .lenses import beam_beam_K
+    K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge)
+    return GaussLens(name, K, sigma_x, sigma_y, x0=x0, y0=y0, **kw)
+
+
+def ElectronLens(name, L, current_a, e_energy_kev, sigma=None, sigma_x=None, sigma_y=None, r1=0.0, r2=None,
+                 energy_mev=None, x0=0.0, y0=0.0, counter=True, particle_charge=-1.0, **kw) -> Element:
+    """Электронная линза: пучок электронов тока current_a (А) и энергии e_energy_kev (кэВ) на длине L, навстречу
+    (counter) или попутно. Профиль: гаусс (sigma или sigma_x/sigma_y) или однородный (r2; r1 > 0 — полая линза).
+    K — synchrotronsim.lenses.electron_lens_K (электроны на электронах — расталкивают, K < 0); energy_mev —
+    опорная энергия решётки (обязательна). Тело — nsl срезов дрейф·удар·дрейф."""
+    if energy_mev is None:
+        raise ValueError(f"{name}: ElectronLens — нужна энергия решётки energy_mev")
+    from .lenses import electron_lens_K
+    K = electron_lens_K(current_a, L, e_energy_kev, energy_mev, counter, particle_charge)
+    if r2 is not None:
+        return RoundLens(name, K, r2, r1, x0=x0, y0=y0, L=L, **kw)
+    sx = sigma_x if sigma_x is not None else sigma
+    if sx is None:
+        raise ValueError(f"{name}: ElectronLens — задайте профиль: sigma (sigma_x/sigma_y) или радиус r2")
+    sy = sigma_y if sigma_y is not None else (sigma if sigma is not None else sx)
+    return GaussLens(name, K, sx, sy, x0=x0, y0=y0, L=L, **kw)
+
+
+def NonlinearLens(name, knll, cnll, L=0.0, **kw) -> Element:
+    """Нелинейная линза Данилова–Нагайцева (MAD-X NLLENS, IOTA): потенциал U = Re[ζ/√(1−ζ²)·arcsin ζ], ζ = (x+iy)/c;
+    Δpx = −(k/c)·Re f′(ζ), Δpy = +(k/c)·Im f′(ζ) — ≡ трекингу MAD-X до 1e-15. knll (м), cnll (м) — как у MAD-X.
+    Ручки element.<имя>.nl_k|nl_c."""
+    return Element(name, "lens", L, params={"nl_k": float(knll), "nl_c": float(cnll)}, **kw)
 
 
 def Bend(name, L, angle, e1=0.0, e2=0.0, k1=0.0, k2=0.0, k3=0.0, lf1=0.0, lf2=0.0, **kw) -> Element:
@@ -913,7 +981,7 @@ class Lattice:
 
 # ---------------------------------------------------------------------------------------------- машина → решётка
 _KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", "oct": "oct",
-            "solenoid": "solenoid", "matrix": "matrix",
+            "solenoid": "solenoid", "matrix": "matrix", "lens": "lens",
             "multipole": "multipole", "kicker": "kicker", "corrector": "kicker", "monitor": "monitor",
             "marker": "marker"}
 
@@ -1040,6 +1108,9 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                           n_slices=kw["n_slices"])
             elif kind == "matrix":
                 kw = dict(L=L, device=dev, params={k: v for k, v in pd.items() if _MATRIX_KEY.fullmatch(k)})
+            elif kind == "lens":
+                kw = dict(L=L, device=dev, tilt=kw["tilt"], params={k: v for k, v in pd.items() if k in _LENS_KEYS},
+                          n_slices=kw["n_slices"])
             if kind in ("monitor", "marker"):
                 kw = dict(L=L, device=dev, tilt=kw["tilt"])
             if kind != "dipole":
@@ -1070,12 +1141,12 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
             "MARK": "marker", "MARKER": "marker", "WATCH": "marker",
             "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity", "ROTATE": "srot", "SROT": "srot",
             "RFDF": "cavity", "CRABCAVITY": "cavity",
-            "SOLE": "solenoid", "SOLENOID": "solenoid", "EMATRIX": "matrix",
+            "SOLE": "solenoid", "SOLENOID": "solenoid", "EMATRIX": "matrix", "BEAMBEAM": "lens",
             "DRIF": "drift", "DRIFT": "drift", "EDRIFT": "drift", "CSRDRIFT": "drift", "LSCDRIFT": "drift"}
 # переносятся (прочие ненулевые — в report): силы, углы, грани, фриндж, наклон, кики, срезы, ВЧ
 _USED = {"L", "ANGLE", "K1", "K2", "K3", "J1", "J2", "J3", "E1", "E2", "TILT", "HGAP", "FINT", "FINT1", "FINT2",
          "EDGE1_EFFECTS", "EDGE2_EFFECTS", "HKICK", "VKICK", "KICK", "N_SLICES", "N_KICKS", "KNL", "ORDER", "VOLT",
-         "FREQ", "PHASE", "KS", "VOLTAGE", "FREQUENCY"}
+         "FREQ", "PHASE", "KS", "VOLTAGE", "FREQUENCY", "CHARGE", "XSIZE", "YSIZE", "XCENTER", "YCENTER"}
 _HARMLESS = {"INTEGRATION_ORDER", "SYNCH_RAD", "ISR", "ISR1PART", "USE_RAD_DIST", "ADD_OPENING_ANGLE", "SQRT_ORDER",
              "NONLINEAR", "EXPANSION_ORDER", "GROUP", "EDGE_ORDER", "BORE", "CHANGE_P0", "N_BINS"}
 
@@ -1128,9 +1199,11 @@ def expand_line(name: str, lines: Dict[str, list], depth: int = 0) -> List[str]:
     return out
 
 
-def element_from_lte(name: str, p: dict, report: collections.Counter, keep_markers: bool = False):
+def element_from_lte(name: str, p: dict, report: collections.Counter, keep_markers: bool = False,
+                     energy_mev: Optional[float] = None):
     """Элемент .lte (параметры p — ключи в верхнем регистре) → Element или None (выброшен). Непереносимое —
-    в report («ТИП» — выброшенный тип; «ТИП.ПАРАМЕТР» — неперенесённый ненулевой параметр)."""
+    в report («ТИП» — выброшенный тип; «ТИП.ПАРАМЕТР» — неперенесённый ненулевой параметр). energy_mev — опорная
+    энергия (нужна BEAMBEAM: сила ∝ 1/γ)."""
     import matrix_tracker as mt
     typ = p["type"]
     kind = _KICKIFY.get(typ)
@@ -1159,6 +1232,13 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         return Element(name, "solenoid", L, sol_ks=float(p.get("KS", 0.0)), n_slices=nsl)
     if kind == "matrix":
         return Element(name, "matrix", L, params=_ematrix_params(p, report))
+    if kind == "lens":                                    # BEAMBEAM elegant: жёсткий гауссов встречный сгусток
+        q = float(p.get("CHARGE", 0.0))                   # Кл; знак — заряд встречного (> 0 притягивает электроны)
+        if energy_mev is None:
+            raise ValueError(f"{name}: BEAMBEAM — нужна энергия решётки (from_lte(energy_mev=…))")
+        return BeamBeam(name, abs(q) / 1.602176634e-19, float(p.get("XSIZE", 0.0)), float(p.get("YSIZE", 0.0)),
+                        energy_mev=energy_mev, x0=float(p.get("XCENTER", 0.0)), y0=float(p.get("YCENTER", 0.0)),
+                        opposing_charge=1.0 if q >= 0 else -1.0, L=L)
     if kind == "marker":
         return Element(name, "marker", 0.0) if keep_markers else (Element(name, "drift", L) if L else None)
     if kind == "monitor":
@@ -1274,7 +1354,7 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
         p = elems.get(t)
         if p is None:
             raise ValueError(f"элемент {t} встречается в линии, но не объявлен")
-        e = element_from_lte(t, p, report, keep_markers)
+        e = element_from_lte(t, p, report, keep_markers, energy_mev=energy_mev)
         if e is not None:
             out.append(e)
     lat = Lattice(name or f"{os.path.basename(path)}:{line}", out, energy_mev=energy_mev, rf=rf,

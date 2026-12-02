@@ -12346,6 +12346,10 @@ class TestSolenoidMatrixFringe(unittest.TestCase):
         got = np.array([ev(M[i], z) for i in range(4)])
         trk = r.track(z[None], 1)[0][:4]
         np.testing.assert_allclose(got, trk, atol=1e-11)
+        z0 = z.copy(); z0[5] = 0.0                                     # строка пути: δ = 0 (β-часы ядра — константа)
+        dt_map = ev(M[4], z0) - ev(M[4], np.zeros(6))
+        dt_trk = r.track(z0[None], 1)[0][4] - r.track(np.zeros((1, 6)), 1)[0][4]
+        self.assertAlmostEqual(dt_map, dt_trk, delta=1e-11)
 
 
 class TestCrabCavity(unittest.TestCase):
@@ -12497,6 +12501,302 @@ class TestCrabCavity(unittest.TestCase):
         np.testing.assert_allclose(el[:, :4], ss[:, :4], atol=1e-9)
         dp2 = (el[:, 1] ** 2 + el[:, 3] ** 2 - Z[:, 1] ** 2 - Z[:, 3] ** 2) / 2
         np.testing.assert_allclose(el[:, 5] - dp2, ss[:, 5], atol=1e-9)
+
+
+def _bassetti_erskine(X, Y, sx, sy):
+    """(X·I_x, Y·I_y) по формуле Бассетти–Эрскина с функцией Фаддеевой (scipy wofz), σx ≠ σy."""
+    from scipy.special import wofz
+    if sx < sy:
+        b, a = _bassetti_erskine(Y, X, sy, sx)
+        return a, b
+    sgx, sgy = (1.0 if X >= 0 else -1.0), (1.0 if Y >= 0 else -1.0)
+    X, Y = abs(X), abs(Y)
+    S = math.sqrt(2 * (sx * sx - sy * sy))
+    v = wofz(complex(X, Y) / S) - math.exp(-X * X / (2 * sx * sx) - Y * Y / (2 * sy * sy)) * wofz(
+        complex(X * sy / sx, Y * sx / sy) / S)
+    return sgx * math.sqrt(math.pi) / S * v.imag, sgy * math.sqrt(math.pi) / S * v.real
+
+
+class TestLenses(unittest.TestCase):
+    """Фаза 3: линзы-пучки (вид lens) — гаусс (встречный пучок, электронная линза, замороженный пространственный
+    заряд), круглые профили (диск, полое кольцо), НЛ-линза Данилова–Нагайцева. Удар ≡ Бассетти–Эрскину (функция
+    Фаддеевой), MAD-X beambeam/nllens, elegant BEAMBEAM; сдвиг частот ≡ точной формуле тонкой линзы; ring_matrix и
+    ring_map ≡ трекингу; ручки, параметры, документы, импорт, пространственный заряд."""
+
+    def _line(self, els, lid, E=3000.0):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("lens", [lt.Drift(0.1), lt.Monitor("M0")] + els + [lt.Monitor("M1"), lt.Drift(0.1)],
+                         energy_mev=E, line=True)
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=E, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(r.close)
+        return r, lat
+
+    def _ring(self, extra, lid, E=3000.0, nsl=8):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        ang = 2 * math.pi / 16
+        lat = lt.Lattice("lensring", energy_mev=E)
+        for i in range(8):
+            lat.extend(extra.get(i, [lt.Drift(0.5)])
+                       + [lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                          lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.5)])
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=E, nsl=nsl, apertures=None, backend="ext")
+        self.addCleanup(r.close)
+        return r, lat
+
+    def test_gauss_and_round_profiles_kick(self):
+        from synchrotronsim import lattice as lt
+        K, sx, sy, x0, y0 = 2e-9, 1e-4, 3e-5, 1e-5, -2e-5               # встречный пучок ~1e10 частиц при 3 ГэВ
+        r, _ = self._line([lt.GaussLens("GL", K, sx, sy, x0=x0, y0=y0)], 2601)
+        Z = np.array([[1e-4, 0, 2e-5, 0, 0, 0], [5e-4, 0, -1e-4, 0, 0, 1e-3], [3e-3, 0, 1e-3, 0, 0, 0],
+                      [x0 + 1e-6, 0, y0 + 1e-6, 0, 0, 0], [-2e-4, 0, 0.0, 0, 0, -1e-3]])
+        out = r.track(Z, 1)
+        for z, o in zip(Z, out):
+            fx, fy = _bassetti_erskine(z[0] - x0, z[2] - y0, sx, sy)
+            self.assertAlmostEqual(o[1], -K * fx, delta=1e-11 * abs(K * fx) + 1e-18)    # БЭ у центра — 1e-13
+            self.assertAlmostEqual(o[3], -K * fy, delta=1e-11 * abs(K * fy) + 1e-18)
+            self.assertEqual(o[5], z[5])                                   # энергия не меняется
+        # круглый гаусс — замкнутая формула; модуляция по τ
+        r, _ = self._line([lt.GaussLens("GR", -K, 2e-4, sigma_z=5e-3, z0=1e-3)], 2602)
+        Z = np.array([[3e-4, 0, -1e-4, 0, 4e-3, 0], [1e-5, 0, 2e-5, 0, -2e-3, 0]])
+        for z, o in zip(Z, r.track(Z, 1)):
+            r2 = z[0] ** 2 + z[2] ** 2
+            g = math.exp(-0.5 * ((z[4] - 1e-3) / 5e-3) ** 2)
+            f = -math.expm1(-r2 / (2 * 4e-8)) / r2
+            self.assertAlmostEqual(o[1], K * g * z[0] * f, delta=1e-9 * abs(K * g * z[0] * f))
+            self.assertAlmostEqual(o[3], K * g * z[2] * f, delta=1e-9 * abs(K * g * z[2] * f))
+        # диск и полое кольцо
+        for prof, kw in ((1, dict(r2=3e-4)), (2, dict(r1=1e-4, r2=3e-4))):
+            r, _ = self._line([lt.RoundLens("RL", K, **kw)], 2603 + prof)
+            Z = np.array([[5e-5, 0, 0.0, 0, 0, 0], [2e-4, 0, 1e-4, 0, 0, 0], [6e-4, 0, -2e-4, 0, 0, 0]])
+            for z, o in zip(Z, r.track(Z, 1)):
+                u = z[0] ** 2 + z[2] ** 2
+                a1, a2 = kw.get("r1", 0.0) ** 2, kw["r2"] ** 2
+                fr = min(u / a2, 1.0) if prof == 1 else (0.0 if u < a1 else min((u - a1) / (a2 - a1), 1.0))
+                self.assertAlmostEqual(o[1], -K * z[0] * fr / u, delta=1e-15)
+                self.assertAlmostEqual(o[3], -K * z[2] * fr / u, delta=1e-15)
+
+    @unittest.skipUnless(_have("cpymad"), "нет cpymad")
+    def test_beam_beam_and_nllens_match_madx(self):
+        from synchrotronsim import lattice as lt, exchange as xc
+        bb = lt.BeamBeam("BB", 1e11, 1e-4, 3e-5, energy_mev=3000.0, x0=1e-5, y0=-1e-5)
+        nl = lt.NonlinearLens("NL", 2e-3, 1e-2)
+        for el, lid, tol in ((bb, 2611, 5e-8), (nl, 2612, 1e-12)):
+            r, _ = self._line([lt.Drift(0.3), el, lt.Drift(0.3)], lid)
+            Z = np.array([[1e-4, 0, 2e-5, 0, 0, 0], [-5e-4, 1e-5, 3e-4, -2e-5, 0, 0], [3e-3, 0, -1e-3, 0, 0, 0]])
+            ss = r.track(Z, 1)
+            m = xc.madx(r)
+            self.addCleanup(m.quit)
+            for z, o in zip(Z, ss):
+                x_, px_, y_, py_ = (float(v) for v in z[:4])
+                m.input(f"track, onepass, onetable; start, x={x_!r}, px={px_!r}, y={y_!r}, py={py_!r}, "
+                        f"t=0, pt=0; run, turns=1; endtrack;")
+                t = m.table.trackone
+                got = np.array([float(t.px[-1]), float(t.py[-1])])
+                np.testing.assert_allclose(got - z[[1, 3]], o[[1, 3]] - z[[1, 3]], rtol=tol, atol=1e-18)
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_beam_beam_lte_import_matches_elegant(self):
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        q = 1.602176634e-19 * 1e11
+        defs = ["D: DRIF, L=0.3", "DS: DRIF, L=0.1", "M0: MONI", "M: MONI",
+                f"BB: BEAMBEAM, CHARGE={q!r}, XSIZE=1e-4, YSIZE=3e-5, XCENTER=1e-5, YCENTER=-2e-5"]
+        names = ["DS", "M0", "D", "BB", "D", "M", "DS"]
+        tmp = tempfile.mkdtemp(prefix="ss_bb_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "bb.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
+        lat = lt.from_lte(f, energy_mev=3000.0); lat.line = True
+        e = next(x for x in lat.elements if x.kind == "lens")
+        self.assertAlmostEqual(e.params["lens_sx"], 1e-4); self.assertAlmostEqual(e.params["lens_y0"], -2e-5)
+        self.assertGreater(e.params["lens_K"], 0.0)                        # позитроны притягивают электроны
+        r = rc.CppRing(machine=lat.machine(2613), design_mev=3000.0, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(r.close)
+        Z = np.array([[1e-4, 0, 2e-5, 0, 0, 0], [5e-4, 0, -1e-4, 0, 0, 1e-3], [2e-5, 0, 1e-5, 0, 0, 0]])
+        ss = r.track(Z, 1)
+        el = _elegant_track_line(defs, names, Z, E=3000.0, tag="ss_bb")
+        # elegant: 2N·r_e/γ (без β-множителя) и свои константы — 2,4e-8; к энергии прибавляет |Δp⊥|²/2
+        np.testing.assert_allclose(el[:, [1, 3]], ss[:, [1, 3]], rtol=5e-8, atol=1e-18)
+        # x, y за линзой: у elegant p_z после удара прежний (энергия +|Δp⊥|²/2) ⇒ наклон px/(1+δ), у нас px/p_z
+        xe = Z[:, [0, 2]] + 0.4 * ss[:, [1, 3]] / (1 + Z[:, [5]])
+        np.testing.assert_allclose(el[:, [0, 2]], xe, rtol=0, atol=1e-11)          # 0,4 м × удар × 2,4e-8
+        dp2 = (el[:, 1] ** 2 + el[:, 3] ** 2) / 2
+        np.testing.assert_allclose(el[:, 5] - dp2, ss[:, 5], atol=2e-12)
+
+    def test_tune_shift_and_symplectic(self):
+        import ring_analysis as ra, ring_matrix as rm
+        from synchrotronsim import lattice as lt, lenses
+        r0, _ = self._ring({}, 2621)
+        K, sx, sy = 5e-10, 2e-4, 5e-5                                    # ξ ~ 0,01 (как у коллайдеров)
+        r1, _ = self._ring({0: [lt.GaussLens("BB", K, sx, sy), lt.Drift(0.5)]}, 2622)
+        # точная формула тонкой линзы — на аналитических матрицах (опорная орбита — ноль; у трекинга тестовое
+        # кольцо имеет свою орбиту ~2 мкм, и линза линеаризуется в ней: поправка ~3x²/4σ²)
+        A0 = rm.line_matrices(r0._python_ring())["one_turn_R"]
+        A1 = rm.line_matrices(r1._python_ring())["one_turn_R"]
+        for i, kk in enumerate((K / (sx * (sx + sy)), K / (sy * (sx + sy)))):
+            B0 = A0[2 * i:2 * i + 2, 2 * i:2 * i + 2]                  # матрица оборота у линзы (плоскость r0)
+            c1 = np.trace(B0) / 2 - kk / 2 * B0[0, 1]
+            self.assertAlmostEqual(np.trace(A1[2 * i:2 * i + 2, 2 * i:2 * i + 2]) / 2, c1, delta=1e-9)
+        tw0 = ra.twiss(r0)
+        _, M0 = ra.one_turn_matrix(r0)
+        _, M1 = ra.one_turn_matrix(r1)
+        nu0 = ra.tunes_from_matrix(M0); nu1 = ra.tunes_from_matrix(M1)
+        xi = lenses.tune_shift(K, float(tw0["betax"][-1]), float(tw0["betay"][-1]), sx, sy)
+        self.assertGreater(xi[1], 1e-3)
+        self.assertAlmostEqual(nu1[0] - nu0[0], xi[0], delta=0.1 * abs(xi[0]))   # ξ — первый порядок
+        # симплектичность (смещённая линза + НЛ-линза): удар из потенциала
+        r2, _ = self._ring({0: [lt.GaussLens("BB", K, sx, sy, x0=3e-5), lt.NonlinearLens("NL", 1e-7, 1e-2),
+                                lt.Drift(0.5)]}, 2623)
+        _, M = ra.one_turn_matrix(r2, orbit=np.array([1e-4, 0, -5e-5, 0, 0, 0]))
+        J = np.zeros((4, 4)); J[0, 1] = J[2, 3] = 1.0; J[1, 0] = J[3, 2] = -1.0
+        self.assertLess(np.abs(M[:4, :4].T @ J @ M[:4, :4] - J).max(), 1e-7)      # шум разностей шага σ/100
+
+    def test_ring_map_series_body(self):
+        """Ряд удара линзы (ring_map) в точке разложения: значение и производные ≡ скаляру lens_field."""
+        import types, ring_map as rmap, lens_field as lf
+        da = rmap.DA(6, 4)
+        host = types.SimpleNamespace(da=da)
+        cases = [dict(lens_K=1e-3, lens_sx=1e-4, lens_sy=3e-5, lens_x0=1e-5, lens_y0=-2e-5, lens_sz=5e-3),
+                 dict(lens_K=1e-3, lens_prof=2.0, lens_r1=1e-4, lens_r2=3e-4),
+                 dict(nl_k=2e-3, nl_c=1e-2)]
+        z0 = np.array([1.5e-4, 0.0, 7e-5, 0.0, 2e-3, 0.0])
+        for pr in cases:
+            p = lf.lens_params(pr)
+            st = [da.var(v, z0[v]) for v in range(6)]
+            out = rmap.RingMap._lens_kick(host, st, p, 1.0)
+            kx, ky = lf.kick(p, z0[0], z0[2], z0[4])
+            self.assertAlmostEqual(out[1][0], kx, delta=1e-13 * abs(kx))
+            self.assertAlmostEqual(out[3][0], ky, delta=1e-13 * abs(ky))
+            J = lf.kick_jacobian(p, z0[0], z0[2], z0[4])
+            for row, jr in ((1, J[0]), (3, J[1])):
+                got = [out[row][1 + v] for v in (0, 2, 4)]
+                np.testing.assert_allclose(got, jr, rtol=1e-10, atol=1e-12 * np.abs(jr).max())
+            h = 1e-8                                                      # второй порядок — разностью якобиана
+            d2 = (lf.kick_jacobian(p, z0[0] + h, z0[2], z0[4])[0, 0]
+                  - lf.kick_jacobian(p, z0[0] - h, z0[2], z0[4])[0, 0]) / (2 * h)
+            self.assertAlmostEqual(2 * out[1][da.index[(2, 0, 0, 0, 0, 0)]], d2, delta=1e-6 * abs(d2) + 1e-6)
+
+    def test_ring_matrix_and_ring_map_match_tracking(self):
+        import ring_map as rmap, ring_matrix as rm
+        from synchrotronsim import lattice as lt
+        extra = {0: [lt.GaussLens("GL", 5e-10, 2e-4, 6e-5, x0=1e-5, y0=-1e-5, sigma_z=0.01, z0=1e-3), lt.Drift(0.5)],
+                 2: [lt.RoundLens("HL", 5e-10, 3e-4, r1=1e-4, x0=2e-4), lt.Drift(0.5)],
+                 4: [lt.NonlinearLens("NL", 1e-7, 1e-2), lt.Drift(0.5)],
+                 6: [lt.Drift(0.2), lt.GaussLens("GT", 2e-10, 1e-4, L=0.1), lt.Drift(0.2)]}
+        r, _ = self._ring(extra, 2631)
+        m = rmap.RingMap(r, order=4, slices="ring")
+        M = m.one_turn()
+        mons = m.da.monos
+        ev = lambda a, z: sum(c * np.prod([zi ** e for zi, e in zip(z, ex)]) for c, ex in zip(a, mons))
+        for z in (np.array([4e-7, -1e-8, 3e-7, 2e-8, 1e-4, 0.0]), np.zeros(6)):   # z ≪ σ: обрезание ряда ~1e-17
+            got = np.array([ev(M[i], z) for i in range(4)])
+            trk = r.track(z[None], 1)[0][:4]
+            np.testing.assert_allclose(got, trk, atol=2e-14)                # шум суммирования по кольцу
+        # ring_matrix (точные матрицы тел; по кольцу отличается от срезов ядра и без линз) — на линии: смещённая
+        # линза, C — дипольный удар, R — якобиан там, куда пришла опорная частица
+        h = 1e-8
+        rl, _ = self._line([lt.Drift(0.3), lt.GaussLens("GL", 1e-9, 2e-4, 6e-5, x0=3e-5, y0=-1e-5, L=0.2),
+                            lt.Drift(0.3)], 2633)
+        lm = rm.line_matrices(rl._python_ring())
+        jl = rl.n_mag - 1                                       # строка выхода последнего элемента (line_matrices
+        te = lambda z: rl.track_elements(np.asarray(z)[None])[0][jl]   # замыкает на старт — у линии строкой)
+        np.testing.assert_allclose(lm["C"][jl][:4], te(np.zeros(6))[:4], atol=1e-15)
+        for k in (0, 1, 2, 3):
+            e = np.zeros(6); e[k] = h
+            col = (te(e) - te(-e)) / (2 * h)
+            np.testing.assert_allclose(lm["R"][jl][:4, k], col[:4], atol=1e-7)
+
+    def test_pipe_backend_matches_ext(self):
+        """Сервер (pipe) читает линзы из element_params рабочей папки и ставит опорную дугу (τ модуляции) — бит в бит
+        с ext."""
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        els = [lt.Drift(0.7), lt.GaussLens("GL", 2e-9, 1e-4, 3e-5, sigma_z=5e-3, z0=1e-3), lt.Drift(0.2),
+               lt.NonlinearLens("NL", 1e-7, 1e-2), lt.Drift(0.3), lt.RoundLens("HL", 1e-9, 3e-4, r1=1e-4)]
+        r, lat = self._line(els, 2645)
+        Z = np.array([[1e-4, 0, 2e-5, 0, 3e-3, 0], [2e-4, 1e-6, -1e-4, 0, -2e-3, 1e-3]])
+        ref = r.track(Z, 1)
+        tmp = tempfile.mkdtemp(prefix="ss_lensws_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(tmp, 2645)
+        mm = lat.machine(2645).meta
+        rp = rc.CppRing(lattice=2645, ws=tmp + os.sep, design_mev=3000.0, nsl=8, apertures=None, backend="pipe",
+                        start_before_first_m=mm.start_m, finish_m=mm.finish_m)
+        self.addCleanup(rp.close)
+        np.testing.assert_array_equal(rp.track(Z, 1), ref)
+
+    def test_knobs_params_documents_round_trip(self):
+        import tempfile, shutil, warnings
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt, documents, exchange as xc
+        r, lat = self._line([lt.GaussLens("BB", 2e-9, 1e-4, 3e-5), lt.Drift(0.1),       # дрейф: иначе склейка
+                             lt.NonlinearLens("NL", 1e-3, 1e-2)], 2641)                  # в одну строку (точка+вид)
+        z = np.array([[1e-4, 0, 2e-5, 0, 0, 0]])
+        base = r.track(z, 1)[0]
+        kn = r.knob("element.BB.lens_K")
+        self.assertAlmostEqual(float(kn.get()[0]), 2e-9)
+        kn.set(0.0)
+        r.knob("element.NL.nl_k").set(0.0)
+        np.testing.assert_allclose(r.track(z, 1)[0][[1, 3]], [0.0, 0.0], atol=1e-18)
+        kn.set(2e-9)
+        r.knob("element.NL.nl_k").set(1e-3)
+        np.testing.assert_array_equal(r.track(z, 1)[0], base)
+        jbb = [j for j, d in enumerate(r.machine.elements.device_type) if str(d) == "BB"][0]
+        r.set_param(jbb, "lens_sx", 2e-4)                               # постоянно
+        self.assertEqual(r.element_params(jbb)["lens_sx"], 2e-4)
+        self.assertNotEqual(r.track(z, 1)[0][1], base[1])
+        tmp = tempfile.mkdtemp(prefix="ss_lens_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = lat.save(os.path.join(tmp, "lens.ssmachine"), 2641)
+        M = documents.load_machine(f)
+        r2 = rc.CppRing(machine=M, design_mev=3000.0, nsl=8, apertures=None, backend="ext"); self.addCleanup(r2.close)
+        np.testing.assert_array_equal(r2.track(z, 1), base[None])
+        lat3 = lt.from_machine(lat.machine(2641))
+        self.assertEqual([e.kind for e in lat3.elements if e.kind == "lens"], ["lens", "lens"])
+        r3 = rc.CppRing(machine=lat3.machine(2642), design_mev=3000.0, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(r3.close)
+        np.testing.assert_array_equal(r3.track(z, 1), base[None])
+        if _have("at"):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                xc.to_pyat(r3)
+            self.assertTrue(any("линзы-пучка" in str(x.message) for x in w))
+        with self.assertRaises(Exception):                                 # σ гаусса — обязателен
+            rb, _ = self._line([lt.Element("X", "lens", 0.0, params={"lens_K": 1e-9})], 2643)
+            rb.track(z, 1)
+        with self.assertRaises(Exception):                                 # параметр линзы — только у линзы
+            self._line([lt.Element("Q", "quad", 0.2, k1=1.0, params={"lens_K": 1e-3})], 2644)
+
+    def test_physical_strengths_and_space_charge(self):
+        import ring_analysis as ra, ring_cpp as rc
+        from synchrotronsim import lattice as lt, lenses
+        g = 3000.0 / lenses.MC2_MEV
+        self.assertAlmostEqual(lenses.beam_beam_K(1e11, 3000.0) / (2 * 1e11 * lenses.R_E / g), 1.0, delta=2e-8)
+        ke = lenses.electron_lens_K(1.0, 2.0, 10.0, 3000.0)
+        self.assertLess(ke, 0.0)                                            # электроны на электронах — расталкивают
+        el = lt.ElectronLens("EL", 2.0, 1.0, 10.0, sigma=5e-4, energy_mev=3000.0)
+        self.assertAlmostEqual(el.params["lens_K"], ke)
+        with self.assertRaises(ValueError):
+            lt.BeamBeam("BB", 1e11, 1e-4)                                   # без энергии — нельзя
+        # пространственный заряд: места → силы по оптике → сдвиг частот ≈ Σ β·K/(4π σx(σx+σy)) (K < 0)
+        _, lat = self._ring({}, 2651, E=50.0)
+        sl = lenses.with_space_charge_slots(lat, max_ds=0.25)
+        r = rc.CppRing(machine=sl.machine(2652), design_mev=50.0, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(r.close)
+        _, M0 = ra.one_turn_matrix(r)
+        nu0 = ra.tunes_from_matrix(M0)
+        tw = ra.twiss(r)
+        p = lenses.set_space_charge(r, 1e9, 0.02, 1e-7, 1e-8)
+        _, M1 = ra.one_turn_matrix(r)
+        nu1 = ra.tunes_from_matrix(M1)
+        est = sum(tw["betax"][j] * kv["lens_K"] / (4 * math.pi * kv["lens_sx"] * (kv["lens_sx"] + kv["lens_sy"]))
+                  for j, kv in p.items())
+        self.assertLess(nu1[0] - nu0[0], -1e-4)
+        self.assertAlmostEqual((nu1[0] - nu0[0]) / est, 1.0, delta=0.1)
+        self.assertAlmostEqual(sum(1 for _ in p), len([d for d in r.machine.elements.device_type
+                                                        if str(d) == lenses.SC_DEVICE]))
 
 
 if __name__ == "__main__":

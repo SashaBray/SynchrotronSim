@@ -60,6 +60,8 @@ UNITS = {"k1": "1/м²", "k1v": "1/м²", "ks": "1/м²", "k2": "1/м³", "k3": 
          "freq": "Гц", "volt": "МВ", "phase": "°", "gap": "мм", "field": ""}
 _ACT = {"quad": ("k1", "dk"), "sext": ("k2", "dk2"), "oct": ("k3", "dk3")}
 PARAM_UNITS = {"Bs": "Тл", "ksol": "1/м"}                 # параметры элементов (соленоид); матрица — R11…, C1…
+LENS_UNITS = {"lens_K": "м", "lens_sx": "м", "lens_sy": "м", "lens_x0": "м", "lens_y0": "м", "lens_r1": "м",
+              "lens_r2": "м", "lens_sz": "м", "lens_z0": "м", "nl_k": "м", "nl_c": "м"}   # линзы (вид lens)
 
 
 def param_attr(attr):
@@ -73,6 +75,8 @@ def param_attr(attr):
         return "Bs", float(mt.QP), "1/м"
     if re.fullmatch(r"C[1-6]|R[1-6]{2}|T[1-6]{3}", attr):
         return attr, 1.0, ""
+    if attr in LENS_UNITS:
+        return attr, 1.0, LENS_UNITS[attr]
     return None
 
 
@@ -178,7 +182,7 @@ class ParamKnob(_Base):
     def __init__(self, ring, attr: str, members: Sequence[int], name: str = "", names=None, relative=False):
         pa = param_attr(attr)
         if pa is None:
-            raise ValueError(f"параметр {attr!r}: Bs, ksol, R11…R66, C1…C6, T111…T666")
+            raise ValueError(f"параметр {attr!r}: Bs, ksol, R11…R66, C1…C6, T111…T666, lens_K, lens_sx, …, nl_k, nl_c")
         self.ring, self.attr = ring, attr
         self.key, self.scale, self.unit = pa
         self.members = np.asarray([int(j) for j in members], int)

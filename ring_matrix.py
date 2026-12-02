@@ -117,6 +117,28 @@ def solenoid(L, ks):
     return R
 
 
+def lens_affine(m, L):
+    """(C, R) линзы (Element::body_lens): срезы дрейф·удар·дрейф, удар линеаризован там, куда пришла опорная частица
+    (смещённая линза даёт дипольный удар — он в C, вместе с путём L)."""
+    import lens_field as lf
+    p = m.lens
+    n = max(1, int(getattr(m, "lens_nsl", 1) or 1)) if L > 0 else 1
+    z, R = np.zeros(6), np.eye(6)
+    frac = 1.0 / n if L > 0 else 1.0
+    for _ in range(n):
+        if L > 0:
+            D = drift(L / n / 2); z, R = D @ z, D @ R
+        kx, ky = lf.kick(p, z[0], z[2], z[4])
+        J = lf.kick_jacobian(p, z[0], z[2], z[4])
+        Kk = np.eye(6)
+        Kk[1, [0, 2, 4]] += frac * J[0]; Kk[3, [0, 2, 4]] += frac * J[1]
+        z = z.copy(); z[1] += frac * kx; z[3] += frac * ky
+        R = Kk @ R
+        if L > 0:
+            D = drift(L / n / 2); z, R = D @ z, D @ R
+    return z + np.array([0.0, 0.0, 0.0, 0.0, L, 0.0]), R
+
+
 def element_matrix(m):
     """(C, R) элемента решётки SynchrotronSim по его физкоэффициентам.
 
@@ -136,6 +158,8 @@ def element_matrix(m):
         return C + np.asarray(Cm, float), np.asarray(Rm, float).copy()
     if getattr(m, "sol_ks", 0.0):                       # соленоид (связь x–y)
         return C, solenoid(L, m.sol_ks)
+    if getattr(m, "lens", None) is not None:            # линза-пучок / НЛ-линза
+        return lens_affine(m, L)
     if L <= 0 or not getattr(m, "nonzero", False):
         return C, drift(L)
     if getattr(m, "sector", False):                    # изгиб: h > 0 в рамке ядра (rho0 = −Leff/θ0)

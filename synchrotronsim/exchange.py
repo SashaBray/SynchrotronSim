@@ -90,6 +90,10 @@ def element_list(ring, gap_tol=1e-9):
             out.append(dict(type="solenoid", name=name, L=L, ks=float(m.sol_ks), nsl=nsl, j=j, kind=m.kind,
                             tilt=float(tilt[j])))
             continue
+        if getattr(m, "lens", None) is not None:
+            out.append(dict(type="lens", name=name, L=L, p=dict(m.lens), nsl=int(getattr(m, "lens_nsl", 1) or 1),
+                            j=j, kind=m.kind, tilt=float(tilt[j])))
+            continue
         if getattr(m, "mat", None) is not None:
             Cm, Rm, Tm = m.mat
             out.append(dict(type="matrix", name=name, L=L, C=np.asarray(Cm, float), R=np.asarray(Rm, float),
@@ -181,6 +185,10 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
                                   Frequency=float(c["harmonic"]) * C_LIGHT / c_rf,
                                   PhaseLag=-math.radians(float(c["phase_deg"])), TimeLag=0.0,
                                   Energy=E_ev, SigPhi=0.0, SigVV=0.0))
+        elif e["type"] == "lens":                              # в pyAT нет прохода линзы-пучка / НЛ-линзы
+            import warnings
+            warnings.warn(f"pyAT: линзы-пучка и НЛ-линзы нет — {e['name']} передан дрейфом (удар потерян)")
+            els.append(at.Drift(e["name"], e["L"], PassMethod=pdr) if e["L"] else at.Marker(e["name"]))
         elif e["type"] == "solenoid":                          # pyAT: K = Bs/(Bρ) = ks (сверено), линейный проход
             els.append(at.Element(e["name"], Length=e["L"], K=e["ks"], PassMethod="SolenoidLinearPass"))
         elif e["type"] == "matrix":                            # pyAT: (x, px, y, py, δ, ct); только линейная часть
@@ -214,6 +222,15 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
 
 
 # ---------------------------------------------------------------- MAD-X
+BB_NPART = 1.0e10                     # npart в beam MAD-X при экспорте линз (сила beambeam ∝ npart·charge)
+
+
+def bb_unit_K(energy_mev):
+    """K линзы от одной встречной частицы заряда +1 при npart = BB_NPART (electrons кольца): MAD-X beambeam."""
+    from .lenses import beam_beam_K
+    return beam_beam_K(BB_NPART, energy_mev, opposing_charge=1.0)
+
+
 def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
     """Текст MAD-X: определения элементов + последовательность (refer=entry) + beam. rf — dict(volt_mv, harmonic,
     lag (доля 2π, по умолчанию 0,5 — выше критической энергии синхронная фаза у elegant/MAD-X))."""
@@ -222,6 +239,7 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
              f"beam, particle=electron, energy={E_gev!r};"]
     seq_items = []
     s = 0.0
+    has_bb = False
     for e in element_list(ring):
         nm = e["name"]
         tl = f", tilt={float(e['tilt'])!r}" if e.get("tilt") else ""     # TILT/плоскости поворота (SROT)
@@ -231,6 +249,29 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         if e["type"] == "crab":
             lines.append(f"! {nm}: краб-резонатор (V {e['cav']['volt_mv']} МВ, h {e['cav']['harmonic']}, "
                          f"φ {e['cav']['phase_deg']}°, плоскость {e['cav']['crab_deg']}°) — в MAD-X CRABCAVITY вручную")
+            continue
+        if e["type"] == "lens":                                      # тонкие beambeam/nllens по срезам ядра
+            p = e["p"]
+            n = max(1, int(e.get("nsl", 1))) if e["L"] else 1
+            parts = []
+            if p["K"] and p["prof"] == 0 and not p["sz"]:
+                q = p["K"] / bb_unit_K(E_gev * 1e3) / n                 # заряд встречной частицы при npart = BB_NPART
+                parts.append(("BB", f"beambeam, sigx={p['sx']!r}, sigy={p['sy']!r}, xma={p['x0']!r}, "
+                                    f"yma={p['y0']!r}, charge={q!r}, bbshape=1, bbdir=-1"))
+                has_bb = True
+            elif p["K"]:
+                lines.append(f"! {nm}: линза-пучок (профиль {p['prof']}, σz {p['sz']}) — в MAD-X не передаётся")
+            if p["nk"]:
+                parts.append(("NL", f"nllens, knll={p['nk'] / n!r}, cnll={p['nc']!r}"))
+            if e.get("tilt"):
+                lines.append(f"! {nm}: наклон линзы {e['tilt']!r} рад в MAD-X не передаётся")
+            for i in range(n):
+                pos = s + (i + 0.5) * e["L"] / n if e["L"] else s
+                for tag, body in parts:
+                    nmi = f"{nm}_{tag}{i}" if n > 1 else f"{nm}_{tag}"
+                    lines.append(f"{nmi}: {body};")
+                    seq_items.append(f"  {nmi}, at={pos!r};")
+            s += e["L"]
             continue
         if e["type"] == "solenoid":
             lines.append(f"{nm}: solenoid, l={e['L']!r}, ks={e['ks']!r};")
@@ -287,6 +328,8 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         lines.append(f"RFC: rfcavity, l=0, volt={float(rf['volt_mv'])!r}, harmon={int(round(float(rf['harmonic'])))},"
                      f" lag={float(rf.get('lag', 0.5))!r};")
         seq_items.append(f"  RFC, at={s!r};")
+    if has_bb:                                                       # сила beambeam MAD-X — от npart пучка
+        lines[2] = lines[2][:-1] + f", npart={BB_NPART!r};"
     lines.append(f"{seq}: sequence, l={float(ring.circumference)!r}, refer=entry;")
     lines += seq_items
     lines.append("endsequence;")

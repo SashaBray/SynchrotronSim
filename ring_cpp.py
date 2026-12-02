@@ -1158,6 +1158,12 @@ class CppRing:
             m.qfringe = int(pr.get("fringe", 0))
             m.sol_ks = float(mt.QP) * float(pr["Bs"]) if kind == "solenoid" and "Bs" in pr else 0.0
             m.mat = _matrix_of(pr) if kind == "matrix" else None
+            if kind == "lens" and (pr.get("lens_K") or pr.get("nl_k")):     # линза-пучок / НЛ-линза (lens_field)
+                import lens_field as _lf
+                m.lens, m.lens_nsl = _lf.lens_params(pr), int(D["nsl"][j])
+                m.lens_s = float(self.s_in[j])                          # опорная дуга входа (τ модуляции)
+            else:
+                m.lens = None
             # гор. кик «ящика» (не изгиб, без поля — корректор) = его θ0 box-тела, как ra.kicked; у изгиба и
             # полевого элемента θ0 не трогается (у изгиба это кривизна h для ring_matrix), кик — в hkick/vkick
             boxed = bool(m.hkick) and not m.sector and not m.kick_sector
@@ -1166,7 +1172,8 @@ class CppRing:
             if not boxed and th and any((m.k1, m.k1v, m.k2, m.k3, m.kEdge1, m.kEdge2)):
                 m.xref, m.xref_in, m.xref_out = m._ref_bow()
             m.nonzero = m.mp_on or any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
-                                                            m.kEdge2, m.wkfoc)) or bool(m.sol_ks) or m.mat is not None
+                                                            m.kEdge2, m.wkfoc)) or bool(m.sol_ks) or m.mat is not None \
+                or m.lens is not None
             mags.append(m)
         r = object.__new__(ra.Ring)
         r.mags = mags

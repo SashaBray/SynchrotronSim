@@ -275,6 +275,7 @@ inline std::map<std::string, std::vector<std::pair<std::string, double>>> readPa
 inline void applySpecParams(Element& e, const LineSpec& L, size_t k) {
     if (L.pr_ptr.empty()) return;
     for (int q = L.pr_ptr[k]; q < L.pr_ptr[k + 1]; ++q) e.setParam(L.pr_key[q], L.pr_val[q]);
+    e.checkParams();
 }
 
 // Мультиполи обмотки (instance_id) из таблицы multipoles.csv: lattice_id;instance_id;order;normal;skew — в
@@ -1129,6 +1130,7 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
     inj.entry_arc.resize(O.size());
     inj.entry_arc[0] = dot(O[0].fr_in.p - inj.plane.fr_out.p, inj.plane.fr_out.axis);   // gap_in
     auto mark = [&](size_t j) {
+        O[j].phys.lens_s = inj.entry_arc[j];                   // линза: τ модуляции = t − опорная дуга
         if (O[j].cavity) O[j].s_c = inj.entry_arc[j];
         if (O[j].kicker) inj.kickers[O[j].kick_idx].s_k = inj.entry_arc[j];
     };

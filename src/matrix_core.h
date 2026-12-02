@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <memory>
 #include <algorithm>
+#include "lens_field.h"
 
 namespace mc {
 
@@ -168,6 +169,20 @@ struct Element {
     int    qfringe = 0;
     bool   mat_on = false;
     std::vector<double> mC, mR, mT;                       // 6, 36, 216 (mT пуст — без второго порядка)
+    //   линза-пучок (вид lens; lens_field.h): lens_K — сила, м (Δp = −K·g·(X·I_x, Y·I_y), X = x − x0; K > 0
+    //   фокусирует; нормирована, как поля магнитов: следует за энергией), lens_sx/lens_sy — σ гаусса, м;
+    //   lens_prof — 0 гаусс, 1 однородный диск радиуса lens_r2, 2 полое кольцо lens_r1…lens_r2; lens_x0/lens_y0 —
+    //   центр, м; lens_sz/lens_z0 — продольная модуляция g(τ) = exp(−(τ−z0)²/2σz²) (замороженный пространственный
+    //   заряд; 0 — без модуляции; энергия не меняется — как у Xsuite SpaceChargeBiGaussian);
+    //   нелинейная линза Данилова–Нагайцева (вид lens): nl_k — knll, м; nl_c — cnll, м (≡ MAD-X NLLENS).
+    //   Длина > 0 — nsl срезов дрейф·удар/nsl·дрейф.
+    bool   lens_on = false, nl_on = false;
+    double lens_K = 0, lens_sx = 0, lens_sy = 0, lens_x0 = 0, lens_y0 = 0, lens_r1 = 0, lens_r2 = 0;
+    double lens_sz = 0, lens_z0 = 0, nl_k = 0, nl_c = 0;
+    int    lens_prof = 0;
+    // опорная дуга входа элемента от плоскости старта (ставят построители пути: buildPath, placePlanes): внутри
+    // пролёта t ядра = t0 + пройденный путь ⇒ запаздывание по пути у линзы τ = t − lens_s − (путь внутри элемента)
+    double lens_s = 0.0;
     double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
     double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
     std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
@@ -219,6 +234,31 @@ struct Element {
             if ((double)f != v || f < 0 || f > 3) throw std::runtime_error("fringe: 0, 1 (вход), 2 (выход), 3 (оба)");
             qfringe = f; return;
         }
+        if (key.rfind("lens_", 0) == 0 || key.rfind("nl_", 0) == 0) {
+            if (kind != "lens")
+                throw std::runtime_error("параметр " + key + " — только у линзы (вид lens, а не " + kind + ")");
+            if      (key == "lens_K")  lens_K = v;
+            else if (key == "lens_sx") lens_sx = v;
+            else if (key == "lens_sy") lens_sy = v;
+            else if (key == "lens_x0") lens_x0 = v;
+            else if (key == "lens_y0") lens_y0 = v;
+            else if (key == "lens_r1") lens_r1 = v;
+            else if (key == "lens_r2") lens_r2 = v;
+            else if (key == "lens_sz") lens_sz = v;
+            else if (key == "lens_z0") lens_z0 = v;
+            else if (key == "lens_prof") {
+                int p = (int)v;
+                if ((double)p != v || p < 0 || p > 2)
+                    throw std::runtime_error("lens_prof: 0 (гаусс), 1 (однородный диск), 2 (полое кольцо)");
+                lens_prof = p;
+            }
+            else if (key == "nl_k") nl_k = v;
+            else if (key == "nl_c") nl_c = v;
+            else throw std::runtime_error("параметр линзы: неизвестный ключ «" + key + "» (lens_K, lens_sx, lens_sy, "
+                                          "lens_x0, lens_y0, lens_prof, lens_r1, lens_r2, lens_sz, lens_z0, nl_k, nl_c)");
+            lens_on = (lens_K != 0.0); nl_on = (nl_k != 0.0);
+            return;
+        }
         if (key[0] == 'C' || key[0] == 'R' || key[0] == 'T') {
             if (kind != "matrix") throw std::runtime_error("параметр " + key + " — только у матричного элемента");
             initMatrix();
@@ -237,7 +277,19 @@ struct Element {
                 mT[k] = v; return;
             }
         }
-        throw std::runtime_error("параметр элемента: неизвестный ключ «" + key + "» (Bs, fringe, C1…C6, R11…R66, T111…T666)");
+        throw std::runtime_error("параметр элемента: неизвестный ключ «" + key + "» (Bs, fringe, C1…C6, R11…R66, "
+                                 "T111…T666, lens_*, nl_*)");
+    }
+    // Согласованность параметров (после установки всех ключей элемента и после каждой живой команды): линза с силой —
+    // σ гаусса > 0 / радиусы профиля; НЛ-линза — cnll > 0. В теле не проверяется (бросок из цикла трекинга).
+    void checkParams() const {
+        if (lens_on) {
+            if (lens_prof == 0 && !(lens_sx > 0.0 && lens_sy > 0.0))
+                throw std::runtime_error("линза: σx, σy гаусса (lens_sx, lens_sy) должны быть > 0 — задайте их до силы");
+            if (lens_prof != 0 && (!(lens_r2 > 0.0) || (lens_prof == 2 && !(lens_r1 >= 0.0 && lens_r1 < lens_r2))))
+                throw std::runtime_error("линза: радиусы профиля — 0 ≤ lens_r1 < lens_r2");
+        }
+        if (nl_on && !(nl_c > 0.0)) throw std::runtime_error("НЛ-линза: nl_c (cnll) должен быть > 0");
     }
     void initMatrix() {
         if (mat_on) return;
@@ -372,6 +424,7 @@ struct Element {
     State body(const State& st, IsrRng* rng = nullptr) const {
         if (mat_on) return body_matrix(st);
         if (solenoid) return body_solenoid(st);
+        if (lens_on || nl_on) return body_lens(st);
         if (mp_on && Leff == 0.0) return body_thin(st);
         if (kmap && !sector && !kick) return body_kickmap(st);
         // полевой-свободный корректор (kind=kicker) — отдельным путём дрейф–кик–дрейф: кик коррекции hkick/vkick
@@ -593,6 +646,46 @@ private:
 
     // Тонкий мультиполь (Leff = 0, коэффициенты интегральные): Δpx = −Re S, Δpy = +Im S (MULTIPOLE MAD-X,
     // ThinMPolePass pyAT); поверх — кик коррекции hkick/vkick.
+    // Удар линзы (доля frac силы): гаусс/диск/кольцо с модуляцией g(τ) и/или НЛ-линза. Без изменения энергии.
+    void lensKick(State& p, double frac, double s_local) const {
+        if (lens_on) {
+            double g = 1.0;
+            if (lens_sz > 0.0) {
+                double u = (p.t - lens_s - s_local - lens_z0) / lens_sz;
+                g = std::exp(-0.5 * u * u);
+            }
+            const double X = p.x - lens_x0, Y = p.y - lens_y0;
+            double fx, fy;
+            if (lens_prof == 0) {                              // параметры проверены checkParams при установке
+                GaussIxy I = gaussIxy(X, Y, lens_sx, lens_sy);
+                fx = I.Ix; fy = I.Iy;
+            } else {
+                fx = fy = roundFracOverR2(X * X + Y * Y, lens_prof, lens_r1, lens_r2);
+            }
+            const double k = lens_K * g * frac;
+            p.px -= k * X * fx; p.py -= k * Y * fy;
+        }
+        if (nl_on) {
+            double ux, uy;
+            dnGrad(p.x, p.y, nl_c, ux, uy);
+            const double k = nl_k / nl_c * frac;
+            p.px -= k * ux; p.py -= k * uy;
+        }
+    }
+
+public:
+    State body_lens(const State& st) const {
+        State p = st;
+        if (Leff == 0.0) { lensKick(p, 1.0, 0.0); return p; }
+        const int n = std::max(1, nsl);
+        const double l = Leff / n;
+        for (int i = 0; i < n; ++i) {
+            p = drift(p, l / 2.0); lensKick(p, 1.0 / n, (i + 0.5) * l); p = drift(p, l / 2.0);
+        }
+        return p;
+    }
+
+private:
     State body_thin(const State& st) const {
         State p = st;
         double re, im; mpoly(st.x, st.y, re, im);

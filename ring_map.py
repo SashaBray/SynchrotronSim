@@ -119,6 +119,10 @@ class DA:
     def div(self, a, b):
         return self.mul(a, self.inv(b))
 
+    def exp(self, a):
+        e0 = math.exp(a[0])
+        return self._series(a, [e0] * (self.N + 1))
+
     def sin(self, a):
         s0, c0 = math.sin(a[0]), math.cos(a[0])
         return self._series(a, [(s0, c0, -s0, -c0)[k % 4] for k in range(self.N + 1)])
@@ -365,6 +369,8 @@ class RingMap:
             return self._matrix(st, m)
         if getattr(m, "sol_ks", 0.0):
             return self._solenoid(st, m)
+        if getattr(m, "lens", None) is not None:
+            return self._lens(st, m)
         if getattr(m, "mp_on", False) and float(m.Leff) == 0.0:
             return self._thin(st, m)
         if getattr(m, "sector", False):
@@ -433,8 +439,71 @@ class RingMap:
                         if Tm[i, j, q]:
                             v = v + float(Tm[i, j, q]) * da.mul(z[j], z[q])
             out.append(v)
-        out[4] = z[4] + float(m.Leff) + out[4]
+        out[4] = z[4] + da.const(float(m.Leff)) + out[4]        # путь L — только свободному члену
         return out
+
+    def _lens(self, st, m):
+        """Линза-пучок / НЛ-линза — Element::body_lens (срезы дрейф·удар·дрейф)."""
+        L, s0 = float(m.Leff), float(getattr(m, "lens_s", 0.0))
+        if L == 0.0:
+            return self._lens_kick(st, m.lens, 1.0, s0)
+        n = max(1, int(getattr(m, "lens_nsl", 1) or 1))
+        for i in range(n):
+            st = drift(self.da, st, L / n / 2)
+            st = self._lens_kick(st, m.lens, 1.0 / n, s0 + (i + 0.5) * L / n)
+            st = drift(self.da, st, L / n / 2)
+        return st
+
+    def _lens_kick(self, st, p, frac, s_ref=0.0):
+        """Удар линзы рядами: гаусс — интеграл по панелям Гаусса–Кронрода скаляра в точке разложения (подынтегральное
+        ряд: exp ряда); диск/кольцо — формула участка точки разложения; НЛ — комплексный ряд f′(ζ0 + w)."""
+        import lens_field as lf
+        da = self.da
+        x, px, y, py, t, d = st
+        dpx, dpy = da.const(0.0), da.const(0.0)
+        if p["K"]:
+            g = da.const(1.0)
+            if p["sz"] > 0:
+                u = (t - da.const(p["z0"] + s_ref)) * (1.0 / p["sz"])     # t ряда — t0 + путь (как ядро)
+                g = da.exp(-0.5 * da.mul(u, u))
+            X, Y = x - da.const(p["x0"]), y - da.const(p["y0"])
+            if p["prof"] == 0:
+                a, b = 2 * p["sx"] ** 2, 2 * p["sy"] ** 2
+                X2, Y2 = da.mul(X, X), da.mul(Y, Y)
+                Ix, Iy = da.const(0.0), da.const(0.0)
+                sa = math.sqrt(a)
+                for lo, hi, _ in lf.panels(float(X[0]), float(Y[0]), p["sx"], p["sy"]):
+                    c, h = 0.5 * (lo + hi), 0.5 * (hi - lo)
+                    for s, w in zip(c + h * lf.NODES, lf.WK * h):
+                        A = a + (b - a) * s * s
+                        E = da.exp(-(s * s / a) * X2 - (s * s / A) * Y2)
+                        Ix = Ix + (w * 2 * s / (sa * math.sqrt(A))) * E
+                        Iy = Iy + (w * 2 * s * sa / (A * math.sqrt(A))) * E
+            else:
+                U = da.mul(X, X) + da.mul(Y, Y)
+                u0, a1, a2 = float(U[0]), p["r1"] ** 2, p["r2"] ** 2
+                if (p["prof"] == 1 and u0 <= a2) or (p["prof"] == 2 and u0 <= a1):
+                    Ix = da.const(1.0 / a2 if p["prof"] == 1 else 0.0)
+                elif p["prof"] == 2 and u0 <= a2:
+                    Ix = (da.const(1.0) - a1 * da.inv(U)) * (1.0 / (a2 - a1))
+                else:
+                    Ix = da.inv(U)
+                Iy = Ix
+            k = p["K"] * frac
+            dpx = dpx - k * da.mul(g, da.mul(X, Ix))
+            dpy = dpy - k * da.mul(g, da.mul(Y, Iy))
+        if p["nk"]:
+            c = p["nc"]
+            coef = lf.dn_fprime_series(complex(float(x[0]), float(y[0])) / c, self.da.N)
+            wx, wy = (x - da.const(float(x[0]))) * (1.0 / c), (y - da.const(float(y[0]))) * (1.0 / c)
+            re, im = da.const(coef[-1].real), da.const(coef[-1].imag)
+            for ck in coef[-2::-1]:
+                re, im = (da.mul(re, wx) - da.mul(im, wy) + da.const(ck.real),
+                          da.mul(im, wx) + da.mul(re, wy) + da.const(ck.imag))
+            kk = p["nk"] / c * frac
+            dpx = dpx - kk * re
+            dpy = dpy + kk * im
+        return [x, px + dpx, y, py + dpy, t, d]
 
     def _thin(self, st, m):
         """Тонкий мультиполь (L = 0) — Element::body_thin: Δpx = −Re S, Δpy = +Im S, S = Σ (Bₙ + iAₙ)(x + iy)ⁿ."""

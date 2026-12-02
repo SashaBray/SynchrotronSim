@@ -105,7 +105,9 @@ def _element_attr(attr):
     from .knobs import param_attr
     pa = param_attr(attr)
     if pa is not None:                                    # параметр элемента: соленоид Bs/ksol, матрица R/C/T
-        return ({"Bs": 1e-4, "ksol": 1e-3}.get(attr, 1e-5), pa[2])
+        return ({"Bs": 1e-4, "ksol": 1e-3, "lens_K": 1e-6, "lens_sx": 1e-7, "lens_sy": 1e-7, "lens_x0": 1e-7,
+                 "lens_y0": 1e-7, "lens_r1": 1e-7, "lens_r2": 1e-7, "lens_sz": 1e-5, "lens_z0": 1e-5, "nl_k": 1e-6,
+                 "nl_c": 1e-5}.get(attr, 1e-5), pa[2])
     if _current_attr(attr):
         return (CURRENT_STEP, "А")
     mp = _mp_attr(attr)

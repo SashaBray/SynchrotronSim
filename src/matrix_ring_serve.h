@@ -193,9 +193,11 @@ struct RingModel {
         double s = d0;
         for (size_t j = 0; j < mags.size(); ++j) {
             if (j) s += dot(mags[j].fr_in.p - mags[j - 1].fr_out.p, mags[j - 1].fr_out.axis);
-            s_in.push_back(s); s += mags[j].phys.Leff; s_out.push_back(s);
+            s_in.push_back(s); mags[j].phys.lens_s = s;        // линза: τ модуляции = t − опорная дуга
+            s += mags[j].phys.Leff; s_out.push_back(s);
         }
         circumference = s + dot(fin.fr_in.p - m1.fr_out.p, m1.fr_out.axis);
+        pieces_stale = true;
     }
     // FINISH d: открытая линия (финиш в d м за последним магнитом) или кольцо (NaN). Живёт в cfg ⇒ переживает
     // RESET. Ставить сразу после сборки — плоскости ложатся по текущим рамкам магнитов.
@@ -948,7 +950,9 @@ struct RingModel {
     // PARAM j key v: параметр элемента на ходу (Bs, fringe, C/R/T…) — сразу и при каждой пересборке (RESET).
     void setParam(int j, const std::string& key, double v) {
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("PARAM: нет магнита");
-        mags[j].phys.setParam(key, v);                // ошибка ключа — до записи в переопределения
+        Element e = mags[j].phys;                     // ошибка ключа/согласованности — до записи (на копии)
+        e.setParam(key, v); e.checkParams();
+        mags[j].phys = e;
         auto& lst = params[j];
         bool hit = false;
         for (auto& p : lst) if (p.first == key) { p.second = v; hit = true; }
@@ -958,7 +962,9 @@ struct RingModel {
     // PARAMT j key v: параметр на ходу ТРАНЗИТНО — без записи в переопределения: RESET его снимает (ручки, отклик).
     void setParamLive(int j, const std::string& key, double v) {
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("PARAMT: нет магнита");
-        mags[j].phys.setParam(key, v);
+        Element e = mags[j].phys;
+        e.setParam(key, v); e.checkParams();
+        mags[j].phys = e;
         pieces_stale = true;
     }
     void fse(int j, double v) {                       // ошибка поля изгиба: поле ×(1+v) при неподвижной геометрии (ЗАДАТЬ)

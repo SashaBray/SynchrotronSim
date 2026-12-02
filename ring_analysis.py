@@ -384,6 +384,37 @@ _STENCIL = ((2, -1.0 / 12), (1, 8.0 / 12), (-1, -8.0 / 12), (-2, 1.0 / 12))
 FD_EPS = 1e-5
 
 
+def _lens_scale(ring):
+    """Наименьший поперечный масштаб линз-пучков кольца (σ гаусса, ширина/радиус профиля, cnll НЛ-линзы) или None."""
+    ep = getattr(ring, "element_params", None)
+    if ep is None:
+        return None
+    try:
+        prs = ep()
+    except Exception:
+        return None
+    sc = []
+    for pr in prs:
+        if pr.get("lens_K"):
+            if int(pr.get("lens_prof", 0)) == 0:
+                sc += [pr.get("lens_sx", 0.0), pr.get("lens_sy", 0.0)]
+            else:
+                r1, r2 = pr.get("lens_r1", 0.0), pr.get("lens_r2", 0.0)
+                sc += [r2 - r1] + ([r1] if r1 > 0 else [])
+        if pr.get("nl_k"):
+            sc.append(pr.get("nl_c", 0.0))
+    sc = [float(v) for v in sc if v > 0]
+    return min(sc) if sc else None
+
+
+def fd_eps(ring):
+    """Шаг разностей по машине: FD_EPS, а при линзах-пучках — не больше 1 % их наименьшего масштаба. Удар линзы меняется
+    на масштабе σ (у точки встречи — микроны): шаг 1e-5 м дал бы не касательную матрицу, а хорду. Шум округления
+    растёт как 1/шаг — цена малого σ. Без линз — FD_EPS (результаты прежние)."""
+    s = _lens_scale(ring)
+    return FD_EPS if s is None else min(FD_EPS, 0.01 * s)
+
+
 def _fd_columns(orbit, cols, eps):
     """Пробные частицы 4-точечной схемы: орбита, затем по 4 на столбец."""
     pts = [np.asarray(orbit, float).copy()]
@@ -403,14 +434,14 @@ def _fd_collect(tr, cols, eps, axis_shape):
     return D
 
 
-def transfer_matrices(ring, delta=0.0, orbit=None, eps=FD_EPS):
+def transfer_matrices(ring, delta=0.0, orbit=None, eps=None):
     """(orbit, R, orbit_s): R формы (n_mag+1, 6, 6) — R[j] от плоскости до ВЫХОДА магнита j (та же строка j, что
     в track_elements; кик в магните c впервые виден в R[c]); последняя R[n_mag] — оборот (снова плоскость).
     Столбец t (путь) не влияет на поперечное движение без ВЧ ⇒ его производная берётся как единичная."""
     if orbit is None:
         orbit = closed_orbit(ring, delta)
     cols = [0, 1, 2, 3, 5]
-    eps = np.broadcast_to(np.asarray(eps, float), (6,))
+    eps = np.broadcast_to(np.asarray(fd_eps(ring) if eps is None else eps, float), (6,))
     tr = ring.track_elements(_fd_columns(orbit, cols, eps))
     R = _fd_collect(tr, cols, eps, (tr.shape[1], 6, 6))
     R[:, 4, 4] = 1.0
@@ -553,7 +584,7 @@ def optics_from_matrices(ring, R):
     return twiss_from_matrices(R, s, ring.circumference)
 
 
-def twiss(ring, delta=0.0, orbit=None, eps=FD_EPS, twiss0=None):
+def twiss(ring, delta=0.0, orbit=None, eps=None, twiss0=None):
     """Функции Твисса в строках track_elements (последняя — плоскость конца оборота). Кольцо — периодические;
     открытая линия — от начальных twiss0 (или ring.twiss0; не заданы — периодическое решение линии, если оно есть;
     источник — tw["twiss0_source"]), «орбита» — вход пучка (ring.orbit0 или нули)."""
@@ -568,13 +599,13 @@ def twiss(ring, delta=0.0, orbit=None, eps=FD_EPS, twiss0=None):
     return tw
 
 
-def one_turn_matrix(ring, delta=0.0, orbit=None, eps=FD_EPS):
+def one_turn_matrix(ring, delta=0.0, orbit=None, eps=None):
     """Матрица оборота 6×6 вокруг орбиты (4-точечная схема)."""
     _require_deterministic(ring, "one_turn_matrix")
     if orbit is None:
         orbit = closed_orbit(ring, delta)
     cols = [0, 1, 2, 3, 4, 5]
-    eps = np.broadcast_to(np.asarray(eps, float), (6,))
+    eps = np.broadcast_to(np.asarray(fd_eps(ring) if eps is None else eps, float), (6,))
     fin = ring.track(_fd_columns(orbit, cols, eps))
     return orbit, _fd_collect(fin, cols, eps, (6, 6))
 
@@ -682,13 +713,14 @@ def _bend_slices(m):
     return out
 
 
-def isr_diffusion_matrix(ring, orbit, eps=FD_EPS):
+def isr_diffusion_matrix(ring, orbit, eps=None):
     """Матрица диффузии за оборот у плоскости наблюдения от квантового излучения, B = Σ σ²·r·rᵀ.
 
     σ² среза — дисперсия скачка δ, которую даёт ядро SynchrotronSim в изгибе (ISR: isr_coef²·F^1.5·ds по
     подшагам среза), r — столбец δ матрицы переноса от середины среза до плоскости после ВЧ. Матрицы до
     срезов снимаются трекингом разностями, как и прочие матрицы; излучение при этом только классическое."""
     gam = mt._design_gamma(getattr(ring, "design_mev", None))
+    eps = fd_eps(ring) if eps is None else eps
     if hasattr(ring, "track_pieces"):
         return _isr_diffusion_cpp(ring, orbit, gam, eps)
     pieces = []                                              # (магнит-кусок, стык перед ним?, isr σ²/ds)
