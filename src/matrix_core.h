@@ -180,6 +180,22 @@ struct Element {
     double lens_K = 0, lens_sx = 0, lens_sy = 0, lens_x0 = 0, lens_y0 = 0, lens_r1 = 0, lens_r2 = 0;
     double lens_sz = 0, lens_z0 = 0, nl_k = 0, nl_c = 0;
     int    lens_prof = 0;
+    //   вещество (вид matter; MATTER elegant): matter_X0 — радиационная длина, м; matter_t — толщина вещества, м
+    //   (< 0 — длина элемента); matter_decay — средняя потеря импульса p → p·exp(−t/X0) (≡ ENERGY_DECAY elegant;
+    //   по умолчанию 1); matter_scatter — многократное рассеяние (Хайленд/PDG, по умолчанию 1):
+    //   θ0 = 13,6 МэВ/(βcp)·√(t/X0)·(1 + 0,038·ln(t/(X0·β²))), совместно смещение и угол по длине элемента L:
+    //   x += L·θ0·(z1/√12 + z2/2), x′ += θ0·z2 (так же y; PDG «plane»). Случайные удары (SCATTER elegant): scat_x,
+    //   scat_xp, scat_y, scat_yp, scat_dp — СКО гауссовых добавок. Случайное — только при шуме (rng ≠ nullptr:
+    //   режим излучения quantum), средняя потеря — всегда. design_mev_ — опорная энергия (setRadiation).
+    bool   matter_on = false;
+    double matter_X0 = 0, matter_t = -1.0, scat_x = 0, scat_xp = 0, scat_y = 0, scat_yp = 0, scat_dp = 0;
+    bool   matter_decay = true, matter_scatter = true;
+    double design_mev_ = 0.0;
+    //   электростатический сепаратор (вид esep; MAD-X ELSEPARATOR): es_Ex, es_Ey — поле, МВ/м, в рамке элемента
+    //   (наклон — креном элемента). Точное решение: p⊥ = p⊥0 + qE·t, p_s = const (цепная линия), края жёсткие
+    //   (потенциал φ = −E·r: на входе меняется только p_s, у выхода энергия возвращается — δ прежний).
+    bool   es_on = false;
+    double es_Ex = 0.0, es_Ey = 0.0;
     // опорная дуга входа элемента от плоскости старта (ставят построители пути: buildPath, placePlanes): внутри
     // пролёта t ядра = t0 + пройденный путь ⇒ запаздывание по пути у линзы τ = t − lens_s − (путь внутри элемента)
     double lens_s = 0.0;
@@ -233,6 +249,35 @@ struct Element {
             int f = (int)v;
             if ((double)f != v || f < 0 || f > 3) throw std::runtime_error("fringe: 0, 1 (вход), 2 (выход), 3 (оба)");
             qfringe = f; return;
+        }
+        if (key == "es_Ex" || key == "es_Ey") {
+            if (kind != "esep")
+                throw std::runtime_error("параметр " + key + " — только у сепаратора (вид esep, а не " + kind + ")");
+            (key == "es_Ex" ? es_Ex : es_Ey) = v;
+            es_on = (es_Ex != 0.0 || es_Ey != 0.0);
+            return;
+        }
+        if (key.rfind("matter_", 0) == 0 || key.rfind("scat_", 0) == 0) {
+            if (kind != "matter")
+                throw std::runtime_error("параметр " + key + " — только у вещества (вид matter, а не " + kind + ")");
+            auto flag = [&](bool& f) {
+                if (v != 0.0 && v != 1.0) throw std::runtime_error(key + ": 0 или 1");
+                f = (v != 0.0);
+            };
+            if      (key == "matter_X0") matter_X0 = v;
+            else if (key == "matter_t") matter_t = v;
+            else if (key == "matter_decay") flag(matter_decay);
+            else if (key == "matter_scatter") flag(matter_scatter);
+            else if (key == "scat_x") scat_x = v;
+            else if (key == "scat_xp") scat_xp = v;
+            else if (key == "scat_y") scat_y = v;
+            else if (key == "scat_yp") scat_yp = v;
+            else if (key == "scat_dp") scat_dp = v;
+            else throw std::runtime_error("параметр вещества: неизвестный ключ «" + key + "» (matter_X0, matter_t, "
+                                          "matter_decay, matter_scatter, scat_x, scat_xp, scat_y, scat_yp, scat_dp)");
+            matter_on = matter_X0 != 0.0 || scat_x != 0.0 || scat_xp != 0.0 || scat_y != 0.0 || scat_yp != 0.0
+                        || scat_dp != 0.0;
+            return;
         }
         if (key.rfind("lens_", 0) == 0 || key.rfind("nl_", 0) == 0) {
             if (kind != "lens")
@@ -290,6 +335,11 @@ struct Element {
                 throw std::runtime_error("линза: радиусы профиля — 0 ≤ lens_r1 < lens_r2");
         }
         if (nl_on && !(nl_c > 0.0)) throw std::runtime_error("НЛ-линза: nl_c (cnll) должен быть > 0");
+        if (matter_on) {
+            if (matter_X0 < 0.0) throw std::runtime_error("вещество: радиационная длина matter_X0 ≥ 0 (0 — нет вещества)");
+            if (scat_x < 0 || scat_xp < 0 || scat_y < 0 || scat_yp < 0 || scat_dp < 0)
+                throw std::runtime_error("случайные удары: СКО scat_* ≥ 0");
+        }
     }
     void initMatrix() {
         if (mat_on) return;
@@ -355,7 +405,7 @@ struct Element {
     // Отдельно от setBend — для подъёма энергии на ходу (RingModel::setEnergy): та же арифметика ⇒ кольцо,
     // переведённое на энергию E, бит-в-бит равно собранному сразу на E.
     void setRadiation(double design_mev, bool sr, bool isr) {
-        rad_coef = 0.0; isr_coef = 0.0;
+        rad_coef = 0.0; isr_coef = 0.0; design_mev_ = design_mev;
         if (sector && sr) {                                          // распределённое СИ (классическое)
             double gamma = design_mev / MC2_MEV;
             rad_coef = RAD_K * gamma * gamma * gamma / (rho0 * rho0);
@@ -425,6 +475,8 @@ struct Element {
         if (mat_on) return body_matrix(st);
         if (solenoid) return body_solenoid(st);
         if (lens_on || nl_on) return body_lens(st);
+        if (matter_on) return body_matter(st, rng);
+        if (es_on) return body_esep(st);
         if (mp_on && Leff == 0.0) return body_thin(st);
         if (kmap && !sector && !kick) return body_kickmap(st);
         // полевой-свободный корректор (kind=kicker) — отдельным путём дрейф–кик–дрейф: кик коррекции hkick/vkick
@@ -674,6 +726,65 @@ private:
     }
 
 public:
+    // Вещество / случайные удары: дрейф по длине, затем (при шуме) рассеяние и удары, затем средняя потеря импульса.
+    State body_matter(const State& st, IsrRng* rng) const {
+        State p = drift(st, Leff);
+        const double thick = (matter_t >= 0.0) ? matter_t : Leff;
+        const double tx = (matter_X0 > 0.0) ? thick / matter_X0 : 0.0;
+        if (rng) {
+            const double P = 1.0 + p.delta;
+            if (tx > 0.0 && matter_scatter) {
+                const double pc = design_mev_ * P, beta = pc / std::sqrt(pc * pc + MC2_MEV * MC2_MEV);
+                const double th = 13.6 / (beta * pc) * std::sqrt(tx) * (1.0 + 0.038 * std::log(tx / (beta * beta)));
+                const double r12 = 1.0 / std::sqrt(12.0);
+                double z1 = (*rng)(), z2 = (*rng)(), z3 = (*rng)(), z4 = (*rng)();
+                p.x += Leff * th * (z1 * r12 + 0.5 * z2);
+                p.y += Leff * th * (z3 * r12 + 0.5 * z4);
+                p.px += P * th * z2;
+                p.py += P * th * z4;
+            }
+            if (scat_x != 0.0) p.x += scat_x * (*rng)();
+            if (scat_xp != 0.0) p.px += P * scat_xp * (*rng)();
+            if (scat_y != 0.0) p.y += scat_y * (*rng)();
+            if (scat_yp != 0.0) p.py += P * scat_yp * (*rng)();
+            if (scat_dp != 0.0) p.delta += scat_dp * (*rng)();
+        }
+        if (tx > 0.0 && matter_decay) {                    // p → p·e^{−t/X0}: направление прежнее
+            const double f = std::exp(-tx);
+            p.px *= f; p.py *= f; p.delta = (1.0 + p.delta) * f - 1.0;
+        }
+        return p;
+    }
+
+    // Сепаратор: κ⃗ = q·E⃗/(p0c) (q = −1, электрон), m̂ = mc²/(p0c); вдоль κ⃗: a(s) = A·sh(w0 + κs/p_s), sh w0 = a0/A,
+    // A² = m̂² + p_s² + b², b — импульс поперёк κ⃗; смещение вдоль (ê − ê0)/κ, поперёк b·s/p_s; cΔt = (a − a0)/κ;
+    // часы ядра t — путь/β ⇒ t += β(δ)·cΔt (δ у выхода прежний). κ → 0 — ровно дрейф ядра.
+    State body_esep(const State& st) const {
+        const double kx = -es_Ex / design_mev_, ky = -es_Ey / design_mev_;
+        const double kap = std::hypot(kx, ky);
+        const double ux = kx / kap, uy = ky / kap, m = MC2_MEV / design_mev_;
+        const double P = 1.0 + st.delta, etot = std::sqrt(P * P + m * m);
+        const double e_in = etot + kx * st.x + ky * st.y;           // кинетическая у точки входа
+        const double pt2 = st.px * st.px + st.py * st.py;
+        const double ps2 = e_in * e_in - m * m - pt2;
+        if (ps2 <= 0.0) throw ParticleLost("esep: p_s ≤ 0 на входе");
+        const double ps = std::sqrt(ps2);
+        const double a0 = st.px * ux + st.py * uy, b = -st.px * uy + st.py * ux;
+        // sh w0 = a0/A, ch w0 = ê0/A, ê0 = e_in ⇒ без arsh: a1 = a0·ch D + ê0·sh D, ê1 = ê0·ch D + a0·sh D
+        const double D = kap * Leff / ps, e0 = e_in;
+        const double cD = std::cosh(D), sD = std::sinh(D), cH = std::cosh(0.5 * D), sH = std::sinh(0.5 * D);
+        const double a1 = a0 * cD + e0 * sD, e1 = e0 * cD + a0 * sD;
+        const double cdt = 2.0 * (e0 * cH + a0 * sH) * sH / kap;          // (a1 − a0)/κ без сокращения
+        const double dpar = cdt * (a1 + a0) / (e1 + e0), dperp = b * Leff / ps;
+        State p = st;
+        p.x += dpar * ux - dperp * uy;
+        p.y += dpar * uy + dperp * ux;
+        p.px += (a1 - a0) * ux;
+        p.py += (a1 - a0) * uy;
+        p.t += (P / etot) * cdt;
+        return p;
+    }
+
     State body_lens(const State& st) const {
         State p = st;
         if (Leff == 0.0) { lensKick(p, 1.0, 0.0); return p; }

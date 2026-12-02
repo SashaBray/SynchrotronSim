@@ -61,7 +61,10 @@ UNITS = {"k1": "1/м²", "k1v": "1/м²", "ks": "1/м²", "k2": "1/м³", "k3": 
 _ACT = {"quad": ("k1", "dk"), "sext": ("k2", "dk2"), "oct": ("k3", "dk3")}
 PARAM_UNITS = {"Bs": "Тл", "ksol": "1/м"}                 # параметры элементов (соленоид); матрица — R11…, C1…
 LENS_UNITS = {"lens_K": "м", "lens_sx": "м", "lens_sy": "м", "lens_x0": "м", "lens_y0": "м", "lens_r1": "м",
-              "lens_r2": "м", "lens_sz": "м", "lens_z0": "м", "nl_k": "м", "nl_c": "м"}   # линзы (вид lens)
+              "lens_r2": "м", "lens_sz": "м", "lens_z0": "м", "nl_k": "м", "nl_c": "м",   # линзы (вид lens)
+              "matter_X0": "м", "matter_t": "м", "scat_x": "м", "scat_xp": "рад", "scat_y": "м", "scat_yp": "рад",
+              "scat_dp": "",                                                                # вещество (matter)
+              "es_Ex": "МВ/м", "es_Ey": "МВ/м"}                                             # сепаратор (esep)
 
 
 def param_attr(attr):

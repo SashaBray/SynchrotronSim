@@ -123,6 +123,14 @@ class DA:
         e0 = math.exp(a[0])
         return self._series(a, [e0] * (self.N + 1))
 
+    def sinh(self, a):
+        s0, c0 = math.sinh(a[0]), math.cosh(a[0])
+        return self._series(a, [(s0, c0)[k % 2] for k in range(self.N + 1)])
+
+    def cosh(self, a):
+        s0, c0 = math.sinh(a[0]), math.cosh(a[0])
+        return self._series(a, [(c0, s0)[k % 2] for k in range(self.N + 1)])
+
     def sin(self, a):
         s0, c0 = math.sin(a[0]), math.cos(a[0])
         return self._series(a, [(s0, c0, -s0, -c0)[k % 4] for k in range(self.N + 1)])
@@ -371,6 +379,14 @@ class RingMap:
             return self._solenoid(st, m)
         if getattr(m, "lens", None) is not None:
             return self._lens(st, m)
+        if getattr(m, "esep", None) is not None:        # сепаратор — точное решение рядами
+            import lens_field as lf
+            Ex, Ey, E0 = m.esep
+            return lf.esep_track(st, Ex, Ey, float(m.Leff), E0, ops=da)
+        f = float(getattr(m, "matter_f", 1.0))
+        if f != 1.0:                                    # вещество — Element::body_matter без шума
+            x, px, y, py, t, d = drift(da, st, float(m.Leff))
+            return [x, f * px, y, f * py, t, f * d + da.const(f - 1.0)]
         if getattr(m, "mp_on", False) and float(m.Leff) == 0.0:
             return self._thin(st, m)
         if getattr(m, "sector", False):

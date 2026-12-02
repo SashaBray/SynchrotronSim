@@ -160,6 +160,21 @@ def element_matrix(m):
         return C, solenoid(L, m.sol_ks)
     if getattr(m, "lens", None) is not None:            # линза-пучок / НЛ-линза
         return lens_affine(m, L)
+    if getattr(m, "esep", None) is not None:            # сепаратор: опорная частица отклоняется — C; R — якобиан
+        import lens_field as lf
+        Ex, Ey, E0 = m.esep
+        fz = lambda z: np.array(lf.esep_track(list(z), Ex, Ey, L, E0), float)
+        C0 = fz(np.zeros(6))
+        R, h = np.eye(6), 1e-7
+        for k in (0, 1, 2, 3, 5):
+            e = np.zeros(6); e[k] = h
+            R[:, k] = (-fz(2 * e) + 8 * fz(e) - 8 * fz(-e) + fz(-2 * e)) / (12 * h)
+        return C0, R
+    f = float(getattr(m, "matter_f", 1.0))
+    if f != 1.0:                                        # вещество: дрейф, затем p → f·p (рассеяние — шум, не оптика)
+        S = np.diag([1.0, f, 1.0, f, 1.0, f])
+        C2 = C.copy(); C2[5] = f - 1.0
+        return C2, S @ drift(L)
     if L <= 0 or not getattr(m, "nonzero", False):
         return C, drift(L)
     if getattr(m, "sector", False):                    # изгиб: h > 0 в рамке ядра (rho0 = −Leff/θ0)

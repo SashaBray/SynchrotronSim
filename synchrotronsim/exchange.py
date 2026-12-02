@@ -90,6 +90,14 @@ def element_list(ring, gap_tol=1e-9):
             out.append(dict(type="solenoid", name=name, L=L, ks=float(m.sol_ks), nsl=nsl, j=j, kind=m.kind,
                             tilt=float(tilt[j])))
             continue
+        if getattr(m, "esep", None) is not None:
+            out.append(dict(type="esep", name=name, L=L, Ex=m.esep[0], Ey=m.esep[1], j=j, kind=m.kind,
+                            tilt=float(tilt[j])))
+            continue
+        if m.kind == "matter":
+            out.append(dict(type="matter", name=name, L=L, f=float(getattr(m, "matter_f", 1.0)),
+                            params=dict(getattr(m, "params", {}) or {}), j=j, kind=m.kind, tilt=float(tilt[j])))
+            continue
         if getattr(m, "lens", None) is not None:
             out.append(dict(type="lens", name=name, L=L, p=dict(m.lens), nsl=int(getattr(m, "lens_nsl", 1) or 1),
                             j=j, kind=m.kind, tilt=float(tilt[j])))
@@ -185,6 +193,14 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
                                   Frequency=float(c["harmonic"]) * C_LIGHT / c_rf,
                                   PhaseLag=-math.radians(float(c["phase_deg"])), TimeLag=0.0,
                                   Energy=E_ev, SigPhi=0.0, SigVV=0.0))
+        elif e["type"] == "esep":                              # в pyAT нет электростатического сепаратора
+            import warnings
+            warnings.warn(f"pyAT: сепаратора нет — {e['name']} передан дрейфом (удар полем потерян)")
+            els.append(at.Drift(e["name"], e["L"], PassMethod=pdr))
+        elif e["type"] == "matter":                            # в pyAT нет вещества (рассеяние, потеря)
+            import warnings
+            warnings.warn(f"pyAT: вещества нет — {e['name']} передан дрейфом (рассеяние и потеря импульса потеряны)")
+            els.append(at.Drift(e["name"], e["L"], PassMethod=pdr) if e["L"] else at.Marker(e["name"]))
         elif e["type"] == "lens":                              # в pyAT нет прохода линзы-пучка / НЛ-линзы
             import warnings
             warnings.warn(f"pyAT: линзы-пучка и НЛ-линзы нет — {e['name']} передан дрейфом (удар потерян)")
@@ -249,6 +265,15 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         if e["type"] == "crab":
             lines.append(f"! {nm}: краб-резонатор (V {e['cav']['volt_mv']} МВ, h {e['cav']['harmonic']}, "
                          f"φ {e['cav']['phase_deg']}°, плоскость {e['cav']['crab_deg']}°) — в MAD-X CRABCAVITY вручную")
+            continue
+        if e["type"] == "esep":                                      # MAD-X ELSEPARATOR: ex, ey в МВ/м
+            lines.append(f"{nm}: elseparator, l={e['L']!r}, ex={e['Ex']!r}, ey={e['Ey']!r}{tl};")
+            seq_items.append(f"  {nm}, at={s!r};")
+            s += e["L"]
+            continue
+        if e["type"] == "matter":
+            lines.append(f"! {nm}: вещество/случайные удары {e['params']} — в MAD-X не передаётся (дрейф)")
+            s += e["L"]
             continue
         if e["type"] == "lens":                                      # тонкие beambeam/nllens по срезам ядра
             p = e["p"]

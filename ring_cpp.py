@@ -1164,6 +1164,13 @@ class CppRing:
                 m.lens_s = float(self.s_in[j])                          # опорная дуга входа (τ модуляции)
             else:
                 m.lens = None
+            m.esep = None                                                   # сепаратор: (Ex, Ey, E0)
+            if kind == "esep" and (pr.get("es_Ex") or pr.get("es_Ey")):
+                m.esep = (float(pr.get("es_Ex", 0.0)), float(pr.get("es_Ey", 0.0)), float(self.design_mev))
+            m.matter_f = 1.0                                                # вещество: средняя потеря импульса
+            if kind == "matter" and pr.get("matter_X0") and pr.get("matter_decay", 1.0):
+                th = float(pr.get("matter_t", -1.0))
+                m.matter_f = math.exp(-(th if th >= 0 else float(D["Leff"][j])) / float(pr["matter_X0"]))
             # гор. кик «ящика» (не изгиб, без поля — корректор) = его θ0 box-тела, как ra.kicked; у изгиба и
             # полевого элемента θ0 не трогается (у изгиба это кривизна h для ring_matrix), кик — в hkick/vkick
             boxed = bool(m.hkick) and not m.sector and not m.kick_sector
@@ -1173,7 +1180,7 @@ class CppRing:
                 m.xref, m.xref_in, m.xref_out = m._ref_bow()
             m.nonzero = m.mp_on or any(abs(v) > 0 for v in (m.theta0, m.k1, m.k1v, m.k2, m.k3, m.kEdge, m.kEdge1,
                                                             m.kEdge2, m.wkfoc)) or bool(m.sol_ks) or m.mat is not None \
-                or m.lens is not None
+                or m.lens is not None or m.matter_f != 1.0 or m.esep is not None
             mags.append(m)
         r = object.__new__(ra.Ring)
         r.mags = mags

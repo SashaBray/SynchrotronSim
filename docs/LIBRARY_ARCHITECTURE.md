@@ -1119,6 +1119,12 @@ NAFF против нормальной формы; APS-U — существов�
 построителями пути (buildPath, placePlanes сервера); Element::checkParams — при установке параметров (бросок из
 цикла трекинга валил процесс). `ring_analysis.fd_eps` — шаг разностей по масштабу линз.
 
+Фазы 4–5 (2026-12-02): вещество — вид `matter`, `body_matter(st, rng)`: случайная часть (рассеяние Хайленда, SCATTER)
+только при rng (режим quantum), средняя потеря — всегда; опорная энергия элемента `design_mev_` ставится в
+setRadiation (и при ENERGY). Сепаратор — вид `esep`, `body_esep` (точное решение без arsh: sh/ch от D = κL/p_s);
+двойник `lens_field.esep_track` (float и ряды: DA получил sinh/cosh). `synchrotronsim/lenses.py` — энергия решётки в
+смысле ядра p0c (γβ = p0c/mc²).
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без

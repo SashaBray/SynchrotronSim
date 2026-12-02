@@ -48,10 +48,16 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
 
 KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot",
-         "solenoid", "matrix", "lens")
+         "solenoid", "matrix", "lens", "matter", "esep")
 _MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
 _LENS_KEYS = ("lens_K", "lens_sx", "lens_sy", "lens_x0", "lens_y0", "lens_prof", "lens_r1", "lens_r2", "lens_sz",
               "lens_z0", "nl_k", "nl_c")
+_MATTER_KEYS = ("matter_X0", "matter_t", "matter_decay", "matter_scatter", "scat_x", "scat_xp", "scat_y", "scat_yp",
+                "scat_dp")
+# радиационные длины X0, м (PDG «Atomic and nuclear properties of materials»; графит — плотность 2,21 г/см³)
+X0_M = {"Be": 0.3528, "C": 0.1932, "Al": 0.08897, "Si": 0.0937, "Ti": 0.0356, "Fe": 0.01757, "Cu": 0.01436,
+        "Ta": 0.004094, "W": 0.003504, "Au": 0.003344, "Pb": 0.005612, "kapton": 0.2857, "mylar": 0.2854,
+        "air": 303.9}
 _FRINGE = {False: 0, None: 0, True: 3, "entry": 1, "exit": 2, "both": 3}
 NOT_MAGNETS = ("drift", "cavity", "srot")      # не становятся магнитами Machine (srot — поворот рамки, геометрия)
 TILT_SIGN = 1.0           # roll ядра = TILT_SIGN·TILT: квадруполь с TILT = π/4 ⇒ J₁ = −K₁ (сверено с MAD-X, тест)
@@ -223,6 +229,46 @@ def NonlinearLens(name, knll, cnll, L=0.0, **kw) -> Element:
     Δpx = −(k/c)·Re f′(ζ), Δpy = +(k/c)·Im f′(ζ) — ≡ трекингу MAD-X до 1e-15. knll (м), cnll (м) — как у MAD-X.
     Ручки element.<имя>.nl_k|nl_c."""
     return Element(name, "lens", L, params={"nl_k": float(knll), "nl_c": float(cnll)}, **kw)
+
+
+def Separator(name, L, Ex=0.0, Ey=0.0, **kw) -> Element:
+    """Электростатический сепаратор (MAD-X ELSEPARATOR): однородное поперечное поле (Ex, Ey), МВ/м, в рамке элемента
+    (наклон — tilt). Точное решение движения (цепная линия, края жёсткие: энергия внутри зависит от x, у выхода
+    возвращается). Ручки element.<имя>.es_Ex|es_Ey."""
+    if not L > 0:
+        raise ValueError(f"{name}: сепаратор нулевой длины")
+    p = {k: float(v) for k, v in (("es_Ex", Ex), ("es_Ey", Ey)) if v}
+    return Element(name, "esep", L, params=p, **kw)
+
+
+def Matter(name, L, X0, thickness=None, decay=True, scatter=True, **kw) -> Element:
+    """Вещество на пути пучка (MATTER elegant): дрейф по длине L; многократное рассеяние по Хайленду/PDG
+    θ0 = 13,6 МэВ/(βcp)·√(t/X0)·(1 + 0,038·ln(t/(X0β²))) с совместным распределением смещения и угла; средняя
+    потеря импульса p → p·exp(−t/X0) (тормозное излучение электронов; ≡ ENERGY_DECAY). X0 — радиационная длина, м
+    (lt.X0_M["Al"] …) или название материала; thickness — толщина вещества (None — L). Рассеяние — случайное,
+    действует при шуме (режим излучения quantum); потеря — всегда. Формула Хайленда точна ~11 % при
+    10⁻⁵ < t/X0 < 100 (PDG). Ручки element.<имя>.matter_X0|matter_t."""
+    x0 = X0_M[X0] if isinstance(X0, str) else float(X0)
+    p = {"matter_X0": x0}
+    if thickness is not None:
+        p["matter_t"] = float(thickness)
+    if not decay:
+        p["matter_decay"] = 0.0
+    if not scatter:
+        p["matter_scatter"] = 0.0
+    return Element(name, "matter", L, params=p, **kw)
+
+
+def Foil(name, thickness, X0, **kw) -> Element:
+    """Тонкая фольга (элемент нулевой длины): рассеяние угла и потеря импульса без смещения по длине."""
+    return Matter(name, 0.0, X0, thickness=thickness, **kw)
+
+
+def Scatter(name, x=0.0, xp=0.0, y=0.0, yp=0.0, dp=0.0, L=0.0, **kw) -> Element:
+    """Случайные гауссовы удары (SCATTER elegant): СКО добавок к x, x′, y, y′ (м, рад) и δ — при шуме (quantum)."""
+    p = {k: float(v) for k, v in (("scat_x", x), ("scat_xp", xp), ("scat_y", y), ("scat_yp", yp), ("scat_dp", dp))
+         if v}
+    return Element(name, "matter", L, params=p, **kw)
 
 
 def Bend(name, L, angle, e1=0.0, e2=0.0, k1=0.0, k2=0.0, k3=0.0, lf1=0.0, lf2=0.0, **kw) -> Element:
@@ -981,7 +1027,7 @@ class Lattice:
 
 # ---------------------------------------------------------------------------------------------- машина → решётка
 _KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", "oct": "oct",
-            "solenoid": "solenoid", "matrix": "matrix", "lens": "lens",
+            "solenoid": "solenoid", "matrix": "matrix", "lens": "lens", "matter": "matter", "esep": "esep",
             "multipole": "multipole", "kicker": "kicker", "corrector": "kicker", "monitor": "monitor",
             "marker": "marker"}
 
@@ -1111,6 +1157,10 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             elif kind == "lens":
                 kw = dict(L=L, device=dev, tilt=kw["tilt"], params={k: v for k, v in pd.items() if k in _LENS_KEYS},
                           n_slices=kw["n_slices"])
+            elif kind == "matter":
+                kw = dict(L=L, device=dev, tilt=kw["tilt"], params={k: v for k, v in pd.items() if k in _MATTER_KEYS})
+            elif kind == "esep":
+                kw = dict(L=L, device=dev, tilt=kw["tilt"], params={k: v for k, v in pd.items() if k in ("es_Ex", "es_Ey")})
             if kind in ("monitor", "marker"):
                 kw = dict(L=L, device=dev, tilt=kw["tilt"])
             if kind != "dipole":
@@ -1142,11 +1192,13 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
             "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity", "ROTATE": "srot", "SROT": "srot",
             "RFDF": "cavity", "CRABCAVITY": "cavity",
             "SOLE": "solenoid", "SOLENOID": "solenoid", "EMATRIX": "matrix", "BEAMBEAM": "lens",
+            "MATTER": "matter", "SCATTER": "matter",
             "DRIF": "drift", "DRIFT": "drift", "EDRIFT": "drift", "CSRDRIFT": "drift", "LSCDRIFT": "drift"}
 # переносятся (прочие ненулевые — в report): силы, углы, грани, фриндж, наклон, кики, срезы, ВЧ
 _USED = {"L", "ANGLE", "K1", "K2", "K3", "J1", "J2", "J3", "E1", "E2", "TILT", "HGAP", "FINT", "FINT1", "FINT2",
          "EDGE1_EFFECTS", "EDGE2_EFFECTS", "HKICK", "VKICK", "KICK", "N_SLICES", "N_KICKS", "KNL", "ORDER", "VOLT",
          "FREQ", "PHASE", "KS", "VOLTAGE", "FREQUENCY", "CHARGE", "XSIZE", "YSIZE", "XCENTER", "YCENTER"}
+_USED_BY_TYPE = {"MATTER": {"XO", "ENERGY_DECAY", "LEFFECTIVE"}, "SCATTER": {"X", "XP", "Y", "YP", "DP"}}
 _HARMLESS = {"INTEGRATION_ORDER", "SYNCH_RAD", "ISR", "ISR1PART", "USE_RAD_DIST", "ADD_OPENING_ANGLE", "SQRT_ORDER",
              "NONLINEAR", "EXPANSION_ORDER", "GROUP", "EDGE_ORDER", "BORE", "CHANGE_P0", "N_BINS"}
 
@@ -1214,7 +1266,8 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
     for k, v in p.items():
         if kind == "matrix" and _MATRIX_KEY.fullmatch(k):
             continue
-        if k not in _USED and k not in _HARMLESS and k not in ("type", "_str") and v:
+        own = _USED_BY_TYPE.get(typ, ())
+        if k not in _USED and k not in own and k not in _HARMLESS and k not in ("type", "_str") and v:
             report[f"{typ}.{k}"] += 1
     for k in (p.get("_str") or {}):
         report[f"{typ}.{k} (файл)"] += 1
@@ -1232,6 +1285,14 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         return Element(name, "solenoid", L, sol_ks=float(p.get("KS", 0.0)), n_slices=nsl)
     if kind == "matrix":
         return Element(name, "matrix", L, params=_ematrix_params(p, report))
+    if kind == "matter" and typ == "MATTER":              # вещество: XO, ENERGY_DECAY (по умолчанию 0), LEFFECTIVE
+        x0 = float(p.get("XO", 0.0))
+        if not x0:
+            return Element(name, "drift", L) if L else None
+        le = float(p.get("LEFFECTIVE", 0.0) or 0.0)
+        return Matter(name, L, x0, thickness=le if le > 0 else None, decay=bool(float(p.get("ENERGY_DECAY", 0) or 0)))
+    if kind == "matter":                                  # SCATTER: СКО X, XP, Y, YP, DP
+        return Scatter(name, *(float(p.get(k, 0.0) or 0.0) for k in ("X", "XP", "Y", "YP", "DP")), L=L)
     if kind == "lens":                                    # BEAMBEAM elegant: жёсткий гауссов встречный сгусток
         q = float(p.get("CHARGE", 0.0))                   # Кл; знак — заряд встречного (> 0 притягивает электроны)
         if energy_mev is None:

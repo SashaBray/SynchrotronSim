@@ -174,6 +174,39 @@ def kick_jacobian(p, x, y, t=0.0):
     return J
 
 
+# ---- электростатический сепаратор (Element::body_esep)
+MC2_MEV = 0.51099895069
+
+
+def esep_track(z, Ex, Ey, L, design_mev, ops=None):
+    """Состояние z = (x, px, y, py, t, δ) через сепаратор длины L с полем (Ex, Ey) МВ/м (рамка элемента) — точное
+    решение Element::body_esep. ops — арифметика рядов (ring_map: mul, sqrt, inv, sinh, cosh, const); None — float."""
+    kx, ky = -Ex / design_mev, -Ey / design_mev
+    kap = math.hypot(kx, ky)
+    ux, uy, m = kx / kap, ky / kap, MC2_MEV / design_mev
+    x, px, y, py, t, d = z
+    if ops is None:
+        mul, sqrt, inv, sinh, cosh, c = (lambda a, b: a * b), math.sqrt, (lambda a: 1.0 / a), math.sinh, math.cosh, \
+            (lambda v: v)
+    else:
+        mul, sqrt, inv, sinh, cosh, c = ops.mul, ops.sqrt, ops.inv, ops.sinh, ops.cosh, ops.const
+    P = c(1.0) + d
+    etot = sqrt(mul(P, P) + c(m * m))
+    e0 = etot + kx * x + ky * y
+    ps = sqrt(mul(e0, e0) - c(m * m) - mul(px, px) - mul(py, py))
+    ips = inv(ps)
+    a0, b = ux * px + uy * py, -uy * px + ux * py
+    D = (kap * L) * ips
+    cD, sD, cH, sH = cosh(D), sinh(D), cosh(0.5 * D), sinh(0.5 * D)
+    a1, e1 = mul(a0, cD) + mul(e0, sD), mul(e0, cD) + mul(a0, sD)
+    cdt = (2.0 / kap) * mul(mul(e0, cH) + mul(a0, sH), sH)
+    dpar = mul(mul(cdt, a1 + a0), inv(e1 + e0))
+    dperp = L * mul(b, ips)
+    da = a1 - a0
+    return [x + ux * dpar - uy * dperp, px + ux * da, y + uy * dpar + ux * dperp, py + uy * da,
+            t + mul(mul(P, inv(etot)), cdt), d]
+
+
 # ---- ряды (ring_map): комплексный ряд f′(ζ0 + w) до порядка n
 def _ser_mul(a, b, n):
     return np.convolve(a, b)[:n + 1]

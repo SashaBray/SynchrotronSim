@@ -12799,5 +12799,266 @@ class TestLenses(unittest.TestCase):
                                                         if str(d) == lenses.SC_DEVICE]))
 
 
+class TestMatter(unittest.TestCase):
+    """Фаза 4: вещество (MATTER elegant) — многократное рассеяние Хайленда/PDG с совместным распределением смещения и
+    угла, средняя потеря импульса p → p·exp(−t/X0); случайные удары (SCATTER). Случайное — при шуме (quantum), среднее —
+    всегда (аналитика работает). Статистика ≡ формуле и elegant MATTER; импорт; ring_matrix/ring_map; бэкенды."""
+
+    E = 3000.0
+
+    def _line(self, els, lid, radiation="quantum", backend="ext", seed=12345):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("matter", [lt.Drift(0.1), lt.Monitor("M0")] + els + [lt.Monitor("M1"), lt.Drift(0.1)],
+                         energy_mev=self.E, line=True)
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=self.E, nsl=8, apertures=None, backend=backend,
+                       radiation=radiation, seed=seed)
+        self.addCleanup(r.close)
+        return r, lat
+
+    def _theta0(self, t, delta=0.0):
+        pc = self.E * (1 + delta)
+        beta = pc / math.sqrt(pc * pc + 0.51099895069 ** 2)
+        return 13.6 / (beta * pc) * math.sqrt(t) * (1 + 0.038 * math.log(t / beta ** 2))
+
+    def test_scattering_statistics_and_mean_loss(self):
+        from synchrotronsim import lattice as lt
+        L, X0 = 1e-3, lt.X0_M["Al"]
+        r, _ = self._line([lt.Matter("AL", L, "Al")], 2701)
+        n = 40000
+        out = r.track(np.zeros((n, 6)), 1)
+        t = L / X0
+        th = self._theta0(t)
+        f = math.exp(-t)
+        np.testing.assert_allclose(out[:, 5], f - 1.0, rtol=0, atol=1e-15)      # потеря — точно, без разброса
+        sp = 3.0 / math.sqrt(2 * n)                                             # 3σ статистики СКО
+        xp =out[:, 1] / (1 + out[:, 5]); yp = out[:, 3] / (1 + out[:, 5])
+        self.assertAlmostEqual(xp.std() / th, 1.0, delta=sp)
+        self.assertAlmostEqual(yp.std() / th, 1.0, delta=sp)
+        self.assertLess(abs(np.corrcoef(xp, yp)[0, 1]), 4 / math.sqrt(n))
+        x_at = out[:, 0] - 0.1 * xp                                             # смещение на выходе вещества
+        self.assertAlmostEqual(x_at.std() / (L * th / math.sqrt(3)), 1.0, delta=sp)
+        self.assertAlmostEqual(np.corrcoef(x_at, xp)[0, 1], math.sqrt(3) / 2, delta=0.01)
+        # без шума — только средняя потеря (детерминированно, аналитика работает)
+        rm_, _ = self._line([lt.Matter("AL", L, "Al")], 2702, radiation="mean")
+        o = rm_.track(np.array([[1e-4, 2e-5, -1e-4, 1e-5, 0.0, 1e-3]]), 1)[0]
+        self.assertAlmostEqual(o[5], (1 + 1e-3) * f - 1, delta=1e-15)
+        self.assertAlmostEqual(o[1], 2e-5 * f, delta=1e-20)
+        # тонкая фольга и случайные удары
+        rf_, _ = self._line([lt.Foil("F", 50e-6, "Be", scatter=False), lt.Drift(0.2),
+                             lt.Scatter("SC", xp=1e-5, dp=1e-4)], 2703)
+        o = rf_.track(np.zeros((n, 6)), 1)
+        f2 = math.exp(-50e-6 / lt.X0_M["Be"])
+        d0 = (o[:, 5] + 1) - f2                                                 # потеря фольги + удар δ после неё
+        self.assertAlmostEqual(d0.std() / 1e-4, 1.0, delta=sp)
+        self.assertAlmostEqual((o[:, 1] / (1 + o[:, 5])).std() / 1e-5, 1.0, delta=sp)
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_matches_elegant_matter(self):
+        """Импорт MATTER (XO, ENERGY_DECAY) и статистика ≡ elegant: потеря точно, СКО угла/смещения и корреляция — в
+        пределах статистики (генераторы разные)."""
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        defs = ["DS: DRIF, L=0.1", "M0: MONI", "M: MONI", "MA: MATTER, L=1e-3, XO=0.08897, ENERGY_DECAY=1",
+                "SC: SCATTER, XP=1e-5, DP=1e-4"]
+        names = ["DS", "M0", "MA", "SC", "M", "DS"]
+        tmp = tempfile.mkdtemp(prefix="ss_mat_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "m.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
+        lat = lt.from_lte(f, energy_mev=self.E); lat.line = True
+        kinds = [(e.kind, e.params) for e in lat.elements if e.kind == "matter"]
+        self.assertEqual(kinds[0][1], {"matter_X0": 0.08897})
+        self.assertEqual(kinds[1][1], {"scat_xp": 1e-5, "scat_dp": 1e-4})
+        self.assertFalse(any("MATTER" in k or "SCATTER" in k for k in lat.report))
+        r = rc.CppRing(machine=lat.machine(2704), design_mev=self.E, nsl=8, apertures=None, backend="ext",
+                       radiation="quantum")
+        self.addCleanup(r.close)
+        n = 40000
+        ss = r.track(np.zeros((n, 6)), 1)
+        el = _elegant_track_line(defs, names, np.zeros((n, 6)), E=self.E, tag="ss_mat")
+        sp = 4.0 / math.sqrt(2 * n)
+        self.assertAlmostEqual(np.mean(ss[:, 5]) - np.mean(el[:, 5]), 0.0, delta=4 * 1e-4 * math.sqrt(2.0 / n))
+        for k in (1, 3, 0, 2, 5):
+            self.assertAlmostEqual(ss[:, k].std() / el[:, k].std(), 1.0, delta=2 * sp, msg=f"столбец {k}")
+        self.assertAlmostEqual(np.corrcoef(ss[:, 0], ss[:, 1])[0, 1], np.corrcoef(el[:, 0], el[:, 1])[0, 1],
+                               delta=0.02)
+
+    def test_analytic_twins_and_backends(self):
+        import tempfile, shutil
+        import ring_cpp as rc, ring_map as rmap, ring_matrix as rm
+        from synchrotronsim import lattice as lt
+        els = [lt.Drift(0.2), lt.Matter("AL", 1e-3, "Al"), lt.Drift(0.3), lt.Foil("F", 1e-4, "Ti")]
+        r, lat = self._line(els, 2705, radiation="mean")
+        z = np.array([1e-4, 2e-5, -1e-4, 1e-5, 0.0, 1e-3])
+        jl = r.n_mag - 1
+        lm = rm.line_matrices(r._python_ring())
+        te = lambda q: r.track_elements(np.asarray(q)[None])[0][jl]
+        np.testing.assert_allclose(lm["C"][jl][[0, 1, 2, 3, 5]], te(np.zeros(6))[[0, 1, 2, 3, 5]], atol=1e-16)
+        got = lm["C"][jl] + lm["R"][jl] @ z
+        np.testing.assert_allclose(got[[1, 3, 5]], te(z)[[1, 3, 5]], atol=1e-15)
+        # x, y: дрейфы ring_matrix линейны (без 1/(1+δ)), а опорная частица после вещества потеряла 1 − f импульса ⇒
+        # расхождение ≈ (1 − f)·px·L за веществом — свойство линейной модели, не вещества
+        f_tot = math.exp(-1e-3 / lt.X0_M["Al"]) * math.exp(-1e-4 / lt.X0_M["Ti"])
+        self.assertLess(abs(got[0] - te(z)[0]), 1.5 * (1 - f_tot) * 2e-5 * 0.4)
+        # pipe ≡ ext (то же зерно — тот же шум)
+        rq, latq = self._line(els, 2706, radiation="quantum", seed=777)
+        Z = np.zeros((5, 6))
+        ref = rq.track(Z, 1)
+        tmp = tempfile.mkdtemp(prefix="ss_matws_"); self.addCleanup(shutil.rmtree, tmp, True)
+        latq.write_tables(tmp, 2706)
+        mm = latq.machine(2706).meta
+        rp = rc.CppRing(lattice=2706, ws=tmp + os.sep, design_mev=self.E, nsl=8, apertures=None, backend="pipe",
+                        start_before_first_m=mm.start_m, finish_m=mm.finish_m, radiation="quantum", seed=777)
+        self.addCleanup(rp.close)
+        np.testing.assert_array_equal(rp.track(Z, 1), ref)
+        lat3 = lt.from_machine(latq.machine(2706))
+        self.assertEqual([e.params for e in lat3.elements if e.kind == "matter"],
+                         [e.params for e in latq.elements if e.kind == "matter"])
+        with self.assertRaises(Exception):
+            self._line([lt.Element("Q", "quad", 0.2, k1=1.0, params={"matter_X0": 0.1})], 2707)
+
+
+class TestSeparator(unittest.TestCase):
+    """Фаза 5: электростатический сепаратор (вид esep, MAD-X ELSEPARATOR) — точное решение в однородном поле: ≡
+    интегрированию уравнений движения (РК4) до 1e-15, δ у выхода прежний, симплектичен; ≡ MAD-X elseparator до
+    m²/2E² (MAD-X берёт энергию полной, ядро — p0c); поле → 0 — дрейф; ring_matrix/ring_map; ручки; бэкенды."""
+
+    E = 3000.0
+
+    def _line(self, els, lid, backend="ext"):
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("sep", [lt.Drift(0.1), lt.Monitor("M0")] + els + [lt.Monitor("M1"), lt.Drift(0.1)],
+                         energy_mev=self.E, line=True)
+        r = rc.CppRing(machine=lat.machine(lid), design_mev=self.E, nsl=8, apertures=None, backend=backend)
+        self.addCleanup(r.close)
+        return r, lat
+
+    @staticmethod
+    def _rk(z, Ex, Ey, L, E0, n=4000):
+        """Эталон: РК4 по s в поле с потенциалом φ = −E·r (энергия ê = ê_tot + κ·r), края жёсткие."""
+        kx, ky = -Ex / E0, -Ey / E0
+        mm = 0.51099895069 / E0
+        x, px, y, py, t, dl = z
+        P = 1 + dl
+        et = math.sqrt(P * P + mm * mm)
+
+        def f(u):
+            e = et + kx * u[0] + ky * u[2]
+            ps = math.sqrt(e * e - mm * mm - u[1] ** 2 - u[3] ** 2)
+            return np.array([u[1] / ps, kx * e / ps, u[3] / ps, ky * e / ps, e / ps])
+        u = np.array([x, px, y, py, 0.0])
+        h = L / n
+        for _ in range(n):
+            k1 = f(u); k2 = f(u + h / 2 * k1); k3 = f(u + h / 2 * k2); k4 = f(u + h * k3)
+            u = u + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        return np.array([u[0], u[1], u[2], u[3], t + P / et * u[4], dl])
+
+    def test_exact_vs_integration_and_drift_limit(self):
+        import lens_field as lf
+        from synchrotronsim import lattice as lt
+        L, Ex, Ey = 2.0, 4.0, -1.5
+        r, _ = self._line([lt.Separator("SEP", L, Ex, Ey)], 2801)
+        jl = r.n_mag - 2                                                   # строка выхода сепаратора
+        Z = np.array([[0, 0, 0, 0, 0, 0], [1e-3, 2e-4, -5e-4, 1e-4, 1e-3, 1e-3], [-2e-3, -1e-4, 1e-3, 0, 0, -2e-3]])
+        te = r.track_elements(Z)
+        for z, row in zip(Z, te):
+            zin = row[jl - 1].copy()                                          # выход M0 = вход сепаратора
+            ref = self._rk(zin, Ex, Ey, L, self.E)
+            np.testing.assert_allclose(row[jl][:4], ref[:4], rtol=0, atol=2e-15)
+            self.assertEqual(row[jl][5], z[5])                               # δ у выхода прежний
+            np.testing.assert_allclose(lf.esep_track(list(zin), Ex, Ey, L, self.E)[:4], row[jl][:4], atol=1e-18)
+        # поле → 0: дрейф (сходимость без сокращения), ровно ноль — тот же путь, что дрейф
+        r0, _ = self._line([lt.Separator("SEP", L, 1e-9)], 2802)
+        rd, _ = self._line([lt.Drift(L, "D")], 2803)
+        z = np.array([[1e-3, 2e-4, -5e-4, 1e-4, 0.0, 1e-3]])
+        np.testing.assert_allclose(r0.track(z, 1)[0][:4], rd.track(z, 1)[0][:4], atol=1e-12)
+        self.assertAlmostEqual(r0.track(z, 1)[0][4], rd.track(z, 1)[0][4], delta=1e-12)
+
+    def test_symplectic_and_madx(self):
+        import ring_analysis as ra
+        from synchrotronsim import lattice as lt, exchange as xc
+        L, Ex = 2.0, 4.0
+        r, _ = self._line([lt.Separator("SEP", L, Ex)], 2804)
+        o = r.track(np.zeros((1, 6)), 1)[0]
+        h = 1e-7
+        M = np.zeros((4, 4))
+        for k in range(4):
+            e = np.zeros(6); e[k] = h
+            M[:, k] = ((r.track(e[None], 1)[0] - r.track(-e[None], 1)[0]) / (2 * h))[:4]
+        J = np.zeros((4, 4)); J[0, 1] = J[2, 3] = 1.0; J[1, 0] = J[3, 2] = -1.0
+        self.assertLess(np.abs(M.T @ J @ M - J).max(), 1e-8)
+        if _have("cpymad"):
+            m = xc.madx(r)
+            self.addCleanup(m.quit)
+            self.assertIn("elseparator", xc.to_madx(r))
+            m.twiss(betx=1, bety=1)
+            t = m.table.twiss
+            i_s = [k for k, nm in enumerate(t.name) if str(nm).lower().startswith("sep")][0]
+            o_s = r.track_elements(np.zeros((1, 6)))[0][r.n_mag - 2]            # выход сепаратора
+            # MAD-X: energy — полная энергия, у ядра design — p0c: удар отличается на m²/2E² = 1,45e-8; за выходом
+            # MAD-X оставляет энергию сдвинутой на κ·Δx (край не возвращает её), поэтому сверка — на самом выходе
+            self.assertAlmostEqual(float(t.px[i_s]) / o_s[1], 1.0, delta=3e-8)
+            self.assertAlmostEqual(float(t.x[i_s]) / o_s[0], 1.0, delta=3e-8)
+            self.assertAlmostEqual(float(t.px[-1]) / o[1], 1.0, delta=3e-8)
+
+    def test_analytic_twins_knobs_round_trip(self):
+        import tempfile, shutil
+        import ring_cpp as rc, ring_map as rmap, ring_matrix as rm
+        from synchrotronsim import lattice as lt
+        r, lat = self._line([lt.Drift(0.3), lt.Separator("SEP", 1.5, 2.0, 1.0, tilt=0.2), lt.Drift(0.3)], 2805)
+        jl = r.n_mag - 1
+        lm = rm.line_matrices(r._python_ring())
+        te = lambda q: r.track_elements(np.asarray(q, float)[None])[0][jl]
+        js = r.n_mag - 2                                               # C — на выходе сепаратора (дальше дрейф
+        np.testing.assert_allclose(lm["C"][js][:4], r.track_elements(np.zeros((1, 6)))[0][js][:4], atol=1e-15)
+        # ring_matrix линеен — px²-поправка дрейфа ~1e-10 не входит)
+        h = 1e-8
+        tes = lambda q: r.track_elements(np.asarray(q, float)[None])[0][js]
+        for k in (0, 1, 2, 3, 5):                                      # якобиан сепаратора (с δ) — на его выходе
+            e = np.zeros(6); e[k] = h
+            np.testing.assert_allclose(lm["R"][js][:4, k], ((tes(e) - tes(-e)) / (2 * h))[:4], atol=1e-8)
+        for k in (0, 1, 2, 3):                                         # за дрейфом: линейный дрейф ring_matrix
+            e = np.zeros(6); e[k] = h                                  # (без px²; −L·px·δ при отклонённой опорной
+            np.testing.assert_allclose(lm["R"][jl][:4, k], ((te(e) - te(-e)) / (2 * h))[:4], atol=3e-6)  # — нет)
+        # ring_map — на кольце с сепаратором в промежутке (ряды ≡ трекингу)
+        ang = 2 * math.pi / 16
+        ring = lt.Lattice("sepring", energy_mev=self.E)
+        for i in range(8):
+            ring.extend(([lt.Separator("SEP", 0.4, 0.5)] if i == 0 else [lt.Drift(0.4)]) + [lt.Drift(0.1),
+                        lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                        lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.5)])
+        rr = rc.CppRing(machine=ring.machine(2806), design_mev=self.E, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(rr.close)
+        mp = rmap.RingMap(rr, order=4, slices="ring")
+        Mt = mp.one_turn()
+        ev = lambda a, z: sum(c * np.prod([zi ** q for zi, q in zip(z, ex)]) for c, ex in zip(a, mp.da.monos))
+        for z in (np.zeros(6), np.array([2e-5, -1e-6, 1e-5, 2e-6, 0.0, 1e-4])):
+            np.testing.assert_allclose([ev(Mt[i], z) for i in range(4)], rr.track(z[None], 1)[0][:4], atol=1e-12)
+        # ручка, параметр, документ, from_machine, pipe
+        z = np.array([[1e-4, 0, 2e-5, 0, 0, 0]])
+        base = r.track(z, 1)[0]
+        kn = r.knob("element.SEP.es_Ex")
+        kn.set(0.0); r.knob("element.SEP.es_Ey").set(0.0)
+        np.testing.assert_allclose(r.track(z, 1)[0][[1, 3]], [0.0, 0.0], atol=1e-18)
+        kn.set(2.0); r.knob("element.SEP.es_Ey").set(1.0)
+        np.testing.assert_array_equal(r.track(z, 1)[0], base)
+        lat3 = lt.from_machine(lat.machine(2805))
+        r3 = rc.CppRing(machine=lat3.machine(2807), design_mev=self.E, nsl=8, apertures=None, backend="ext")
+        self.addCleanup(r3.close)
+        np.testing.assert_allclose(r3.track(z, 1)[0], base, atol=1e-18)
+        tmp = tempfile.mkdtemp(prefix="ss_sepws_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(tmp, 2805)
+        mm = lat.machine(2805).meta
+        rp = rc.CppRing(lattice=2805, ws=tmp + os.sep, design_mev=self.E, nsl=8, apertures=None, backend="pipe",
+                        start_before_first_m=mm.start_m, finish_m=mm.finish_m)
+        self.addCleanup(rp.close)
+        np.testing.assert_array_equal(rp.track(z, 1)[0], base)
+        with self.assertRaises(Exception):
+            lt.Separator("S0", 0.0, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
