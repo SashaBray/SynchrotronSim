@@ -56,11 +56,16 @@ class MachineVariant:
 
     # ---- розыгрыш ------------------------------------------------------------------------------------
     @classmethod
-    def random(cls, machine, tolerances: dict, seed: int, cutoff: float = 2.5, note: str = "") -> "MachineVariant":
+    def random(cls, machine, tolerances: dict, seed: int, cutoff: float = 2.5, note: str = "",
+               girders=None) -> "MachineVariant":
         """Ошибки ЛЮБОЙ машины (конструктор, документ, БД) без таблиц допусков: tolerances — {селектор: {σ}}, σ —
         dx, dy, dz (м), dyaw, dpitch, droll (рад), field (отн.). Селектор: тип устройства (QF), шаблон (Q*), вид
         (quad, dipole, sext, …) или «*» (все, кроме датчиков и меток); у элемента берётся самый точный (тип →
-        шаблон → вид → «*»). Гаусс, обрезанный на ±cutoff·σ (перерозыгрыш). Обмотки одного магнита — одна поза."""
+        шаблон → вид → «*»). Гаусс, обрезанный на ±cutoff·σ (перерозыгрыш). Обмотки одного магнита — одна поза.
+        Опоры: строка tolerances["girder"] = {"dx": σ, "dy": σ} — концы каждой опоры смещаются, элементы на ней —
+        по прямой между концами с наклоном оси (ровно errors._apply_girders, тот же генератор [seed, 0x6172]);
+        собственная ошибка ложится в сдвинутой рамке (как рабочая папка). girders — [[instance_id, …]]; None —
+        опоры машины (element_groups вида girder)."""
         import fnmatch
         E = machine.elements
         rng = np.random.default_rng(int(seed))
@@ -69,6 +74,14 @@ class MachineVariant:
             bad = set(sig) - set(keys)
             if bad:
                 raise ValueError(f"допуски {sel}: неизвестные {sorted(bad)}; есть {keys}")
+
+        gsig = tolerances.get("girder")
+        tolerances = {k: v for k, v in tolerances.items() if k != "girder"}
+        gmove = {}
+        if gsig:
+            from .machines import girders_of
+            gl = girders if girders is not None else girders_of(machine)
+            gmove = cls._girder_moves(machine, gl, gsig, np.random.default_rng([int(seed), 0x6172]), cutoff)
 
         def spec(dev, kind):
             if dev in tolerances:
@@ -93,16 +106,83 @@ class MachineVariant:
         ids, pose, fld = [], [], []
         for j in range(len(E)):
             sp = spec(str(E.device_type[j]), str(E.kind[j]))
-            if not sp:
+            if not sp and j not in gmove:
                 continue
-            p = [tg(sp.get(k, 0.0)) for k in POSE]
-            f = tg(sp.get("field", 0.0))
+            p = [tg(sp.get(k, 0.0)) for k in POSE] if sp else [0.0] * 6
+            f = tg(sp.get("field", 0.0)) if sp else 0.0
+            if j in gmove:                                  # опора + своя ошибка в сдвинутой рамке
+                p = cls._compose(E, j, gmove[j], p)
             if not any(p) and not f:
                 continue
             for iid in machine.instances.instance_id[E.members(j)]:
                 ids.append(str(iid)); pose.append(p); fld.append(f)
+        meta = {"tolerances": dict(tolerances, **({"girder": gsig} if gsig else {})), "cutoff": float(cutoff)}
+        if gsig:
+            meta["girders"] = len(girders) if girders is not None else "machine"
         return cls(int(machine.lattice_id), int(seed), ids, np.asarray(pose, float).reshape(-1, 6),
-                   np.asarray(fld, float), note=note, meta={"tolerances": tolerances, "cutoff": float(cutoff)})
+                   np.asarray(fld, float), note=note, meta=meta)
+
+    @staticmethod
+    def _girder_moves(machine, girders, sig, rng, cutoff):
+        """{элемент j: (dx, dy, θx, θy)} — сдвиг центра в номинальной рамке и наклон оси опоры; розыгрыш концов
+        ровно errors._apply_girders (центры по хорде вдоль опоры, L_опоры = s_последнего + L/2)."""
+        import errors
+        E = machine.elements
+        j_of = {}
+        for j in range(len(E)):
+            for iid in machine.instances.instance_id[E.members(j)]:
+                j_of[str(iid)] = j
+        out = {}
+        for members in girders:
+            js = []
+            for i in members:                               # строки опоры (обмотки — повтор центра, как у таблицы)
+                j = j_of.get(str(i))
+                if j is not None:
+                    js.append(j)
+            if not js:
+                continue
+            P = np.array([[float(E.x[j]), float(E.y[j]), float(E.z[j])] for j in js])
+            L = np.array([float(E.eff_length[j]) for j in js])
+            sc = 0.5 * L[0] + np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+            Lg = float(sc[-1] + 0.5 * L[-1])
+            dxu, dyu, dxd, dyd = (errors._trunc_normal(rng, sig.get(c, 0), cutoff) for c in ("dx", "dy", "dx", "dy"))
+            if Lg <= 0:
+                continue
+            thx, thy = (dxd - dxu) / Lg, (dyd - dyu) / Lg
+            for j, s in zip(js, sc):
+                t = s / Lg
+                out[j] = (dxu + (dxd - dxu) * t, dyu + (dyd - dyu) * t, thx, thy)
+        return out
+
+    @staticmethod
+    def _compose(E, j, g, own):
+        """Поза элемента j (номинальная рамка): опора g = (dx, dy, θx, θy), затем своя ошибка own (dx, dy, dz, ψ, θ,
+        φ) в сдвинутой рамке — та же арифметика, что errors._apply_girders + _perturb_rows + _pose_delta."""
+        import errors
+        import matrix_tracker as mt
+        yaw, pitch, roll = float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j])
+        a0, u0, v0 = (np.asarray(x, float) for x in mt.frame(yaw, pitch, roll))
+        c0 = np.array([float(E.x[j]), float(E.y[j]), float(E.z[j])])
+        dx, dy, thx, thy = g
+        c1 = c0 + dx * u0 + dy * v0
+        a2 = a0 + thx * u0 + thy * v0; a2 /= np.linalg.norm(a2)
+        u2 = u0 - float(np.dot(u0, a2)) * a2; u2 /= np.linalg.norm(u2)
+        a1, u1, v1 = (np.asarray(x, float) for x in mt.frame(*errors._angles_from_frame(a2, u2)))
+        ox, oy, oz, dyaw, dpitch, droll = own
+        c2 = c1 + ox * u1 + oy * v1 + oz * a1
+        ax, uu, vv = a1, u1, v1
+        if dyaw or dpitch or droll:
+            if dyaw:
+                ax, uu = errors._rotate(ax, vv, dyaw), errors._rotate(uu, vv, dyaw)
+            if dpitch:
+                ax, vv = errors._rotate(ax, uu, dpitch), errors._rotate(vv, uu, dpitch)
+            if droll:
+                uu, vv = errors._rotate(uu, ax, droll), errors._rotate(vv, ax, droll)
+            ax, uu, vv = (np.asarray(x, float) for x in mt.frame(*errors._angles_from_frame(ax, uu)))
+        d = c2 - c0
+        B = np.vstack([a0, u0, v0])
+        ry, rp, rr = errors._angles_from_frame(B @ ax, B @ uu)
+        return [float(d @ u0), float(d @ v0), float(d @ a0), float(ry), float(rp), float(rr)]
 
     @classmethod
     def sample(cls, lattice: int, seed: int, tol=None, cutoff: float = 2.5, girders=None, bodies=None,

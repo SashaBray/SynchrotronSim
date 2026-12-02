@@ -113,12 +113,43 @@ def sp_count(lattice_id, machine=None) -> int:
     return max(1, int(machine.meta.superperiods))
 
 
-def groups_of(machine) -> list:
-    """Жёсткие группы машины в прежнем виде `errors.load_groups`: [{group_id, lat, pivot, yaw, pitch, roll, insts}]."""
+def groups_of(machine, kind: str = "undulator") -> list:
+    """Жёсткие группы машины вида kind (ондуляторы; пустой вид — ондулятор, как раньше; None — все) в прежнем виде
+    `errors.load_groups`: [{group_id, lat, pivot, yaw, pitch, roll, insts}]."""
     import numpy as np
     return [dict(group_id=g.group_id, lat=str(machine.lattice_id), pivot=np.array(g.pivot, float),
                  yaw=float(g.yaw), pitch=float(g.pitch), roll=float(g.roll), insts=set(g.instance_ids))
-            for g in machine.groups]
+            for g in machine.groups if kind is None or (str(g.kind or "undulator") == kind)]
+
+
+def girders_of(machine) -> list:
+    """Опоры машины (element_groups вида girder): [[instance_id, …], …] в порядке групп."""
+    return [list(g.instance_ids) for g in machine.groups if str(g.kind) == "girder"]
+
+
+def girders_by_gap(ring, min_gap: float = 0.3, skip=()) -> list:
+    """Опоры без чертежей по промежуткам ЛЮБОЙ машины (по кольцу ядра: s_in/s_out): подряд идущие элементы без
+    промежутка > min_gap — одна опора; skip (instance_id, напр. полюса ондуляторов) рвут опору. Возврат
+    [[instance_id всех обмоток, …], …] — для MachineVariant.random(girders=…) и errors.perturbed_rows."""
+    M = ring.machine
+    E = M.elements
+    s_in, s_out = list(ring.s_in), list(ring.s_out)
+    skip = set(str(i) for i in skip)
+    out, cur = [], []
+    for j in range(len(E)):
+        ids = [str(i) for i in M.instances.instance_id[E.members(j)]]
+        if any(i in skip for i in ids):
+            if cur:
+                out.append(cur)
+            cur = []
+            continue
+        if cur and s_in[j] - s_out[j - 1] > min_gap:
+            out.append(cur)
+            cur = []
+        cur = cur + ids
+    if cur:
+        out.append(cur)
+    return out
 
 
 def family(dev: str) -> str:

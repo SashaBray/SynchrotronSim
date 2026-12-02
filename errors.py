@@ -335,6 +335,8 @@ def load_groups(lattice=None, path=None):
     for r in csv.DictReader(open(path, encoding="utf-8-sig"), delimiter=";"):
         if lattice is not None and r.get("lattice_id") != str(lattice):
             continue
+        if (r.get("kind") or "undulator").strip() not in ("undulator", ""):   # опоры (girder) — не ондуляторы
+            continue
         out.append(dict(group_id=r["group_id"], lat=r["lattice_id"],
                         pivot=np.array([float(r["pivot_x"]), float(r["pivot_y"]), float(r["pivot_z"])]),
                         yaw=float(r["yaw"]), pitch=float(r["pitch"]), roll=float(r["roll"]),

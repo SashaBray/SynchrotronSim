@@ -555,6 +555,7 @@ class Lattice:
                  line: Optional[bool] = None, aperture: Optional[tuple] = None):
         self.name = str(name)
         self.screens: List[Screen] = []
+        self.girders: List[Tuple[str, List[int]]] = []  # опоры: (имя, индексы элементов в self.elements)
         self.aperture_rules: Dict[str, tuple] = {}     # match (* | kind:<вид> | <тип>) → (форма, ax, ay, dx, dy), м
         if aperture is not None:
             self.set_aperture("*", *aperture)
@@ -583,6 +584,53 @@ class Lattice:
     def screen(self, name, source, dist_m, **kw) -> "Lattice":
         """Фотонный экран (Screen) — в таблицу screens машины."""
         self.screens.append(Screen(name, str(source), float(dist_m), **kw))
+        return self
+
+    def add_girder(self, members, name: Optional[str] = None) -> "Lattice":
+        """Опора (гирдер): элементы members — индексы в self.elements (range, список) или сами элементы (по
+        тождеству). Опора — жёсткая группа element_groups вида girder (документ, БД, селектор group:<имя>); её
+        концы смещаются розыгрышем MachineVariant.random(…, {"girder": {"dx": σ, "dy": σ}}) — как errors.py."""
+        ks = []
+        for m in members:
+            if isinstance(m, Element):
+                hit = [k for k, e in enumerate(self.elements) if e is m]
+                if len(hit) != 1:
+                    raise ValueError(f"опора: элемент {m.name} встречается {len(hit)} раз — задайте индексы")
+                ks.append(hit[0])
+            else:
+                k = int(m)
+                if not 0 <= k < len(self.elements):
+                    raise ValueError(f"опора: индекс {k} вне решётки")
+                ks.append(k)
+        if not ks:
+            raise ValueError("опора без элементов")
+        self.girders.append((name or f"G{len(self.girders) + 1:03d}", sorted(set(ks))))
+        return self
+
+    def girders_by_gap(self, min_gap: float = 0.3) -> "Lattice":
+        """Опоры без чертежей — по промежуткам (как errors.girders_by_gap): подряд идущие элементы-строки без
+        промежутка > min_gap (дрейфы и резонаторы между ними) стоят на одной опоре; полюса ондуляторов (group) рвут
+        опору и на опоры не попадают. Заменяет прежние опоры. Это ПРЕДПОЛОЖЕНИЕ о компоновке."""
+        self.girders = []
+        cur, gap = [], 0.0
+        for k, e in enumerate(self.elements):
+            if e.kind in ("drift", "cavity"):
+                gap += e.L
+                continue
+            if e.kind == "srot":
+                continue
+            if e.group:
+                if cur:
+                    self.add_girder(cur)
+                cur, gap = [], 0.0
+                continue
+            if cur and gap > min_gap:
+                self.add_girder(cur)
+                cur = []
+            cur.append(k)
+            gap = 0.0
+        if cur:
+            self.add_girder(cur)
         return self
 
     def set_aperture(self, match: str, shape: str, ax: float, ay: float, dx: float = 0.0, dy: float = 0.0) -> "Lattice":
@@ -817,10 +865,11 @@ class Lattice:
         if prm_rows:
             out["element_params"] = {"header": ["lattice_id", "instance_id", "key", "value"], "rows": prm_rows}
         groups = self._groups(iid_of, geo, lid)
-        if groups:
+        grows = [g["row"] for g in groups] + self._girder_rows(iid_of, geo, lid)
+        if grows:
             out["element_groups"] = {"header": ["group_id", "lattice_id", "kind", "pivot_x", "pivot_y", "pivot_z", "yaw",
                                                 "pitch", "roll", "instance_ids"],
-                                     "rows": [g["row"] for g in groups]}
+                                     "rows": grows}
         ap = []
         for match, (shape, ax, ay, dx, dy) in self.aperture_rules.items():
             ap.append([lid, match, shape, f(ax * 1e3), f(ay * 1e3), f(dx * 1e3), f(dy * 1e3), "конструктор"])
@@ -884,6 +933,38 @@ class Lattice:
                        repr(roll_g), "|".join(str(iid_of[k]) for k in ks)]
             out.append(dict(gid=gid, name=gname, row=row, pivot=piv, axis=ax, uhat=uh, vhat=vh))
         return out
+
+    def _girder_rows(self, iid_of, geo, lid):
+        """Строки element_groups опор (вид girder): опорная точка — середина от входа первого до выхода последнего
+        элемента, рамка — по хорде (как у групп ондуляторов); члены — строки решётки (все обмотки)."""
+        import numpy as np
+        rows = []
+        for gname, ks in self.girders:
+            ks = [k for k in ks if k in iid_of]
+            if not ks:
+                continue
+            ends = []
+            for k, sgn in ((ks[0], -1), (ks[-1], +1)):
+                ps = geo[k]
+                if ps.planar:
+                    ends.append(np.array([float(ps.center[0]) + sgn * 0.5 * ps.L * math.cos(ps.yaw),
+                                          float(ps.center[1]) + sgn * 0.5 * ps.L * math.sin(ps.yaw), 0.0]))
+                else:
+                    ends.append(np.asarray(ps.center, float) + sgn * 0.5 * ps.L * np.asarray(ps.axis, float))
+            piv, d = 0.5 * (ends[0] + ends[1]), ends[1] - ends[0]
+            g0 = geo[ks[0]]
+            if np.linalg.norm(d) == 0.0:                   # опора из одного элемента нулевой длины
+                d = np.array([math.cos(g0.yaw), math.sin(g0.yaw), 0.0]) if g0.planar else np.asarray(g0.axis, float)
+            if g0.planar:
+                ax = d / np.linalg.norm(d)
+                uh = np.cross(np.array([0.0, 0.0, 1.0]), ax)
+            else:
+                ax, uh, _ = _orthonormal(d, np.asarray(g0.uhat, float))
+            yaw_g, pitch_g, roll_g = pose_angles(ax, uh)
+            ids = list(dict.fromkeys(str(iid_of[k]) for k in ks))     # склеенные элементы — одна строка
+            rows.append([gname, lid, "girder", *(repr(float(c)) for c in piv), repr(yaw_g), repr(pitch_g),
+                         repr(roll_g), "|".join(ids)])
+        return rows
 
     def _screen_row(self, sc, groups, iid_of, geo, lid):
         import numpy as np
@@ -1101,6 +1182,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 report[f"резонатор {c.cavity_id}: не на опорном пути ({best[0]:.3g} м)"] += 1
             cav_at.setdefault(best[1], []).append((best[2], c))
         mp_of = lambda arr, k: ([] if ptr is None else list(arr[ptr[k]:ptr[k + 1]]))
+        el_of_j: Dict[int, int] = {}                       # элемент машины j → индекс в out
 
         def gap(g):
             Lg = gaps[g]
@@ -1185,6 +1267,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 kw = dict(L=L, device=dev, tilt=kw["tilt"])
             if kind != "dipole":
                 kw.pop("e1", None); kw.pop("e2", None); kw.pop("lf1", None); kw.pop("lf2", None)
+            el_of_j[j] = len(out)
             out.append(Element(dev, kind, **kw))
         gap(n)
         if jumps is not None and jumps[n]:                 # плоскости поворота за последним магнитом
@@ -1193,6 +1276,22 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         lat = Lattice(name or (meta.label if meta else f"machine {machine.lattice_id}"), out,
                       energy_mev=float(inf["energy_mev"]), rf=rf, superperiods=int(inf["superperiods"]),
                       report=dict(report), line=bool(meta is not None and meta.is_line))
+        j_of = {}                                          # instance_id (любой обмотки) → элемент машины
+        for j in range(n):
+            for iid in machine.instances.instance_id[E.members(j)]:
+                j_of[str(iid)] = j
+        for r in getattr(machine, "apertures", ()) or ():  # камеры: inst: — на сам элемент (id новые), прочие — правила
+            if r.match.startswith("inst:"):
+                j = j_of.get(r.match[5:])
+                if j is not None and j in el_of_j:
+                    out[el_of_j[j]].aperture = (r.shape, float(r.ax), float(r.ay), float(r.dx), float(r.dy))
+            else:
+                lat.set_aperture(r.match, r.shape, r.ax, r.ay, r.dx, r.dy)
+        for g in getattr(machine, "groups", ()) or ():     # опоры (girder) — снова опорами
+            if str(getattr(g, "kind", "")) == "girder":
+                ks = sorted({el_of_j[j_of[i]] for i in g.instance_ids if i in j_of and j_of[i] in el_of_j})
+                if ks:
+                    lat.add_girder(ks, name=g.group_id)
         return lat
     finally:
         ring.close()

@@ -13186,5 +13186,93 @@ class TestApertures(unittest.TestCase):
             lat.set_aperture("*", "blade+x", float("nan"), 0.0)
 
 
+class TestGirders(unittest.TestCase):
+    """Фаза 7: опоры без БД — конструктор (add_girder, girders_by_gap → element_groups вида girder; документ,
+    from_machine), machines.girders_by_gap по кольцу, розыгрыш MachineVariant.random ≡ рабочей папке
+    (errors.perturbed_rows: тот же генератор и арифметика), ондуляторные потребители опор не видят. Заодно
+    from_machine переносит камеры."""
+
+    E = 3000.0
+
+    def _lat(self):
+        from synchrotronsim import lattice as lt
+        ang = 2 * math.pi / 16
+        lat = lt.Lattice("gir", energy_mev=self.E)
+        for i in range(8):
+            lat.extend([lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.1), lt.Monitor("BPM"), lt.Drift(0.3),
+                        lt.Bend("B", 1.0, ang), lt.Drift(0.3), lt.Quad("QD", 0.2, -2.5), lt.Drift(0.5),
+                        lt.Bend("B", 1.0, ang), lt.Drift(0.5)])
+        return lat
+
+    def test_builder_groups_documents_from_machine(self):
+        import tempfile, shutil
+        import ring_cpp as rc, errors
+        from synchrotronsim import lattice as lt, documents, machines
+        lat = self._lat().girders_by_gap(0.4)
+        self.assertEqual(len(lat.girders), 16)                    # QF–BPM–B–QD | B на ячейку (0,5 м рвут)
+        M = lat.machine(3001)
+        gs = [g for g in M.groups if g.kind == "girder"]
+        self.assertEqual(len(gs), 16)
+        self.assertEqual(machines.groups_of(M), [])                # ондуляторов нет — опоры не они
+        self.assertEqual(len(machines.girders_of(M)), 16)
+        r = rc.CppRing(machine=M, design_mev=self.E, nsl=8, apertures=None, backend="ext"); self.addCleanup(r.close)
+        self.assertEqual([sorted(g) for g in machines.girders_by_gap(r, 0.4)],
+                         [sorted(g) for g in machines.girders_of(M)])
+        tmp = tempfile.mkdtemp(prefix="ss_gir_"); self.addCleanup(shutil.rmtree, tmp, True)
+        M2 = documents.load_machine(lat.save(os.path.join(tmp, "g.ssmachine"), 3001))
+        self.assertEqual([g.instance_ids for g in M2.groups], [g.instance_ids for g in M.groups])
+        # from_machine: опоры и камеры (inst: — на элемент, правило по виду — правилом)
+        lat.set_aperture("kind:quad", "ellipse", 0.01, 0.005)
+        lat.elements[3].aperture = ("rect", 0.02, 0.01, 0.0, 0.0)          # монитор первой ячейки
+        M3 = lat.machine(3002)
+        lat2 = lt.from_machine(M3)
+        self.assertEqual([len(ks) for _, ks in lat2.girders], [len(ks) for _, ks in lat.girders])
+        self.assertEqual(lat2.aperture_rules["kind:quad"], ("ellipse", 0.01, 0.005, 0.0, 0.0))
+        bpm = [e for e in lat2.elements if e.kind == "monitor"]
+        self.assertEqual(bpm[0].aperture[:3], ("rect", 0.02, 0.01))
+        self.assertIsNone(bpm[1].aperture)
+        from synchrotronsim.apertures import for_machine
+        np.testing.assert_array_equal(for_machine(lat2.machine(3003)), for_machine(M3))
+        # errors.load_groups — только ондуляторы
+        f = os.path.join(tmp, "eg.csv")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("group_id;lattice_id;kind;pivot_x;pivot_y;pivot_z;yaw;pitch;roll;instance_ids\n"
+                     "und_01;9;undulator;0;0;0;0;0;0;1|2\nG001;9;girder;0;0;0;0;0;0;3|4\n")
+        self.assertEqual([g["group_id"] for g in errors.load_groups(9, f)], ["und_01"])
+
+    def test_variant_random_girders_equals_workspace_draw(self):
+        import errors
+        from synchrotronsim import machines
+        from synchrotronsim.variant import MachineVariant
+        lat = self._lat().girders_by_gap(0.4)
+        lid = 3010
+        M = lat.machine(lid)
+        t = lat.tables(lid)["lattice_configs"]
+        rows0 = [list(t["header"])] + [list(map(str, r)) for r in t["rows"]]
+        tol = {"girder": {"dx": 1e-4, "dy": 5e-5}}
+        v1 = MachineVariant.random(M, tol, seed=11)
+        v2 = MachineVariant.sample(lid, 11, tol=tol, girders=machines.girders_of(M), rows=rows0)
+        self.assertEqual(v1.instance_ids, v2.instance_ids)
+        np.testing.assert_allclose(v1.pose, v2.pose, rtol=0, atol=1e-12)
+        self.assertGreater(np.abs(v1.pose[:, 0]).max(), 1e-5)
+        # по опоре — прямая: dx линейно по центрам, наклон одинаков у членов
+        g = machines.girders_of(M)[0]
+        pos = {i: k for k, i in enumerate(v1.instance_ids)}
+        P = np.array([v1.pose[pos[i]] for i in g])
+        self.assertLess(np.ptp(P[:, 3]), 1e-15)                      # рыскание опоры — общее
+        self.assertLess(np.ptp(P[:, 4]), 1e-15)
+        # своя ошибка поверх опоры: первый порядок — сумма (второй ~ σ_угла·σ_сдвига)
+        tol2 = {"girder": {"dx": 1e-4, "dy": 5e-5}, "quad": {"dx": 3e-5, "dyaw": 1e-4}}
+        v3 = MachineVariant.random(M, tol2, seed=11)
+        v4 = MachineVariant.random(M, {"quad": {"dx": 3e-5, "dyaw": 1e-4}}, seed=11)
+        q = {i: k for k, i in enumerate(v4.instance_ids)}
+        for i in v4.instance_ids:
+            k1, k3 = pos[i], v3.instance_ids.index(i)
+            np.testing.assert_allclose(v3.pose[k3], v1.pose[k1] + v4.pose[q[i]], atol=1e-7)
+        # без опор — розыгрыш прежний (бит в бит)
+        v5 = MachineVariant.random(M, {"quad": {"dx": 3e-5, "dyaw": 1e-4}}, seed=11, girders=[])
+        np.testing.assert_array_equal(v5.pose, v4.pose)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

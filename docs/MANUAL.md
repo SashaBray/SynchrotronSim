@@ -3422,6 +3422,23 @@ exp = Experiment(…, beam={"kind": "twiss", "n": 500, "emit_x": 40e-12, "emit_y
                  kernel={"nsl": 8, "order": 4, "radiation": "quantum", "edge_order": 2, "apertures": None})
 ```
 
+**Опоры (гирдеры) без БД** (2026-12-02):
+
+```python
+lat.girders_by_gap(0.3)                       # опоры по промежуткам (ПРЕДПОЛОЖЕНИЕ о компоновке; полюса ИД рвут)
+lat.add_girder(range(5, 12), name="G_A1")     # или руками: индексы элементов (или сами элементы)
+tol = {"girder": {"dx": 100e-6, "dy": 50e-6}, "quad": {"dx": 30e-6}}   # σ концов опоры + свои ошибки
+v = cm.random_errors(m, tol, seed=1)          # опоры машины (element_groups вида girder) или girders=[[id, …]]
+machines.girders_of(m); machines.girders_by_gap(ring, 0.3)          # опоры машины / по геометрии любого кольца
+```
+
+Опора — жёсткая группа `element_groups` вида `girder` (документ, БД, селектор `group:<имя>`; ондуляторные
+потребители — `groups_of`, `errors.load_groups` — её не видят). Розыгрыш ровно как у рабочей папки
+(`errors._apply_girders`: концы опоры — обрезанный гаусс, элементы — по прямой между концами с наклоном оси, тот же
+генератор [seed, 0x6172]; своя ошибка — в сдвинутой рамке): поза ≡ `MachineVariant.sample` по таблицам до 10⁻¹²
+(тест). Без строки `girder` розыгрыш прежний бит в бит. `from_machine` переносит опоры и камеры (правила `inst:` — на
+сами элементы). Тест — `TestGirders`.
+
 Пучок опыта (`synchrotronsim.beam.from_spec`): `gaussian` (σ по 6 координатам), `twiss` (по Твиссу; не задан —
 Твисс кольца у старта), `matched` (по модам оборота), `particles` (явные; `offset` — смещение центра, инжекция),
 `file` (openPMD). Ядро опыта: `nsl`, `order`, `nsl_dev`, `radiation` (off | mean | quantum), `edge_order`,

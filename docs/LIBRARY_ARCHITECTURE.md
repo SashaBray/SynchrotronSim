@@ -1129,6 +1129,11 @@ setRadiation (и при ENERGY). Сепаратор — вид `esep`, `body_ese
 полуось ∞; конструктор Collimator/Scraper (бесполевой marker с камерой), импорт ECOL/RCOL/SCRAPER/MAXAMP
 (MAXAMP — состояние в from_lte); knobs.ApertureKnob (область aperture), CppRing.aperture_array().
 
+Фаза 7 (2026-12-02): опоры без БД — Lattice.girders (add_girder, girders_by_gap) → element_groups вида girder;
+machines.girders_of/girders_by_gap(ring); MachineVariant.random(…, girders=) — _girder_moves (≡ _apply_girders) и
+_compose (≡ _perturb_rows + _pose_delta); groups_of(kind="undulator") и errors.load_groups фильтруют вид; from_machine
+переносит камеры (Machine.apertures) и опоры.
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без
