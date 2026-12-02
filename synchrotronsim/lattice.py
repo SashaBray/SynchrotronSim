@@ -241,6 +241,25 @@ def Separator(name, L, Ex=0.0, Ey=0.0, **kw) -> Element:
     return Element(name, "esep", L, params=p, **kw)
 
 
+def Collimator(name, L, shape, ax, ay, dx=0.0, dy=0.0, **kw) -> Element:
+    """Коллиматор (ECOL/RCOL elegant): бесполевой элемент длины L со своей камерой — ellipse | rect, полуоси (м;
+    math.inf — без ограничения по оси), сдвиг центра. Потеря проверяется на входе и выходе."""
+    from .apertures import SHAPES, valid
+    if shape not in ("ellipse", "rect") or not valid(SHAPES[shape], ax, ay):
+        raise ValueError(f"{name}: коллиматор — ellipse | rect с полуосями > 0")
+    return Element(name, "marker", L, aperture=(shape, float(ax), float(ay), float(dx), float(dy)), **kw)
+
+
+def Scraper(name, edge, side="+x", L=0.0, **kw) -> Element:
+    """Скрепер (SCRAPER elegant): лезвие со стороны side (+x, −x, +y, −y), edge — координата края со знаком, м
+    (+x: теряется x > edge; −x: x < edge). Ручка края — aperture.<имя>.edge (постоянно, set_apertures)."""
+    sd = {"+x": "blade+x", "-x": "blade-x", "+y": "blade+y", "-y": "blade-y"}.get(str(side).replace("−", "-"))
+    if sd is None:
+        raise ValueError(f"{name}: скрепер — side +x | -x | +y | -y")
+    ax, ay = (float(edge), 0.0) if sd.endswith("x") else (0.0, float(edge))
+    return Element(name, "marker", L, aperture=(sd, ax, ay, 0.0, 0.0), **kw)
+
+
 def Matter(name, L, X0, thickness=None, decay=True, scatter=True, **kw) -> Element:
     """Вещество на пути пучка (MATTER elegant): дрейф по длине L; многократное рассеяние по Хайленду/PDG
     θ0 = 13,6 МэВ/(βcp)·√(t/X0)·(1 + 0,038·ln(t/(X0β²))) с совместным распределением смещения и угла; средняя
@@ -569,10 +588,11 @@ class Lattice:
     def set_aperture(self, match: str, shape: str, ax: float, ay: float, dx: float = 0.0, dy: float = 0.0) -> "Lattice":
         """Правило камеры: match — * (все), kind:<вид>, <тип устройства>; форма ellipse | rect | none; полуоси и
         смещение центра — м. Камера отдельного элемента — Element(aperture=(форма, ax, ay[, dx, dy]))."""
-        if shape not in ("ellipse", "rect", "none"):
-            raise ValueError("камера: форма ellipse | rect | none")
-        if shape != "none" and not (ax > 0 and ay > 0):
-            raise ValueError("камера: полуоси > 0")
+        from .apertures import SHAPES, valid
+        if shape not in SHAPES or not shape:
+            raise ValueError("камера: форма ellipse | rect | blade+x | blade-x | blade+y | blade-y | none")
+        if not valid(SHAPES[shape], ax, ay):
+            raise ValueError("камера: полуоси > 0 (лезвие — конечный край)")
         self.aperture_rules[str(match)] = (shape, float(ax), float(ay), float(dx), float(dy))
         return self
 
@@ -1189,6 +1209,7 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
             "EKICKER": "kicker", "HKICKER": "kicker", "VKICKER": "kicker",
             "MONI": "monitor", "HMON": "monitor", "VMON": "monitor", "MONITOR": "monitor",
             "MARK": "marker", "MARKER": "marker", "WATCH": "marker",
+            "ECOL": "collimator", "RCOL": "collimator", "SCRAPER": "collimator", "MAXAMP": "maxamp",
             "RFCA": "cavity", "RFCW": "cavity", "RFCAVITY": "cavity", "ROTATE": "srot", "SROT": "srot",
             "RFDF": "cavity", "CRABCAVITY": "cavity",
             "SOLE": "solenoid", "SOLENOID": "solenoid", "EMATRIX": "matrix", "BEAMBEAM": "lens",
@@ -1198,7 +1219,9 @@ _KICKIFY = {"SBEN": "dipole", "SBEND": "dipole", "CSBEND": "dipole", "CCBEND": "
 _USED = {"L", "ANGLE", "K1", "K2", "K3", "J1", "J2", "J3", "E1", "E2", "TILT", "HGAP", "FINT", "FINT1", "FINT2",
          "EDGE1_EFFECTS", "EDGE2_EFFECTS", "HKICK", "VKICK", "KICK", "N_SLICES", "N_KICKS", "KNL", "ORDER", "VOLT",
          "FREQ", "PHASE", "KS", "VOLTAGE", "FREQUENCY", "CHARGE", "XSIZE", "YSIZE", "XCENTER", "YCENTER"}
-_USED_BY_TYPE = {"MATTER": {"XO", "ENERGY_DECAY", "LEFFECTIVE"}, "SCATTER": {"X", "XP", "Y", "YP", "DP"}}
+_USED_BY_TYPE = {"MATTER": {"XO", "ENERGY_DECAY", "LEFFECTIVE"}, "SCATTER": {"X", "XP", "Y", "YP", "DP"},
+                 "ECOL": {"X_MAX", "Y_MAX", "DX", "DY"}, "RCOL": {"X_MAX", "Y_MAX", "DX", "DY"},
+                 "SCRAPER": {"POSITION", "DIRECTION"}, "MAXAMP": {"X_MAX", "Y_MAX", "ELLIPTICAL"}}
 _HARMLESS = {"INTEGRATION_ORDER", "SYNCH_RAD", "ISR", "ISR1PART", "USE_RAD_DIST", "ADD_OPENING_ANGLE", "SQRT_ORDER",
              "NONLINEAR", "EXPANSION_ORDER", "GROUP", "EDGE_ORDER", "BORE", "CHANGE_P0", "N_BINS"}
 
@@ -1285,6 +1308,20 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
         return Element(name, "solenoid", L, sol_ks=float(p.get("KS", 0.0)), n_slices=nsl)
     if kind == "matrix":
         return Element(name, "matrix", L, params=_ematrix_params(p, report))
+    if kind == "maxamp":                                  # MAXAMP: камера всем следующим (from_lte держит состояние)
+        return None
+    if kind == "collimator":                              # ECOL/RCOL: полуоси (0 — без ограничения), DX/DY; SCRAPER
+        if typ == "SCRAPER":
+            d = int(float(p.get("DIRECTION", 0) or 0))
+            if d not in (0, 1, 2, 3):
+                raise ValueError(f"{name}: SCRAPER DIRECTION {d} (0 +x, 1 +y, 2 −x, 3 −y)")
+            return Scraper(name, float(p.get("POSITION", 0.0) or 0.0), ("+x", "+y", "-x", "-y")[d], L=L)
+        inf = float("inf")
+        ax, ay = (float(p.get(k, 0.0) or 0.0) or inf for k in ("X_MAX", "Y_MAX"))
+        if ax == inf and ay == inf:
+            return Element(name, "drift", L) if L else None
+        return Collimator(name, L, "ellipse" if typ == "ECOL" else "rect", ax, ay, float(p.get("DX", 0.0) or 0.0),
+                          float(p.get("DY", 0.0) or 0.0))
     if kind == "matter" and typ == "MATTER":              # вещество: XO, ENERGY_DECAY (по умолчанию 0), LEFFECTIVE
         x0 = float(p.get("XO", 0.0))
         if not x0:
@@ -1411,12 +1448,23 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
     seq = expand_line(line.upper(), lines)
     report = collections.Counter()
     out = []
+    amp = None                                            # MAXAMP: камера всем следующим элементам-строкам
     for t in seq:
         p = elems.get(t)
         if p is None:
             raise ValueError(f"элемент {t} встречается в линии, но не объявлен")
+        if p["type"] == "MAXAMP":
+            ax, ay = (float(p.get(k, 0.0) or 0.0) or float("inf") for k in ("X_MAX", "Y_MAX"))
+            ell = int(float(p.get("ELLIPTICAL", 1) or 0))
+            amp = None if (ax == ay == float("inf")) else ("ellipse" if ell else "rect", ax, ay, 0.0, 0.0)
+            for k, v in p.items():
+                if k not in ("type", "_str", "X_MAX", "Y_MAX", "ELLIPTICAL") and v:
+                    report[f"MAXAMP.{k}"] += 1
+            continue
         e = element_from_lte(t, p, report, keep_markers, energy_mev=energy_mev)
         if e is not None:
+            if amp is not None and e.aperture is None and e.kind not in NOT_MAGNETS:
+                e.aperture = amp
             out.append(e)
     lat = Lattice(name or f"{os.path.basename(path)}:{line}", out, energy_mev=energy_mev, rf=rf,
                   superperiods=superperiods, report=dict(report))

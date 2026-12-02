@@ -10372,7 +10372,10 @@ class TestLatticeBuilder(unittest.TestCase):
                         "RING: LINE=(4*CELL, INS, 4*CELL, D2, RF)\n")          # друг друга — кольцо замкнуто
             lat = lt.from_lte(p, energy_mev=1000.0)
             self.assertTrue(lat.closure()["closed"], lat.closure())
-            self.assertEqual(lat.report.get("MAXAMP"), 1)
+            self.assertIsNone(lat.report.get("MAXAMP"))                   # MAXAMP переносится (фаза 6): камера
+            qs = [e for e in lat.elements if e.kind == "quad"]             # следующим элементам, Y_MAX нет — ∞
+            self.assertIsNone(qs[0].aperture)
+            self.assertEqual(qs[-1].aperture[:3], ("ellipse", 0.01, math.inf))
             self.assertEqual(lat.report.get("QUAD.DX"), 16)               # по позициям в линии
             self.assertEqual(lat.nsl_dev(), {"QF": 8})
             self.assertEqual(lat.rf[0], 1.0)
@@ -13058,6 +13061,129 @@ class TestSeparator(unittest.TestCase):
         np.testing.assert_array_equal(rp.track(z, 1)[0], base)
         with self.assertRaises(Exception):
             lt.Separator("S0", 0.0, 1.0)
+
+
+class TestApertures(unittest.TestCase):
+    """Фаза 6: камеры — лезвия скрепера (blade±x/±y, край со знаком), бесконечная полуось, коллиматоры и скреперы
+    конструктора, импорт ECOL/RCOL/SCRAPER/MAXAMP — потери ≡ elegant; ручка aperture.<сел>.edge; оба бэкенда."""
+
+    E = 3000.0
+    XS = np.array([-3e-3, -1.5e-3, -0.5e-3, 0.5e-3, 1.5e-3, 3e-3])
+
+    def _Z(self):
+        Z = np.zeros((2 * len(self.XS), 6))
+        Z[:len(self.XS), 0] = self.XS
+        Z[len(self.XS):, 2] = self.XS
+        return Z
+
+    def _ring(self, lat, lid, backend="ext", ws=None):
+        import ring_cpp as rc
+        kw = dict(machine=lat.machine(lid)) if ws is None else dict(lattice=lid, ws=ws + os.sep)
+        if ws is not None:
+            mm = lat.machine(lid).meta
+            kw.update(start_before_first_m=mm.start_m, finish_m=mm.finish_m)
+        r = rc.CppRing(design_mev=self.E, nsl=8, backend=backend, **kw)
+        self.addCleanup(r.close)
+        return r
+
+    def _lost(self, r):
+        res = r.track_loss(self._Z(), 1)
+        return set(int(i) for i in np.nonzero(~res["alive"])[0])
+
+    def test_blades_collimators_and_knob(self):
+        from synchrotronsim import lattice as lt
+        D = lambda: lt.Drift(0.1)
+        cases = [(lt.Scraper("S", 1e-3, "+x", L=0.1), {4, 5}), (lt.Scraper("S", 1e-3, "-x", L=0.1), {0, 1, 2, 3} | set(range(6, 12))),
+                 (lt.Scraper("S", 1e-3, "+y", L=0.1), {10, 11}), (lt.Scraper("S", -1e-3, "+x", L=0.1), {2, 3, 4, 5} | set(range(6, 12))),
+                 (lt.Collimator("C", 0.1, "ellipse", 2e-3, 1e-3, dx=1e-3), {0, 1, 6, 7, 10, 11}),
+                 (lt.Collimator("C", 0.1, "ellipse", math.inf, 1e-3), {6, 7, 10, 11}),
+                 (lt.Collimator("C", 0.1, "rect", 1e-3, 2e-3), {0, 1, 4, 5, 6, 11})]
+        for k, (el, lost) in enumerate(cases):
+            lat = lt.Lattice("ap", [D(), lt.Monitor("M0"), D(), el, D(), lt.Monitor("M1"), D()], energy_mev=self.E,
+                             line=True)
+            r = self._ring(lat, 2901 + k)
+            self.assertEqual(self._lost(r), lost, msg=f"случай {k}: {el.aperture}")
+        # ручка края скрепера: отвести лезвие на 2 мм — теряется только x = 3 мм
+        lat = lt.Lattice("ap", [D(), lt.Monitor("M0"), D(), lt.Scraper("SCR", 1e-3, "+x", L=0.1), D(),
+                                lt.Monitor("M1"), D()], energy_mev=self.E, line=True)
+        r = self._ring(lat, 2910)
+        kn = r.knob("aperture.SCR.edge")
+        self.assertAlmostEqual(float(kn.get()[0]), 1e-3)
+        kn.set(2e-3)
+        self.assertEqual(self._lost(r), {5})
+        with self.assertRaises(ValueError):
+            r.knob("aperture.M0.edge")                                    # не лезвие
+        with self.assertRaises(ValueError):
+            lt.Scraper("S", 1e-3, "x")
+        # второй бэкенд читает формы лезвий и inf из apertures.csv
+        import tempfile, shutil
+        lat2 = lt.Lattice("ap", [D(), lt.Monitor("M0"), D(), lt.Scraper("S", -5e-4, "-y", L=0.1), D(),
+                                 lt.Collimator("C", 0.1, "rect", math.inf, 2e-3), D(), lt.Monitor("M1"), D()],
+                          energy_mev=self.E, line=True)
+        tmp = tempfile.mkdtemp(prefix="ss_apws_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat2.write_tables(tmp, 2911)
+        ref = self._lost(self._ring(lat2, 2911))
+        self.assertEqual(ref, {6, 7, 11})
+        self.assertEqual(self._lost(self._ring(lat2, 2911, backend="pipe", ws=tmp)), ref)
+        self.assertEqual(self._lost(self._ring(lat2, 2911, backend="ext", ws=tmp)), ref)
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_lte_import_losses_match_elegant(self):
+        import tempfile, shutil
+        import elegant_diag as ed
+        from synchrotronsim import lattice as lt
+        defs = ["D: DRIF, L=0.1", "M0: MONI", "M1: MONI", "Q: QUAD, L=0.1, K1=0.5",
+                "C1: ECOL, L=0.1, X_MAX=2.5e-3, Y_MAX=0, DX=-5e-4",
+                "C2: RCOL, L=0.1, X_MAX=0, Y_MAX=2e-3",
+                "S1: SCRAPER, L=0.05, POSITION=1.2e-3, DIRECTION=0",
+                "S2: SCRAPER, L=0.05, POSITION=-1e-3, DIRECTION=3",
+                "A: MAXAMP, X_MAX=2.8e-3, Y_MAX=2.8e-3, ELLIPTICAL=1", "AOFF: MAXAMP, X_MAX=0, Y_MAX=0"]
+        names = ["D", "M0", "D", "C1", "D", "C2", "D", "S1", "D", "S2", "A", "D", "Q", "D", "M1", "AOFF", "D"]
+        tmp = tempfile.mkdtemp(prefix="ss_aplte_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = os.path.join(tmp, "a.lte")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
+        lat = lt.from_lte(f, energy_mev=self.E); lat.line = True
+        self.assertFalse([k for k in lat.report if k.split(".")[0] in ("ECOL", "RCOL", "SCRAPER", "MAXAMP")])
+        q = next(e for e in lat.elements if e.kind == "quad")
+        self.assertEqual(q.aperture[0], "ellipse")                       # MAXAMP — камера следующим элементам
+        rng = np.random.default_rng(5)
+        Z = np.zeros((400, 6))
+        Z[:, 0] = rng.uniform(-3.5e-3, 3.5e-3, 400); Z[:, 2] = rng.uniform(-3.5e-3, 3.5e-3, 400)
+        # px = py = 0: до квадруполя координаты неизменны — проверки на входе/выходе совпадают с elegant по построению
+        r = self._ring(lat, 2920)
+        res = r.track_loss(Z, 1)
+        ours = set(int(i) for i in np.nonzero(res["alive"])[0])
+        os.makedirs(ed.DIAG, exist_ok=True)
+        tag = "ss_ap"
+        with open(os.path.join(ed.DIAG, tag + ".lte"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
+        pc = self.E / ed.elegant_me(tag + ".lte", "L", self.E)
+        ed.write_particles(tag + "_in.sdds", ed.to_elegant(Z), e_mev=self.E, pc=pc)
+        ed.run(tag + ".ele", f'&run_setup lattice="{tag}.lte", use_beamline="L", p_central_mev={self.E!r}, '
+               f'output="{tag}.out" &end\n&run_control &end\n&sdds_beam input="{tag}_in.sdds" &end\n&track &end\n')
+        theirs = set(int(i) - 1 for i in ed.columns(tag + ".out", ["particleID"])["particleID"])
+        # проверка на входе и выходе: у elegant коллиматор и скрепер режут на входе/по длине — частицы у самого края
+        # могут разойтись; таких здесь нет (зазор ≥ 1 мкм)
+        self.assertEqual(ours, theirs)
+        self.assertGreater(len(ours), 50); self.assertLess(len(ours), 350)
+
+    def test_documents_and_rules(self):
+        import tempfile, shutil
+        import ring_cpp as rc
+        from synchrotronsim import lattice as lt, documents
+        lat = lt.Lattice("ap", [lt.Drift(0.1), lt.Monitor("M0"), lt.Drift(0.1), lt.Scraper("S", 1e-3, "+x"),
+                                lt.Drift(0.1), lt.Monitor("M1"), lt.Drift(0.1)], energy_mev=self.E, line=True)
+        lat.set_aperture("kind:monitor", "rect", math.inf, 2e-3)
+        tmp = tempfile.mkdtemp(prefix="ss_apdoc_"); self.addCleanup(shutil.rmtree, tmp, True)
+        f = lat.save(os.path.join(tmp, "ap.ssmachine"), 2930)
+        M = documents.load_machine(f)
+        r1 = rc.CppRing(machine=M, design_mev=self.E, nsl=8, backend="ext"); self.addCleanup(r1.close)
+        r0 = self._ring(lat, 2930)
+        np.testing.assert_array_equal(r1.aperture_array(), r0.aperture_array())
+        self.assertEqual(self._lost(r1), self._lost(r0))
+        with self.assertRaises(ValueError):
+            lat.set_aperture("*", "blade+x", float("nan"), 0.0)
 
 
 if __name__ == "__main__":

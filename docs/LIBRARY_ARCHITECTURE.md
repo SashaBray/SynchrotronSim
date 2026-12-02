@@ -1125,6 +1125,10 @@ setRadiation (и при ENERGY). Сепаратор — вид `esep`, `body_ese
 двойник `lens_field.esep_track` (float и ряды: DA получил sinh/cosh). `synchrotronsim/lenses.py` — энергия решётки в
 смысле ядра p0c (γβ = p0c/mc²).
 
+Фаза 6 (2026-12-02): камеры — формы лезвий 3…6 (Aperture::inside/valid, apertureShape, apertures.SHAPES/valid),
+полуось ∞; конструктор Collimator/Scraper (бесполевой marker с камерой), импорт ECOL/RCOL/SCRAPER/MAXAMP
+(MAXAMP — состояние в from_lte); knobs.ApertureKnob (область aperture), CppRing.aperture_array().
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без

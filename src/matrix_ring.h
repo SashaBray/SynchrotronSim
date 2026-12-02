@@ -62,12 +62,29 @@ struct Settings {
 // |x−dx| ≤ ax и |y−dy| ≤ ay; x, y — отклонение от опорной орбиты в рамке узла (у сектора — от опорной дуги), м.
 // Проверка — на входе и выходе тела (как MAXAMP elegant — на концах элемента): между концами длинного магнита
 // траектория не проверяется. Нечисло — снаружи.
+// Камера: 0 нет, 1 эллипс, 2 прямоугольник (полуоси ax, ay > 0, может быть ∞ — без ограничения по оси; центр dx, dy);
+// лезвия скрепера (SCRAPER elegant): 3 blade+x — теряется x > ax, 4 blade-x — x < ax, 5 blade+y — y > ay,
+// 6 blade-y — y < ay (ax/ay — координата края со знаком, dx/dy не используются).
 struct Aperture {
     int shape = 0; double ax = 0, ay = 0, dx = 0, dy = 0;
     bool inside(double x, double y) const {
-        if (shape == 0) return true;
+        switch (shape) {
+            case 0: return true;
+            case 3: return x <= ax;
+            case 4: return x >= ax;
+            case 5: return y <= ay;
+            case 6: return y >= ay;
+            default: break;
+        }
         double u = (x - dx) / ax, v = (y - dy) / ay;
         return shape == 1 ? (u * u + v * v <= 1.0) : (std::fabs(u) <= 1.0 && std::fabs(v) <= 1.0);
+    }
+    bool valid() const {
+        if (shape == 0) return true;
+        if (shape == 1 || shape == 2) return ax > 0 && ay > 0;
+        if (shape == 3 || shape == 4) return std::isfinite(ax);
+        if (shape == 5 || shape == 6) return std::isfinite(ay);
+        return false;
     }
 };
 
@@ -497,7 +514,11 @@ inline int apertureShape(std::string sh) {
     if (sh == "none" || sh.empty()) return 0;
     if (sh == "ellipse") return 1;
     if (sh == "rect") return 2;
-    throw std::runtime_error("apertures: форма " + sh + " (допустимо ellipse, rect, none)");
+    if (sh == "blade+x") return 3;
+    if (sh == "blade-x") return 4;
+    if (sh == "blade+y") return 5;
+    if (sh == "blade-y") return 6;
+    throw std::runtime_error("apertures: форма " + sh + " (допустимо ellipse, rect, blade±x, blade±y, none)");
 }
 
 inline std::vector<Aperture> readApertures(const std::string& ws, int lattice, const LineSpec& L) {
@@ -517,8 +538,9 @@ inline std::vector<Aperture> readApertures(const std::string& ws, int lattice, c
         Aperture a; a.shape = apertureShape(cell(r, cs));
         if (a.shape) {
             a.ax = cellD(r, cx) * 1e-3; a.ay = cellD(r, cy) * 1e-3;
-            if (!(a.ax > 0) || !(a.ay > 0)) throw std::runtime_error("apertures.csv: match " + m + " — полуоси ax_mm, ay_mm > 0");
             a.dx = cellD(r, cdx) * 1e-3; a.dy = cellD(r, cdy) * 1e-3;
+            if (!a.valid()) throw std::runtime_error("apertures.csv: match " + m + " — полуоси ax_mm, ay_mm > 0 "
+                                                     "(лезвие — конечный край)");
         }
         by[m] = a;
     }

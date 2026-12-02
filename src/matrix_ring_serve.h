@@ -273,8 +273,9 @@ struct RingModel {
     void setApertures(std::vector<Aperture> a) {
         if (!a.empty() && a.size() != mags.size()) throw std::runtime_error("APERTURES: нужна одна камера на магнит");
         for (const Aperture& x : a)
-            if (x.shape != 0 && (x.shape < 0 || x.shape > 2 || !(x.ax > 0) || !(x.ay > 0)))
-                throw std::runtime_error("APERTURES: форма 0/1/2 и полуоси > 0");
+            if (!x.valid())
+                throw std::runtime_error("APERTURES: форма 0…6 (лезвия 3…6 — конечный край), полуоси эллипса/"
+                                         "прямоугольника > 0");
         ap_spec = std::make_shared<const std::vector<Aperture>>(std::move(a)); ap_set = true;
         applyApertures(mags, *ap_spec);
     }

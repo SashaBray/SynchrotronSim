@@ -810,6 +810,16 @@ class CppRing:
         self.apertures_spec = a if len(a) else None
         return self
 
+    def aperture_array(self):
+        """Текущие камеры элементов (n_mag, 5): правила машины ("db"), явный массив или нули (камер нет)."""
+        from synchrotronsim.apertures import for_machine
+        spec = self.apertures_spec
+        if spec is None:
+            return np.zeros((self.n_mag, 5))
+        if _is_db(spec):
+            return for_machine(self.machine) if self.machine is not None else np.zeros((self.n_mag, 5))
+        return np.array(spec, float).reshape(-1, 5)
+
     def apertures_key(self):
         """Короткий отпечаток камер кольца — для ключей кэшей (ДА, потери): "none" | "db:<sha1>" (правила машины)
         | "arr:<sha1>" (явный массив)."""

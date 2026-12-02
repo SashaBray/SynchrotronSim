@@ -205,6 +205,46 @@ class ParamKnob(_Base):
         self.ring.push_perturb([(f"PARAM:{self.key}", int(j), float(x) / self.scale) for j, x in zip(self.members, t)])
 
 
+class ApertureKnob(_Base):
+    """Камеры элементов members как ручка (скрепер, коллиматор): поле edge — край лезвия (ax у blade±x, ay у
+    blade±y), ax, ay — полуоси, dx, dy — сдвиг центра (м). Пишет set_apertures — ПОСТОЯННО (переживает RESET,
+    копии наследуют; правила "db" заменяются явным массивом)."""
+    _COL = {"ax": 1, "ay": 2, "dx": 3, "dy": 4}
+
+    def __init__(self, ring, field: str, members: Sequence[int], name: str = "", names=None, relative=False):
+        self.ring, self.field = ring, field
+        self.members = np.asarray([int(j) for j in members], int)
+        if not len(self.members):
+            raise ValueError("ручка без элементов")
+        A = ring.aperture_array()
+        if field == "edge":
+            cols = []
+            for j in self.members:
+                sh = int(A[j, 0])
+                if sh not in (3, 4, 5, 6):
+                    raise ValueError(f"aperture.edge: у элемента #{j} не лезвие (форма {sh})")
+                cols.append(1 if sh in (3, 4) else 2)
+            self.cols = np.asarray(cols, int)
+        elif field in self._COL:
+            self.cols = np.full(len(self.members), self._COL[field], int)
+        else:
+            raise ValueError(f"aperture.{field}: поля edge, ax, ay, dx, dy")
+        self.name = name or f"aperture.{field}"
+        self.names = list(names) if names is not None else [f"#{j}" for j in self.members]
+        self.unit, self.relative = "м", bool(relative)
+        self._base = self._abs()
+
+    def _abs(self) -> np.ndarray:
+        A = self.ring.aperture_array()
+        return np.array([A[j, c] for j, c in zip(self.members, self.cols)], float)
+
+    def _put(self, target: np.ndarray) -> None:
+        A = self.ring.aperture_array().copy()
+        for j, c, v in zip(self.members, self.cols, np.asarray(target, float)):
+            A[j, c] = v
+        self.ring.set_apertures(A)
+
+
 class CurrentKnob(_Base):
     """Ток обмотки многообмоточного корректора у магнитов members: приращение, А (relative всегда). Пишет все
     компоненты обмотки командами DMN/DMS; читает — по полю ядра (МНК по компонентам модели)."""
@@ -378,9 +418,12 @@ def knob(ring, spec: str, relative: Optional[bool] = None, idx=None):
         if obj and attr in CavityKnob._ATTR:               # rf.<резонатор>.volt|phase|harmonic — один резонатор
             return CavityKnob(ring, obj, attr, relative=rel)
         return RfKnob(ring, obj or attr, relative=rel)
+    if area == "aperture":                                # aperture.<сел>.edge|ax|ay|dx|dy — камеры (скрепер)
+        js, _ = idx.select(obj)
+        return ApertureKnob(ring, attr, js, name=s, names=idx.labels(js), relative=rel)
     if area == "undulator":
         und = dict(idx.undulators())
         if obj not in und:
             raise ValueError(f"{s}: нет ондулятора {obj}")
         return UndulatorKnob(ring, obj, und[obj], attr, relative=rel)
-    raise ValueError(f"ручка {s!r}: области element, rf, undulator, act")
+    raise ValueError(f"ручка {s!r}: области element, rf, undulator, aperture, act")

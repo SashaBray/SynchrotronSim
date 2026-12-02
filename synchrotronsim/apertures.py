@@ -5,17 +5,31 @@
     lattice_id;match;shape;ax_mm;ay_mm;dx_mm;dy_mm;note
 
 match — `inst:<instance_id>` | `<device_type_id>` | `kind:<kind>` | `*` (приоритет в этом порядке); shape —
-`ellipse` | `rect` | `none` (none — снять камеру у этих элементов); ax, ay — полуоси, dx, dy — смещение центра камеры
-от опорной орбиты в рамке элемента (мм). Проверка в ядре — на входе и выходе тела каждого элемента (как MAXAMP
+`ellipse` | `rect` | `blade+x` | `blade-x` | `blade+y` | `blade-y` | `none` (none — снять камеру у этих элементов);
+ax, ay — полуоси (может быть inf — без ограничения по оси), dx, dy — смещение центра камеры от опорной орбиты в рамке
+элемента (мм). Лезвие скрепера (SCRAPER elegant): blade+x теряет x > ax, blade-x — x < ax, blade+y — y > ay,
+blade-y — y < ay (ax/ay — координата края со знаком). Проверка в ядре — на входе и выходе тела каждого элемента (как MAXAMP
 elegant). Нет файла или строк решётки ⇒ камер нет (как прежде: потеря только численная или по порогу limit).
 
-Массив для ядра — (n_элементов, 5): shape (0 нет, 1 эллипс, 2 прямоугольник), ax, ay, dx, dy в метрах."""
+Массив для ядра — (n_элементов, 5): shape (0 нет, 1 эллипс, 2 прямоугольник, 3…6 лезвия +x, −x, +y, −y), ax, ay,
+dx, dy в метрах."""
 import csv
 import os
 
 import numpy as np
 
-SHAPES = {"none": 0, "": 0, "ellipse": 1, "rect": 2}
+SHAPES = {"none": 0, "": 0, "ellipse": 1, "rect": 2, "blade+x": 3, "blade-x": 4, "blade+y": 5, "blade-y": 6}
+
+
+def valid(code, ax, ay):
+    """Согласованность камеры (как Aperture::valid ядра): эллипс/прямоугольник — полуоси > 0 (может быть inf),
+    лезвие — конечный край."""
+    import math
+    if code == 0:
+        return True
+    if code in (1, 2):
+        return ax > 0 and ay > 0
+    return math.isfinite(ax if code in (3, 4) else ay)
 COLUMNS = ("lattice_id", "match", "shape", "ax_mm", "ay_mm", "dx_mm", "dy_mm", "note")
 WHERE = {0: "жива", 1: "вход", 2: "выход", 3: "численно", 4: "порог у плоскости"}
 
@@ -36,9 +50,9 @@ def check_rules(rules, lattice):
             raise ValueError(f"apertures.csv: решётка {lattice}, match {r.match} дважды")
         seen.add(r.match)
         if r.shape not in SHAPES:
-            raise ValueError(f"apertures.csv: форма {r.shape!r} (допустимо ellipse, rect, none)")
-        if SHAPES[r.shape] and not (r.ax > 0 and r.ay > 0):
-            raise ValueError(f"apertures.csv: match {r.match} — полуоси ax_mm, ay_mm > 0")
+            raise ValueError(f"apertures.csv: форма {r.shape!r} (допустимо ellipse, rect, blade±x, blade±y, none)")
+        if not valid(SHAPES[r.shape], r.ax, r.ay):
+            raise ValueError(f"apertures.csv: match {r.match} — полуоси ax_mm, ay_mm > 0 (лезвие — конечный край)")
     return tuple(rules)
 
 
@@ -64,11 +78,11 @@ def read_rows(path, lattice):
                 raise ValueError(f"apertures.csv: решётка {lattice}, match {m} дважды")
             sh = (r.get("shape") or "").strip().lower()
             if sh not in SHAPES:
-                raise ValueError(f"apertures.csv: форма {sh!r} (допустимо ellipse, rect, none)")
+                raise ValueError(f"apertures.csv: форма {sh!r} (допустимо ellipse, rect, blade±x, blade±y, none)")
             code = SHAPES[sh]
             ax, ay, dx, dy = (_num(r.get(k)) * 1e-3 for k in ("ax_mm", "ay_mm", "dx_mm", "dy_mm"))
-            if code and not (ax > 0 and ay > 0):
-                raise ValueError(f"apertures.csv: match {m} — полуоси ax_mm, ay_mm > 0")
+            if not valid(code, ax, ay):
+                raise ValueError(f"apertures.csv: match {m} — полуоси ax_mm, ay_mm > 0 (лезвие — конечный край)")
             out[m] = (code, ax, ay, dx, dy) if code else (0, 0.0, 0.0, 0.0, 0.0)
     return out
 
