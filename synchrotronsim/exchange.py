@@ -171,7 +171,9 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
     """at.Lattice той же машины. rf — dict(volt_mv, harmonic[, phase_deg]) или None; nsl — общее число шагов
     интегратора (None — срезы ядра у элемента). radiation — Rad-версии интеграторов изгибов/мультиполей."""
     import at
-    E_ev = float(energy_mev or getattr(ring, "design_mev", 6000.0)) * 1e6
+    from .energy import total_energy
+    pc_mev = float(energy_mev or getattr(ring, "design_mev", 6000.0))   # опорная — p0c (как ядро)
+    E_ev = total_energy(pc_mev) * 1e6                     # у pyAT Energy — полная энергия
     els = []
     pb = "ExactSectorBendPass" if exact else "BndMPoleSymplectic4Pass"
     pm = "ExactMultipolePass" if exact else "StrMPoleSymplectic4Pass"
@@ -205,7 +207,7 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
             import os, tempfile
             from .kickmap import KickMap, brho
             x, y, kx, ky, k1x, k1y = e["tables"]
-            b = brho(E_ev / 1e6)                              # таблицы ядра — в рад при опорной энергии
+            b = brho(pc_mev)                                  # таблицы ядра — в рад при опорной p0c
             km = KickMap(x, y, np.asarray(kx) * b * b, np.asarray(ky) * b * b, e["L"],
                          None if k1x is None else np.asarray(k1x) * b, None if k1y is None else np.asarray(k1y) * b)
             fd, path = tempfile.mkstemp(prefix="ss_kmap_", suffix=".txt")
@@ -276,9 +278,10 @@ def bb_unit_K(energy_mev):
 def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
     """Текст MAD-X: определения элементов + последовательность (refer=entry) + beam. rf — dict(volt_mv, harmonic,
     lag (доля 2π, по умолчанию 0,5 — выше критической энергии синхронная фаза у elegant/MAD-X))."""
-    E_gev = float(energy_mev or getattr(ring, "design_mev", 6000.0)) / 1e3
+    pc_mev = float(energy_mev or getattr(ring, "design_mev", 6000.0))   # опорная — p0c (как ядро): MAD-X pc=
+    E_gev = pc_mev / 1e3
     lines = ["! SynchrotronSim → MAD-X (synchrotronsim.exchange.to_madx)", "option, -echo, -info, warn;",
-             f"beam, particle=electron, energy={E_gev!r};"]
+             f"beam, particle=electron, pc={E_gev!r};"]
     seq_items = []
     s = 0.0
     has_bb = False
@@ -314,7 +317,7 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
             n = max(1, int(e.get("nsl", 1))) if e["L"] else 1
             parts = []
             if p["K"] and p["prof"] == 0 and not p["sz"]:
-                q = p["K"] / bb_unit_K(E_gev * 1e3) / n                 # заряд встречной частицы при npart = BB_NPART
+                q = p["K"] / bb_unit_K(pc_mev) / n                      # заряд встречной частицы при npart = BB_NPART
                 parts.append(("BB", f"beambeam, sigx={p['sx']!r}, sigy={p['sy']!r}, xma={p['x0']!r}, "
                                     f"yma={p['y0']!r}, charge={q!r}, bbshape=1, bbdir=-1"))
                 has_bb = True
@@ -411,9 +414,9 @@ def write_openpmd(path, states, energy_mev, charge_c=None, s=0.0, species="elect
     import h5py
     st = np.asarray(states, float)
     n = len(st)
-    E = float(energy_mev) * 1e6
     m = ME_MEV * 1e6
-    p0 = math.sqrt(E * E - m * m)                                      # эВ/c
+    p0 = float(energy_mev) * 1e6                                       # эВ/c — опорная p0c (как ядро)
+    E = math.sqrt(p0 * p0 + m * m)
     P = p0 * (1.0 + st[:, 5])
     px, py = st[:, 1] * p0, st[:, 3] * p0
     pz = np.sqrt(np.maximum(P * P - px * px - py * py, 0.0))
@@ -455,7 +458,7 @@ def read_openpmd(path, energy_mev=None, species="electron"):
         meta = {k: (v.item() if hasattr(v, "item") else v) for k, v in g.attrs.items()}
         w = g["weight"][()]
         status = g["particleStatus"][()] if "particleStatus" in g else np.ones(len(x), np.int32)
-    p0 = float(meta["reference_pc_eV"]) if energy_mev is None else math.sqrt((energy_mev * 1e6) ** 2 - (ME_MEV * 1e6) ** 2)
+    p0 = float(meta["reference_pc_eV"]) if energy_mev is None else float(energy_mev) * 1e6   # опорная — p0c
     E = math.sqrt(p0 * p0 + (ME_MEV * 1e6) ** 2)
     P = np.sqrt(px * px + py * py + pz * pz)
     st = np.column_stack([x, px / p0, y, py / p0, t * (p0 / E) * C_LIGHT, P / p0 - 1.0])

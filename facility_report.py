@@ -73,9 +73,9 @@ def _ring(inf, nsl=40, order=4, rf=False, ws=None, timeout=None):
 def geometry(ring, inf):
     """Паспортные величины машины из геометрии и энергии."""
     C = ring.circumference
-    E_gev = inf["energy_mev"] / 1000.0
-    gamma = inf["energy_mev"] / MC2_MEV
-    brho = math.sqrt(inf["energy_mev"] ** 2 - MC2_MEV ** 2) / 1000.0 / C_LIGHT * 1e9  # p[GeV]/c → Тл·м
+    from synchrotronsim import energy as en                # energy_mev паспорта — p0c (как ядро)
+    gamma = en.gamma(inf["energy_mev"])
+    brho = en.brho(inf["energy_mev"])                     # Тл·м
     T0 = C / C_LIGHT
     f0 = 1.0 / T0
     volt, harm = inf["rf"]

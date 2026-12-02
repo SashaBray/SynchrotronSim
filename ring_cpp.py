@@ -775,15 +775,15 @@ class CppRing:
         return out if j is None else out[int(j)]
 
     def set_energy(self, mev):
-        """Опорная энергия на ходу, МэВ (подъём энергии — synchrotronsim.ramp): СИ изгибов, удар ВЧ, β(δ) часов и
+        """Опорная энергия на ходу — импульс p0c, МэВ, как у ядра (synchrotronsim.energy; подъём энергии —
+        synchrotronsim.ramp): СИ изгибов, удар ВЧ, β(δ) часов и
         кикеров следуют E; поля магнитов нормированы на опорную жёсткость (идеальное слежение — рассогласование
         задаётся возмущениями). Кик-карты ИД (поле постоянно) пересчитываются на новую жёсткость: K/(Bρ)² и K1/Bρ.
         Переживает RESET и копии. Возврат self."""
         mev = float(mev)
-        if not mev > MC2_MEV:
-            raise ValueError("set_energy: энергия должна быть больше mc² электрона")
-        p_old = math.sqrt(self.design_mev ** 2 - MC2_MEV ** 2)
-        p_new = math.sqrt(mev * mev - MC2_MEV ** 2)
+        if not mev > 0.0:
+            raise ValueError("set_energy: опорный импульс p0c (МэВ) должен быть > 0")
+        p_old, p_new = float(self.design_mev), mev
         self._be.energy(mev)
         self.design_mev = mev
         if self._kmaps:

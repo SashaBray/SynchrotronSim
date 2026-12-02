@@ -311,7 +311,7 @@ struct RingModel {
     // суррогатной жёсткости) ⇒ магниты «идеально следуют» энергии; рассогласование — возмущениями. Живёт в cfg ⇒
     // переживает RESET (сервер пересобирает на cfg.design_mev; модуль после отката к снимку — refreshRadiation).
     void setEnergy(double mev) {
-        if (!(mev > MC2_MEV)) throw std::runtime_error("ENERGY: энергия должна быть больше mc² электрона");
+        if (!(mev > 0.0)) throw std::runtime_error("ENERGY: опорный импульс p0c (МэВ) должен быть > 0");
         cfg.design_mev = mev;
         refreshRadiation();
     }

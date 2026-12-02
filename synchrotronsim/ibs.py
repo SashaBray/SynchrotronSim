@@ -64,9 +64,9 @@ def _avg(opt, v):
 
 
 def _beam_consts(energy_mev):
-    g = energy_mev / ME_MEV
-    b = math.sqrt(1.0 - 1.0 / (g * g))
-    return g, b
+    """(γ, β); energy_mev — опорная энергия в смысле ядра (p0c)."""
+    from .energy import gamma, beta
+    return gamma(energy_mev), beta(energy_mev)
 
 
 def _phi_H(beta, alpha, eta, etap):

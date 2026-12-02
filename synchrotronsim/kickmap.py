@@ -29,8 +29,8 @@ ME_MEV = 0.51099895069
 
 
 def brho(energy_mev):
-    pc = math.sqrt(energy_mev ** 2 - ME_MEV ** 2) * 1e6                  # эВ
-    return pc / C_LIGHT
+    """Bρ, Т·м; energy_mev — опорная энергия в смысле ядра, p0c (synchrotronsim.energy)."""
+    return float(energy_mev) * 1e6 / C_LIGHT
 
 
 class KickMap:

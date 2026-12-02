@@ -389,8 +389,10 @@ def radiation_integrals(ring, nodes=8):
         i4y = float(np.sum(f4[ye])) - float(np.sum(e4[e_y]))
         i5y = float(np.sum(w * np.abs(h) ** 3 * Hy))
         coupled = bool(np.any(np.abs(np.sin(2.0 * psi_n)) > 1e-9))
-    E_gev = ring.design_mev / 1e3
-    gamma = ring.design_mev / MC2_MEV
+    from synchrotronsim import energy as en             # design_mev — p0c (как ядро)
+    E_tot = en.total_energy(ring.design_mev)
+    E_gev = E_tot / 1e3
+    gamma = en.gamma(ring.design_mev)
     u0 = C_GAMMA * E_gev ** 4 * I[1] / (2 * math.pi) * 1e3          # МэВ
     jx = 1.0 - I[3] / I[1]; jy = 1.0 - i4y / I[1]; js = 2.0 + (I[3] + i4y) / I[1]
     if coupled:                                         # раздельные плоскости связанной машины не определены
@@ -401,8 +403,8 @@ def radiation_integrals(ring, nodes=8):
     out = dict(zip(("I1", "I2", "I3", "I4", "I5"), I))
     out.update(I4y=i4y, I5y=i5y, coupled_bends=coupled)
     out.update(U0=u0, Jx=jx, Jy=jy, Jdelta=js,
-               taux=2 * ring.design_mev * t0 / (jx * u0), tauy=2 * ring.design_mev * t0 / (jy * u0),
-               taudelta=2 * ring.design_mev * t0 / (js * u0),
+               taux=2 * E_tot * t0 / (jx * u0), tauy=2 * E_tot * t0 / (jy * u0),
+               taudelta=2 * E_tot * t0 / (js * u0),
                ex0=C_Q * gamma ** 2 * I[4] / (jx * I[1]),
                ey0=C_Q * gamma ** 2 * i5y / (jy * I[1]),
                Sdelta0=math.sqrt(C_Q * gamma ** 2 * I[2] / (js * I[1])),
@@ -414,7 +416,7 @@ def radiation_integrals(ring, nodes=8):
             out.update(Qs=float("nan"), phi_s=float("nan"), Sz0=float("nan"), rf_below_U0=True)
             return out                                              #   синхронной фазы и сепаратрисы нет
         phi_s = math.pi - math.asin(u0 / volt)                      # выше перехода: синхронная фаза тупая
-        qs = math.sqrt(harm * out["alphac"] * volt * abs(math.cos(phi_s)) / (2 * math.pi * ring.design_mev))
+        qs = math.sqrt(harm * out["alphac"] * volt * abs(math.cos(phi_s)) / (2 * math.pi * en.beta2E(ring.design_mev)))
         out.update(Qs=qs, phi_s=math.degrees(phi_s),
                    Sz0=out["alphac"] * ring.circumference * out["Sdelta0"] / (2 * math.pi * qs))
     return out

@@ -34,9 +34,8 @@ def _design_gamma(mev=None):
     """Приведённая энергия ПРОЕКТНОГО пучка (для SR). СИЛА: 6 ГэВ ⇒ γ≈11742. Env SS_DESIGN_MEV перекрывает.
     mev — явная энергия установки: env читается только при СБОРКЕ кольца, а расчёты после неё (диффузия
     квантового излучения) должны брать энергию у самого кольца."""
-    if mev:
-        return float(mev) / _MC2_MEV
-    return float(os.environ.get("SS_DESIGN_MEV", "") or 6000.0) / _MC2_MEV
+    p = float(mev) if mev else float(os.environ.get("SS_DESIGN_MEV", "") or 6000.0)   # опорная — p0c (как ядро)
+    return math.sqrt(p * p + _MC2_MEV * _MC2_MEV) / _MC2_MEV
 
 
 _ISR_RNG = np.random.default_rng(int(os.environ.get("SS_ISR_SEED", "") or 12345))  # ГСЧ квантового возбуждения

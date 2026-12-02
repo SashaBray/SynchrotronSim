@@ -6316,7 +6316,8 @@ class TestCavityAndTargets(unittest.TestCase):
         self.assertTrue(inside(b, [b["phis_deg"]], [0.0])[0])
         self.assertFalse(inside(b, [b["phis_deg"]], [1.01 * b["delta_max"]])[0])
         self.assertFalse(inside(b, [b["phiu_deg"] - 5.0], [0.0])[0])
-        nus = math.sqrt(-1296 * b["eta"] * 8.0 * math.cos(math.radians(b["phis_deg"])) / (2 * math.pi * 6000.0))
+        Eb = 6000.0 ** 2 / math.sqrt(6000.0 ** 2 + 0.51099895069 ** 2)          # β²E: опорная 6000 — p0c (как ядро)
+        nus = math.sqrt(-1296 * b["eta"] * 8.0 * math.cos(math.radians(b["phis_deg"])) / (2 * math.pi * Eb))
         self.assertAlmostEqual(b["nus"], nus, places=14)
         b2 = bucket(8.0, 2.6, 6000.0, 1296, 5.12e-5, 165.0, 499.654e6 + 500.0, 499.654e6)
         self.assertAlmostEqual(b2["delta_s"], -(500.0 / (499.654e6 + 500.0)) / b2["eta"], places=12)   # Δf → δs
@@ -9117,7 +9118,8 @@ class TestKickMap(unittest.TestCase):
             st = np.random.default_rng(2).normal(0, [1.5e-3, 1e-5, 8e-4, 1e-5, 0.0, 1e-3], (50, 6))
             for ns in (1, 5):
                 ref = kmp.apply(st, back, 6000.0, length=km.L, nslice=ns)
-                lat = at.Lattice([at.InsertionDeviceKickMap("ID", ns, p, 6.0)], energy=6e9)
+                Et = math.sqrt(6000.0 ** 2 + 0.51099895069 ** 2)          # у pyAT Energy — полная, у ядра — p0c
+                lat = at.Lattice([at.InsertionDeviceKickMap("ID", ns, p, Et / 1e3)], energy=Et * 1e6)
                 lat.disable_6d()
                 pa = np.asfortranarray(np.vstack([st[:, 0], st[:, 1], st[:, 2], st[:, 3], st[:, 5], st[:, 4]]))
                 o = lat.track(pa, nturns=1)[0][:, :, 0, -1]

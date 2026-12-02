@@ -32,6 +32,11 @@ import numpy as np
 
 A_E = 0.00115965218059                 # аномальный магнитный момент электрона (CODATA 2018)
 ME_MEV = 0.51099895069
+
+
+def _gam(pc_mev):
+    from .energy import gamma
+    return gamma(pc_mev)
 R_E = 2.8179403262e-15
 HBAR = 1.054571817e-34
 M_E = 9.1093837015e-31
@@ -40,12 +45,15 @@ P_ST = 8 / (5 * math.sqrt(3))
 
 
 def agamma(E_mev):
-    return A_E * E_mev / ME_MEV
+    """aγ; E_mev — опорная энергия в смысле ядра (p0c)."""
+    from .energy import gamma
+    return A_E * gamma(E_mev)
 
 
 def energy_of_spin_tune(nu):
-    """Энергия (МэВ) по спиновому тюну плоского кольца ν = aγ."""
-    return nu / A_E * ME_MEV
+    """Опорная энергия (p0c, МэВ) по спиновому тюну плоского кольца ν = aγ."""
+    g = nu / A_E
+    return ME_MEV * math.sqrt(g * g - 1.0)
 
 
 # ---------------------------------------------------------------- геометрия
@@ -183,8 +191,8 @@ class SpinRing:
         V = np.concatenate([_velocity(z0, ax0, u0, v0)[:, None, :], _velocity(rows, self.ax, self.u, self.v)], axis=1)
         dd = np.concatenate([z0[:, None, 5], rows[..., 5]], axis=1)
         g = 0.5 * (dd[:, :-1] + dd[:, 1:])                               # δ на элементе
-        ag = self.ag * (1.0 + g)                                          # aγ частицы
-        a_gm1 = A_E * ((self.E / ME_MEV) * (1.0 + g) - 1.0)               # a(γ − 1)
+        ag = A_E * _gam(self.E * (1.0 + g))                               # aγ частицы
+        a_gm1 = A_E * (_gam(self.E * (1.0 + g)) - 1.0)                     # a(γ − 1), γ частицы по p0c(1+δ)
         rot = element_rotations(V[:, :-1], V[:, 1:], self.s_mid[None], ag, a_gm1)
         out = np.empty((n, self.n_rows, S.shape[1], 3)) if path else None
         for j in range(self.n_rows):
@@ -221,8 +229,8 @@ class SpinRing:
             V = np.concatenate([_velocity(Z0, ax0, u0, v0)[:, :, None], _velocity(B, self.ax, self.u, self.v)], axis=2)
             dd = np.concatenate([Z0[..., None, 5], B[..., 5]], axis=2)
             gd = 0.5 * (dd[..., :-1] + dd[..., 1:])
-            rot = element_rotations(V[..., :-1, :], V[..., 1:, :], self.s_mid, self.ag * (1.0 + gd),
-                                    A_E * ((self.E / ME_MEV) * (1.0 + gd) - 1.0))
+            rot = element_rotations(V[..., :-1, :], V[..., 1:, :], self.s_mid, A_E * _gam(self.E * (1.0 + gd)),
+                                    A_E * (_gam(self.E * (1.0 + gd)) - 1.0))
             q1 = _quat(rot[0], rot[1], rot[2]); q2 = _quat(rot[3], rot[4], rot[5])
             Q = _qreduce(np.stack([q1, q2], axis=-2).reshape(q1.shape[:-2] + (-1, 4)))   # (g, T, 4) за оборот
             S = S0[a:b].copy()
@@ -326,7 +334,7 @@ class SpinRing:
         d2 = np.einsum("ij,ij->i", d_mid, d_mid)
         num = np.sum(w * np.einsum("ij,ij->i", b, n_mid - d_mid))
         den = np.sum(w * (1 - 2.0 / 9.0 * ns ** 2 + 11.0 / 18.0 * d2))
-        g5 = (self.E / ME_MEV) ** 5
+        g5 = _gam(self.E) ** 5
         I3 = float(np.sum(w))
         rate_st = C_ST * g5 * I3 / self.C
         rate_dk = C_ST * g5 * den / self.C

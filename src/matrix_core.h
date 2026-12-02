@@ -452,7 +452,7 @@ struct Element {
     void setRadiation(double design_mev, bool sr, bool isr) {
         rad_coef = 0.0; isr_coef = 0.0; design_mev_ = design_mev;
         if (sector && sr) {                                          // распределённое СИ (классическое)
-            double gamma = design_mev / MC2_MEV;
+            double gamma = std::sqrt(design_mev * design_mev + MC2_MEV * MC2_MEV) / MC2_MEV;   // design — p0c
             rad_coef = RAD_K * gamma * gamma * gamma / (rho0 * rho0);
             if (isr) isr_coef = ISR_K * pow_2p5(gamma) / pow_1p5(std::fabs(rho0));
         }

@@ -132,13 +132,14 @@ class LumpedRing:
         except Exception:                                                   # noqa: BLE001
             axx = axy = ayy = 0.0
         rf = ring.rf or {}
-        E = E if E is not None else float(ring.design_mev) * 1e6 if hasattr(ring, "design_mev") else None
+        from .energy import total_energy                   # design_mev — p0c; E здесь — полная, эВ
+        E = E if E is not None else total_energy(ring.design_mev) * 1e6 if hasattr(ring, "design_mev") else None
         if E is None:
             raise ValueError("нужна энергия E")
         V = V if V is not None else float(rf.get("volt_mv", 0.0)) * 1e6
         h = int(h if h is not None else rf.get("harmonic", 0))
         U0 = float(ri["U0"]) * 1e6                                         # МэВ → эВ
-        Ed = float(ring.design_mev) * 1e6
+        Ed = total_energy(ring.design_mev) * 1e6
         sc = (E / Ed) if E else 1.0                                         # пересчёт излучения к энергии E
         out = cls(E=E, C=float(ring.circumference), h=h, alphac=float(ri["alphac"]), U0=U0 * sc ** 4,
                   rf=[(V, 1, cls.phase_for(V, U0 * sc ** 4))] + [tuple(x) for x in rf_harmonics],

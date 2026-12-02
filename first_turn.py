@@ -757,8 +757,9 @@ def true_rf(ring, knobs, V, z0=None):
     z = np.zeros((1, 6)) if z0 is None else np.asarray(z0, float).reshape(1, 6)
     d1 = float(ring.track(z, 1)[0, 5]) - float(z[0, 5])
     knobs.on = on; knobs.apply()
+    from synchrotronsim.energy import total_energy          # design_mev — p0c: потеря — разность полных энергий
     E = float(ring.design_mev)
-    U0 = -d1 * E
+    U0 = total_energy(E) - total_energy(E * (1.0 + d1))
     phis = 180.0 - np.rad2deg(np.arcsin(U0 / V)) if abs(U0) < V else np.nan
     return U0, phis, _wrap(phis - knobs.offset)
 

@@ -34,7 +34,9 @@ def bucket(V_mv: float, U0_mev: float, E_mev: float, h: float, alphac: float, ph
     второй край сепаратрисы); delta_max — полувысота ямы (граница по импульсу от центра); delta_s — энергия
     синхронной частицы от сдвига частоты Δf = f − f0 (δs ≈ −(Δf/f)/η); nus — частота синхротронных колебаний,
     на оборот; t_s — где по t стоит синхронная частица (м); eta, gamma."""
-    gamma = E_mev / MC2_MEV
+    from .energy import gamma as _g, beta2E                 # E_mev — опорный p0c (как ядро)
+    gamma = _g(E_mev)
+    Eb = beta2E(E_mev)                                       # β²E — вместо «E» при δ = Δp/p
     eta = alphac - 1.0 / gamma ** 2
     out = {"V_mv": V_mv, "U0_mev": U0_mev, "E_mev": E_mev, "h": h, "alphac": alphac, "eta": eta, "gamma": gamma,
            "phase_deg": phase_deg, "freq_hz": freq_hz, "f0_hz": f0_hz, "df_hz": freq_hz - f0_hz,
@@ -48,7 +50,7 @@ def bucket(V_mv: float, U0_mev: float, E_mev: float, h: float, alphac: float, ph
     phis = (math.pi - math.asin(s)) if eta > 0 else math.asin(s)
     phiu = math.pi - phis
     Uu = float(_U(phiu, s))
-    k = V_mv / E_mev / (math.pi * h * eta)                  # δ² = k·(U(φu) − U(φ)) на сепаратрисе
+    k = V_mv / Eb / (math.pi * h * eta)                      # δ² = k·(U(φu) − U(φ)) на сепаратрисе
     dmax2 = k * (Uu - float(_U(phis, s)))
     # второй край ямы по фазе: U(φ2) = U(φu) по другую сторону от φs
     lo, hi = (phis, phis + 2.0 * math.pi) if phiu < phis else (phis - 2.0 * math.pi, phis)
@@ -66,7 +68,7 @@ def bucket(V_mv: float, U0_mev: float, E_mev: float, h: float, alphac: float, ph
         else:
             b = m
     phi2 = 0.5 * (a + b)
-    nus2 = -h * eta * V_mv * math.cos(phis) / (2.0 * math.pi * E_mev)
+    nus2 = -h * eta * V_mv * math.cos(phis) / (2.0 * math.pi * Eb)
     t_s = (phis - math.radians(phase_deg)) * out["c_rf"] / (2.0 * math.pi * h)
     out.update(ok=True, phis_deg=math.degrees(phis), phiu_deg=math.degrees(phiu), phi2_deg=math.degrees(phi2),
                delta_max=math.sqrt(max(dmax2, 0.0)), nus=math.sqrt(nus2) if nus2 > 0 else float("nan"), t_s=t_s,

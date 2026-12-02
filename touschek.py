@@ -50,7 +50,8 @@ def J_integral(tm, B1, B2, epsrel=1e-7):
 
 def beam(energy_mev, ex, ey, sigma_p, sigma_s, n_particles):
     """Параметры пучка для формулы: энергия [МэВ], эмиттансы [м], энергоразброс, длина сгустка [м], частиц."""
-    g = energy_mev / ME_MEV
+    from synchrotronsim.energy import gamma                # energy_mev — p0c (как ядро)
+    g = gamma(energy_mev)
     bg2 = g * g - 1.0
     return dict(gamma=g, beta2=bg2 / (g * g), bg2=bg2, ex=float(ex), ey=float(ey), sp=float(sigma_p),
                 ss=float(sigma_s), N=float(n_particles))
@@ -99,7 +100,8 @@ def rf_acceptance(volt_mv, U0_mev, alphac, harmonic, energy_mev):
     q = volt_mv / U0_mev
     if q <= 1:
         return 0.0
-    return math.sqrt(2 * U0_mev / (math.pi * abs(alphac) * harmonic * energy_mev)
+    from synchrotronsim.energy import beta2E
+    return math.sqrt(2 * U0_mev / (math.pi * abs(alphac) * harmonic * beta2E(energy_mev))
                      * (math.sqrt(q * q - 1) - math.acos(1.0 / q)))
 
 

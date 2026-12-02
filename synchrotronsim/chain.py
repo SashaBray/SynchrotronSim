@@ -122,8 +122,7 @@ class Source:
         Z = np.asarray(Z, float)
         Z[np.asarray(meta["status"]) != 1] = np.nan
         if energy_mev is None:
-            pc = float(meta["reference_pc_eV"]) / 1e6
-            E = math.sqrt(pc * pc + rp.MC2_MEV ** 2)
+            E = float(meta["reference_pc_eV"]) / 1e6            # опорная энергия — p0c (как ядро)
         else:
             E = float(energy_mev)
         q = float(np.sum(meta["weight"])) * 1.602176634e-19 * 1e9

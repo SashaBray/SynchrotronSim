@@ -413,16 +413,21 @@ class TestMatrixCoreRing(unittest.TestCase):
         r = self._ring26(radiation="mean", kickers=K)
         r0 = self._ring26(radiation="mean")
         one = r.track(st, TURNS)[0]
-        w = float(np.max(np.abs(cli - one)))
+        # Пол округления: два пути сборки стыков в глобальных координатах расходятся на ulp, к 3-му обороту — до
+        # ~1e-12 по x и до десятка ulp абсолютного пути (координата 4 — τ = путь − n·C; как в ISR-тесте) ⇒ τ — к длине пути.
+        tr = [0, 1, 2, 3, 5]
+        w = float(np.max(np.abs(cli[tr] - one[tr])))
+        wt = float(abs(cli[4] - one[4]) / (TURNS * float(_C)))         # τ = путь − n·C: ulp от пути
         eff = float(np.max(np.abs(one[:4] - r0.track(st, TURNS)[0][:4])))
-        self.assertLess(w, 1e-12, f"кикер: --track vs сервер кольца {w:.2e}")
+        self.assertLess(w, 1e-11, f"кикер: --track vs сервер кольца {w:.2e}")
+        self.assertLess(wt, 1e-14, f"кикер: --track vs сервер кольца, путь (отн.) {wt:.2e}")
         self.assertGreater(eff, 1e-7, "удар кикера не виден")
         a = r.track(st, 1)                                       # оборот 0, затем обороты 1–2 с turn0 = 1
         b = r.track(a, TURNS - 1, turn0=1)[0]
         wc = float(np.max(np.abs(b - one)))
         self.assertLess(wc, 1e-12, f"продолжение с turn0: {wc:.2e}")
-        print(f"  [СИЛА-26, кикер s={0.5 * (s_out[j] + s_in[j + 1]):.3f} м, оборот 1] --track vs CppRing: {w:.2e}; "
-              f"удар {eff:.2e}; продолжение с turn0 {wc:.2e}")
+        print(f"  [СИЛА-26, кикер s={0.5 * (s_out[j] + s_in[j + 1]):.3f} м, оборот 1] --track vs CppRing: {w:.2e} "
+              f"(путь отн. {wt:.2e}); удар {eff:.2e}; продолжение с turn0 {wc:.2e}")
 
 
     def test_waveform_exciters_track_python_server(self):

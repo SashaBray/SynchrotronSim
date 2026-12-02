@@ -396,8 +396,7 @@ UND_HARD_EDGE = 8.0 / math.pi ** 2       # L'/(λ_u/2): полюс-эквива�
 def undulator_poles(period, n_periods, B0, energy_mev):
     """Углы 2N полюсов (знакопеременные; концевые решены на замыкание I1 = Σθ = 0, I2 = Σiθ = 0), длина полюса L',
     промежуток, θ_full = B0·λ_u/(π·Bρ) = 2K/γ — модель undulators/build_undulator_lte.py (как ондуляторы БД)."""
-    mc2 = 0.51099895069
-    brho = math.sqrt(float(energy_mev) ** 2 - mc2 ** 2) / 299.792458        # Т·м
+    brho = float(energy_mev) / 299.792458                                   # Т·м; energy_mev — p0c (как ядро)
     ell = float(period) / 2.0
     th = float(B0) * float(period) / (math.pi * brho)
     M = 2 * int(n_periods)

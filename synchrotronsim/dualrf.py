@@ -57,7 +57,9 @@ class DoubleRF:
                  current_a=0.0, nb=None, phi1=None):
         self.E, self.U0, self.alphac, self.C, self.h = float(E_mev), float(U0_mev), float(alphac), float(circumference), float(h)
         self.V1, self.sd = float(V1_mv), float(sigma_delta)
-        g = self.E / ME_MEV
+        from .energy import gamma, beta2E                    # E_mev — опорный p0c (как ядро)
+        g = gamma(self.E)
+        self.Eb = beta2E(self.E)                             # β²E — вместо «E» при δ = Δp/p
         self.eta = self.alphac - 1.0 / (g * g)
         self.T0 = self.C / C_LIGHT
         self.frf = self.h / self.T0
@@ -146,7 +148,7 @@ class DoubleRF:
 
     def _profile(self, t, V, kT):
         dt = t[1] - t[0]
-        Phi = -np.concatenate([[0.0], np.cumsum(0.5 * (V[1:] + V[:-1]) - self.U0) * dt]) / self.E
+        Phi = -np.concatenate([[0.0], np.cumsum(0.5 * (V[1:] + V[:-1]) - self.U0) * dt]) / self.Eb
         Phi -= Phi[np.argmin(np.abs(t))]
         m, _ = self._bucket_mask(t, Phi)
         w = np.where(m, np.exp(-(Phi - Phi[m].min()) / kT), 0.0)
@@ -227,7 +229,7 @@ class DoubleRF:
         dt = t[1] - t[0]
         kT = self.eta * self.T0 * self.sd ** 2
         cos1 = math.cos(math.pi - math.asin(self.U0 / self.V1))
-        nus = math.sqrt(self.h * self.eta * self.V1 * abs(cos1) / (2 * math.pi * self.E))
+        nus = math.sqrt(self.h * self.eta * self.V1 * abs(cos1) / (2 * math.pi * self.Eb))
         sig0 = self.eta * self.T0 * self.sd / (2 * math.pi * nus)
         rho = np.exp(-0.5 * (t / sig0) ** 2); rho /= np.sum(rho) * dt
         Vp = np.zeros_like(t); info = []

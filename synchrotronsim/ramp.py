@@ -14,8 +14,9 @@
 phase="follow" программа ведёт фазу так, что синхронная частица остаётся на t = 0 (как LLRF с программой фазы);
 число — фиксированная фаза, пучок сам уходит на свою синхронную фазу. Время оборота — длина ВЧ-часов C_RF/c
 (частота ВЧ постоянна, как у электронных бустеров; у 450 МэВ 1 − β = 6·10⁻⁷ — это равновесный сдвиг δ, физика).
-Опорная величина ядра design_mev — по определению ядра p0·c (β(δ) = pc/√(pc² + m²)); r = E_k/E_{k+1} в его
-нормировке. От полной энергии отличается на m²/2E² (6·10⁻⁷ при 450 МэВ).
+Опорная величина ядра design_mev — по определению ядра p0·c (β(δ) = pc/√(pc² + m²)); программа E(t) — та же
+величина (p0c), r = E_k/E_{k+1} в её нормировке. Где формулам нужна полная энергия, γ или β²E (вместо «E» при δ) —
+synchrotronsim.energy; энергия на прирост за оборот — E_tot(p_{k+1}) − E_tot(p_k) (≈ β·Δp).
 
 Огибающая (envelope) — уравнения вторых моментов при медленном (по сравнению с синхротронным периодом) подъёме:
     dε_x/dt = −(2/τ_x + ṗ/p)·ε_x + 2ε_x,eq(E)/τ_x          (то же для y с ε_y,eq = κ·ε_x,eq)
@@ -38,6 +39,8 @@ update_every оборотов (apply_perturb: транзитные возмущ�
 import math
 
 import numpy as np
+
+from . import energy as _en
 
 MC2_MEV = 0.51099895069
 C_LIGHT = 299792458.0
@@ -143,32 +146,32 @@ class RingScaling:
         return cls([ri[f"I{k}"] for k in range(1, 6)], ri["alphac"], ring.circumference, h, T0, eps_y_ratio)
 
     def eta(self, E):
-        g = np.asarray(E, float) / MC2_MEV
+        g = _en.gamma(E)
         return self.alphac - 1.0 / (g * g)
 
     def U0(self, E):
-        """Потеря энергии за оборот, МэВ."""
-        return C_GAMMA * (np.asarray(E, float) / 1e3) ** 4 * self.I2 / (2 * math.pi) * 1e3
+        """Потеря энергии за оборот, МэВ (E — опорный p0c; излучение ∝ E_tot⁴)."""
+        return C_GAMMA * (_en.total_energy(E) / 1e3) ** 4 * self.I2 / (2 * math.pi) * 1e3
 
     def taus(self, E):
         """(τ_x, τ_y, τ_δ), с — затухание амплитуд от излучения."""
-        E = np.asarray(E, float)
+        Et = _en.total_energy(E)
         u = self.U0(E)
-        return (2 * E * self.T0 / (self.Jx * u), 2 * E * self.T0 / (self.Jy * u), 2 * E * self.T0 / (self.Jd * u))
+        return (2 * Et * self.T0 / (self.Jx * u), 2 * Et * self.T0 / (self.Jy * u), 2 * Et * self.T0 / (self.Jd * u))
 
     def eps_x_eq(self, E):
-        g = np.asarray(E, float) / MC2_MEV
+        g = _en.gamma(E)
         return C_Q * g * g * self.I5 / (self.Jx * self.I2)
 
     def sigma_delta_eq(self, E):
-        g = np.asarray(E, float) / MC2_MEV
+        g = _en.gamma(E)
         return np.sqrt(C_Q * g * g * self.I3 / (self.Jd * self.I2))
 
     def nu_s(self, E, V, U):
         """Синхротронная частота (малые амплитуды): √(h·η·√(V² − U²)/(2πE)); V, U в МэВ (МВ·e)."""
         E = np.asarray(E, float)
         return np.sqrt(self.h * self.eta(E) * np.sqrt(np.maximum(np.asarray(V) ** 2 - np.asarray(U) ** 2, 0.0))
-                       / (2 * math.pi * E))
+                       / (2 * math.pi * _en.beta2E(E)))
 
     def delta_max(self, E, V, U):
         """Полувысота сепаратрисы по δ; NaN, если V ≤ U (ускорение невозможно)."""
@@ -176,13 +179,13 @@ class RingScaling:
         with np.errstate(invalid="ignore", divide="ignore"):
             q = V / U
             F = np.sqrt(q * q - 1.0) - np.arccos(1.0 / q)
-            d2 = 2 * U / (math.pi * self.h * self.eta(E) * E) * F
+            d2 = 2 * U / (math.pi * self.h * self.eta(E) * _en.beta2E(E)) * F
         return np.where(q > 1.0, np.sqrt(np.maximum(d2, 0.0)), np.nan)
 
     def volt_for_acceptance(self, E, U, delta):
         """Напряжение (МВ), при котором полувысота сепаратрисы = delta."""
         from scipy.optimize import brentq
-        need = float(delta) ** 2 * math.pi * self.h * float(self.eta(E)) * float(E) / (2 * float(U))
+        need = float(delta) ** 2 * math.pi * self.h * float(self.eta(E)) * float(_en.beta2E(E)) / (2 * float(U))
         q = brentq(lambda q: math.sqrt(q * q - 1.0) - math.acos(1.0 / q) - need, 1.0 + 1e-15, 1e9, xtol=1e-14)
         return q * float(U)
 
@@ -233,7 +236,7 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
     def state(t):
         E = float(program(t)); Ed = float(program.rate(t))
         u0 = float(scal.U0(E)) if radiation else 0.0
-        U = u0 + Ed * T0
+        U = u0 + float(_en.beta(E)) * Ed * T0               # dE_tot/dt = β·d(p0c)/dt
         V = rf.volt(t, E, U, scal)
         return E, Ed, u0, U, V
 
@@ -277,7 +280,7 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
         dt = tb - ta
         E, Ed, u0, U, V = state(0.5 * (ta + tb))
         tx, ty, td = taus(E)
-        pdot = Ed * E / float(momentum(E)) ** 2                 # ṗ/p = (E/p²)·Ė
+        pdot = Ed / E                                           # ṗ/p (программа — p0c)
         exq = float(scal.eps_x_eq(E))
         for name, tau, eq in (("x", tx, exq), ("y", ty, scal.eps_y_ratio * exq)):
             a = 2.0 / tau + pdot
@@ -378,7 +381,7 @@ def perturbation(strengths, E, Ed, mistrack=(), eddy=None):
             if k3:
                 dk3[j] = dk3.get(j, 0.0) + k3 * r
     if eddy is not None:
-        pdot = Ed * E / float(momentum(E)) ** 2
+        pdot = Ed / E                                           # ṗ/p (программа — p0c)
         b2 = eddy.b2(pdot)
         js = eddy.elements if eddy.elements is not None else [s[0] for s in strengths if s[7]]
         for j in js:
@@ -452,7 +455,7 @@ def track_ramp(ring, program, Z, rf=None, t_start=0.0, n_turns=None, turn0=0, re
             tm = t + 0.5 * update_every * T
             ring.apply_perturb(**perturbation(strengths, float(program(tm)), float(program.rate(tm)), mistrack, eddy))
         if rf is not None:
-            U = (float(scal.U0(E)) if ring.sr else 0.0) + (En - E)
+            U = (float(scal.U0(E)) if ring.sr else 0.0) + (_en.total_energy(En) - _en.total_energy(E))
             V = rf.volt(t, E, U, scal)
             ph = rf.phase_deg(V, U)
             ring.set_rf(volt_mv=V, phase_deg=ph)
