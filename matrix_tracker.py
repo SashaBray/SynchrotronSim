@@ -30,15 +30,51 @@ _RAD_K = 2.0 / 3.0 * _R_E                     # классич.: rad_coef = (2/3
 _ISR_K = _R_E * math.sqrt(55.0 / (24.0 * math.sqrt(3.0)) * 137.0359895)  # квант.: isr ∝ γ^2.5/|ρ|^1.5
 
 
-def _design_gamma(mev=None):
+def _design_gamma(mev=None, mass_mev=None):
     """Приведённая энергия ПРОЕКТНОГО пучка (для SR). СИЛА: 6 ГэВ ⇒ γ≈11742. Env SS_DESIGN_MEV перекрывает.
     mev — явная энергия установки: env читается только при СБОРКЕ кольца, а расчёты после неё (диффузия
     квантового излучения) должны брать энергию у самого кольца."""
     p = float(mev) if mev else float(os.environ.get("SS_DESIGN_MEV", "") or 6000.0)   # опорная — p0c (как ядро)
-    return math.sqrt(p * p + _MC2_MEV * _MC2_MEV) / _MC2_MEV
+    m = _MC2_MEV if mass_mev is None else float(mass_mev)                   # частица (по умолчанию электрон)
+    return math.sqrt(p * p + m * m) / m
+
+
+def _env_particle():
+    """Частица пучка для коэффициентов СИ при СБОРКЕ магнитов (как SS_DESIGN_MEV): env SS_PARTICLE_MASS (МэВ) и
+    SS_PARTICLE_CHARGE (e, со знаком). (None, −1) — электрон/позитрон (масса m_e и |q| = 1) или env пусты: формулы
+    прежние бит в бит."""
+    sm = (os.environ.get("SS_PARTICLE_MASS", "") or "").strip()
+    sq = (os.environ.get("SS_PARTICLE_CHARGE", "") or "").strip()
+    m = float(sm) if sm else _MC2_MEV
+    q = float(sq) if sq else -1.0
+    if m == _MC2_MEV and abs(q) == 1.0:
+        return None, q
+    return m, q
 
 
 _ISR_RNG = np.random.default_rng(int(os.environ.get("SS_ISR_SEED", "") or 12345))  # ГСЧ квантового возбуждения
+
+
+def _rad_particle(g):
+    """Частица опыта из строки radiation_params (g(столбец) → текст): particle — имя пресета synchrotronsim.particles
+    («proton», «e+», …) или JSON {name, mass_mev, charge}; particle_mass_mev / particle_charge — поверх (или без
+    имени: масса/заряд, недостающее — электронное). Все пусты или электрон — None (прежняя арифметика)."""
+    nm, pm, pq = g("particle"), g("particle_mass_mev"), g("particle_charge")
+    if not (nm or pm or pq):
+        return None
+    import json
+    from synchrotronsim import particles as _pt
+    base = _pt.get(json.loads(nm) if nm.startswith("{") else nm) if nm else _pt.ELECTRON
+    if pm or pq:                                          # масса/заряд явно — своя частица на основе пресета
+        d = dict(base.as_dict(), mass_mev=float(pm) if pm else base.mass_mev,
+                 charge=float(pq) if pq else base.charge)
+        if not nm:                                        # без имени — только масса и заряд (как прежде)
+            d.update(name="custom", anomaly=0.0, spin=0.5)
+        base = _pt.get(d)
+    if base.mass_mev == _MC2_MEV and base.charge == -1.0:
+        return None
+    from synchrotronsim.model import particle_json
+    return particle_json(base) or "electron"
 
 
 def load_radiation(exp_id):
@@ -47,7 +83,9 @@ def load_radiation(exp_id):
     ПРАВИЛО (трекер проверяет ПЕРЕД запуском): нет строки для опыта → возврат None = синхротронное
     излучение НЕ учитывается. Строка есть → dict(design_mev, isr, rf, rf_ideal_energy_mev, rf_voltage_mv,
     rf_harmonic, rf_phase_deg, rf_freq_hz); пустые ячейки → дефолты/None. Столбцы: exp_id; design_energy_mev;
-    isr(0/1); rf(none/ideal/sine); rf_ideal_energy_mev; rf_voltage_mv; rf_harmonic; rf_phase_deg; rf_freq_hz.
+    isr(0/1); rf(none/ideal/sine); rf_ideal_energy_mev; rf_voltage_mv; rf_harmonic; rf_phase_deg; rf_freq_hz;
+    [particle (имя пресета/JSON); particle_mass_mev; particle_charge] — частица опыта (пусто — электрон; ключ
+    particle словаря: None или имя/словарь для synchrotronsim.particles.get).
     Типы резонатора (rf):
       none  — ВЧ нет, δ дрейфует вниз от излучения;
       ideal — идеальный: после резонатора у частицы ЗАДАННАЯ энергия rf_ideal_energy_mev (те же единицы, что
@@ -67,6 +105,7 @@ def load_radiation(exp_id):
         if r.get("exp_id") == str(exp_id):
             g = lambda k: (r.get(k) or "").strip()
             return dict(design_mev=float(g("design_energy_mev")) if g("design_energy_mev") else 6000.0,
+                        particle=_rad_particle(g),
                         isr=g("isr") in ("1", "true", "yes"),
                         rf=g("rf") or "none",
                         rf_ideal_energy_mev=float(g("rf_ideal_energy_mev")) if g("rf_ideal_energy_mev") else None,
@@ -578,10 +617,17 @@ class Magnet:
         if self.sector:
             rho = self.Leff / self.theta0
             if os.environ.get("SS_SR", "") == "1":             # распределённое SR включено
-                gam = _design_gamma(); rho0 = -self.Leff / self.theta0   # ρ0>0 (конвенция elegant)
+                pm, pq = _env_particle()                       # частица (SS_PARTICLE_MASS/CHARGE; нет — электрон)
+                gam = _design_gamma(mass_mev=pm); rho0 = -self.Leff / self.theta0   # ρ0>0 (конвенция elegant)
                 self.rad_coef = _RAD_K * gam ** 3 / rho0 ** 2
+                if pm is not None:                             # r = q²·r_e·m_e/m; ×β0: потеря за время пролёта
+                    p0 = float(os.environ.get("SS_DESIGN_MEV", "") or 6000.0)   # L/βc (как ядро setRadiation)
+                    b0 = p0 / math.sqrt(p0 * p0 + pm * pm)
+                    self.rad_coef *= pq * pq * (_MC2_MEV / pm) * b0
                 if os.environ.get("SS_ISR", "") == "1":        # + квантовое возбуждение
                     self.isr_coef = _ISR_K * gam ** 2.5 / abs(rho0) ** 1.5
+                    if pm is not None:                         # √(r·ƛ) ∝ |q|·m_e/m
+                        self.isr_coef *= abs(pq) * (_MC2_MEV / pm)
             O = self.center + rho * self.uhat                  # центр кривизны дуги
             # изгиб идёт вокруг ЛОКАЛЬНОЙ вертикали vhat (при pitch/roll плоскость изгиба наклонена/повёрнута);
             # для yaw-only vhat=[0,0,1] ⇒ _rot(·,vhat,·) ≡ прежний _rotz, поведение бит-в-бит сохраняется.

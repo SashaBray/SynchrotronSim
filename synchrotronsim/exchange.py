@@ -20,15 +20,33 @@ NumIntSteps — срезы ядра у элемента (сравнение «т
 
 openPMD (стандарт 1.1 + расширение beamphysics): пучок у плоскости s — «экран»: position/{x,y,z} [м] (z = s),
 momentum/{x,y,z} [эВ/c, unitSI = e/c], time [с] (запаздывание t/(β·c) относительно опорной частицы), weight [Кл],
-particleStatus. Состояние ядра (x, px, y, py, t, δ): px = P_x/P0, δ = ΔP/P0, t — запаздывание пути, м.
+particleStatus; частица — постоянные записи mass [кг] и charge [Кл] вида (openPMD 1.1). Состояние ядра (x, px, y,
+py, t, δ): px = P_x/P0, δ = ΔP/P0, t — запаздывание пути, м.
+
+ЧАСТИЦА (synchrotronsim.particles) — частица кольца (`ring.particle`, по умолчанию электрон): pyAT —
+at.Particle(имя, rest_energy, charge) (масса и заряд ЯВНО: у пресетов pyAT 0.9 масса протона CODATA 2022, а у
+антипротона — масса мюона), Energy — полная энергия этой частицы, частота ВЧ h·β0c/C; MAD-X — beam particle, mass,
+charge, pc (частоту по harmon MAD-X считает сам, с β0). Электрон — запись прежняя (бит в бит).
 """
 import math
+import re
 
 import numpy as np
 
 C_LIGHT = 299792458.0
 E_CHARGE = 1.602176634e-19
 ME_MEV = 0.51099895069
+
+
+def _particle(ring):
+    """Частица кольца (synchrotronsim.particles) и признак «электрон» (запись прежняя)."""
+    from .particles import of_ring
+    P = of_ring(ring)
+    return P, (P.mass_mev == ME_MEV and P.charge == -1.0)
+
+
+def _beta0(pc_mev, P):
+    return pc_mev / math.sqrt(pc_mev * pc_mev + P.mass_mev * P.mass_mev)
 
 
 # ---------------------------------------------------------------- список элементов
@@ -179,7 +197,8 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
     import at
     from .energy import total_energy
     pc_mev = float(energy_mev or getattr(ring, "design_mev", 6000.0))   # опорная — p0c (как ядро)
-    E_ev = total_energy(pc_mev) * 1e6                     # у pyAT Energy — полная энергия
+    P, is_e = _particle(ring)
+    E_ev = total_energy(pc_mev, None if is_e else P) * 1e6   # у pyAT Energy — полная энергия частицы
     els = []
     pb = "ExactSectorBendPass" if exact else "BndMPoleSymplectic4Pass"
     pm = "ExactMultipolePass" if exact else "StrMPoleSymplectic4Pass"
@@ -260,7 +279,8 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
     C = float(ring.circumference)
     if rf:
         h = float(rf["harmonic"])
-        cav = at.RFCavity("RFC", 0.0, float(rf["volt_mv"]) * 1e6, h * C_LIGHT / C, int(round(h)), E_ev)
+        f_rf = h * C_LIGHT / C if is_e else h * _beta0(pc_mev, P) * C_LIGHT / C   # f = h·β0c/C (электрон — h·c/C)
+        cav = at.RFCavity("RFC", 0.0, float(rf["volt_mv"]) * 1e6, f_rf, int(round(h)), E_ev)
         els.append(cav)
     for el, e in zip([x for x in els if x.FamName != "RFC"], element_list(ring)):
         if e.get("tilt"):                                      # TILT/плоскости поворота: R1/R2 — чистый поворот
@@ -270,7 +290,12 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
             R[0, 2] = R[1, 3] = s_
             R[2, 0] = R[3, 1] = -s_
             el.R1, el.R2 = R, R.T.copy()
-    lat = at.Lattice(els, name="SynchrotronSim", energy=E_ev, periodicity=1)
+    if is_e:
+        lat = at.Lattice(els, name="SynchrotronSim", energy=E_ev, periodicity=1)
+    else:                                                      # масса и заряд — явно (имя pyAT-пресета перекрыло бы)
+        lat = at.Lattice(els, name="SynchrotronSim", energy=E_ev, periodicity=1,
+                         particle=at.Particle(f"ss_{P.name}".replace(" ", "_"), rest_energy=P.mass_mev * 1e6,
+                                              charge=float(P.charge)))
     return lat
 
 
@@ -278,19 +303,28 @@ def to_pyat(ring, energy_mev=None, exact=True, rf=None, nsl=None, radiation=Fals
 BB_NPART = 1.0e10                     # npart в beam MAD-X при экспорте линз (сила beambeam ∝ npart·charge)
 
 
-def bb_unit_K(energy_mev):
-    """K линзы от одной встречной частицы заряда +1 при npart = BB_NPART (electrons кольца): MAD-X beambeam."""
+def bb_unit_K(energy_mev, particle=None):
+    """K линзы от одной встречной частицы заряда +1 при npart = BB_NPART (частица кольца; None — электрон):
+    MAD-X beambeam."""
     from .lenses import beam_beam_K
-    return beam_beam_K(BB_NPART, energy_mev, opposing_charge=1.0)
+    if particle is None:
+        return beam_beam_K(BB_NPART, energy_mev, opposing_charge=1.0)
+    return beam_beam_K(BB_NPART, energy_mev, opposing_charge=1.0, particle=particle)
 
 
 def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
     """Текст MAD-X: определения элементов + последовательность (refer=entry) + beam. rf — dict(volt_mv, harmonic,
-    lag (доля 2π, по умолчанию 0,5 — выше критической энергии синхронная фаза у elegant/MAD-X))."""
+    lag (доля 2π; по умолчанию 0,5 — выше критической энергии, у не-электрона ниже перехода — 0)). Частица —
+    кольца (beam particle/mass/charge; электрон — прежняя строка)."""
     pc_mev = float(energy_mev or getattr(ring, "design_mev", 6000.0))   # опорная — p0c (как ядро): MAD-X pc=
     E_gev = pc_mev / 1e3
-    lines = ["! SynchrotronSim → MAD-X (synchrotronsim.exchange.to_madx)", "option, -echo, -info, warn;",
-             f"beam, particle=electron, pc={E_gev!r};"]
+    P, is_e = _particle(ring)
+    if is_e:
+        beam = f"beam, particle=electron, pc={E_gev!r};"
+    else:                                                      # масса (ГэВ) и заряд — явно, имя — пресет MAD-X или своё
+        nm = _MADX_NAME.get(P.name, re.sub(r"[^A-Za-z0-9_]", "_", P.name).lower() or "ion")
+        beam = f"beam, particle={nm}, mass={P.mass_mev / 1e3!r}, charge={float(P.charge)!r}, pc={E_gev!r};"
+    lines = ["! SynchrotronSim → MAD-X (synchrotronsim.exchange.to_madx)", "option, -echo, -info, warn;", beam]
     seq_items = []
     s = 0.0
     has_bb = False
@@ -326,7 +360,7 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
             n = max(1, int(e.get("nsl", 1))) if e["L"] else 1
             parts = []
             if p["K"] and p["prof"] == 0 and not p["sz"]:
-                q = p["K"] / bb_unit_K(pc_mev) / n                      # заряд встречной частицы при npart = BB_NPART
+                q = p["K"] / bb_unit_K(pc_mev, None if is_e else P) / n                      # заряд встречной частицы при npart = BB_NPART
                 parts.append(("BB", f"beambeam, sigx={p['sx']!r}, sigy={p['sy']!r}, xma={p['x0']!r}, "
                                     f"yma={p['y0']!r}, charge={q!r}, bbshape=1, bbdir=-1"))
                 has_bb = True
@@ -406,8 +440,11 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
         seq_items.append(f"  {nm}, at={s!r};")
         s += e["L"]
     if rf:
+        lag = rf.get("lag")
+        if lag is None:                                              # выше перехода — 0,5; ниже (η < 0) — 0
+            lag = 0.5 if is_e else (0.5 if _eta(ring, pc_mev, P) > 0.0 else 0.0)
         lines.append(f"RFC: rfcavity, l=0, volt={float(rf['volt_mv'])!r}, harmon={int(round(float(rf['harmonic'])))},"
-                     f" lag={float(rf.get('lag', 0.5))!r};")
+                     f" lag={float(lag)!r};")
         seq_items.append(f"  RFC, at={s!r};")
     if has_bb:                                                       # сила beambeam MAD-X — от npart пучка
         lines[2] = lines[2][:-1] + f", npart={BB_NPART!r};"
@@ -416,6 +453,17 @@ def to_madx(ring, energy_mev=None, rf=None, seq="SSRING"):
     lines.append("endsequence;")
     lines.append(f"use, sequence={seq};")
     return "\n".join(lines) + "\n"
+
+
+_MADX_NAME = {"electron": "electron", "positron": "positron", "proton": "proton", "antiproton": "antiproton",
+              "muon": "negmuon", "antimuon": "posmuon"}
+
+
+def _eta(ring, pc_mev, P):
+    """Коэффициент скольжения η0 = αc − 1/γ² кольца (αc — геометрический, ra.twiss)."""
+    import ring_analysis as ra
+    from .energy import slip_factor
+    return float(slip_factor(ra.twiss(ring)["alphac"], pc_mev, P))
 
 
 def madx(ring, energy_mev=None, rf=None, stdout=False):
@@ -427,20 +475,24 @@ def madx(ring, energy_mev=None, rf=None, stdout=False):
 
 
 # ---------------------------------------------------------------- openPMD
-def write_openpmd(path, states, energy_mev, charge_c=None, s=0.0, species="electron", alive=None):
+def write_openpmd(path, states, energy_mev, charge_c=None, s=0.0, species=None, alive=None, particle=None):
     """Пучок у плоскости s в openPMD (HDF5, h5py). states — (n, 6) ядра; charge_c — полный заряд (делится поровну);
-    alive — маска живых (иначе все живые)."""
+    alive — маска живых (иначе все живые); particle — частица (synchrotronsim.particles; None — электрон): её масса
+    в β0 и времени, записи mass/charge вида; species — имя вида (по умолчанию имя частицы)."""
     import h5py
+    from .particles import get as _get
+    part = _get(particle)
+    species = species or part.name
     st = np.asarray(states, float)
     n = len(st)
-    m = ME_MEV * 1e6
+    m = part.mass_mev * 1e6
     p0 = float(energy_mev) * 1e6                                       # эВ/c — опорная p0c (как ядро)
     E = math.sqrt(p0 * p0 + m * m)
     P = p0 * (1.0 + st[:, 5])
     px, py = st[:, 1] * p0, st[:, 3] * p0
     pz = np.sqrt(np.maximum(P * P - px * px - py * py, 0.0))
     beta0 = p0 / E
-    w = np.full(n, (float(charge_c) / n) if charge_c else E_CHARGE)
+    w = np.full(n, (float(charge_c) / n) if charge_c else E_CHARGE * abs(float(part.charge)))
     status = np.ones(n, np.int32) if alive is None else np.asarray(alive, np.int32)
     with h5py.File(path, "w") as f:
         f.attrs.update({"openPMD": "1.1.0", "openPMDextension": "beamphysics", "basePath": "/data/%T/",
@@ -448,7 +500,14 @@ def write_openpmd(path, states, energy_mev, charge_c=None, s=0.0, species="elect
                         "iterationFormat": "/data/%T/"})
         g = f.create_group("data/0/particles/" + species)
         g.attrs.update({"speciesType": species, "numParticles": n, "chargeUnitSI": 1.0,
-                        "totalCharge": float(np.sum(w)), "s_plane_m": float(s), "reference_pc_eV": p0})
+                        "totalCharge": float(np.sum(w)), "s_plane_m": float(s), "reference_pc_eV": p0,
+                        "particle_name": part.name, "particle_mass_eV": m, "particle_charge_e": float(part.charge),
+                        "particle_anomaly": float(part.anomaly), "particle_spin": float(part.spin)})
+        for rec, val, unit, dim in (("mass", m, E_CHARGE / C_LIGHT ** 2, (0, 1, 0, 0, 0, 0, 0)),   # эВ/c² → кг
+                                    ("charge", float(part.charge), E_CHARGE, (0, 0, 1, 1, 0, 0, 0))):   # e → Кл
+            r = g.create_group(rec)                                     # постоянная запись openPMD (value, shape)
+            r.attrs.update({"value": val, "shape": np.array([n], np.uint64), "unitSI": unit,
+                            "unitDimension": np.array(dim, float), "timeOffset": 0.0})
 
         def ds(path_, arr, unitSI, dim):
             d = g.create_dataset(path_, data=np.asarray(arr))
@@ -464,11 +523,35 @@ def write_openpmd(path, states, energy_mev, charge_c=None, s=0.0, species="elect
     return path
 
 
-def read_openpmd(path, energy_mev=None, species="electron"):
-    """Обратно в состояния ядра: (states (n, 6), meta dict). energy_mev — опорная энергия (по умолчанию из файла)."""
+def read_openpmd(path, energy_mev=None, species=None):
+    """Обратно в состояния ядра: (states (n, 6), meta dict). energy_mev — опорная энергия (по умолчанию из файла);
+    species — вид (по умолчанию electron, а нет его — единственный в файле). meta["particle"] — частица файла
+    (synchrotronsim.particles.Particle: записи mass/charge вида, без них — электрон; пресет — сам пресет)."""
     import h5py
+    from .particles import Particle, get as _get
     with h5py.File(path, "r") as f:
-        g = f["data/0/particles/" + species]
+        grp = f["data/0/particles"]
+        if species is None:
+            names = list(grp.keys())
+            species = "electron" if "electron" in names or len(names) != 1 else names[0]
+        g = grp[species]
+        P = None
+        if "mass" in g and "charge" in g:                                # частица — из постоянных записей вида
+            mk = float(g["mass"].attrs["value"]) * float(g["mass"].attrs["unitSI"])          # кг
+            qc = float(g["charge"].attrs["value"]) * float(g["charge"].attrs["unitSI"])      # Кл
+            a = g.attrs                                                  # точные числа — из атрибутов SynchrotronSim
+            nm = a.get("particle_name", species)
+            nm = nm.decode() if isinstance(nm, bytes) else str(nm)
+            P = Particle(nm, float(a.get("particle_mass_eV", mk * C_LIGHT ** 2 / E_CHARGE)) / 1e6,
+                         float(a.get("particle_charge_e", qc / E_CHARGE)), float(a.get("particle_anomaly", 0.0)),
+                         float(a.get("particle_spin", 0.5)))
+            if "particle_mass_eV" not in a:                              # файл чужого кода: масса через кг —
+                from .particles import names as _names                   # пресет с тем же зарядом и массой до 1e-8
+                for k in _names():
+                    q_ = _get(k)
+                    if q_.charge == round(P.charge, 9) and abs(P.mass_mev / q_.mass_mev - 1.0) < 1e-8:
+                        P = q_
+                        break
         x = g["position/x"][()] * g["position/x"].attrs["unitSI"]
         y = g["position/y"][()] * g["position/y"].attrs["unitSI"]
         u = g["momentum/x"].attrs["unitSI"] / (E_CHARGE / C_LIGHT)
@@ -478,8 +561,13 @@ def read_openpmd(path, energy_mev=None, species="electron"):
         w = g["weight"][()]
         status = g["particleStatus"][()] if "particleStatus" in g else np.ones(len(x), np.int32)
     p0 = float(meta["reference_pc_eV"]) if energy_mev is None else float(energy_mev) * 1e6   # опорная — p0c
-    E = math.sqrt(p0 * p0 + (ME_MEV * 1e6) ** 2)
-    P = np.sqrt(px * px + py * py + pz * pz)
-    st = np.column_stack([x, px / p0, y, py / p0, t * (p0 / E) * C_LIGHT, P / p0 - 1.0])
-    meta.update(weight=w, status=status)
+    from .model import particle_canon
+    c = particle_canon(P)                                                # пресет (и электрон) — сам пресет
+    part = _get(c) if (c is None or isinstance(c, str)) else P
+    E = math.sqrt(p0 * p0 + (part.mass_mev * 1e6) ** 2)
+    Pm = np.sqrt(px * px + py * py + pz * pz)
+    st = np.column_stack([x, px / p0, y, py / p0, t * (p0 / E) * C_LIGHT, Pm / p0 - 1.0])
+    for k in [k for k in meta if k.startswith("particle_")]:
+        meta.pop(k)
+    meta.update(weight=w, status=status, particle=part)
     return st, meta

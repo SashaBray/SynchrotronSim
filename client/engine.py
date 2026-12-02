@@ -273,7 +273,7 @@ class EngineThread(threading.Thread):
         u0 = float(tp.u0_now()) if hasattr(tp, "u0_now") else float(tp.U0_mev)   # U₀ текущей машины (зазоры ИД…)
         b = bucket(float(rf0["volt_mv"]), u0, float(ring.design_mev), float(rf0["harmonic"]),
                    float(getattr(opt, "alphac", 0.0) or 0.0), float(rf0["phase_deg"]), float(ring.rf_frequency()),
-                   float(tp.F0))
+                   float(tp.F0), particle=getattr(ring, "particle", None))
         b["manual_df_hz"] = float(getattr(tp, "rf_manual_df", 0.0))
         b["loop_df_hz"] = float(getattr(tp, "rf_df", 0.0)) - b["manual_df_hz"]
         return b

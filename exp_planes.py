@@ -261,7 +261,11 @@ def reference_time(exp_id, kicker_id, n_pass):
         raise ValueError(f"кикер {kicker_id} вне пути старт → финиш опыта {exp_id}")
     rad = mt.load_radiation(exp_id)
     design = rad["design_mev"] if rad else 6000.0
-    beta0 = design / np.hypot(design, MC2_MEV)
+    pm = MC2_MEV
+    if rad and rad.get("particle"):
+        from synchrotronsim import particles as _pt
+        pm = _pt.get(rad["particle"]).mass_mev
+    beta0 = design / np.hypot(design, pm)
     L = path["line_len"]
     spec = mt.rf_spec(rad) if rad else None
     if isinstance(spec, dict) and spec.get("type") == "sine":

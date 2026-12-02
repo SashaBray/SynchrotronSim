@@ -14,6 +14,8 @@
 Параметры реш. 26 — из самой машины (ring_matrix.radiation_integrals: U0, αc, εx0, σδ0, τ; с ондуляторами,
 поэтому не равны модели elegant sila2026 без них). Энергия — проектная 6 ГэВ. Ток по умолчанию 200 мА,
 равномерное заполнение всех h = 1296 корзин (допущение). Связь κ = εy/εx = 0,1 (допущение, как у ibsEmittance).
+Частица — паспорта машины (CppRing.particle; у СИЛА — электрон): классический радиус, масса, |q| — в IBS (ibs.*),
+двойной ВЧ (DoubleRF(particle=)), Тушеке (touschek.beam(particle=)) и числе частиц сгустка.
 Пассивный резонатор n = 3: Q = 31·10³ (как у SOLEIL II), Rs — параметр скана.
 """
 import argparse
@@ -55,11 +57,15 @@ def machine():
     opt = ibs.optics(r)
     tw = ra.twiss(r)
     C_m = float(r.circumference)
+    p = r.particle                                          # частица машины: у электрона — None (прежний путь)
+    pdict = None if (p.is_electron and p.charge == -1.0) else p.as_dict()
     r.close()
     rad = dict(ex0=ri["ex0"], sp0=ri["Sdelta0"], taux=ri["taux"], tauy=ri["tauy"], taup=ri["taudelta"])
     base = dict(E_mev=6000.0, U0_mev=ri["U0"], alphac=ri["alphac"], circumference=C_m, h=RF_H, V1_mv=RF_V,
                 sigma_delta=ri["Sdelta0"])
-    return dict(ri=ri, rad=rad, base=base, opt=opt, tw=tw, C=C_m)
+    if pdict is not None:
+        base["particle"] = pdict                            # → DoubleRF(particle=)
+    return dict(ri=ri, rad=rad, base=base, opt=opt, tw=tw, C=C_m, particle=pdict)
 
 
 def rf_model(base, mode, sd=None, current=0.2, Rs=None, Q=31000.0, df=None):
@@ -318,7 +324,7 @@ def touschek_life(M, res, delta_rf, lma_d):
     tw = M["tw"]
     optics = {k: np.asarray(tw[k]) for k in ("betax", "alphax", "etax", "etaxp", "betay", "alphay", "etay", "etayp")}
     s = np.asarray(M["opt"]["s"])
-    b = tk.beam(6000.0, res["ex"], res["ey"], res["sp"], res["ss"], res["N"])
+    b = tk.beam(6000.0, res["ex"], res["ey"], res["sp"], res["ss"], res["N"], particle=M.get("particle"))
     per = lma_d["C"] / lma_d["cells"]
     dpos = np.minimum(_tile(s, lma_d["s"], lma_d["dpos"], per), delta_rf)
     dneg = np.maximum(_tile(s, lma_d["s"], lma_d["dneg"], per), -delta_rf)
@@ -346,8 +352,8 @@ def sila26(coupling=0.1, current_total=0.2, Rs=16e6, df=36e3, da_x=5e-3):
         lf, cache = _length_factor(base, mode, rad["sp0"], 0.0)
         rows = []
         for ib in Ib:
-            N = ibs.bunch_population(ib, M["C"])
-            r_ = ibs.equilibrium(opt, rad, N, 6000.0, coupling=coupling, length_factor=lf)
+            N = ibs.bunch_population(ib, M["C"], particle=M["particle"], energy_mev=6000.0)
+            r_ = ibs.equilibrium(opt, rad, N, 6000.0, coupling=coupling, length_factor=lf, particle=M["particle"])
             rows.append(dict(Ib_ma=float(ib), N=N, ex=r_["ex"], ey=r_["ey"], sp=r_["sp"], ss=r_["ss"], gx=r_["gx"],
                              gp=r_["gp"], clog=r_["clog"], converged=r_["converged"]))
             print(f"  {mode:7s} {ib:5.3f} мА: εx {r_['ex']*1e12:6.2f} пм, εy {r_['ey']*1e12:5.2f}, σδ {r_['sp']*1e3:.4f}e-3,"
@@ -355,16 +361,17 @@ def sila26(coupling=0.1, current_total=0.2, Rs=16e6, df=36e3, da_x=5e-3):
         out["curves"][mode] = rows
     # проектный режим: 200 мА равномерно — одна ВЧ / активный плоский / пассивные НП и СП (самосогласованно с IBS)
     ib = current_total / nb * 1e3
-    N = ibs.bunch_population(ib, M["C"])
+    N = ibs.bunch_population(ib, M["C"], particle=M["particle"], energy_mev=6000.0)
     configs = (("single", "single", None, None, None), ("active", "active", None, None, None),
                ("passive_nc", "passive", float(Rs), 31000.0, float(df)), ("passive_sc", "passive", 1e10, 2e8, 4.17e3))
     for key, mode, Rs_, Q_, df_ in configs:
         lf, cache = _length_factor(base, mode, rad["sp0"], current_total, Rs=Rs_, Q=Q_, df=df_)
-        r_ = ibs.equilibrium(opt, rad, N, 6000.0, coupling=coupling, length_factor=lf)
+        r_ = ibs.equilibrium(opt, rad, N, 6000.0, coupling=coupling, length_factor=lf, particle=M["particle"])
         sol = rf_model(base, mode, sd=r_["sp"], current=current_total, Rs=Rs_, Q=Q_ or 31000.0, df=df_).solve(span=0.6)
         r_["N"] = N
         life = touschek_life(M, r_, sol["delta_acc"], lma("active" if mode == "active" else "single"))
-        nob = ibs.equilibrium(opt, rad, N * 1e-9, 6000.0, coupling=coupling, length_factor=lf)  # без IBS (ток → 0)
+        nob = ibs.equilibrium(opt, rad, N * 1e-9, 6000.0, coupling=coupling, length_factor=lf,
+                              particle=M["particle"])                                       # без IBS (ток → 0)
         out["design"][key] = dict(Rs=Rs_, Q=Q_, df=df_, P_hc_kw=(current_total * sol["passive"][0]["loss_mev"] * 1e3
                                                              if sol["passive"] else 0.0),
                                   ex=r_["ex"], ey=r_["ey"], sp=r_["sp"], ss=r_["ss"], delta_acc=sol["delta_acc"],

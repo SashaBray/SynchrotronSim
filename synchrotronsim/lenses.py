@@ -11,6 +11,13 @@
   замороженный пространственный заряд (сгусток N, σz; на участке длиной ds; модуляция g(τ) = exp(−τ²/2σz²)):
       K = −2·r_e·q_b²·N·ds / (√(2π)·σz·β²·γ³)                        (всегда расталкивает)
 
+Частица кольца — particle (synchrotronsim.particles; None — электрон с зарядом particle_charge): в формулах r_e → r_e·m_e/m
+(классический радиус единичного заряда массы m; заряды — множителями q), γ, β — по её массе. Встречный пучок —
+своя частица opposing_particle (заряд и масса → β_o; None — заряд opposing_charge, масса электрона). Электронная
+линза — электроны (q_e = −1) против частицы кольца. Пространственный заряд протонов: на круглом гауссовом пучке
+(σx = σy, βx = βy) сумма сдвигов по линзам (tune_shift) — формула Ласлетта ΔQ = −r_p·N·C/(4π·√(2π)·σz·β²γ³·ε) =
+−r_p·N/(4π·ε_n·βγ²·B_f), B_f = √(2π)σz/C, ε_n = βγε (laslett_tune_shift; сверка трекингом — tests_A2).
+
 Сверено: удар ≡ MAD-X beambeam (до 1,3·10⁻⁸ — его константы и β-множитель) и elegant BEAMBEAM (до 2,4·10⁻⁸;
 elegant берёт 2N·r_e/γ и прибавляет к энергии |Δp⊥|²/2), форма — Бассетти–Эрскин (функция Фаддеевой) до 1e-15.
 Силы нормированы на опорную энергию, как поля магнитов ядра: при подъёме энергии (ENERGY) не пересчитываются."""
@@ -27,39 +34,66 @@ E_CH = 1.602176634e-19          # Кл
 C_LIGHT = 299792458.0
 
 
-def _gb(energy_mev):
-    """(γ, β) по опорной энергии в смысле ядра — p0c, МэВ (design_mev: pc = design·(1+δ))."""
-    bg = float(energy_mev) / MC2_MEV
+def _gb(energy_mev, mass_mev=MC2_MEV):
+    """(γ, β) по опорной энергии в смысле ядра — p0c, МэВ (design_mev: pc = design·(1+δ)), масса mass_mev."""
+    bg = float(energy_mev) / mass_mev
     if not bg > 0.0:
         raise ValueError(f"опорный импульс {energy_mev} МэВ/c должен быть > 0")
     g = math.sqrt(1.0 + bg * bg)
     return g, bg / g
 
 
-def beam_beam_K(n_particles, energy_mev, opposing_charge=+1.0, opposing_energy_mev=None, particle_charge=-1.0):
-    """K встречного пучка (м): N частиц заряда opposing_charge (e), энергия встречного — opposing_energy_mev (None —
-    как у кольца; масса — электронная)."""
-    g, b = _gb(energy_mev)
-    bo = _gb(opposing_energy_mev)[1] if opposing_energy_mev else b
-    return -2.0 * R_E * particle_charge * opposing_charge * float(n_particles) * (1 + b * bo) / (g * b * (b + bo))
+def _pq(particle, charge):
+    """(масса, заряд, r = r_e·m_e/m) частицы; particle None — электронная масса и заряд charge."""
+    if particle is None:
+        return MC2_MEV, float(charge), R_E
+    from . import particles as _pt
+    p = _pt.get(particle)
+    return p.mass_mev, p.charge, (R_E if p.mass_mev == MC2_MEV else R_E * (MC2_MEV / p.mass_mev))
 
 
-def electron_lens_K(current_a, length_m, e_energy_kev, energy_mev, counter=True, particle_charge=-1.0):
+def beam_beam_K(n_particles, energy_mev, opposing_charge=+1.0, opposing_energy_mev=None, particle_charge=-1.0,
+                particle=None, opposing_particle=None):
+    """K встречного пучка (м): N частиц заряда opposing_charge (e), энергия встречного (p0c) — opposing_energy_mev
+    (None — как у кольца). particle — частица кольца (заряд и масса вместо particle_charge и электронной массы),
+    opposing_particle — частица встречного пучка (заряд и масса → β_o)."""
+    m, qb, r = _pq(particle, particle_charge)
+    mo, qo, _ = _pq(opposing_particle, opposing_charge)
+    g, b = _gb(energy_mev, m)
+    bo = _gb(opposing_energy_mev, mo)[1] if opposing_energy_mev else (b if mo == m else _gb(energy_mev, mo)[1])
+    return -2.0 * r * qb * qo * float(n_particles) * (1 + b * bo) / (g * b * (b + bo))
+
+
+def electron_lens_K(current_a, length_m, e_energy_kev, energy_mev, counter=True, particle_charge=-1.0, particle=None):
     """K электронной линзы (м): ток current_a (А, модуль), длина length_m, кинетическая энергия электронов e_energy_kev
-    (кэВ → β_e); counter — электроны навстречу пучку (иначе попутно)."""
-    g, b = _gb(energy_mev)
+    (кэВ → β_e); counter — электроны навстречу пучку (иначе попутно). particle — частица кольца (у протонов линза
+    электронов фокусирует: q_b·q_e < 0)."""
+    m, particle_charge, r = _pq(particle, particle_charge)
+    g, b = _gb(energy_mev, m)
     ge = 1.0 + float(e_energy_kev) * 1e-3 / MC2_MEV
     be = math.sqrt(1.0 - 1.0 / (ge * ge))
     d = -1.0 if counter else 1.0
-    return (-2.0 * R_E * particle_charge * (-1.0) * (abs(float(current_a)) * float(length_m) / (E_CH * C_LIGHT * be))
+    return (-2.0 * r * particle_charge * (-1.0) * (abs(float(current_a)) * float(length_m) / (E_CH * C_LIGHT * be))
             * (1.0 - d * b * be) / (g * b * b))
 
 
-def space_charge_K(n_particles, sigma_z, ds, energy_mev, particle_charge=-1.0):
-    """Пиковое K замороженного пространственного заряда на участке ds (м) сгустка N частиц длины σz (м)."""
-    g, b = _gb(energy_mev)
-    return -2.0 * R_E * particle_charge ** 2 * float(n_particles) * float(ds) / (
+def space_charge_K(n_particles, sigma_z, ds, energy_mev, particle_charge=-1.0, particle=None):
+    """Пиковое K замороженного пространственного заряда на участке ds (м) сгустка N частиц длины σz (м); particle —
+    частица кольца (r = q²·r_e·m_e/m, γ, β — по её массе)."""
+    m, particle_charge, r = _pq(particle, particle_charge)
+    g, b = _gb(energy_mev, m)
+    return -2.0 * r * particle_charge ** 2 * float(n_particles) * float(ds) / (
         math.sqrt(2 * math.pi) * float(sigma_z) * b * b * g ** 3)
+
+
+def laslett_tune_shift(n_particles, circumference, sigma_z, emit, energy_mev, particle=None, particle_charge=-1.0):
+    """Сдвиг частоты Ласлетта (некогерентный, центр гауссова сгустка) круглого пучка: ΔQ = −r·N·C/(4π·√(2π)·σz·
+    β²γ³·ε), r = q²·r_e·m_e/m; ε — геометрический rms-эмиттанс (м·рад), σz — м. Для σx = σy и βx = βy (одинаковых
+    по кольцу) совпадает с суммой tune_shift по линзам space_charge_K."""
+    m, q, r = _pq(particle, particle_charge)
+    g, b = _gb(energy_mev, m)
+    return -r * q * q * float(n_particles) * float(circumference) / (
+        4 * math.pi * math.sqrt(2 * math.pi) * float(sigma_z) * b * b * g ** 3 * float(emit))
 
 
 def tune_shift(K, beta_x, beta_y, sigma_x, sigma_y):
@@ -124,8 +158,11 @@ def space_charge_params(ring, n_particles, sigma_z, emit_x, emit_y, sigma_delta=
                         twiss=None):
     """{строка j: {lens_K, lens_sx, lens_sy, lens_sz}} для линз SC_LENS кольца по его оптике (ra.twiss — машина как
     трекается, с текущими линзами): σ² = ε·β + (σδ·η)², вес ds — половина расстояний до соседних линз (кольцо —
-    по кругу), K — пиковая сила (модуляция по τ с σz)."""
+    по кругу), K — пиковая сила (модуляция по τ с σz). Частица — кольца (ring.particle)."""
     import ring_analysis as ra
+    from . import particles as _pt
+    part = _pt.of_ring(ring)
+    part = None if (part.mass_mev == MC2_MEV and part.charge == -1.0) else part
     E = float(energy_mev or ring.design_mev)
     devs = [str(d) for d in ring.machine.elements.device_type]
     js = [j for j, d in enumerate(devs) if d == SC_DEVICE]
@@ -146,7 +183,7 @@ def space_charge_params(ring, n_particles, sigma_z, emit_x, emit_y, sigma_delta=
         ey = tw["etay"][j] if "etay" in tw else 0.0
         sy = math.sqrt(emit_y * tw["betay"][j] + (sigma_delta * ey) ** 2)
         out[j] = dict(lens_sx=sx, lens_sy=sy, lens_sz=float(sigma_z),               # размеры — до силы
-                      lens_K=space_charge_K(n_particles, sigma_z, w, E))
+                      lens_K=space_charge_K(n_particles, sigma_z, w, E, particle=part))
     return out
 
 

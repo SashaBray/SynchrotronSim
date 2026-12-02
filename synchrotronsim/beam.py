@@ -170,19 +170,31 @@ def from_spec(spec: dict, ring=None, orbit=None, seed: int = 0):
         Z = np.asarray(s["states"], float).reshape(-1, 6)
         return c + Z
     from .exchange import read_openpmd
-    Z, _ = read_openpmd(s["path"], energy_mev=s.get("energy_mev"))
+    Z, meta = read_openpmd(s["path"], energy_mev=s.get("energy_mev"))
+    if ring is not None and meta.get("particle") is not None:     # частица файла ≠ частица кольца — предупредить
+        from .particles import of_ring
+        pf, pr = meta["particle"], of_ring(ring)
+        if (pf.mass_mev, pf.charge) != (pr.mass_mev, pr.charge):
+            import warnings
+            warnings.warn(f"пучок {s['path']}: частица файла {pf.name} (m = {pf.mass_mev} МэВ, q = {pf.charge:g}), а "
+                          f"кольца — {pr.name}; состояния взяты как есть", stacklevel=2)
     return np.asarray(Z, float) + (c if s.get("relative") else 0.0)
 
 
-def from_sdds(path, p_central_mev=None):
+def from_sdds(path, p_central_mev=None, particle=None):
     """Частицы elegant (столбцы x, xp, y, yp, t, p; p — βγ) → состояния ядра. δ = p/p0 − 1, p0 — параметр pCentral
     файла (или p_central_mev); px = xp·(1+δ)/√(1+xp²+yp²) (канонический импульс при наклоне xp = dx/ds);
-    t → путь c·(t − ⟨t⟩), м. Нужен elegant (sdds2stream)."""
+    t → путь c·(t − ⟨t⟩), м. particle — частица (synchrotronsim.particles; None — электрон): βγ elegant — в единицах
+    её массы (p_central_mev → βγ = p0c/m). Нужен elegant (sdds2stream)."""
     import elegant_diag as ed
     cols = ed.columns(os.path.abspath(path), ["x", "xp", "y", "yp", "t", "p"])
     x, xp, y, yp, t, p = (np.asarray(cols[k], float) for k in ("x", "xp", "y", "yp", "t", "p"))
     if p_central_mev is not None:
-        p0 = float(p_central_mev) / 0.51099895069
+        if particle is None:
+            p0 = float(p_central_mev) / 0.51099895069
+        else:
+            from .particles import get as _get
+            p0 = float(p_central_mev) / _get(particle).mass_mev
     else:
         p0 = float(ed.parameters(os.path.abspath(path), ["pCentral"])["pCentral"])
     d = p / p0 - 1.0

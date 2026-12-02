@@ -119,9 +119,15 @@ class KickMap:
             kx1, ky1 = blocks[2][2], blocks[3][2]
         return cls(x, y, blocks[0][2], blocks[1][2], L, kx1, ky1)
 
-    def scaled(self, energy_mev):
-        """Таблицы в радианах при опорной энергии (как держит ядро): (kx/(Bρ)², ky/(Bρ)², kx1/Bρ, ky1/Bρ)."""
+    def scaled(self, energy_mev, particle=None):
+        """Таблицы в радианах при опорной энергии (как держит ядро): (kx/(Bρ)², ky/(Bρ)², kx1/Bρ, ky1/Bρ);
+        particle — частица пучка (Bρ = p/|q|e; таблицы первого порядка — для неё же)."""
         b = brho(energy_mev)
+        if particle is not None:
+            from .particles import get as _get
+            q = abs(_get(particle).charge)
+            if q != 1.0:
+                b = b / q
         k1x = None if self.kx1 is None else self.kx1 / b
         k1y = None if self.ky1 is None else self.ky1 / b
         return self.kx / b ** 2, self.ky / b ** 2, k1x, k1y

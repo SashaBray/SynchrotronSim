@@ -14,6 +14,10 @@
 detuning, families, footprint; трекинговые — auto_ranges/dynamic_aperture/freq_map/momentum_aperture), но ядро
 строится по документу машины, а не по номеру решётки. Пределы проб амплитуды для трекинга — из паспорта БД
 (machines.csv) или probes= (по умолчанию x 5 мм, y 3 мм, δ 3 %, порог потери 0,05 м).
+
+ЧАСТИЦА И ПЕРЕХОД: d["particle"] — частица пучка (паспорт машины MachineMeta.particle или аргумент particle=;
+по умолчанию электрон); d["transition"] — критическая энергия: γₜ = 1/√αc, p_t·c, E_t, γ опорной частицы,
+η0 = αc − 1/γ² (знак: η0 < 0 — ниже перехода), α1 (= αc2 отображения ring_map) и нелинейный η1 (energy.slip_factor).
 """
 from __future__ import annotations
 
@@ -50,29 +54,66 @@ def info(machine, probes: Optional[dict] = None) -> dict:
 
 
 def ring_of(machine, nsl=40, order=4, **kw):
+    """Кольцо ядра машины (ext); particle= в kw — частица (иначе — паспорт машины, по умолчанию электрон)."""
     import ring_cpp
+    if kw.get("particle", 1) is None:
+        kw.pop("particle")
     inf = info(machine)
     return ring_cpp.CppRing(machine=machine, design_mev=float(inf["energy_mev"]), nsl=nsl, order=order,
                             backend="ext", **kw)
 
 
+def particle_info(ring) -> Dict[str, Any]:
+    """Частица кольца для паспорта: имя, масса (МэВ), заряд (e), аномалия, спин."""
+    from . import particles as pt
+    p = pt.of_ring(ring)
+    return dict(name=p.name, mass_mev=p.mass_mev, charge=p.charge, anomaly=p.anomaly, spin=p.spin,
+                is_electron=bool(p.is_electron))
+
+
+def transition(alphac: float, pc_mev: float, particle=None, alpha1: Optional[float] = None) -> Dict[str, Any]:
+    """Критическая энергия и скольжение при опорном импульсе p0c: gamma_t (1/√αc; αc ≤ 0 — перехода нет, inf),
+    pc_t_mev (p_t·c = m·√(γₜ² − 1)), E_t_mev (m·γₜ), gamma (опорной частицы), eta0 = αc − 1/γ², below (η0 < 0 —
+    ниже перехода: устойчивая фаза ВЧ острая), regime (текстом); при alpha1 (ΔC/C = αc·δ + α1·δ²) — eta1,
+    нелинейный коэффициент скольжения (ΔT/T = η0·δ + η1·δ², energy.slip_factor)."""
+    from . import energy as en, particles as pt
+    p = pt.get(particle)
+    gt = float(en.gamma_t(alphac))
+    g = float(en.gamma(pc_mev, p))
+    eta0 = float(en.slip_factor(alphac, pc_mev, p))
+    out = dict(alphac=float(alphac), gamma_t=gt, pc_t_mev=float(en.transition_pc(alphac, p)),
+               E_t_mev=p.mass_mev * gt if math.isfinite(gt) else float("inf"), gamma=g, eta0=eta0,
+               below=bool(eta0 < 0),
+               regime=("ниже перехода (η < 0)" if eta0 < 0 else "выше перехода (η > 0)" if eta0 > 0
+                       else "на переходе (η = 0)"))
+    if alpha1 is not None and math.isfinite(alpha1):
+        out["alpha1"] = float(alpha1)
+        out["eta1"] = float(en.slip_factor(alphac, pc_mev, p, alpha1=alpha1, delta=1.0)) - eta0
+    return out
+
+
 def passport(obj, tracking: bool = False, turns: int = 512, nsl: int = 40, probes: Optional[dict] = None,
-             twiss0: Optional[dict] = None, orbit0=None, lattice_id: int = 990) -> Dict[str, Any]:
+             twiss0: Optional[dict] = None, orbit0=None, lattice_id: int = 990, particle=None) -> Dict[str, Any]:
     """Паспорт машины (Machine / lattice.Lattice / номер решётки / кольцо ядра). Кольцо — dict как
-    facility_report.analyze; открытая линия — line_passport (нужен twiss0 для функций Твисса)."""
+    facility_report.analyze (+ particle, transition); открытая линия — line_passport (нужен twiss0 для функций
+    Твисса). particle — частица (None — из паспорта машины, по умолчанию электрон)."""
     m = _machine(obj, lattice_id)
     if m.meta is not None and m.meta.is_line:
-        return line_passport(m, twiss0=twiss0, orbit0=orbit0, nsl=nsl)
+        return line_passport(m, twiss0=twiss0, orbit0=orbit0, nsl=nsl, particle=particle)
     import facility_report as fr
     inf = info(m, probes)
-    ring = ring_of(m, nsl=nsl)
+    ring = ring_of(m, nsl=nsl, particle=particle)
     try:
         out = dict(lattice=int(m.lattice_id), label=inf["label"], turns=int(turns), fast=not tracking,
                    fingerprint=m.fingerprint)
+        out["particle"] = particle_info(ring)
         out["geom"] = fr.geometry(ring, inf)
         out["lin"] = fr.linear_optics(ring, inf)
         out["struct"] = fr.detect_structures(ring, out["lin"], inf["superperiods"])
         out["chroma"] = fr.chroma(ring)
+        a1 = out["chroma"].get("alphac2") if isinstance(out["chroma"], dict) else None   # α1 = αc2 (ring_map)
+        out["transition"] = transition(out["lin"]["alphac"], float(ring.design_mev), ring.particle,
+                                       None if a1 is None else float(a1))
         out["rad"] = fr.radiation(ring, inf)
         out["detune"] = fr.detuning(ring)
         out["fam"] = fr.families(ring)
@@ -88,14 +129,14 @@ def passport(obj, tracking: bool = False, turns: int = 512, nsl: int = 40, probe
         ring.close()
 
 
-def line_passport(machine, twiss0: Optional[dict] = None, orbit0=None, nsl: int = 40) -> Dict[str, Any]:
+def line_passport(machine, twiss0: Optional[dict] = None, orbit0=None, nsl: int = 40, particle=None) -> Dict[str, Any]:
     """Паспорт открытой линии: геометрия (длина, элементы по видам, Σ угла), матрица переноса 6×6 R старт → финиш
     (вокруг входа пучка orbit0), матрицы до выхода каждого элемента, функции Твисса от twiss0 и их значения на
     финише. twiss0 не задан — периодическое решение линии (twiss0_source = "periodic"); его нет — без Твисса,
     причина в twiss_error."""
     import ring_analysis as ra
     inf = info(machine)
-    ring = ring_of(machine, nsl=nsl, twiss0=twiss0, orbit0=orbit0)
+    ring = ring_of(machine, nsl=nsl, twiss0=twiss0, orbit0=orbit0, particle=particle)
     try:
         z0 = ra.closed_orbit(ring)
         _, R, orb = ra.transfer_matrices(ring, orbit=z0)
@@ -109,7 +150,8 @@ def line_passport(machine, twiss0: Optional[dict] = None, orbit0=None, nsl: int 
                              kinds=kinds, n_elements=int(ring.n_mag),
                              sum_angle=float(np.sum(np.abs(D["theta0"])))),
                    s=np.append(np.asarray(ring.s_out, float), float(ring.circumference)),
-                   names=list(ring.names) + ["финиш"], R=R[-1], R_elements=R, orbit=orb, orbit0=z0)
+                   names=list(ring.names) + ["финиш"], R=R[-1], R_elements=R, orbit=orb, orbit0=z0,
+                   particle=particle_info(ring))
         try:                                            # не задан — периодическое решение линии (если есть)
             tw = ra.twiss(ring, orbit=z0)
         except ValueError as e:
@@ -135,16 +177,42 @@ def report(obj, path: str, d: Optional[dict] = None, **kw) -> str:
     else:
         import facility_report as fr
         html = fr.build_html(d)
+        extra = _transition_html(d)
+        if extra:                                       # частица и переход — отдельной таблицей в конце отчёта
+            html = html.replace("</body>", extra + "</body>", 1) if "</body>" in html else html + extra
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
     return path
+
+
+def _transition_html(d) -> str:
+    """Таблица «частица и критическая энергия» паспорта кольца (пусто, если данных нет)."""
+    pa, tr = d.get("particle"), d.get("transition")
+    if not pa or not tr:
+        return ""
+    f = lambda v, n=6: "—" if v is None or (isinstance(v, float) and not math.isfinite(v)) else f"{v:.{n}g}"
+    rows = [("частица", f"{pa['name']}: m = {pa['mass_mev']:.9g} МэВ, q = {pa['charge']:+g} e, "
+                        f"a = {pa['anomaly']:.6g}"),
+            ("γ опорной частицы", f(tr["gamma"])),
+            ("критический γₜ = 1/√αc", f(tr["gamma_t"])),
+            ("импульс перехода p_t·c", f"{f(tr['pc_t_mev'])} МэВ"),
+            ("энергия перехода E_t = m·γₜ", f"{f(tr['E_t_mev'])} МэВ"),
+            ("скольжение η0 = αc − 1/γ²", f"{f(tr['eta0'])} — {tr['regime']}")]
+    if "eta1" in tr:
+        rows += [("α1 (ΔC/C = αc·δ + α1·δ²)", f(tr["alpha1"])),
+                 ("η1 (ΔT/T = η0·δ + η1·δ²)", f(tr["eta1"]))]
+    body = "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
+    return f"<h2>Частица и критическая энергия</h2><table>{body}</table>"
 
 
 def _line_html(d) -> str:
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
     g = d["geom"]
-    rows = [("длина линии", f"{g['length']:.6f} м"), ("энергия", f"{g['energy_mev']:.1f} МэВ"),
+    pa = d.get("particle") or {}
+    rows = [("длина линии", f"{g['length']:.6f} м"), ("энергия (p0c)", f"{g['energy_mev']:.1f} МэВ"),
+            ("частица", f"{pa.get('name', 'electron')}: m = {pa.get('mass_mev', 0.51099895069):.9g} МэВ, "
+                        f"q = {pa.get('charge', -1.0):+g} e"),
             ("элементов", str(g["n_elements"])), ("по видам", ", ".join(f"{k} {v}" for k, v in g["kinds"].items())),
             ("Σ|угол изгиба|", f"{g['sum_angle']:.6g} рад"),
             ("старт → первый элемент", f"{g['start_m']:.4f} м"), ("последний элемент → финиш", f"{g['finish_m']:.4f} м")]

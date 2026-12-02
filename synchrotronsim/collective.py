@@ -21,6 +21,12 @@
   6) бетатронный поворот на 2π(ν + ξ1δ + ξ2δ²/2 + a_xx·Jx + a_xy·Jy), J = (u² + p²)/2;
   7) дрейф τ += η·T0·δ (η = αc − 1/γ², плюс αc2·δ² при заданном).
 
+ЧАСТИЦА (LumpedRing.particle; None — электрон, арифметика прежняя бит в бит): γ = E/m, β; T0 = C/(β·c) (часы ВЧ ядра
+следуют β0); энергия от ВЧ и продольного вейка — |q|·V, δ = ΔE/(β²E); поперечный удар вейка — |q|·(Q·u·W⊥)/(β²E/e)
+(заряд сгустка Q — модуль, fill в Кл: сила ∝ q·Q > 0 у пучка любого знака); η = αc − 1/γ² со знаком — ниже перехода
+(η < 0) устойчивая фаза на подъёме синуса (phase_for по знаку η), ν_s по |η|; дрейф τ += T0·(η·δ + η1·δ²),
+η1 = αc2 − η/γ² + 3β²/(2γ²) (energy.slip_factor; у электрона — прежнее αc2).
+
 КОРОТКИЙ ВЕЙК: на каждый сгусток — сетка из nb корзин ширины dt вокруг центра своей корзины ВЧ; гистограмма заряда
 (продольный) и дипольного момента Σq·u (поперечный), свёртка с усреднённым по корзине вейком
 (Impedance.bin_kernel), линейная интерполяция на частицы. Частицы вне окна вейк не создают и не видят (счётчик).
@@ -68,18 +74,51 @@ class LumpedRing:
     sigma_delta: float = 0.0
     alphac2: float = 0.0
     name: str = ""
+    particle: object = None              # частица (synchrotronsim.particles: имя/Particle); None — электрон
+
+    @property
+    def _p(self):
+        """Particle не-электрона или None (e± — прежняя арифметика)."""
+        if self.particle is None:
+            return None
+        from . import particles as _pt
+        p = _pt.get(self.particle)
+        return None if p.is_electron else p
+
+    @property
+    def qabs(self):
+        p = self._p
+        return 1.0 if p is None else abs(p.charge)
 
     @property
     def gamma(self):
-        return self.E / ME_EV
+        p = self._p
+        return self.E / ME_EV if p is None else self.E / (p.mass_mev * 1e6)
+
+    @property
+    def beta(self):
+        return 1.0 if self._p is None else math.sqrt(1.0 - 1.0 / self.gamma ** 2)
+
+    @property
+    def bE(self):
+        """β²E, эВ (δ = ΔE/(β²E)); у электрона — E."""
+        return self.E if self._p is None else self.beta ** 2 * self.E
 
     @property
     def eta(self):
         return self.alphac - 1.0 / self.gamma ** 2
 
     @property
+    def eta1(self):
+        """Коэффициент при δ² в дрейфе: у электрона αc2, иначе αc2 − η/γ² + 3β²/(2γ²)."""
+        if self._p is None:
+            return self.alphac2
+        g2 = self.gamma ** 2
+        return self.alphac2 - self.eta / g2 + 1.5 * self.beta ** 2 / g2
+
+    @property
     def T0(self):
-        return self.C / C_LIGHT
+        return self.C / C_LIGHT if self._p is None else self.C / (self.beta * C_LIGHT)
 
     @property
     def Trf(self):
@@ -102,18 +141,23 @@ class LumpedRing:
         return s
 
     def nu_s(self):
-        """Малоамплитудная синхротронная частота у τ = 0: √(η·T0·|dV/dτ|/E)/(2π) на оборот."""
-        return math.sqrt(self.eta * self.T0 * max(-self.slope(0.0), 0.0) / self.E) / (2 * math.pi)
+        """Малоамплитудная синхротронная частота у τ = 0: √(|η|·T0·|q|·|dV/dτ|/(β²E))/(2π) на оборот (устойчивый
+        наклон: dV/dτ < 0 выше перехода, > 0 ниже; на неустойчивом — 0)."""
+        if self._p is None:
+            return math.sqrt(self.eta * self.T0 * max(-self.slope(0.0), 0.0) / self.E) / (2 * math.pi)
+        s = -self.slope(0.0) if self.eta > 0 else self.slope(0.0)
+        return math.sqrt(abs(self.eta) * self.T0 * self.qabs * max(s, 0.0) / self.bE) / (2 * math.pi)
 
     def sigma_t(self):
-        """Естественная длина (линейная ВЧ): σ_t = η·σδ/(2π·ν_s/T0); без ВЧ — 0."""
+        """Естественная длина (линейная ВЧ): σ_t = |η|·σδ/(2π·ν_s/T0); без ВЧ — 0."""
         ns = self.nu_s() if self.rf else 0.0
-        return self.eta * self.sigma_delta * self.T0 / (2 * math.pi * ns) if ns > 0 else 0.0
+        return abs(self.eta) * self.sigma_delta * self.T0 / (2 * math.pi * ns) if ns > 0 else 0.0
 
     @staticmethod
-    def phase_for(V, U0):
-        """Фаза основной ВЧ над критической: V·sin φ = U0, cos φ < 0."""
-        return math.pi - math.asin(U0 / V)
+    def phase_for(V, U0, eta=1.0, qabs=1.0):
+        """Синхронная фаза основной ВЧ: |q|·V·sin φ = U0; над критической (η > 0) cos φ < 0, ниже — cos φ > 0."""
+        s = U0 / V if qabs == 1.0 else U0 / (qabs * V)
+        return math.pi - math.asin(s) if eta > 0 else math.asin(s)
 
     @classmethod
     def from_ring(cls, ring, V=None, h=None, E=None, nf_order=4, chrom_order=2, rf_harmonics=(), name=""):
@@ -122,6 +166,9 @@ class LumpedRing:
         V [В], h — основная ВЧ (по умолчанию из ring.rf); rf_harmonics — [(V, n, φ)] дополнительных гармоник."""
         import ring_analysis as ra
         import ring_matrix as rmx
+        from . import particles as _pt
+        part = _pt.of_ring(ring)
+        pp = None if part.is_electron else part
         tw = ra.twiss(ring)
         ri = rmx.radiation_integrals(ring)
         ch = ra.chromaticity(ring, order=max(chrom_order, 2))
@@ -133,16 +180,21 @@ class LumpedRing:
             axx = axy = ayy = 0.0
         rf = ring.rf or {}
         from .energy import total_energy                   # design_mev — p0c; E здесь — полная, эВ
-        E = E if E is not None else total_energy(ring.design_mev) * 1e6 if hasattr(ring, "design_mev") else None
+        E = E if E is not None else total_energy(ring.design_mev, pp) * 1e6 if hasattr(ring, "design_mev") else None
         if E is None:
             raise ValueError("нужна энергия E")
         V = V if V is not None else float(rf.get("volt_mv", 0.0)) * 1e6
         h = int(h if h is not None else rf.get("harmonic", 0))
         U0 = float(ri["U0"]) * 1e6                                         # МэВ → эВ
-        Ed = total_energy(ring.design_mev) * 1e6
+        Ed = total_energy(ring.design_mev, pp) * 1e6
         sc = (E / Ed) if E else 1.0                                         # пересчёт излучения к энергии E
+        if pp is None:
+            ph = cls.phase_for(V, U0 * sc ** 4)
+        else:                                                               # ветвь фазы — по знаку η при энергии E
+            g = E / (pp.mass_mev * 1e6)
+            ph = cls.phase_for(V, U0 * sc ** 4, float(ri["alphac"]) - 1.0 / g ** 2, abs(pp.charge))
         out = cls(E=E, C=float(ring.circumference), h=h, alphac=float(ri["alphac"]), U0=U0 * sc ** 4,
-                  rf=[(V, 1, cls.phase_for(V, U0 * sc ** 4))] + [tuple(x) for x in rf_harmonics],
+                  rf=[(V, 1, ph)] + [tuple(x) for x in rf_harmonics],
                   nux=float(tw["nux"]), nuy=float(tw["nuy"]),
                   xi_x=tuple(float(v) for v in ch["xi_x"][1:chrom_order + 1]),
                   xi_y=tuple(float(v) for v in ch["xi_y"][1:chrom_order + 1]),
@@ -151,7 +203,8 @@ class LumpedRing:
                   alphax=float(tw["alphax"][-1]), alphay=float(tw["alphay"][-1]),
                   tau_x=float(ri["taux"]) / sc ** 3, tau_y=float(ri["tauy"]) / sc ** 3,
                   tau_z=float(ri["taudelta"]) / sc ** 3,
-                  eps_x=float(ri["ex0"]) * sc ** 2, eps_y=0.0, sigma_delta=float(ri["Sdelta0"]) * sc, name=name)
+                  eps_x=float(ri["ex0"]) * sc ** 2, eps_y=0.0, sigma_delta=float(ri["Sdelta0"]) * sc, name=name,
+                  particle=pp)
         return out
 
 
@@ -367,7 +420,8 @@ class Tracker:
         return out
 
     def _short_range(self):
-        b, E = self.b, self.r.E
+        b, r = self.b, self.r
+        E = r.E if r._p is None else r.bE / r.qabs                      # δ = |q|·V/(β²E)
         i0, w1, inside = self._bins()
         if "z" in self.kern:
             H = self._deposit(i0, w1, inside, b.q) / self.dt          # λ·Q на корзину [Кл/с]
@@ -398,7 +452,7 @@ class Tracker:
                 Sb = np.concatenate([[st["S"][j]], y[:-1]])            # видит сгусток b (без себя)
                 seen += np.real(Sb)
                 st["S"][j] = y[-1]
-            kick = seen[b.filled] / r.E
+            kick = seen[b.filled] / (r.E if r._p is None else r.bE / r.qabs)
             if pl == "x":
                 b.px += kick[b.slot]
             else:
@@ -433,7 +487,10 @@ class Tracker:
     def step(self):
         b, r = self.b, self.r
         if self.longitudinal and r.rf:
-            b.delta += (r.voltage(b.tau) - r.U0) / r.E
+            if r._p is None:
+                b.delta += (r.voltage(b.tau) - r.U0) / r.E
+            else:
+                b.delta += (r.qabs * r.voltage(b.tau) - r.U0) / r.bE
         if self.short:
             self._short_range()
         if self.long:
@@ -460,7 +517,7 @@ class Tracker:
         if self.transverse:
             self._rotate(d)
         if self.longitudinal:
-            b.tau += r.T0 * (r.eta * d + r.alphac2 * d * d)
+            b.tau += r.T0 * (r.eta * d + r.eta1 * d * d)
         self.turn += 1
 
     def _rotate(self, d):

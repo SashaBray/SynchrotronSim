@@ -184,6 +184,7 @@ static bool readRfRow(const mc::Table& rp, const std::vector<std::string>& r, Rf
 static mc::RfSpec makeRf(const RfRow& rr, const mc::Injection& inj, double design) {
     mc::RfSpec rf;
     rf.L = inj.ring_len; rf.end_share = inj.end_share;
+    rf.mass = inj.mass; rf.qabs = inj.qabs;                  // частица опыта (radiation_params)
     if (rr.type == "ideal") {                    // δ после резонатора = E/E_design − 1 (пусто — проектная, δ = 0)
         rf.type = mc::RfSpec::IDEAL; rf.design = design;
         rf.ideal_delta = (rr.ideal_energy > 0) ? rr.ideal_energy / design - 1.0 : 0.0;
@@ -221,6 +222,7 @@ static bool readExpCfg(const std::string& ws, int exp, ExpCfg& c, std::string& e
     // радиация: строка в radiation_params.csv → СИ вкл (энергия/ВЧ оттуда); нет строки → выкл.
     mc::Table rp = mc::readTable(ws + "tables/radiation_params.csv");
     int re = rp.col("exp_id"), rd = rp.col("design_energy_mev"), ri = rp.col("isr"), rs = rp.col("isr_seed");
+    int rpm = rp.col("particle_mass_mev"), rpq = rp.col("particle_charge");   // частица (пусто — электрон)
     for (auto& r : rp.rows) if (mc::cell(r, re) == std::to_string(exp)) {
         c.sr = true;
         if (!mc::cell(r, rd).empty()) c.design = std::stod(mc::cell(r, rd));
@@ -228,6 +230,9 @@ static bool readExpCfg(const std::string& ws, int exp, ExpCfg& c, std::string& e
         for (auto& ch : iv) ch = (char)std::tolower((unsigned char)ch);
         c.isr = (iv == "1" || iv == "true" || iv == "yes");
         if (!mc::cell(r, rs).empty()) c.isr_seed = (uint64_t)std::stoull(mc::cell(r, rs));
+        if (rpm >= 0 && !mc::cell(r, rpm).empty()) c.stg.mass_mev = std::stod(mc::cell(r, rpm));
+        if (rpq >= 0 && !mc::cell(r, rpq).empty()) c.stg.charge = std::stod(mc::cell(r, rpq));
+        if (!(c.stg.mass_mev > 0.0) || c.stg.charge == 0.0) { err = "radiation_params: частица — масса > 0, заряд ≠ 0"; return false; }
         if (!readRfRow(rp, r, c.rr, err)) { err = "radiation_params: " + err; return false; }
         break;
     }

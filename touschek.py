@@ -15,6 +15,9 @@
 
 Время жизни: 1/τ = (1/C)·∮ [R(δ+(s)) + R(δ−(s))]/2 ds — полусумма потерь вверх и вниз по импульсу
 (у elegant так же). Интеграл J — по κ: τ = tg²κ (ур. 42, вторая форма), подынтегральное гладкое.
+
+ЧАСТИЦА (beam(..., particle=); None — электрон, числа прежние бит в бит): r_e → классический радиус частицы
+r = q²·r_e·m_e/m, γ и β — по её массе (формула Пивински релятивистская, β ≠ 1 входит через τm = β²δm² и c0).
 """
 import math
 
@@ -48,13 +51,19 @@ def J_integral(tm, B1, B2, epsrel=1e-7):
     return 2.0 * val
 
 
-def beam(energy_mev, ex, ey, sigma_p, sigma_s, n_particles):
-    """Параметры пучка для формулы: энергия [МэВ], эмиттансы [м], энергоразброс, длина сгустка [м], частиц."""
+def beam(energy_mev, ex, ey, sigma_p, sigma_s, n_particles, particle=None):
+    """Параметры пучка для формулы: энергия [МэВ], эмиттансы [м], энергоразброс, длина сгустка [м], частиц;
+    particle — частица (synchrotronsim.particles; None — электрон): γ по её массе, r — её классический радиус."""
     from synchrotronsim.energy import gamma                # energy_mev — p0c (как ядро)
-    g = gamma(energy_mev)
+    from synchrotronsim import particles as _pt
+    p = _pt.get(particle)
+    g = gamma(energy_mev) if p.is_electron else gamma(energy_mev, p)
     bg2 = g * g - 1.0
-    return dict(gamma=g, beta2=bg2 / (g * g), bg2=bg2, ex=float(ex), ey=float(ey), sp=float(sigma_p),
-                ss=float(sigma_s), N=float(n_particles))
+    b = dict(gamma=g, beta2=bg2 / (g * g), bg2=bg2, ex=float(ex), ey=float(ey), sp=float(sigma_p),
+             ss=float(sigma_s), N=float(n_particles))
+    if not p.is_electron:                                   # у электрона словарь прежний (r = R_E по умолчанию)
+        b["r"] = p.classical_radius
+    return b
 
 
 def coefficients(bx, ax, dx, dpx, by, ay, dy, dpy, b):
@@ -80,7 +89,7 @@ def local_rates(optics, b, dpos, dneg):
     B1, B2, c0 = coefficients(optics["betax"], optics["alphax"], optics["etax"], optics["etaxp"],
                               optics["betay"], optics["alphay"], optics.get("etay", 0 * optics["betay"]),
                               optics.get("etayp", 0 * optics["betay"]), b)
-    pref = R_E ** 2 * C_LIGHT * b["N"] / (8 * math.sqrt(math.pi) * b["gamma"] ** 2 * b["ss"])
+    pref = b.get("r", R_E) ** 2 * C_LIGHT * b["N"] / (8 * math.sqrt(math.pi) * b["gamma"] ** 2 * b["ss"])
     dpos = np.broadcast_to(np.abs(np.asarray(dpos, float)), B1.shape)
     dneg = np.broadcast_to(np.abs(np.asarray(dneg, float)), B1.shape)
     cache = {}
@@ -95,12 +104,28 @@ def local_rates(optics, b, dpos, dneg):
     return Rp, Rm
 
 
-def rf_acceptance(volt_mv, U0_mev, alphac, harmonic, energy_mev):
-    """Полувысота ВЧ-ямы δ_RF (как у elegant: √(2U₀/(π·αc·h·E)·(√(q²−1) − arccos(1/q))), q = V/U₀)."""
+def rf_acceptance(volt_mv, U0_mev, alphac, harmonic, energy_mev, particle=None):
+    """Полувысота ВЧ-ямы δ_RF (как у elegant: √(2U₀/(π·αc·h·E)·(√(q²−1) − arccos(1/q))), q = V/U₀).
+    particle (None — электрон, прежняя формула): удар |q|·V, |η| = |αc − 1/γ²| вместо αc, β²E по массе частицы
+    (ниже перехода яма зеркальна — высота та же); U₀ = 0 — предел q → ∞: √(2|q|V/(π·|η|·h·β²E))."""
+    from synchrotronsim.energy import beta2E
+    from synchrotronsim import particles as _pt
+    p = _pt.get(particle)
+    if not p.is_electron:
+        from synchrotronsim.energy import gamma
+        g = gamma(energy_mev, p)
+        eta = abs(alphac - 1.0 / (g * g))
+        qV = abs(p.charge) * volt_mv
+        if U0_mev <= 0.0:
+            return math.sqrt(2 * qV / (math.pi * eta * harmonic * beta2E(energy_mev, p)))
+        q = qV / U0_mev
+        if q <= 1:
+            return 0.0
+        return math.sqrt(2 * U0_mev / (math.pi * eta * harmonic * beta2E(energy_mev, p))
+                         * (math.sqrt(q * q - 1) - math.acos(1.0 / q)))
     q = volt_mv / U0_mev
     if q <= 1:
         return 0.0
-    from synchrotronsim.energy import beta2E
     return math.sqrt(2 * U0_mev / (math.pi * abs(alphac) * harmonic * beta2E(energy_mev))
                      * (math.sqrt(q * q - 1) - math.acos(1.0 / q)))
 

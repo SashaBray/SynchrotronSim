@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Спин и поляризация (инструмент 13 обзора): сверки synchrotronsim.spin и опыт на реш. 26.
 
-    py -3.14 spin_check.py [validate|sila26|scan|rd|all]     # → workspace/results/spin/*.json (отчёт: spin_report.py)
+    py -3.14 spin_check.py [validate|sila26|scan|rd|particles|all]     # → workspace/results/spin/*.json (отчёт: spin_report.py)
 
 validate — 1) спиновый тюн идеального кольца ≡ aγ (без ВЧ) и aγ·(1+δ_s) (с ВЧ); 2) поворот на элементе ≡ интегрированию
            Т-БМТ по спирали (RK4) с наклоном к полю (член B∥); 3) ДК идеального кольца ≡ СТ, I3 ≡ интегралам
@@ -11,6 +11,8 @@ validate — 1) спиновый тюн идеального кольца ≡ a�
 sila26   — τ и P Соколова–Тернова/ДК при 6 и 3 ГэВ, вклады основных диполей, антибендов и полюсов ИД.
 scan     — реш. 26 с ошибками (допуски ×0,1, без коррекции): P_ДК и τ_dep по энергии 5,8–6,2 ГэВ (спиновые резонансы).
 rd       — калибровка энергии резонансной деполяризацией (модель за оборот): линия деполяризации по частоте.
+particles — протон, антипротон, дейтрон (G < 0), гелион, мюон, электрон на протонном FODO: ν ≡ Gγ (матрица оборота
+           и трекинг спина).
 """
 import json
 import math
@@ -306,9 +308,50 @@ def rd(E=6000.0, n_part=400, turns=40000, kick=2e-5, n_freq=121):
     return out
 
 
+# ---------------------------------------------------------------- частицы (протон, дейтрон, …)
+def particles(save_out=True, turns=10):
+    """Спиновый тюн плоского протонного FODO (ramp_check.fodo_proton) у разных частиц: ось n0, ν по матрице оборота
+    и угол поворота горизонтального спина за оборот трекингом против Gγ (G — аномалия частицы, γ — по её массе).
+    Дейтрон и гелион — G < 0 (спин вращается против орбиты). Адроны: Соколов–Тернов не применим (τ = ∞)."""
+    import ramp_check as rk
+    M = rk.fodo_proton().machine(931)
+    rows = []
+    for name, pc in (("proton", 1500.0), ("proton", 3000.0), ("deuteron", 2000.0), ("antiproton", 1500.0),
+                     ("helion", 3000.0), ("muon", 1500.0), ("electron", 1500.0)):
+        r = rc.CppRing(machine=M, design_mev=pc, nsl=16, backend="ext", particle=name, start_before_first_m=1.0,
+                       apertures=None, radiation="off")
+        try:
+            s = sp.SpinRing(r)
+            co = np.asarray(ra.closed_orbit(r, dims=4), float)
+            b = s.closed_orbit_spin(co)
+            ag = sp.agamma(pc, name)
+            S = s.to_global(np.array([[1.0, 0.0, 0.0]]))[None]
+            ang = []
+            for _ in range(int(turns)):
+                _, S = s.turn(co[None], S)
+                loc = s.to_local(S[0, 0])
+                ang.append(math.atan2(loc[2], loc[0]))
+            # накопленный угол за turns оборотов против 2π·Gγ·turns (по модулю 2π — разворачиваем)
+            tot = float(np.sum(np.diff(np.unwrap([0.0] + ang))))
+            want = 2 * math.pi * ag * turns
+            want = tot + ((want - tot + math.pi) % (2 * math.pi) - math.pi)
+            rows.append(dict(particle=name, pc_mev=pc, G=float(sp._part(name)[1]), agamma=ag, nu=b["nu"],
+                             d_nu=b["nu"] - ag, n0=b["n0"], angle_turn=ang[0], d_angle_total=tot - want,
+                             lepton=sp.is_lepton(name)))
+            print(f"{name:10s} p0c {pc:6.0f} МэВ: Gγ {ag:+.12f}, ν {b['nu']:+.12f} (Δ {b['nu'] - ag:+.1e}), "
+                  f"угол за {turns} об. − 2π·Gγ·N = {tot - want:+.1e} рад", flush=True)
+        finally:
+            r.close()
+    if save_out:
+        save("particles", dict(rows=rows))
+    return rows
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if what in ("particles", "all"):
+        particles()
     if what in ("validate", "all"):
         validate()
     if what in ("sila26", "all"):

@@ -25,6 +25,11 @@
                рассогласование и вихревые токи, записи статистики раз в record_every оборотов. Пучок на входе
                переводится к опорной энергии кольца (program(0) или design_mev) — разница энергий становится δ.
                Часы импульсных кикеров кольца — с нуля на входе (turn0 = 0).
+ЧАСТИЦА — одна на всю цепочку (Beam.particle): источник задаёт её (Source(..., particle=…); None — частица колец
+цепочки или электрон), кольца обязаны иметь ту же (ring.particle; иначе ValueError — координаты другой частицы в
+ядре были бы ошибкой нормировки сил k = qB/p). Перевод энергии между звеньями — по импульсу p0c (опора ядра):
+1 + δ' = (1 + δ)·p/p', px' = px·p/p', t (путь c·Δt) не меняется; время звена кольца — по оборотам ядра
+(у не-электрона T = C/(β0·c) на текущей энергии).
 Итог `Complex.run` — `ComplexResult`: по звену — имя, вид, живых на входе/выходе, эффективность, энергия, время,
 собственные эмиттансы, σ; записи колец; при run= (synchrotronsim.run.Run) — ряды stage.<имя>.* и итоговая таблица.
 """
@@ -48,11 +53,15 @@ class Beam:
     t_s: float = 0.0
     n0: int = 0
     where: str = ""
+    particle: object = None              # частица (synchrotronsim.particles); None — электрон
 
     def __post_init__(self):
         self.Z = np.array(self.Z, float).reshape(-1, 6)
         if not self.n0:
             self.n0 = len(self.Z)
+        if self.particle is not None:
+            from . import particles as _pt
+            self.particle = _pt.get(self.particle)
 
     @property
     def alive(self):
@@ -70,12 +79,12 @@ class Beam:
         return rp.beam_stats(self.Z, J)
 
     def rereference(self, E_new):
-        """Те же частицы в координатах опорной энергии E_new (МэВ): 1 + δ' = (1 + δ)·E/E', px' = px·E/E'."""
+        """Те же частицы в координатах опорной энергии E_new (МэВ, p0c): 1 + δ' = (1 + δ)·E/E', px' = px·E/E'."""
         r = float(self.E_mev) / float(E_new)
         Z = self.Z.copy()
         Z[:, 1] *= r; Z[:, 3] *= r
         Z[:, 5] = (1.0 + Z[:, 5]) * r - 1.0
-        return Beam(Z, float(E_new), self.charge_nc, self.t_s, self.n0, self.where)
+        return Beam(Z, float(E_new), self.charge_nc, self.t_s, self.n0, self.where, self.particle)
 
 
 def ring_twiss(ring):
@@ -93,28 +102,31 @@ class Source:
     """Источник пучка (первое звено цепочки)."""
     kind = "source"
 
-    def __init__(self, name, make, E_mev, charge_nc=0.0):
+    def __init__(self, name, make, E_mev, charge_nc=0.0, particle=None):
         self.name, self._make, self.E_mev, self.charge_nc = name, make, float(E_mev), float(charge_nc)
+        self.particle = particle                 # None — частица колец цепочки (Complex.run) или электрон
 
-    def build(self, seed=0):
+    def build(self, seed=0, particle=None):
         Z = self._make(seed)
-        return Beam(Z, self.E_mev, self.charge_nc, 0.0, len(Z), self.name)
+        return Beam(Z, self.E_mev, self.charge_nc, 0.0, len(Z), self.name,
+                    self.particle if self.particle is not None else particle)
 
     @classmethod
-    def twiss(cls, name, n, E_mev, twiss, emit_x, emit_y, sigma_delta=0.0, sigma_z=0.0, center=None, charge_nc=0.0):
+    def twiss(cls, name, n, E_mev, twiss, emit_x, emit_y, sigma_delta=0.0, sigma_z=0.0, center=None, charge_nc=0.0,
+              particle=None):
         """Гауссов пучок по Твиссу плоскости выхода источника (beam.twiss_gaussian; эмиттансы — rms, м·рад; sigma_z —
-        м пути c·t)."""
+        м пути c·t; E_mev — p0c)."""
         return cls(name, lambda seed: bm.twiss_gaussian(n, twiss, emit_x, emit_y, sigma_delta, sigma_z, center, seed),
-                   E_mev, charge_nc)
+                   E_mev, charge_nc, particle)
 
     @classmethod
-    def matched(cls, name, M, n, emittances, E_mev, orbit=None, charge_nc=0.0):
+    def matched(cls, name, M, n, emittances, E_mev, orbit=None, charge_nc=0.0, particle=None):
         """Пучок, согласованный с кольцом по собственным модам матрицы оборота M (beam.matched_gaussian, rms-эмиттансы
         мод)."""
-        return cls(name, lambda seed: bm.matched_gaussian(M, n, emittances, orbit, seed), E_mev, charge_nc)
+        return cls(name, lambda seed: bm.matched_gaussian(M, n, emittances, orbit, seed), E_mev, charge_nc, particle)
 
     @classmethod
-    def openpmd(cls, name, path, energy_mev=None):
+    def openpmd(cls, name, path, energy_mev=None, particle=None):
         """Пучок из файла openPMD (exchange.write_openpmd или внешний код): опорная энергия — из файла
         (reference_pc_eV) или energy_mev; потерянные (статус ≠ 1) — NaN, заряд — сумма весов."""
         from . import exchange as ex
@@ -126,7 +138,10 @@ class Source:
         else:
             E = float(energy_mev)
         q = float(np.sum(meta["weight"])) * 1.602176634e-19 * 1e9
-        return cls(name, lambda seed: Z.copy(), E, q)
+        if particle is not None:                                 # заряд пучка — веса × |q| частицы
+            from . import particles as _pt
+            q *= abs(_pt.get(particle).charge)
+        return cls(name, lambda seed: Z.copy(), E, q, particle)
 
 
 def _twiss_map(tin, tout):
@@ -176,7 +191,7 @@ class Transfer:
             key = [int(seed), 0x6A74] + ([int(index)] if index else [])
             shift = shift + np.random.default_rng(key).normal(0.0, 1.0, 6) * self.jitter
         Z = Z + shift
-        out = Beam(Z, b.E_mev, b.charge_nc, b.t_s, b.n0, self.name)
+        out = Beam(Z, b.E_mev, b.charge_nc, b.t_s, b.n0, self.name, b.particle)
         if self.energy_mev is not None and float(self.energy_mev) != b.E_mev:
             out = out.rereference(float(self.energy_mev))
         out.where = self.name
@@ -197,11 +212,19 @@ class RingStage:
         self.update_every, self.record_every, self.scal = int(update_every), int(record_every), scal
 
     def T0(self):
+        """Время оборота при текущей энергии кольца: C_RF/c (у не-электрона без ВЧ — C/(β0·c))."""
         r = self.ring
-        return (r.rf_circumference() if r.rf else r.circumference) / C_LIGHT
+        if r.rf:
+            return r.rf_circumference() / C_LIGHT
+        return (r.rev_length() if hasattr(r, "rev_length") else r.circumference) / C_LIGHT
 
     def run(self, b, progress=None):
         r = self.ring
+        from . import particles as _pt
+        pr = _pt.of_ring(r)
+        pb = _pt.get(b.particle)
+        if pb != pr:
+            raise ValueError(f"RingStage {self.name}: пучок — {pb.name}, кольцо — {pr.name}: частица одна на цепочку")
         E_in = float(self.program(0.0)) if self.program is not None else float(r.design_mev)
         if float(r.design_mev) != E_in:
             r.set_energy(E_in)
@@ -213,8 +236,10 @@ class RingStage:
                                    scal=self.scal, progress=progress)
             n = int(rec["turn"][-1])
             E_out = float(rec["E"][-1])
+            dt = float(rec["t"][-1])                            # время программы по оборотам (у e± = n·T)
         else:
             n, E_out = int(self.turns), E_in
+            dt = n * T
             Z = b.Z.copy()
             rec = {k: [] for k in ("turn", "t", "E", "V", "phi", "alive", "mean", "sigma", "eps")}
             V = float(r.rf["volt_mv"]) if r.rf else 0.0
@@ -233,7 +258,7 @@ class RingStage:
                 if progress is not None:
                     progress(k, n)
             rec = {key: np.array(v) for key, v in rec.items()}
-        out = Beam(Z, E_out, b.charge_nc, b.t_s + n * T, b.n0, self.name)
+        out = Beam(Z, E_out, b.charge_nc, b.t_s + dt, b.n0, self.name, b.particle)
         return out, rec
 
 
@@ -261,15 +286,27 @@ class Complex:
             raise ValueError("Complex: первое звено — Source")
         self.stages, self.name = stages, name
 
+    def particle(self):
+        """Частица цепочки: у источника — его; иначе общая частица колец (разные — ValueError); колец нет — электрон."""
+        from . import particles as _pt
+        rings = {_pt.of_ring(st.ring) for st in self.stages if isinstance(st, RingStage)}
+        src = self.stages[0].particle
+        if src is not None:
+            return _pt.get(src)
+        if len(rings) > 1:
+            raise ValueError(f"Complex: у колец разные частицы {sorted(p.name for p in rings)} — частица одна на цепочку")
+        return next(iter(rings)) if rings else _pt.ELECTRON
+
     def run(self, seed=0, run=None, verbose=False):
         res = ComplexResult()
+        part = self.particle()
         b = None
         n_tr = 0                                             # номер канала — зерно его дрожания
         for i, st in enumerate(self.stages):
             if isinstance(st, Source):
                 if i:
                     raise ValueError("Complex: Source — только первым звеном")
-                b = st.build(seed)
+                b = st.build(seed, part)
                 extra = {}
             elif isinstance(st, Transfer):
                 b, extra = st.apply(b, seed, n_tr)

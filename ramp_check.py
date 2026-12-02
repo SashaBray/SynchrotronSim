@@ -5,6 +5,7 @@
     py -3.14 ramp_check.py fast         # Сибирь: быстрый подъём 450 → 2500 МэВ с квантовым СИ — трекинг цепочкой против огибающей
     py -3.14 ramp_check.py siberia      # Сибирь: огибающая подъёма по длительности, программа ВЧ, вихревые токи
     py -3.14 ramp_check.py sila_inj     # СИЛА-25: линак 6 ГэВ → септум → кольцо (статья ЯдФизИнж) — эффективность от смещения
+    py -3.14 ramp_check.py transition   # протон через критическую энергию (FODO конструктора): скачок фазы против без скачка
     py -3.14 ramp_check.py all
 Итоги — workspace/results/ramp/*.json; отчёт — ramp_report.py.
 """
@@ -327,9 +328,122 @@ def sila_inj(n=256, turns=1000, offsets_mm=(2, 4, 5, 6, 7, 8, 10, 12, 14, 16), l
     save("sila_inj", out)
 
 
+# ============================================================================ переход γₜ (протон)
+def fodo_proton(volt=0.2, h=8):
+    """Протонное FODO-кольцо конструктора: 8 ячеек, 16 изгибов 2π/16, αc ≈ 0,2165, γₜ ≈ 2,149 (p0c ≈ 1785 МэВ)."""
+    from synchrotronsim import lattice as lt
+    cell = [lt.Drift(1.0), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5),
+            lt.Quad("QD", 0.3, -1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5)]
+    return lt.Lattice("FODO-p", cell * 8, energy_mev=1500.0, rf=(volt, h))
+
+
+def bucket_fraction(Z, scal, E, V, phase_deg):
+    """Доля частиц внутри сепаратрисы своей устойчивой точки ВЧ (стационарная/движущаяся корзина, гамильтониан
+    H = ½η·c_rf·δ² + (|q|V/(β²E·k))·[cos(φ + kz) + kz·sin φ], φ — фаза ядра, k = 2πh/c_rf). Устойчивая точка —
+    z = 0 на устойчивой ветви (η·cos φ < 0), иначе kz = π − 2φ (полпериода в сторону). Возврат (доля в корзине
+    опорной частицы, доля в любой корзине)."""
+    from scipy.optimize import brentq
+    from synchrotronsim import energy as en
+    ok = np.all(np.isfinite(Z), axis=1)
+    z, d = Z[ok, 4], Z[ok, 5]
+    eta = float(scal.eta(E))
+    crf = scal.T(E) * rp.C_LIGHT
+    k = 2 * math.pi * scal.h / crf
+    a = scal.qabs * V / float(en.beta2E(E, scal.pp))
+    ph = math.radians(phase_deg)
+    st = rp.stable_branch(scal, E, phase_deg)
+
+    def H(kz, dd):
+        return 0.5 * eta * crf * dd * dd + a / k * (np.cos(ph + kz) + kz * math.sin(ph))
+    ks = 0.0 if st else math.pi - 2 * ph                    # устойчивая точка (kz)
+    u0 = math.pi - 2 * ph if st else 0.0                    # неустойчивая (по модулю 2π)
+    up = ks + (u0 - ks) % (2 * math.pi)                     # ближайшие неустойчивые справа и слева от ks
+    cands = [x for x in (up, up - 2 * math.pi) if abs(x - ks) > 1e-12] or [ks + math.pi, ks - math.pi]
+    Hs = H(ks, 0.0)
+    ku = min(cands, key=lambda x: abs(H(x, 0.0) - Hs))      # сепаратриса — через седло с меньшим барьером
+    Hu = H(ku, 0.0)
+    g = lambda x: H(x, 0.0) - Hu                            # второй край по фазе — по другую сторону от ks,
+    other = [x for x in cands if x != ku]                   # до второго седла (барьер выше или равен)
+    other = other[0] if other else 2 * ks - ku
+    try:
+        k2 = brentq(g, *sorted((other, ks)))
+    except ValueError:                                      # стационарная корзина: барьеры равны
+        k2 = other
+    a1, a2 = sorted((ku, k2))
+    phi = k * z
+    inside = []
+    for shift in (0.0,) + tuple(2 * math.pi * n for n in (-3, -2, -1, 1, 2, 3)):
+        x = phi - shift
+        r = (H(x, d) - Hs) / (Hu - Hs)
+        inside.append((x > a1) & (x < a2) & (r >= 0) & (r < 1))
+    return float(np.sum(inside[0]) / len(Z)), float(np.sum(np.any(inside, axis=0)) / len(Z))
+
+
+def transition(n=200, turns=8000, volt=0.2, h=8, sd0=1e-3, eps_t=1e-6, pc0=1500.0, pc1=2200.0, nsl=16,
+               jumps=(True, False), seed=3, save_out=True):
+    """Прохождение критической энергии протонами: FODO конструктора, подъём p0c pc0 → pc1 (cos-программа: Ė = 0 на
+    краях — сгусток согласован с неподвижной корзиной на старте), ВЧ volt, h, фаза — программа "follow" со скачком
+    φs → π − φs на переходе и без него. Сгусток n частиц, σδ = sd0, согласованная длина; итог: σz, σδ, εz по
+    оборотам против неадиабатической теории (rp.transition_crossing), доля в корзине на столе."""
+    from synchrotronsim import energy as en
+    t0 = time.time()
+    lat = fodo_proton(volt, h)
+    M = lat.machine(931)
+    mk = lambda: rc.CppRing(machine=M, design_mev=pc0, nsl=nsl, backend="ext", particle="proton",
+                            start_before_first_m=1.0, rf=dict(volt_mv=volt, harmonic=h, phase_deg=0.0),
+                            apertures=None, radiation="off")
+    r = mk()
+    scal = rp.RingScaling.from_ring(r)
+    tw = cx.ring_twiss(r)
+    T_lo, T_hi = scal.T(pc0), scal.T(pc1)
+    duration = turns * 0.5 * (T_lo + T_hi)
+    prog = rp.EnergyProgram.cosine(pc0, pc1, duration)
+    # согласованная длина у стационарной корзины (U = 0 на старте cos-программы)
+    nus0 = float(scal.nu_s(pc0, volt, 0.0))
+    sz0 = abs(float(scal.eta(pc0))) * sd0 * scal.T(pc0) * rp.C_LIGHT / (2 * math.pi * nus0)
+    Z0 = bm.twiss_gaussian(n, tw, eps_t, eps_t, sd0, sz0, None, seed)
+    out = dict(n=n, turns=turns, volt=volt, h=h, sd0=sd0, sz0=sz0, alphac=scal.alphac, alpha1=scal.alpha1,
+               gamma_t=float(scal.gamma_t), pc_t=float(scal.pc_t), duration=duration, nus0=nus0, cases={})
+    for jump in jumps:
+        rr = r if jump == jumps[0] else mk()
+        rf = rp.RfProgram(volt=volt, transition_jump=jump)
+        Z, rec = rp.track_ramp(rr, prog, Z0.copy(), rf=rf, record_every=10, scal=scal)
+        eps_z0 = float(rec["eps"][0, 2])
+        th0 = rp.transition_crossing(scal, prog, rf)
+        # эмиттанс у перехода — по трекингу перед окном неадиабатичности (адиабатически он уже уменьшился)
+        wb = (rec["t"] > th0["t_c"] - 8 * th0["T_c"]) & (rec["t"] < th0["t_c"] - 3 * th0["T_c"])
+        eps_t = float(np.median(rec["eps"][wb, 2]))
+        th = rp.transition_crossing(scal, prog, rf, eps_z=eps_t)
+        V_end, ph_end = float(rec["V"][-1]), float(rec["phi"][-1])
+        f_ref, f_any = bucket_fraction(Z, scal, float(rec["E"][-1]), V_end, ph_end)
+        # максимум σδ и минимум σz в окне ±3T_c около перехода
+        w = np.abs(rec["t"] - th["t_c"]) < 3 * th["T_c"]
+        case = dict(jump=jump, turn=rec["turn"], t=rec["t"], E=rec["E"], phi=rec["phi"], alive=rec["alive"],
+                    sigma_z=rec["sigma"][:, 4], sigma_delta=rec["sigma"][:, 5], eps_z=rec["eps"][:, 2],
+                    mean_z=rec["mean"][:, 4], theory=th, eps_z_t=eps_t,
+                    eps_z_growth=float(rec["eps"][-1, 2] / eps_z0),
+                    in_bucket_ref=f_ref, in_bucket_any=f_any,
+                    sigma_z_min_window=float(np.nanmin(rec["sigma"][w, 4])),
+                    sigma_delta_max_window=float(np.nanmax(rec["sigma"][w, 5])),
+                    t_sigma_z_min=float(rec["t"][w][np.nanargmin(rec["sigma"][w, 4])]))
+        out["cases"]["jump" if jump else "no_jump"] = case
+        print(f"скачок {'да ' if jump else 'нет'}: εz ×{case['eps_z_growth']:.3g}, в корзине {f_ref:.3f} (в любой "
+              f"{f_any:.3f}); у перехода σz min {case['sigma_z_min_window'] * 1e3:.2f} мм (теория "
+              f"{th['sigma_z'] * 1e3:.2f}), σδ max {case['sigma_delta_max_window']:.3e} (теория {th['sigma_delta']:.3e}); "
+              f"T_c {th['T_c'] * 1e6:.2f} мкс = {th['T_c_turns']:.0f} об., T_nl {th['T_nl'] * 1e6:.2f} мкс  "
+              f"[{time.time() - t0:.0f} с]", flush=True)
+        rr.close()
+    out["time_s"] = time.time() - t0
+    if save_out:
+        save("transition", out)
+    return out
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     what = sys.argv[1] if len(sys.argv) > 1 else "validate"
+    if what == "transition":
+        transition()
     if what in ("validate", "all"):
         validate()
     if what in ("siberia", "all"):

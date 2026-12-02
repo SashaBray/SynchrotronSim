@@ -283,13 +283,17 @@ class SineRF:
     Модуляция (mod=(фаза, амплитуда) — synchrotronsim.waveforms.Wave | None; rf_modulation.csv): на каждом проходе
     по абсолютному времени опыта T (часы KickClock) φ ← φ + w_φ(T/c)·π/180, V ← V·(1 + w_a(T/c)) — как C++ RfSpec."""
 
-    def __init__(self, spec, line_len, one_turn_delta=None, end_share=1.0, mod=None):
+    def __init__(self, spec, line_len, one_turn_delta=None, end_share=1.0, mod=None, one_turn_time=None):
         self.V = float(spec["volt_mv"]); self.h = float(spec["harmonic"])
+        from synchrotronsim import particles as _pt
+        _p = _pt.get(spec.get("particle"))
+        self.mass, self.qabs = _p.mass_mev, abs(_p.charge)      # частица опыта (электрон по умолчанию)
         self.L = float(line_len); self.end_share = end_share
         self._fired = False
         self.design = float(spec.get("design_mev") or 6000.0)
         f = float(spec.get("freq_hz") or 0.0)
-        self.c_rf = self.h * C_LIGHT / f if f > 0 else float(line_len)
+        el = self.mass == MC2_MEV and self.qabs == 1.0          # f_RF по умолчанию = h·β0c/L (у электрона h·c/L)
+        self.c_rf = self.h * C_LIGHT / f if f > 0 else (float(line_len) if el else float(line_len) / self.beta(0.0))
         # активный гармонический резонатор (двойная ВЧ, как C++ RfSpec.hn/hvolt/hphase): n = 0 — нет
         self.hn = float(spec.get("harm_n") or 0.0)
         self.hvolt = float(spec.get("harm_volt_mv") or 0.0)
@@ -297,11 +301,19 @@ class SineRF:
         if spec.get("phase_deg") is None:                    # синхронная фаза по потере опорной частицы
             d1 = float(one_turn_delta())
             pc0 = self.design; pc1 = self.design * (1.0 + d1)
-            self.U0 = math.sqrt(pc0 * pc0 + MC2_MEV * MC2_MEV) - math.sqrt(pc1 * pc1 + MC2_MEV * MC2_MEV)
+            m = self.mass
+            self.U0 = math.sqrt(pc0 * pc0 + m * m) - math.sqrt(pc1 * pc1 + m * m)
+            if self.qabs != 1.0:
+                self.U0 /= self.qabs
             need = self.U0 - (self.hvolt * math.sin(self.hphase) if self.hn > 0 else 0.0)
             if not (abs(need) < self.V):
                 raise SystemExit(f"ВЧ sine: напряжения {self.V} МВ не хватает на потерю {self.U0:.4g} МэВ/оборот")
-            self.phase = math.pi - math.asin(need / self.V)
+            below = False                                     # знак η по времени пролёта ±δ (= C++ RfSpec::prepare)
+            if one_turn_time is not None:
+                dd = 1e-7
+                below = one_turn_time(dd) / self.beta(dd) < one_turn_time(-dd) / self.beta(-dd)
+            self.below_transition = below
+            self.phase = math.asin(need / self.V) if below else math.pi - math.asin(need / self.V)
         else:
             self.U0 = None
             self.phase = float(spec["phase_deg"]) * math.pi / 180.0
@@ -312,7 +324,7 @@ class SineRF:
 
     def beta(self, d):
         pc = self.design * (1.0 + d)
-        return pc / math.sqrt(pc * pc + MC2_MEV * MC2_MEV)
+        return pc / math.sqrt(pc * pc + self.mass * self.mass)
 
     def _kick(self, d, tau, share, T=0.0):
         if self.mod_on:                                      # модуляция по абсолютному времени (= C++ RfSpec::kick)
@@ -325,8 +337,10 @@ class SineRF:
         if self.hn > 0 and self.hvolt != 0.0:
             dE += (self.hvolt * share) * math.sin(self.hphase + 2.0 * math.pi * self.hn * self.h * tau / self.c_rf)
         pc = self.design * (1.0 + d)
-        E = math.sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE
-        return math.sqrt(E * E - MC2_MEV * MC2_MEV) / self.design - 1.0
+        if self.qabs != 1.0:
+            dE *= self.qabs
+        E = math.sqrt(pc * pc + self.mass * self.mass) + dE
+        return math.sqrt(E * E - self.mass * self.mass) / self.design - 1.0
 
     def start(self, t0):
         """Начало пролёта: часы отрезков (нужно, если на пути есть резонаторы)."""
@@ -359,13 +373,15 @@ class KickClock:
     пролёта — плюс остаток; портал мгновенный. β — по проектной энергии опыта (та же конвенция, что SineRF), поэтому
     с sine T = n·C_RF + t: кикер синхронен ВЧ. Отдельны от часов ВЧ — ВЧ не трогают. C++ — mc::KickClock."""
 
-    def __init__(self, design_mev):
+    def __init__(self, design_mev, particle=None):
         self.design = float(design_mev or 6000.0)
         self.T0 = 0.0; self.raw = 0.0; self.acc = 0.0
+        from synchrotronsim import particles as _pt
+        self.mass = _pt.get(particle).mass_mev
 
     def beta(self, d):
         pc = self.design * (1.0 + d)
-        return pc / math.sqrt(pc * pc + MC2_MEV * MC2_MEV)
+        return pc / math.sqrt(pc * pc + self.mass * self.mass)
 
     def start(self, st, T0):
         self.T0 = T0; self.raw = st[4]; self.acc = 0.0
@@ -386,7 +402,7 @@ def _kick_setup(info):
     if not (on or kb or ke):
         return None, [], [], []
     rad = mt.load_radiation(info.get("exp_id"))
-    clock = KickClock(rad["design_mev"] if rad else 6000.0)
+    clock = KickClock(rad["design_mev"] if rad else 6000.0, (rad or {}).get("particle"))
     summary = [(k.kicker_id, k.s_k, k.theta_x, k.theta_y, k.delay) for k in kb + on + ke]
     return clock, kb, ke, summary
 
@@ -516,7 +532,9 @@ def long_trajectories(lattice, group, source="physical", settings=None, n_turns=
         raise SystemExit("rf_modulation: модуляция задана, но ВЧ опыта не sine")
     if mod_on and clock is None:                               # часы опыта нужны и модуляции ВЧ (= C++)
         rad = mt.load_radiation(info.get("exp_id"))
-        clock = KickClock(rad["design_mev"] if rad else 6000.0)
+        clock = KickClock(rad["design_mev"] if rad else 6000.0, (rad or {}).get("particle"))
+
+    rad_p = mt.load_radiation(info.get("exp_id")) if info.get("exp_id") is not None else None
 
     def one_turn(st, hook=None, clock=None):                   # старт → путь → финиш (hook — кик резонатора,
         prev = plane                                           # clock — часы импульсных кикеров)
@@ -534,8 +552,10 @@ def long_trajectories(lattice, group, source="physical", settings=None, n_turns=
 
     sine = None
     if is_sine:
+        rf = dict(rf, particle=(rad_p or {}).get("particle"))
         sine = SineRF(rf, ring_len, one_turn_delta=lambda: one_turn((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))[5],
-                      end_share=end_share, mod=mod)
+                      end_share=end_share, mod=mod,
+                      one_turn_time=lambda d: one_turn((0.0, 0.0, 0.0, 0.0, 0.0, d))[4])
     tt_all = []; surv_turns = []; finals = []
     for st0 in states:
         st = tuple(map(float, st0)); done = 0; T = st[4]          # T — абсолютное время опыта (часы кикеров)

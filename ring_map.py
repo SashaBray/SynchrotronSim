@@ -30,7 +30,8 @@ z = (x, px, y, py, t, δ) ядра SynchrotronSim (px, py — каноничес
   normal_form         — сдвиг частот с действием ∂ν/∂J (нормальная форма отображения);
   chromaticity        — ν(δ) = ν0 + ξ1·δ + ξ2·δ²/2 + ξ3·δ³/6: по линеаризации отображения вокруг орбиты
                         с данным δ; точны производные до порядка N − 1;
-  momentum_compaction — ΔC/C = αc·δ + αc2·δ² + …
+  momentum_compaction — ΔC/C = αc·δ + αc2·δ² + … (αc2 ≡ α1 в energy.slip_factor);
+  slip_factor         — скольжение ΔT/T = η0·δ + η1·δ² для частицы кольца (η0 = αc − 1/γ², η1 = α1 − η0/γ² + 3β²/2γ²).
 
 Пример:
   py -3.14 ring_map.py --lattice 2 --lead 1.4335 --mev 3000
@@ -484,11 +485,25 @@ class RingMap:
         if getattr(m, "esep", None) is not None:        # сепаратор — точное решение рядами
             import lens_field as lf
             Ex, Ey, E0 = m.esep
-            return self._kick_out(lf.esep_track(st, Ex, Ey, float(m.Leff), E0, ops=da), m)
-        f = float(getattr(m, "matter_f", 1.0))
-        if f != 1.0:                                    # вещество — Element::body_matter без шума
+            p = self._particle()
+            if p is None:
+                return self._kick_out(lf.esep_track(st, Ex, Ey, float(m.Leff), E0, ops=da), m)
+            return self._kick_out(lf.esep_track(st, Ex, Ey, float(m.Leff), E0, ops=da, mass_mev=p.mass_mev,
+                                                charge=p.charge), m)
+        import ring_matrix as _rmx
+        mat_ = _rmx.matter_momentum(m, self._particle(), getattr(self.ring, "design_mev", None))
+        if mat_ is not None and mat_[0] == "exp":       # вещество — Element::body_matter без шума
+            f = mat_[1]
             x, px, y, py, t, d = drift(da, st, float(m.Leff))
             return self._kick_out([x, f * px, y, f * py, t, f * d + da.const(f - 1.0)], m)
+        if mat_ is not None:                            # ионизационная потеря ΔE: P1(P0) рядами, px, py ×P1/P0
+            dE, pc, mass = mat_[1]
+            x, px, y, py, t, d = drift(da, st, float(m.Leff))
+            P0 = da.const(1.0) + d
+            E1 = da.sqrt(da.mul(P0, P0) * (pc * pc) + da.const(mass * mass)) - da.const(dE)
+            P1 = da.sqrt(da.mul(E1, E1) - da.const(mass * mass)) * (1.0 / pc)
+            f = da.mul(P1, da.inv(P0))
+            return self._kick_out([x, da.mul(f, px), y, da.mul(f, py), t, P1 - da.const(1.0)], m)
         if getattr(m, "mp_on", False) and float(m.Leff) == 0.0:
             return self._thin(st, m)
         if getattr(m, "sector", False):
@@ -511,6 +526,12 @@ class RingMap:
                 return [x, px + da.const(th), y, py + da.const(vk), t, d]
             return da.compose(self._kicker_map(m), st)
         return drift(da, st, L)
+
+    def _particle(self):
+        """Частица кольца (None — электрон: прежняя арифметика бит в бит)."""
+        from synchrotronsim import particles as _pt
+        p = _pt.of_ring(self.ring) if self.ring is not None else _pt.ELECTRON
+        return None if (p.is_electron and p.charge == -1.0) else p
 
     # ---- новые тела (ядро: src/matrix_core.h) ----
     def _one_plus(self, d):
@@ -712,6 +733,21 @@ class RingMap:
         co = co or self.closed_orbit_series(M)
         P = self._delta_coefs(da.compose([M[4]], co)[0])
         return P[0], P[1:] / P[0]
+
+    def slip_factor(self, M=None, co=None):
+        """Коэффициент скольжения частицы кольца до второго порядка: ΔT/T = η0·δ + η1·δ² (период обращения по
+        замкнутой орбите с δ). Уплотнение орбит ΔC/C = αc·δ + α1·δ² (momentum_compaction: αc2 ≡ α1) и β(δ) частицы:
+        η0 = αc − 1/γ², η1 = α1 − η0/γ² + 3β²/(2γ²) (energy.slip_factor). Возврат dict: alphac, alpha1, eta0, eta1,
+        gamma, gamma_t, particle, below_transition (η0 < 0)."""
+        from synchrotronsim import energy as en, particles as _pt
+        p = _pt.of_ring(self.ring)
+        _, a = self.momentum_compaction(M, co)
+        ac, a1 = float(a[0]), float(a[1]) if len(a) > 1 else float("nan")
+        pc = float(self.ring.design_mev)
+        eta0 = float(en.slip_factor(ac, pc, p))
+        eta1 = float(en.slip_factor(ac, pc, p, alpha1=a1, delta=1.0)) - eta0
+        return dict(alphac=ac, alpha1=a1, eta0=eta0, eta1=eta1, gamma=float(en.gamma(pc, p)),
+                    gamma_t=float(en.gamma_t(ac)), particle=p.name, below_transition=bool(eta0 < 0))
 
 
 # ============================================================================ нормальная форма

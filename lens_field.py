@@ -258,12 +258,16 @@ def bb6_map(p, v):
 MC2_MEV = 0.51099895069
 
 
-def esep_track(z, Ex, Ey, L, design_mev, ops=None):
+def esep_track(z, Ex, Ey, L, design_mev, ops=None, mass_mev=MC2_MEV, charge=-1.0):
     """Состояние z = (x, px, y, py, t, δ) через сепаратор длины L с полем (Ex, Ey) МВ/м (рамка элемента) — точное
-    решение Element::body_esep. ops — арифметика рядов (ring_map: mul, sqrt, inv, sinh, cosh, const); None — float."""
-    kx, ky = -Ex / design_mev, -Ey / design_mev
+    решение Element::body_esep. ops — арифметика рядов (ring_map: mul, sqrt, inv, sinh, cosh, const); None — float.
+    mass_mev, charge — частица (по умолчанию электрон −1, арифметика прежняя): κ⃗ = q·E⃗/p0c, m̂ = mc²/p0c."""
+    if charge == -1.0:
+        kx, ky = -Ex / design_mev, -Ey / design_mev
+    else:                                                   # как ядро: q·E/p0c
+        kx, ky = charge * Ex / design_mev, charge * Ey / design_mev
     kap = math.hypot(kx, ky)
-    ux, uy, m = kx / kap, ky / kap, MC2_MEV / design_mev
+    ux, uy, m = kx / kap, ky / kap, mass_mev / design_mev
     x, px, y, py, t, d = z
     if ops is None:
         mul, sqrt, inv, sinh, cosh, c = (lambda a, b: a * b), math.sqrt, (lambda a: 1.0 / a), math.sinh, math.cosh, \

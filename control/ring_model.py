@@ -52,10 +52,13 @@ def id_devices(mags):
 
 
 class RingModel:
-    def __init__(self, lattice=26, nsl=8, n_photon=0, photon_d=15.0, machine=None):
+    def __init__(self, lattice=26, nsl=8, n_photon=0, photon_d=15.0, machine=None, particle=None):
         if machine is None:                                   # машина — документ (docs/DATA_PROTOCOL.md); нет — из хранилища
             from synchrotronsim.store import open_store
             machine = open_store().machine(lattice)
+        if particle is not None:                              # частица пучка поверх паспорта (synchrotronsim.particles)
+            from synchrotronsim.model import with_particle
+            machine = with_particle(machine, particle)
         from synchrotronsim.machines import info_of
         self.machine = machine
         self.lattice = lattice = int(machine.lattice_id)

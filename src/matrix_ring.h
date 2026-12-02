@@ -56,6 +56,8 @@ struct Settings {
     double plane_parallel_tol = 1e-9;   // |axis_A × axis_B| ниже — нормали параллельны
     int    n_slices          = 40;      // фолбэк box-модели (сектор/кик всегда 5)
     int    edge_order        = 1;       // грани изгибов: 1 — линза (elegant по умолчанию), 2 — + 2-й порядок TRANSPORT
+    double mass_mev          = MC2_MEV; // частица пучка: масса, МэВ (электрон по умолчанию)
+    double charge            = -1.0;    // заряд в e со знаком
 };
 
 // АПЕРТУРА (вакуумная камера) узла. Форма 0 — нет, 1 — эллипс (x−dx)²/ax² + (y−dy)²/ay² ≤ 1, 2 — прямоугольник
@@ -482,7 +484,8 @@ inline std::vector<Node> buildLineFrom(const LineSpec& L, double design_mev, boo
         { auto it = nsl_dev.find(nd.dev); if (it != nsl_dev.end()) nsl = it->second; }   // SS_NSL_DEV по типу
         int nsl_box = L.nsl_box[k];
         nd.phys = Element::make(nd.kind, Leff, L.B[k], L.G[k], L.Gv[k], L.S[k], L.O[k], L.e1[k], L.e2[k], nsl,
-                                design_mev, sr, yoshida_order, isr, nsl_box > 0 ? nsl_box : 40, L.lf1[k], L.lf2[k]);
+                                design_mev, sr, yoshida_order, isr, nsl_box > 0 ? nsl_box : 40, L.lf1[k], L.lf2[k],
+                                stg.mass_mev, stg.charge);
         applySpecMultipoles(nd.phys, L, k);
         applySpecParams(nd.phys, L, k);
         nd.phys.edge_order = stg.edge_order;
@@ -668,16 +671,17 @@ struct CavitySpec { std::string id; PlaneSpec pl; double share = 1.0;
 // (x·cos ψ + y·sin ψ), продольный — по Панофскому–Венцелю ΔE = −V·k·x_ψ·cos θ, k = 2πh/C_RF; δ — из энергии точно
 // (как у ускоряющего). V — МВ, design — p0c, МэВ. Симплектичен (производящая U = −(V/p0c)·x_ψ·sin θ).
 inline void crabKick(State& s, double V, double ph_rad, double hc, double c_rf, double design, double psi,
-                     double tau) {
+                     double tau, double mass = MC2_MEV, double qabs = 1.0) {
     const double PI = 3.14159265358979323846;
+    if (qabs != 1.0) V *= qabs;                                  // удар ∝ |q|·V
     const double k = 2.0 * PI * hc / c_rf, th = ph_rad + k * tau;
     const double cs = std::cos(psi), sn = std::sin(psi), a = V / design * std::sin(th);
     const double xc = s.x * cs + s.y * sn;
     s.px += a * cs; s.py += a * sn;
     const double dE = -V * k * xc * std::cos(th);
     const double pc = design * (1.0 + s.delta);
-    const double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
-    s.delta = std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
+    const double E = std::sqrt(pc * pc + mass * mass) + dE;
+    s.delta = std::sqrt(E * E - mass * mass) / design - 1.0;
 }
 
 // Резонаторы установки (rf_cavities.csv; нет файла ⇒ нет резонаторов). Пустой volt_share ⇒ 1/N.
@@ -1006,8 +1010,8 @@ inline uint64_t isrSeed(uint64_t seed, uint64_t request, size_t p) {
 // Часы импульсных кикеров — matrix_traj_export.KickClock: T = T0 + Σ Δt_raw/β(δ) по отрезкам между узлами-событиями
 // (кикеры и резонаторы, до кика резонатора); конец пролёта — плюс остаток. β по проектной энергии опыта.
 struct KickClock {
-    double design = 6000.0, T0 = 0, raw = 0, acc = 0;
-    double beta(double d) const { double pc = design * (1.0 + d); return pc / std::sqrt(pc * pc + MC2_MEV * MC2_MEV); }
+    double design = 6000.0, T0 = 0, raw = 0, acc = 0, mass = MC2_MEV;
+    double beta(double d) const { double pc = design * (1.0 + d); return pc / std::sqrt(pc * pc + mass * mass); }
     void start(const State& s, double T) { T0 = T; raw = s.t; acc = 0.0; }
     double advance(const State& s) { acc = acc + (s.t - raw) / beta(s.delta); raw = s.t; return T0 + acc; }
     double end(const State& s) const { return T0 + (acc + (s.t - raw) / beta(s.delta)); }
@@ -1077,7 +1081,8 @@ struct Injection { Node plane; std::vector<Node> ordered; Node finish; std::vect
                    bool closed; double ring_len = 0.0; std::vector<double> entry_arc;
                    double end_share = -1.0; int n_cav = 0; std::vector<std::string> skipped;
                    std::vector<KickerPulse> kickers; std::vector<int> kick_begin, kick_end; int n_kick = 0;
-                   std::vector<std::string> kick_skipped; double design = 6000.0; };
+                   std::vector<std::string> kick_skipped; double design = 6000.0;
+                   double mass = MC2_MEV, qabs = 1.0; };                 // частица (масса МэВ, |q| в e)
 
 // Путь опыта без пучка — beam_injection.build_path: старт/финиш, элементы (с переходом через шов кольца),
 // резонаторы cav и импульсные кикеры kick в своих промежутках или в плоскостях финиша/старта. rf ⇒ при пустом
@@ -1192,12 +1197,13 @@ inline Injection inject(const std::string& ws, int lattice, int group, const Exp
                         bool sr, const Settings& stg, bool rf = false, int exp = -1, bool isr = false) {
     LineSpec L = readLineSpec(ws, lattice);
     std::vector<Node> mags = buildLineFrom(L, design_mev, sr || isr, stg, SECTOR_NSLICES, 4, isr, nslByDev());
+    // частица — из stg (масса, заряд): часы, ВЧ, излучение
     applyApertures(mags, readApertures(ws, lattice, L));           // камеры (apertures.csv; нет — нет)
     std::vector<LocalPart> parts = loadGroup(ws, group);
     if (parts.empty()) throw std::runtime_error("beam group not found");
     Injection inj = buildPath(mags, ep, rf ? readCavities(ws, lattice) : std::vector<CavitySpec>(), stg, rf,
                               readKickers(ws, lattice, exp));
-    inj.design = design_mev;
+    inj.design = design_mev; inj.mass = stg.mass_mev; inj.qabs = std::fabs(stg.charge);
     for (auto& p : parts) inj.states.push_back(localToCanonical(p));
     return inj;
 }
@@ -1214,12 +1220,14 @@ struct RfClock { double t0 = 0, raw = 0, acc = 0; bool fired = false;
 struct RfSpec {
     enum Type { NONE = 0, IDEAL = 1, SINE = 2 } type = NONE;
     double volt = 0, h = 0, design = 6000.0, c_rf = 0, phase = 0, U0 = 0, L = 0, end_share = -1.0;
+    double mass = MC2_MEV, qabs = 1.0;                // частица: масса, МэВ; |q|, e (удар |q|·V)
     double ideal_delta = 0.0;                        // ideal: δ после резонатора = E_ideal/E_design − 1
     double hn = 0, hvolt = 0, hphase = 0;            // активный гармонический резонатор: n, V_h (МВ), φ_h (рад)
     bool auto_phase = false;
+    bool below_transition = false;                   // auto: η < 0 (ниже критической энергии)
     RfMod mod;                                       // модуляция фазы/амплитуды по абсолютному времени (sine)
     const char* name() const { return type == IDEAL ? "ideal" : (type == SINE ? "sine" : "none"); }
-    double beta(double d) const { double pc = design * (1.0 + d); return pc / std::sqrt(pc * pc + MC2_MEV * MC2_MEV); }
+    double beta(double d) const { double pc = design * (1.0 + d); return pc / std::sqrt(pc * pc + mass * mass); }
     bool modOn() const { return type == SINE && mod.on(); }
     void prepare(const Injection& inj, double freq_hz, bool phase_auto, double phase_deg);
     // Tabs — абсолютное время опыта (c·t, м) в момент прохода резонатора; нужно лишь при модуляции.
@@ -1236,8 +1244,9 @@ struct RfSpec {
         }
         if (hn > 0 && hvolt != 0.0) dE += (hvolt * share) * std::sin(hphase + 2.0 * PI * hn * h * tau / c_rf);
         double pc = design * (1.0 + d);
-        double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
-        return std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
+        if (qabs != 1.0) dE *= qabs;
+        double E = std::sqrt(pc * pc + mass * mass) + dE;
+        return std::sqrt(E * E - mass * mass) / design - 1.0;
     }
     // Резонатор со своими параметрами: ΔE = V_c·sin(φ_c + 2π·h_c·τ/C_RF) (NaN — общие V·доля, φ, h); модуляция ВЧ
     // действует и на него; активная гармоника RFH — только у резонаторов без своих параметров.
@@ -1253,8 +1262,9 @@ struct RfSpec {
         }
         double dE = V * std::sin(ph + 2.0 * PI * hc * tau / c_rf);
         double pc = design * (1.0 + d);
-        double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
-        return std::sqrt(E * E - MC2_MEV * MC2_MEV) / design - 1.0;
+        if (qabs != 1.0) dE *= qabs;
+        double E = std::sqrt(pc * pc + mass * mass) + dE;
+        return std::sqrt(E * E - mass * mass) / design - 1.0;
     }
     void atCavity(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { s.delta = ideal_delta; return; }
@@ -1274,7 +1284,7 @@ struct RfSpec {
             ph += mod.phase.empty() ? 0.0 : mod.phase(ts) * PI / 180.0;
             V = mod.amp.empty() ? V : V * (1.0 + mod.amp(ts));
         }
-        crabKick(s, V, ph, hc, c_rf, design, c.cav_crab, tau);
+        crabKick(s, V, ph, hc, c_rf, design, c.cav_crab, tau, mass, qabs);
     }
     void endPass(State& s, RfClock& k, double Tabs = 0.0) const {
         if (type == IDEAL) { if (end_share > 0) s.delta = ideal_delta; return; }
@@ -1327,17 +1337,26 @@ inline double kickPassEnd(const Injection& inj, State& s, const KickClock& kc) {
 inline void RfSpec::prepare(const Injection& inj, double freq_hz, bool phase_auto, double phase_deg) {
     const double PI = 3.14159265358979323846;
     L = inj.ring_len; end_share = inj.end_share;
-    c_rf = (freq_hz > 0) ? h * C_LIGHT / freq_hz : inj.ring_len;
+    // f_RF по умолчанию = h·β0c/L (у электрона — h·c/L: прежнее соглашение, β0 ≈ 1)
+    const bool el = (mass == MC2_MEV && qabs == 1.0);
+    c_rf = (freq_hz > 0) ? h * C_LIGHT / freq_hz : (el ? inj.ring_len : inj.ring_len / beta(0.0));
     auto_phase = phase_auto;
     if (phase_auto) {
         State z{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
         double d1 = lineTurn(inj, z).delta;
         double pc0 = design, pc1 = design * (1.0 + d1);
-        U0 = std::sqrt(pc0 * pc0 + MC2_MEV * MC2_MEV) - std::sqrt(pc1 * pc1 + MC2_MEV * MC2_MEV);
+        U0 = std::sqrt(pc0 * pc0 + mass * mass) - std::sqrt(pc1 * pc1 + mass * mass);
+        if (qabs != 1.0) U0 /= qabs;                               // в единицах напряжения: |q|·V·sin φs = U0
         // с гармоническим резонатором синхронная фаза основной ВЧ — из V·sin φ + V_h·sin φ_h = U0
         double need = U0 - ((hn > 0) ? hvolt * std::sin(hphase) : 0.0);
         if (!(std::fabs(need) < volt)) throw std::runtime_error("ВЧ sine: напряжения не хватает на потерю за оборот");
-        phase = PI - std::asin(need / volt);
+        // знак коэффициента скольжения η по времени пролёта частиц с ±δ (T = путь/β): выше перехода (η > 0) —
+        // спад синуса φs = π − asin, ниже (η < 0, у адронов до γₜ) — подъём φs = asin
+        const double dd = 1e-7;
+        State zp{ 0.0, 0.0, 0.0, 0.0, 0.0, dd }, zm{ 0.0, 0.0, 0.0, 0.0, 0.0, -dd };
+        const double Tp = lineTurn(inj, zp).t / beta(dd), Tm = lineTurn(inj, zm).t / beta(-dd);
+        below_transition = Tp < Tm;
+        phase = below_transition ? std::asin(need / volt) : PI - std::asin(need / volt);
     } else {
         phase = phase_deg * PI / 180.0;
     }
@@ -1350,7 +1369,7 @@ inline TrackResult trackParticle(const Injection& inj, const State& st0, int n_t
                                  IsrRng* rng = nullptr) {
     State s = st0; int done = 0; RfClock k;
     bool kick = !inj.kickers.empty() || rf.modOn();            // часы — у кикеров и у модуляции ВЧ
-    KickClock kc; kc.design = inj.design; double T = s.t;      // T — абсолютное время
+    KickClock kc; kc.design = inj.design; kc.mass = inj.mass; double T = s.t;      // T — абсолютное время
     try {
         for (int turn = 0; turn < n_turns; ++turn) {
             k.start(s.t);
@@ -1375,7 +1394,7 @@ inline LongResult trackLong(const Injection& inj, const State& st0, int n_turns,
                             IsrRng* rng = nullptr) {
     LongResult r; State s = st0; RfClock k; Loss* L = &r.loss;
     bool kick = !inj.kickers.empty() || rf.modOn();            // часы — у кикеров и у модуляции ВЧ
-    KickClock kc; kc.design = inj.design; double T = s.t;      // T — абсолютное время
+    KickClock kc; kc.design = inj.design; kc.mass = inj.mass; double T = s.t;      // T — абсолютное время
     r.tt.push_back({ s.x, s.px, s.y, s.py });
     try {
         for (int turn = 0; turn < n_turns; ++turn) {
@@ -1420,7 +1439,7 @@ inline FullResult trackFull(const Injection& inj, const State& st0, int n_turns,
         r.py.push_back(p.py); r.ct.push_back(p.t); r.delta.push_back(p.delta); r.elem.push_back(el);
         double X, Y, Z; gp(fr, p.x, p.y, X, Y, Z); r.X.push_back(X); r.Y.push_back(Y); r.Z.push_back(Z);
     };
-    bool kick = !inj.kickers.empty(); KickClock kc; kc.design = inj.design; double T = st.t;  // часы кикеров
+    bool kick = !inj.kickers.empty(); KickClock kc; kc.design = inj.design; kc.mass = inj.mass; double T = st.t;  // часы кикеров
     auto event = [&](const Node& nd) {                                   // удар импульсного кикера после тела узла
         if (!kick || !(nd.kicker || nd.cavity)) return;
         double Tn = kc.advance(st);

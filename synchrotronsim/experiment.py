@@ -113,7 +113,8 @@ class Experiment:
     setup: Dict[str, Any] = field(default_factory=dict)    # начальное состояние: {адрес ручки: значение} (apply_setup)
     beam: Dict[str, Any] = field(default_factory=dict)     # пучок опыта (synchrotronsim.beam.from_spec): kind, n, …
     kernel: Dict[str, Any] = field(default_factory=dict)   # ядро: nsl, order, nsl_dev, radiation, edge_order,
-    #                                                        apertures, rf_phase_deg — поверх аргументов plant
+    #                                                        apertures, rf_phase_deg — поверх аргументов plant;
+    #                                                        particle — частица пучка (имя/словарь; поверх паспорта)
     machine_file: str = ""         # машина файлом .ssmachine (путь — относительно файла опыта); "" — из хранилища
     models: Union[str, Dict[str, Any]] = ""   # 3D-модели элементов (synchrotronsim.models3d): файл набора
     #                                           (относительно файла опыта) или сам набор (ModelSet.to_dict); "" — нет
@@ -122,6 +123,8 @@ class Experiment:
         if self.program:
             from .program import check_program
             self.program = check_program(self.program)
+        if self.kernel and self.kernel.get("particle") is not None:   # частица — в JSON/TOML-виде (имя | словарь)
+            self.kernel = dict(self.kernel, particle=particle_spec(self.kernel["particle"]))
 
     def machine_ref(self):
         """Ссылка на машину опыта: machine:<lattice_id>[@ревизия]."""
@@ -545,3 +548,15 @@ def _extract_models(z: "zipfile.ZipFile", path: str) -> str:
                 raise RuntimeError(f"пакет {path}: недопустимое имя {n}")
             z.extract(n, dest)
     return os.path.join(dest, "models", "models.toml")
+
+
+def particle_spec(p):
+    """Частица опыта (kernel["particle"]) в JSON/TOML-виде: имя пресета («proton», «electron» — явный электрон поверх
+    паспорта) или словарь {name, mass_mev, charge, anomaly, spin}. Неизвестное имя — ошибка сразу (не на сборке)."""
+    from . import particles as _pt
+    from .model import particle_json
+    P = _pt.get(p)                                       # проверка: имя/словарь/Particle
+    if isinstance(p, str):
+        return p
+    v = particle_json(P)
+    return "electron" if v is None else v

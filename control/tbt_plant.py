@@ -71,10 +71,13 @@ class TbtPlant:
                  avg_chunks=9, resp_dims=4, sr=True, disturbance_spec=None, gap_mm=5.0, observer=None,
                  relative_orbit=False, rf_actuator=False, center_bunch=None, id_pole_nsl=None, nsl_dev=None,
                  machine=None, rf_phase_actuator=False, beam=None, order=4, edge_order=1, radiation=None,
-                 apertures="db", rf_phase_deg=None):
+                 apertures="db", rf_phase_deg=None, particle=None):
         if machine is None:                                   # машина — документ (docs/DATA_PROTOCOL.md); нет — из хранилища
             from synchrotronsim.store import open_store
             machine = open_store().machine(lattice)
+        if particle is not None:                              # частица пучка поверх паспорта (synchrotronsim.particles):
+            from synchrotronsim.model import with_particle    # в паспорт машины — её берут оба кольца (RingModel, 6D)
+            machine = with_particle(machine, particle)
         self.machine = machine
         lattice = int(machine.lattice_id)
         # срезы сектор/кик-тела по типу устройства: nsl_dev — полный набор (напр. рекомендация nsl_convergence.py),
@@ -107,6 +110,9 @@ class TbtPlant:
         if resp_dims == 4:
             self.Hc = model.response(self.hk_ids, ["ebpm.x"])["ebpm.x"]    # 4D-модель корректор→орбита (δ=0)
             self.Hcy = model.response(self.vk_ids, ["ebpm.y"])["ebpm.y"]
+        alphac0 = None                                        # αc 4D-кольца — фаза ВЧ по умолчанию у не-электрона
+        if rf_phase_deg is None and not machine.particle.is_electron:
+            alphac0 = float(ra.twiss(model.ring)["alphac"])
         model.close()
         self._col = {p: i for i, p in enumerate(self.hk_ids)}
         self._col.update({p: i for i, p in enumerate(self.vk_ids)})
@@ -120,9 +126,17 @@ class TbtPlant:
         # (поверх sr), камеры (apertures.csv машины | None | массив), фаза ВЧ (по умолчанию PHASE_DEG)
         if radiation is not None:
             self.sr = radiation != "off"
+        from synchrotronsim import particles as _pt
+        self.particle = _pt.get(getattr(machine.meta, "particle", None) if machine.meta is not None else None)
+        if rf_phase_deg is None:
+            rf_phase_deg = PHASE_DEG                          # электрон (выше критической энергии) — прежняя фаза
+            if not self.particle.is_electron:                 # прочие частицы: ниже перехода (η < 0) устойчива
+                from synchrotronsim.energy import slip_factor  # зеркальная фаза 180° − φ (тот же sin — тот же
+                eta = float(slip_factor(alphac0, float(inf["energy_mev"]), self.particle))   # баланс U₀)
+                if eta < 0.0:
+                    rf_phase_deg = 180.0 - PHASE_DEG
         self.ring = ring_cpp.CppRing(lattice=lattice, sr=self.sr, machine=machine,
-            rf={"volt_mv": inf["rf"][0], "harmonic": inf["rf"][1],
-                "phase_deg": PHASE_DEG if rf_phase_deg is None else float(rf_phase_deg)},
+            rf={"volt_mv": inf["rf"][0], "harmonic": inf["rf"][1], "phase_deg": float(rf_phase_deg)},
             design_mev=inf["energy_mev"], nsl=nsl, nsl_dev=nsl_dev, order=int(order), edge_order=int(edge_order),
             radiation=radiation, apertures=apertures)
         if resp_dims == 6:                                    # модель контура снята на 6D-равновесии своего кольца
@@ -142,6 +156,8 @@ class TbtPlant:
         self.U0_mev = float(self._rf0["volt_mv"]) * math.sin(math.radians(float(self._rf0["phase_deg"])) +
                                                              2.0 * math.pi * float(self._rf0["harmonic"]) *
                                                              float(self.CO[4]) / float(self.ring.rf_circumference()))
+        if abs(self.particle.charge) != 1.0:                  # энергия частицы заряда q: |q|·V·sin(…)
+            self.U0_mev *= abs(self.particle.charge)
         self._u0_co = np.asarray(self.CO, float).copy()       # орбита последнего решения U₀ (тёплый старт)
         self._u0_key = None                                   # машина, для которой решён U₀ (None — сборочная)
         self.long_tbt = None                                  # (частица, оборот, [t, δ]) последнего такта — портрет ВЧ
@@ -219,6 +235,9 @@ class TbtPlant:
 
     def _trev_from_ring(self):
         C = float(getattr(self.ring, "circumference", 1110.089))
+        p = getattr(self, "particle", None)
+        if p is not None and not p.is_electron and hasattr(self.ring, "rev_length"):
+            C = float(self.ring.rev_length())                 # период обращения C/(β0·c) у не-электрона
         return C / 2.99792458e8
 
     # --- контракт Plant --------------------------------------------------------------------------
@@ -259,7 +278,10 @@ class TbtPlant:
             self.ring.rf = base; self.ring._send_rf()
         else:
             hc = float(self._rf0["harmonic"]) * 2.99792458e8
-            self.ring.rf = dict(base, freq_hz=hc / (hc / (self.F0 + df) - dC)); self.ring._send_rf()
+            dCt = dC                                          # лишний путь ΔC — лишнее время ΔC/(β0·c)
+            if dC and not self.particle.is_electron:
+                dCt = dC / float(self.ring.beta(0.0))
+            self.ring.rf = dict(base, freq_hz=hc / (hc / (self.F0 + df) - dCt)); self.ring._send_rf()
         self.rf_df, self.rf_dC = float(df), float(dC)
         self.rf_dphase, self.rf_damp = float(dph), float(dam)
 
@@ -316,7 +338,9 @@ class TbtPlant:
         self._u0_key = key
         V, h = float(rf["volt_mv"]), float(rf["harmonic"])
         p0, crf = math.radians(float(rf["phase_deg"])), float(self.ring.rf_circumference())
-        E0, m2 = float(self.ring.design_mev), 0.51099895069 ** 2
+        E0, m2 = float(self.ring.design_mev), float(self.particle.mass_mev) ** 2   # электрон — 0.51099895069²
+        if abs(self.particle.charge) != 1.0:                  # удар ВЧ частице заряда q — |q|·V
+            V *= abs(self.particle.charge)
         Etot = lambda d: math.sqrt((E0 * (1.0 + float(d))) ** 2 + m2)
         z = self._u0_co.copy()
         u = None

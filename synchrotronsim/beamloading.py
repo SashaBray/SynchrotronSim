@@ -34,6 +34,9 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+# ЧАСТИЦА (MultiBunch(particle=…); None — электрон, прежняя арифметика): γ = E/m, T0 = C/(β·c), удар |q|·V,
+# δ = ΔE/(β²E); η со знаком (ниже перехода — устойчивая фаза на подъёме синуса, Робинсон меняет знак сам).
+
 C_LIGHT = 299792458.0
 ME_EV = 0.51099895069e6
 
@@ -101,11 +104,20 @@ class MultiBunch:
     без излучения: только потеря U0); quantum — квантовый шум; sigma_t0 — стартовая длина сгустка [с]."""
 
     def __init__(self, E_ev, U0_ev, alphac, C, h, fill, cavities, llrf=None, ideal=None, n_macro=1,
-                 sigma_delta=None, tau_delta=None, quantum=True, sigma_t0=0.0, seed=1, tau0=None):
+                 sigma_delta=None, tau_delta=None, quantum=True, sigma_t0=0.0, seed=1, tau0=None, particle=None):
         self.E, self.U0, self.alphac, self.C, self.h = float(E_ev), float(U0_ev), float(alphac), float(C), int(h)
-        g = self.E / ME_EV
+        from . import particles as _pt
+        p = None if particle is None else _pt.get(particle)
+        self.particle = None if (p is None or p.is_electron) else p
+        if self.particle is None:
+            g = self.E / ME_EV
+            self.qa, self.bE = 1.0, self.E
+        else:
+            g = self.E / (self.particle.mass_mev * 1e6)
+            self.qa = abs(self.particle.charge)
+            self.bE = (1.0 - 1.0 / (g * g)) * self.E                    # β²E
         self.eta = self.alphac - 1.0 / (g * g)
-        self.T0 = self.C / C_LIGHT
+        self.T0 = self.C / C_LIGHT if self.particle is None else self.C / (math.sqrt(1.0 - 1.0 / (g * g)) * C_LIGHT)
         self.Trf = self.T0 / self.h
         self.frf = 1.0 / self.Trf
         self.w = 2 * math.pi * self.frf
@@ -219,7 +231,7 @@ class MultiBunch:
             self.V[i] = Vb[-1]
         if self.ideal:
             V += self.ideal["V"] * np.sin(self.ideal["phi"] + self.w * tau)
-        d = self.delta + (V - self.U0) / self.E
+        d = self.delta + ((V - self.U0) / self.E if self.particle is None else (self.qa * V - self.U0) / self.bE)
         if self.tau_d:
             d -= 2 * self.T0 / self.tau_d * self.delta
             if self.quantum and self.sd:
@@ -302,9 +314,9 @@ class MultiBunch:
         filled = self.fill > 0
         tau = np.zeros(self.h) if tau_start is None else np.array(tau_start, float)
         for it in range(max_iter):
-            r = self._seen_rigid(tau) - self.U0
+            r = self.qa * self._seen_rigid(tau) - self.U0           # баланс |q|·V = U0 (у электрона qa = 1)
             h_ = 1e-13
-            sl = (self._seen_rigid(tau + h_ * filled) - self.U0 - r) / h_
+            sl = (self.qa * self._seen_rigid(tau + h_ * filled) - self.U0 - r) / h_
             step = np.where(filled, -r / sl, 0.0)
             tau = tau + step
             if np.max(np.abs(r[filled])) < tol * self.U0:
@@ -345,8 +357,10 @@ def robinson_rate(mb: MultiBunch, i: int, I0: float, slope_v_per_s: float, ctl: 
     """Аналитический коэффициент роста дипольной моды 0 от резонатора i (Робинсон), 1/с (> 0 — рост):
         1/τ = I0·η·(nω)/(2·(E/e)·T0·ω_s) · [Re Z(nω + ω_s) − Re Z(nω − ω_s)],  ω_s² = η·|dV/dτ|/((E/e)·T0);
     с контуром LLRF — эффективный импеданс Z/(1 + H·Z) (effective_impedance). slope_v_per_s — наклон полного
-    видимого напряжения dV/dτ у равновесия (В/с; < 0 — устойчивая фаза)."""
-    ws = math.sqrt(mb.eta * (-slope_v_per_s) / (mb.E * mb.T0))
+    видимого напряжения dV/dτ у равновесия (В/с; < 0 — устойчивая фаза выше перехода, > 0 — ниже).
+    Частица MultiBunch: E → β²E/|q| (η со знаком — ниже перехода знак роста меняется сам)."""
+    Ee = mb.E if mb.particle is None else mb.bE / mb.qa
+    ws = math.sqrt(mb.eta * (-slope_v_per_s) / (Ee * mb.T0))
     wn = mb.cav[i].n * mb.w
     dZ = float(np.real(effective_impedance(mb, i, ws, ctl)) - np.real(effective_impedance(mb, i, -ws, ctl)))
-    return I0 * mb.eta * wn / (2 * mb.E * mb.T0 * ws) * dZ, ws
+    return I0 * mb.eta * wn / (2 * Ee * mb.T0 * ws) * dZ, ws

@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import dataclass, field, fields
-from typing import List, Dict, Iterable, Optional, Tuple
+from typing import Any, List, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 
@@ -400,10 +400,39 @@ class MachineMeta:
     finish_m: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
     # плоскости поворота (SROT) за последним магнитом линии: крен опорной рамки финиша, рад (None — нет)
     finish_roll: Optional[float] = field(default=None, metadata={"fingerprint": "nondefault"})
+    # частица пучка (synchrotronsim.particles): имя пресета («proton»), Particle или словарь {name, mass_mev, charge,
+    # anomaly, spin}. Хранится канонически (particle_canon): электрон → None (отпечаток прежний), пресет → имя,
+    # прочие → Particle. Ядро (ring_cpp.CppRing) берёт её отсюда, если частица не задана аргументом.
+    particle: Optional[Any] = field(default=None, metadata={"fingerprint": "nondefault"})
+
+    def __post_init__(self):
+        object.__setattr__(self, "particle", particle_canon(self.particle))
 
     @property
     def is_line(self) -> bool:
         return self.finish_m is not None
+
+
+def particle_canon(p):
+    """Каноническая запись частицы паспорта: None/«»/электрон → None; пресет synchrotronsim.particles (по массе,
+    заряду, аномалии и спину, имя не важно) → его имя; прочие → Particle (неизменяемый, хэшируемый)."""
+    if p is None or (isinstance(p, str) and not p.strip()):
+        return None
+    from . import particles as _pt
+    P = _pt.get(p)
+    key = lambda q: (q.mass_mev, q.charge, q.anomaly, q.spin)
+    if key(P) == key(_pt.ELECTRON):
+        return None
+    for nm in _pt.names():
+        if key(_pt.get(nm)) == key(P):
+            return nm
+    return P
+
+
+def particle_json(p):
+    """Частица паспорта для таблиц/JSON: None (электрон), имя пресета или словарь Particle.as_dict()."""
+    c = particle_canon(p)
+    return c if c is None or isinstance(c, str) else c.as_dict()
 
 
 @dataclass(frozen=True, eq=False)
@@ -621,3 +650,21 @@ class Machine:
         return (f"Machine(lattice={self.lattice_id}, «{label}», {len(self.elements)} магнитов из "
                 f"{len(self.instances)} строк, {len(self.devices)} типов, групп {len(self.groups)}, "
                 f"экранов {len(self.screens)}, fingerprint={self.fingerprint[:12]}…)")
+
+    @property
+    def particle(self):
+        """Частица пучка машины (synchrotronsim.particles.Particle; паспорт без частицы — электрон)."""
+        from . import particles as _pt
+        return _pt.get(self.meta.particle if self.meta is not None else None)
+
+
+def with_particle(machine: Machine, particle) -> Machine:
+    """Та же машина с другой частицей пучка в паспорте (новый отпечаток; электрон — прежний). Та же частица — та же
+    машина (тот же объект). Нужен паспорт (MachineMeta)."""
+    import dataclasses
+    c = particle_canon(particle)
+    if machine.meta is None:
+        raise ValueError(f"машина {machine.lattice_id} без паспорта — частицу задать негде")
+    if c == machine.meta.particle:
+        return machine
+    return dataclasses.replace(machine, meta=dataclasses.replace(machine.meta, particle=c), fingerprint="")

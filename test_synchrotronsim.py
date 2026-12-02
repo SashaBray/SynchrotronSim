@@ -13568,5 +13568,1180 @@ class TestBeamBeam6D(unittest.TestCase):
                                                              "lens_K": 1e-9, "lens_sx": 1e-4, "lens_sy": 1e-5})], 3423)
 
 
+# ==================================================================== вид частицы и критическая энергия
+# (2026-12-03): ядро, аналитика, спин/коллективные/подъём через γₜ, модель машины и обмен
+
+def _pfodo(lid, pc=2000.0, extra=None):
+    """Протонное кольцо FODO из 8 ячеек (αc ≈ 0,2165, γₜ ≈ 2,149): машина конструктора."""
+    from synchrotronsim import lattice as lt
+    ang = 2 * math.pi / 16
+    els = []
+    for i in range(8):
+        els += (extra or {}).get(i, [lt.Drift(1.0)]) + [
+            lt.Quad("QF", 0.3, 1.2), lt.Drift(0.5), lt.Bend("B", 1.5, ang), lt.Drift(0.5),
+            lt.Quad("QD", 0.3, -1.2), lt.Drift(0.5), lt.Bend("B", 1.5, ang), lt.Drift(0.5)]
+    return lt.Lattice("pfodo", els, energy_mev=pc).machine(lid)
+
+
+class TestParticleKernel(unittest.TestCase):
+    """Вид частицы в ядре (synchrotronsim.particles; 2026-12-03): масса, заряд — параметр кольца; β часов и ВЧ,
+    удар |q|·V, СИ ×q²·m_e/m и ×|q|·m_e/m, вещество, сепаратор; f_RF по умолчанию h·β0c/C у не-электрона."""
+
+    def _ring(self, M, pc, **kw):
+        import ring_cpp as rc
+        kw.setdefault("backend", "ext")
+        kw.setdefault("nsl", 16)
+        r = rc.CppRing(machine=M, design_mev=pc, start_before_first_m=1.0, **kw)
+        self.addCleanup(r.close)
+        return r
+
+    def test_particles_module(self):
+        from synchrotronsim import particles as pt, energy as en
+        self.assertIs(pt.get(None), pt.ELECTRON)
+        self.assertIs(pt.get("p"), pt.PROTON)
+        self.assertEqual(pt.get({"mass_mev": 1.0, "charge": 2.0}).charge, 2.0)
+        with self.assertRaises(ValueError):
+            pt.get("нейтрон")
+        with self.assertRaises(ValueError):
+            pt.Particle("n", 939.6, 0.0)
+        u = pt.ion(A=208, Z=82, q=54)
+        self.assertAlmostEqual(u.mass_mev, 208 * pt.AMU_MEV - 28 * pt.M_E_MEV, places=6)
+        self.assertAlmostEqual(pt.PROTON.classical_radius, 1.5346982e-18, delta=1e-24)
+        self.assertEqual(en.gamma(6000.0), en.gamma(6000.0, "electron"))          # электрон — прежняя арифметика
+        self.assertAlmostEqual(en.brho(1000.0, pt.ion(A=4, Z=2)), en.brho(1000.0) / 2, delta=1e-15)
+        ac = 0.2165
+        self.assertAlmostEqual(en.gamma(en.transition_pc(ac, "proton"), "proton"), en.gamma_t(ac), delta=1e-12)
+        self.assertLess(en.slip_factor(ac, 1500.0, "proton"), 0.0)
+        self.assertGreater(en.slip_factor(ac, 6000.0, "proton"), 0.0)
+
+    def test_backends_and_python_reference(self):
+        """ext ≡ pipe бит в бит, C++ ≡ Python-эталон (ra.Ring) для протона и иона с ВЧ (Сибирь, решётка БД 2)."""
+        import ring_cpp as rc, ring_analysis as ra
+        from synchrotronsim import particles as pt
+        if not os.path.exists(os.path.join(ROOT, "build", exe_name("MatrixTracker"))):
+            self.skipTest("C++ ядро не собрано")
+        st = [[1e-4, 0, 5e-5, 0, 0, 1e-3], [0, 0, 0, 0, 1e-3, 0]]
+        for P, ph in ((pt.PROTON, 150.0), (pt.ion(A=12, Z=6), 30.0)):
+            rf = dict(volt_mv=2.5, harmonic=75, phase_deg=ph)
+            kw = dict(start_before_first_m=1.4335, design_mev=3000.0, nsl=8, sr=True, particle=P, rf=rf)
+            e = rc.CppRing(2, backend="ext", **kw)
+            p = rc.CppRing(2, backend="pipe", **kw)
+            self.addCleanup(e.close); self.addCleanup(p.close)
+            a = e.track(st, 5)
+            self.assertEqual(float(np.max(np.abs(a - p.track(st, 5)))), 0.0)
+            self.assertAlmostEqual(e.rf_circumference(), e.circumference / e.beta(0.0), delta=1e-9)
+            with _env(SS_SECTOR_NSL="8", SS_SECTOR_ORDER="4"):
+                pr = ra.Ring(2, start_before_first_m=1.4335, sr=True, rf=rf, design_mev=3000.0, particle=P)
+            self.assertLess(float(np.max(np.abs(a - pr.track(st, 5)))), 1e-10)
+
+    @unittest.skipUnless(_has_elegant(), "нет elegant")
+    def test_proton_ring_matches_elegant(self):
+        """Протон без ВЧ: оптика и время пролёта ≡ elegant (&change_particle; масса протона — как у elegant)."""
+        import elegant_diag as ed, ring_cpp as rc
+        from synchrotronsim import lattice as lt, particles as pt
+        PC, NP, ang = 2000.0, 5, 2 * math.pi / 16
+        lte = ("D1: DRIF, L=1.0\nD2: DRIF, L=0.5\nQF: KQUAD, L=0.3, K1=1.2, N_KICKS=40\n"
+               "QD: KQUAD, L=0.3, K1=-1.2, N_KICKS=40\n"
+               f"B: CSBEND, L=1.5, ANGLE={ang!r}, E1=0, E2=0, N_KICKS=40, INTEGRATION_ORDER=4\n"
+               "CELL: LINE=(D1, QF, D2, B, D2, QD, D2, B, D2)\nRING: LINE=(8*CELL)\n")
+        os.makedirs(ed.DIAG, exist_ok=True)
+        with open(os.path.join(ed.DIAG, "ss_pp.lte"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(lte)
+        ele = ('&change_particle name="proton" &end\n'
+               f'&run_setup lattice="ss_pp.lte", use_beamline="RING", p_central_mev={PC!r}, output="ss_pp.out", '
+               'default_order=2 &end\n' f'&run_control n_passes={NP} &end\n&sdds_beam input="ss_pp_in.sdds" &end\n'
+               '&track &end\n')
+        Z = np.array([[0, 0, 0, 0, 0, 0], [1e-3, 0, 0, 0, 0, 0], [0, 2e-4, 1e-3, 0, 0, 0], [0, 0, 0, 0, 0, 1e-3],
+                      [5e-4, -1e-4, 2e-4, 1e-4, 0, -2e-3]], float)
+        ed.write_particles("ss_pp_in.sdds", ed.to_elegant(Z), pc=PC / pt.PROTON.mass_mev)
+        ed.run("ss_pp.ele", ele)
+        pce = ed.parameters("ss_pp.out", ["pCentral"])["pCentral"]          # масса протона elegant ≠ CODATA
+        P = pt.Particle("proton-elegant", PC / pce, 1.0)
+        ed.write_particles("ss_pp_in.sdds", ed.to_elegant(Z), pc=pce)
+        ed.run("ss_pp.ele", ele)
+        c = ed.columns("ss_pp.out", ["x", "xp", "y", "yp", "t", "p", "particleID"])
+        o = np.argsort(c["particleID"])
+        el = ed.from_elegant(np.stack([c["x"], c["xp"], c["y"], c["yp"], c["t"], c["p"] / pce - 1.0], 1)[o])
+        lat = lt.from_lte(os.path.join(ed.DIAG, "ss_pp.lte"), energy_mev=PC, line="RING")
+        r = rc.CppRing(machine=lat.machine(2952), design_mev=PC, nsl=40, backend="ext", particle=P,
+                       start_before_first_m=1.0)
+        self.addCleanup(r.close)
+        ss = r.track(Z, NP)
+        self.assertLess(float(np.max(np.abs(ss[:, :4] - el[:, :4]))), 1e-7)
+        dts = ss[:, 4] - ss[0, 4]
+        dte = (el[:, 4] - el[0, 4]) * 299792458.0
+        self.assertGreater(abs(dts[3]), 1e-2)                                # время пролёта δ = 1e-3 видно
+        self.assertLess(float(np.max(np.abs(dts - dte))), 1e-7)
+
+    def test_rf_below_and_above_transition(self):
+        """νs трекингом ≡ √(h|η|·|q|V·|cos φ|/(2πβ²E)); ниже перехода устойчива φ = 0°, выше — 180°."""
+        from synchrotronsim import energy as en
+        M = _pfodo(2953)
+        ac = 0.21650
+        for pc, ok in ((1500.0, 0.0), (6000.0, 180.0)):
+            for ph in (0.0, 180.0):
+                r = self._ring(M, pc, particle="proton", rf=dict(volt_mv=0.05, harmonic=4, phase_deg=ph))
+                d = np.asarray(r.track_tbt([[0, 0, 0, 0, 0, 2e-5]], 3000))[0][:, 5]
+                stable = bool(np.all(np.isfinite(d)) and np.max(np.abs(d)) < 1e-3)
+                self.assertEqual(stable, ph == ok, (pc, ph))
+                if stable:
+                    f = np.abs(np.fft.rfft(d - d.mean(), 1 << 16))
+                    nus = (int(np.argmax(f[1:])) + 1) / (1 << 16)
+                    b, E = en.beta(pc, "proton"), en.total_energy(pc, "proton")
+                    th = math.sqrt(4 * abs(en.slip_factor(ac, pc, "proton")) * 0.05 / (2 * math.pi * b * b * E))
+                    self.assertAlmostEqual(nus / th, 1.0, delta=0.02)
+
+    def test_radiation_scaling_and_charge(self):
+        """СИ: потеря за оборот U0 ∝ r·m·β³γ⁴ (Лармор; r = q²·r_e·m_e/m, γ = E/m); удар ВЧ ∝ |q|."""
+        from synchrotronsim import particles as pt
+        M = _pfodo(2954)
+        U = {}
+        Q2 = pt.Particle("q2", 10 * pt.M_E_MEV, 2.0)                 # модельная: γ ≈ 391, r = 0,4·r_e
+        for P in (pt.ELECTRON, pt.MUON, Q2):
+            r = self._ring(M, 2000.0, particle=P, sr=True)
+            d = r.track([[0, 0, 0, 0, 0, 0]], 1)[0][5]
+            E0 = math.sqrt(2000.0 ** 2 + P.mass_mev ** 2)
+            E1 = math.sqrt((2000.0 * (1 + d)) ** 2 + P.mass_mev ** 2)
+            U[P.name] = E0 - E1
+        g = lambda P: math.sqrt(2000.0 ** 2 + P.mass_mev ** 2) / P.mass_mev
+        for P in (pt.MUON, Q2):
+            b = lambda P: math.sqrt(1.0 - 1.0 / g(P) ** 2)
+            # Лармор за оборот: U0 ∝ r·m·β³γ⁴ (r = q²·r_e·m_e/m)
+            want = P.rad_scale * (g(P) / g(pt.ELECTRON)) ** 4 * (P.mass_mev / pt.M_E_MEV) * (b(P) / b(pt.ELECTRON)) ** 3
+            # допуск: потеря электрона за оборот δ ≈ 1,9e-4, множитель (1+δ)² формулы СИ снижает её на ~2δ
+            self.assertAlmostEqual(U[P.name] / U["electron"] / want, 1.0, delta=1e-3)
+        dq = {}
+        for q in (1.0, 2.0):
+            r = self._ring(M, 2000.0, particle=pt.Particle("x", pt.M_P_MEV, q),
+                           rf=dict(volt_mv=0.05, harmonic=4, phase_deg=90.0))
+            dq[q] = r.track([[0, 0, 0, 0, 0, 0]], 1)[0][5]
+        E0 = math.sqrt(2000.0 ** 2 + pt.M_P_MEV ** 2)
+        for q in (1.0, 2.0):                                            # ΔE = |q|·V·sin 90° — δ из энергии точно
+            self.assertAlmostEqual(dq[q], math.sqrt((E0 + q * 0.05) ** 2 - pt.M_P_MEV ** 2) / 2000.0 - 1.0,
+                                   delta=1e-15)
+
+    def test_matter_and_separator_particle(self):
+        """Вещество: у протона экспонента тормозного — ошибка (нужен matter_dedx), dE/dx·t — точно;
+        сепаратор: удар q·E — у позитрона противоположен электрону."""
+        from synchrotronsim import lattice as lt, particles as pt
+        foil = lt.Element("F", "matter", 0.0, params={"matter_X0": 0.089, "matter_t": 1e-4, "matter_scatter": 0.0})
+        with self.assertRaises(Exception):
+            self._ring(_pfodo(2955, extra={0: [foil, lt.Drift(1.0)]}), 2000.0, particle="proton")
+        foil2 = lt.Element("F", "matter", 0.0, params={"matter_X0": 0.089, "matter_t": 1e-3, "matter_scatter": 0.0,
+                                                        "matter_dedx": 400.0})
+        r = self._ring(_pfodo(2956, extra={0: [foil2, lt.Drift(1.0)]}), 2000.0, particle="proton")
+        d = np.asarray(r.track_elements([[0, 0, 0, 0, 0, 0]]))[0, 0, 5]
+        E0 = math.sqrt(2000.0 ** 2 + pt.M_P_MEV ** 2)
+        want = math.sqrt((E0 - 0.4) ** 2 - pt.M_P_MEV ** 2) / 2000.0 - 1.0
+        self.assertAlmostEqual(d, want, delta=1e-15)
+        sep = lt.Separator("S", 0.5, Ex=2.0)
+        px = {}
+        for P in (pt.ELECTRON, pt.POSITRON):
+            r = self._ring(_pfodo(2957, extra={0: [sep, lt.Drift(0.5)]}), 2000.0, particle=P)
+            px[P.name] = np.asarray(r.track_elements([[0, 0, 0, 0, 0, 0]]))[0, 0, 1]
+        self.assertGreater(abs(px["electron"]), 1e-4)
+        self.assertAlmostEqual(px["positron"], -px["electron"], delta=1e-15)
+
+
+def _pa1_fodo(pc=1000.0, els=None):
+    from synchrotronsim import lattice as lt
+    cell = [lt.Drift(1.0), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16),
+            lt.Drift(0.5), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16),
+            lt.Drift(0.5)]
+    return lt.Lattice("FODO", els or cell * 8, energy_mev=pc)
+
+
+_PA1_LID = [3600]
+
+
+def _pa1_ring(particle=None, pc=1000.0, rf=None, radiation=None, nsl=16, lat=None):
+    import ring_cpp
+    _PA1_LID[0] += 1
+    lat = lat or _pa1_fodo(pc)
+    return ring_cpp.CppRing(machine=lat.machine(_PA1_LID[0]), design_mev=pc, nsl=nsl, backend="ext", particle=particle,
+                            start_before_first_m=0.5, rf=rf, radiation=radiation)
+
+
+class TestParticleAnalytics(unittest.TestCase):
+
+    def _r(self, *a, **kw):
+        r = _pa1_ring(*a, **kw)
+        self.addCleanup(r.close)
+        return r
+
+    # ---- 1. интегралы излучения
+    def test_radiation_electron_formulas_unchanged(self):
+        import ring_matrix as rm
+        from synchrotronsim import energy as en
+        r = self._r(None, pc=1000.0, rf=dict(volt_mv=0.5, harmonic=4, phase_deg=170.0))
+        ri = rm.radiation_integrals(r)
+        E = en.total_energy(1000.0)
+        self.assertEqual(ri["U0"], rm.C_GAMMA * (E / 1e3) ** 4 * ri["I2"] / (2 * math.pi) * 1e3)
+        g = en.gamma(1000.0)
+        self.assertEqual(ri["ex0"], rm.C_Q * g ** 2 * ri["I5"] / (ri["Jx"] * ri["I2"]))
+        self.assertEqual(ri["taux"], 2 * E * (r.circumference / rm.C_LIGHT) / (ri["Jx"] * ri["U0"]))
+        self.assertEqual(ri["Jdelta"], 2.0 + ri["I4"] / ri["I2"])
+        self.assertEqual(ri["particle"], "electron")
+
+    def test_radiation_muon_scaling_tracking(self):
+        import ring_matrix as rm
+        from synchrotronsim import particles as pt, energy as en
+        ue = rm.radiation_integrals(self._r(None, pc=1000.0))["U0"]
+        um = rm.radiation_integrals(self._r("muon", pc=1000.0))["U0"]
+        p = pt.MUON          # U0 ∝ q²·(m_e/m)⁴·E⁴·β³ при одном p0c
+        pred = ue * (pt.M_E_MEV / p.mass_mev) ** 4 * (en.total_energy(1000, p) / en.total_energy(1000)) ** 4 \
+            * en.beta(1000, p) ** 3
+        self.assertAlmostEqual(um / pred, 1.0, delta=1e-12)
+        r = self._r("muon", pc=20000.0, radiation="mean")       # потеря за оборот трекингом ядра
+        ri = rm.radiation_integrals(r)
+        d = r.track(np.zeros((1, 6)), 1)[0][5]
+        dE = en.total_energy(20000.0, p) - en.total_energy(20000.0 * (1 + d), p)
+        self.assertAlmostEqual(dE / ri["U0"], 1.0, delta=2e-5)
+        self.assertAlmostEqual(ri["gamma_t"], 1 / math.sqrt(ri["alphac"]), delta=1e-12)
+
+    def test_radiation_heavy_particle_vs_kernel_chao(self):
+        """Частица с β0 < 1 и сильным СИ: τ — против матрицы оборота ядра, εx/σδ — против Чао (диффузия ISR)."""
+        import ring_matrix as rm, ring_analysis as ra
+        from synchrotronsim import particles as pt, energy as en
+        X = pt.Particle("X", 1.0, -1e4)                         # β0 = 0,949 при p0c = 3 МэВ
+        pc = 3.0
+        u0 = rm.radiation_integrals(self._r(X, pc=pc))["U0"]
+        V = 50.0 * u0 / 1e4
+        ph = 180.0 - math.degrees(math.asin(u0 / (1e4 * V)))
+        r = self._r(X, pc=pc, rf=dict(volt_mv=V, harmonic=4, phase_deg=ph), radiation="mean", nsl=64)
+        ri = rm.radiation_integrals(r)
+        o6 = ra.closed_orbit(r, dims=6)
+        M, B = ra.isr_diffusion_matrix(r, o6)
+        dm = ra.damping_from_matrix(M, r.circumference)
+        S, em = ra.equilibrium_moments(M, B)
+        T0 = r.circumference / (en.beta(pc, X) * 299792458.0)
+        self.assertAlmostEqual(dm["y"]["tau_turns"] * T0 / ri["tauy"], 1.0, delta=1e-4)     # U0 и β0²E
+        self.assertAlmostEqual(dm["x"]["tau_turns"] * T0 / ri["taux"], 1.0, delta=5e-3)     # срезы ядра
+        self.assertAlmostEqual(dm["s"]["tau_turns"] * T0 / ri["taudelta"], 1.0, delta=3e-3)  # Js с 1/γ²
+        self.assertAlmostEqual(em[0] / ri["ex0"], 1.0, delta=5e-3)
+        self.assertAlmostEqual(math.sqrt(S[5, 5]) / ri["Sdelta0"], 1.0, delta=2e-3)
+        self.assertAlmostEqual(dm["s"]["tune"] / ri["Qs"], 1.0, delta=2e-3)
+
+    def test_radiation_muon_vs_madx(self):
+        try:
+            from cpymad.madx import Madx
+        except ImportError:
+            self.skipTest("нет cpymad")
+        import ring_matrix as rm
+        out = {}
+        for part, ours, pc in (("posmuon", "antimuon", 20000.0), ("positron", "positron", 1000.0)):
+            mad = Madx(stdout=False)
+            self.addCleanup(mad.quit)
+            mad.input(f"""qf: quadrupole, l=0.3, k1=1.2; qd: quadrupole, l=0.3, k1=-1.2;
+b: sbend, l=1.5, angle={2 * math.pi / 16!r}; cav: rfcavity, l=0, volt=0.5, harmon=4, lag=0.5;
+cell: sequence, l=6.6, refer=entry; qf, at=1.0; b, at=1.8; qd, at=3.8; b, at=4.6; endsequence;
+ring: sequence, l=52.8, refer=entry; cav, at=0; cell, at=0; cell, at=6.6; cell, at=13.2; cell, at=19.8;
+cell, at=26.4; cell, at=33.0; cell, at=39.6; cell, at=46.2; endsequence;
+beam, particle={part}, pc={pc / 1e3!r}, radiate; use, sequence=ring; twiss, chrom; emit, deltap=0.0;""")
+            t = mad.table.emitsumm
+            ri = rm.radiation_integrals(self._r(ours, pc=pc))
+            self.assertAlmostEqual(mad.table.summ.synch_5[0] / ri["I5"], 1.0, delta=1e-6)   # summ после emit
+            out[ours] = (t.u0[0] * 1e3 / ri["U0"], t.ex[0] / ri["ex0"], t.sige[0] / ri["Sdelta0"])
+        # U0: MAD-X — без β³ (у мюона 20 ГэВ 3(1 − β) = 4,2e-5), позитрон — бит в бит формулы
+        self.assertAlmostEqual(out["antimuon"][0], 1.0, delta=6e-5)
+        self.assertAlmostEqual(out["positron"][0], 1.0, delta=1e-5)
+        # εx, σδ: emit MAD-X отличается от интегралов на этом кольце (ВЧ в дисперсии) одинаково для e⁺ и μ⁺
+        self.assertAlmostEqual(out["antimuon"][1] / out["positron"][1], 1.0, delta=1e-3)
+        self.assertAlmostEqual(out["antimuon"][2] / out["positron"][2], 1.0, delta=1e-3)
+
+    # ---- 2. диффузия ISR электрона — прежняя
+    def test_isr_scale_electron_and_particle(self):
+        import ring_analysis as ra, matrix_tracker as mt
+        from synchrotronsim import particles as pt
+        r = self._r(None, pc=1000.0)
+        g, k = ra._isr_scale(r)
+        self.assertEqual(g, mt._design_gamma(1000.0)); self.assertEqual(k, mt._ISR_K)
+        r = self._r("muon", pc=1000.0)
+        g, k = ra._isr_scale(r)
+        self.assertAlmostEqual(g, pt.MUON.gamma(1000.0), delta=1e-12)
+        self.assertAlmostEqual(k / mt._ISR_K, pt.M_E_MEV / pt.M_MU_MEV, delta=1e-15)
+
+    # ---- 4. яма ВЧ протона ниже и выше перехода
+    def test_bucket_proton_below_above_transition(self):
+        import ring_analysis as ra
+        from synchrotronsim import particles as pt, energy as en, longitudinal as lg
+        ac = float(ra.twiss(self._r("proton", pc=1000.0))["alphac"])
+        self.assertAlmostEqual(en.gamma_t(ac), 2.149168, delta=1e-5)
+        for pc, ph, below in ((1000.0, 0.0, True), (5000.0, 180.0, False)):
+            r = self._r("proton", pc=pc, rf=dict(volt_mv=0.05, harmonic=4, phase_deg=ph))
+            rn = self._r("proton", pc=pc)
+            f = r.rf_frequency()
+            b = lg.bucket(0.05, 0.0, pc, 4, ac, ph, f, f, particle="proton")
+            self.assertEqual(b["below_transition"], below)
+            self.assertAlmostEqual(b["phis_deg"], ph, delta=1e-9)
+            tb = r.track_tbt([ra.closed_orbit(rn, delta=1e-5)], 3000)[0]
+            z = (tb[:, 4] - tb[:, 4].mean()) / tb[:, 4].std() - 1j * (tb[:, 5] - tb[:, 5].mean()) / tb[:, 5].std()
+            nu = float(ra.naff(z)[0][0]); nu = min(nu, 1 - nu)
+            self.assertAlmostEqual(nu / b["nus"], 1.0, delta=1e-3)
+            crf = r.rf_circumference()
+            for k, inside in ((0.97, True), (1.03, False)):              # сепаратриса по δ в φs
+                tb = r.track_tbt([ra.closed_orbit(rn, delta=k * b["delta_max"])], 4000)[0]
+                dphi = np.max(np.abs(ph + 360.0 * 4 * tb[:, 4] / crf - b["phis_deg"]))
+                self.assertEqual(bool(dphi < 180.0), inside)
+            d = lg.derived(dict(b), r.circumference)
+            self.assertAlmostEqual(d["E_t_mev"], pt.PROTON.mass_mev * en.gamma_t(ac), delta=1e-9)
+            self.assertAlmostEqual(d["f_rev_hz"], en.beta(pc, "proton") * 299792458.0 / r.circumference, delta=1e-6)
+            self.assertEqual(lg.format_param("particle", d), "proton")
+
+    def test_bucket_electron_unchanged(self):
+        from synchrotronsim import longitudinal as lg, energy as en
+        b = lg.bucket(8.0, 2.0, 6000.0, 1296, 1e-4, 165.0, 5e8, 5e8)
+        g = en.gamma(6000.0)
+        eta = 1e-4 - 1 / g ** 2
+        self.assertEqual(b["nus"], math.sqrt(-1296 * eta * 8.0 * math.cos(math.radians(b["phis_deg"]))
+                                             / (2 * math.pi * en.beta2E(6000.0))))
+        self.assertEqual(b["particle"], "electron")
+
+    # ---- 7. η1 против времени пролёта
+    def test_slip_factor_eta1_tracking(self):
+        import ring_analysis as ra, ring_map as rmap
+        from synchrotronsim import energy as en
+        for pc in (1000.0, 5000.0):
+            r = self._r("proton", pc=pc)
+            sf = rmap.RingMap(r, order=3).slip_factor()
+            b0 = en.beta(pc, "proton")
+            T = {d: r.track([ra.closed_orbit(r, delta=d)])[0][4] * b0 / r.circumference for d in (0.0, -1e-3, 1e-3)}
+            odd = 0.5 * (T[1e-3] - T[-1e-3]); even = 0.5 * (T[1e-3] + T[-1e-3]) - T[0.0]
+            self.assertAlmostEqual(odd / (sf["eta0"] * 1e-3), 1.0, delta=1e-5)
+            self.assertAlmostEqual(even / (sf["eta1"] * 1e-6), 1.0, delta=1e-3)
+            self.assertEqual(sf["below_transition"], pc < en.transition_pc(sf["alphac"], "proton"))
+
+    # ---- 3. сепаратор и вещество
+    def test_esep_matter_particle(self):
+        import ring_matrix as rm, ring_map as rmap, lens_field as lf
+        from synchrotronsim import lattice as lt
+        z = [1e-3, 2e-4, -5e-4, 1e-4, 0.0, 2e-3]
+        self.assertEqual(lf.esep_track(z, 3.0, 1.0, 1.0, 1000.0),
+                         lf.esep_track(z, 3.0, 1.0, 1.0, 1000.0, mass_mev=lf.MC2_MEV, charge=-1.0))
+        lat = _pa1_fodo(1000.0)
+        els = list(lat.elements) if hasattr(lat, "elements") else None
+        cell = [lt.Drift(1.0), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16),
+                lt.Drift(0.5), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16),
+                lt.Drift(0.5)]
+        els = cell * 8
+        els[0] = lt.Separator("ES", 1.0, Ex=3.0, Ey=1.0)
+        els[2] = lt.Element("MT", "matter", 0.5, params={"matter_X0": 0.1, "matter_dedx": 5.0,
+                                                        "matter_scatter": 0.0})
+        for name in ("proton", "antiproton"):
+            r = self._r(name, pc=1000.0, lat=_pa1_fodo(1000.0, els))
+            lm = rm.line_matrices(r)
+            js = r.kinds.index("esep"); jm = r.kinds.index("matter")
+            st = [np.zeros(6), np.array([0, 0, 0, 0, 0, 1e-6]), np.array([0, 0, 0, 0, 0, -1e-6])]
+            el = r.track_elements(st)
+            for j in (js, jm):                                          # строка j — выход элемента j
+                np.testing.assert_allclose(lm["C"][j][[0, 1, 2, 3, 5]], el[0][j][[0, 1, 2, 3, 5]], atol=1e-7)
+            dP = (el[1][jm][5] - el[2][jm][5]) / 2e-6                  # dδ_out/dδ_in ионизационной потери
+            self.assertAlmostEqual(rm.element_matrix(r.mags[jm], **rm._particle_kw(r))[1][5, 5] / dP, 1.0, delta=1e-6)
+            mp = rmap.RingMap(r, order=3); da = mp.da
+            for j in (js, jm):                                          # ряды ≡ матрица
+                ser = mp.element(da.identity(), r.mags[j])
+                Ce, Re = rm.element_matrix(r.mags[j], **rm._particle_kw(r))
+                np.testing.assert_allclose([s[0] for s in ser], Ce, atol=1e-14)
+                Rs = np.array([[da.coef(ser[i], np.eye(6, dtype=int)[k]) for k in (0, 1, 2, 3, 5)] for i in range(6)])
+                np.testing.assert_allclose(Rs, Re[:, [0, 1, 2, 3, 5]], atol=1e-8)
+
+    def test_matter_exponent_only_for_electrons(self):
+        import ring_matrix as rm
+        from synchrotronsim import particles as pt
+
+        class M:
+            matter_f = 0.9; params = {}; kind = "matter"; Leff = 0.1
+        self.assertEqual(rm.matter_momentum(M(), None, 1000.0), ("exp", 0.9))
+        self.assertEqual(rm.matter_momentum(M(), pt.POSITRON, 1000.0), ("exp", 0.9))
+        with self.assertRaises(ValueError):
+            rm.matter_momentum(M(), pt.PROTON, 1000.0)
+
+    # ---- 5. IBS, Тушек, двойная ВЧ
+    def test_ibs_touschek_particle_scaling(self):
+        from synchrotronsim import ibs, particles as pt, energy as en
+        import touschek as tk
+        r = self._r(None, pc=1000.0)
+        opt = ibs.optics(r)
+        P = pt.PROTON
+        ex, ey, sp, ss, N = 1e-8, 1e-9, 1e-3, 0.01, 1e10
+        g = en.gamma(1000.0)
+        pcp = P.mass_mev * math.sqrt(g * g - 1)                         # тот же γ
+        k2 = (P.classical_radius / pt.R_E_M) ** 2
+        for model in (ibs.bm_rates, ibs.nagaitsev_rates):
+            e_ = np.array(model(opt, ex, ey, sp, ss, N, 1000.0, clog=10.0)[:3])
+            p_ = np.array(model(opt, ex, ey, sp, ss, N, pcp, clog=10.0, particle=P)[:3])
+            np.testing.assert_allclose(p_ / e_, k2, rtol=1e-9)
+        for pc in (300.0, 5000.0):                                      # Б–М ≡ Нагайцев у протона при γ ≈ 1
+            bm = np.array(ibs.bm_rates(opt, ex, ey, sp, ss, N, pc, particle=P, n_lambda=1200))
+            na = np.array(ibs.nagaitsev_rates(opt, ex, ey, sp, ss, N, pc, particle=P))
+            np.testing.assert_allclose(bm, na, rtol=1e-7)
+        dl = np.mean(ibs.coulomb_log(opt, ex, ey, sp, pcp, particle=P) - ibs.coulomb_log(opt, ex, ey, sp, 1000.0))
+        self.assertAlmostEqual(dl, math.log(P.mass_mev / pt.M_E_MEV), delta=1e-6)     # ƛ ∝ 1/m
+        self.assertAlmostEqual(ibs.bunch_population(1.0, 52.8, particle=P, energy_mev=1000.0)
+                               / ibs.bunch_population(1.0, 52.8), 1 / en.beta(1000.0, P), delta=1e-12)
+        tw = {k: opt[k][:12] for k in ("betax", "alphax", "etax", "etaxp", "betay", "alphay", "etay", "etayp")}
+        Re, _ = tk.local_rates(tw, tk.beam(1000.0, ex, ey, sp, ss, N), 0.01, 0.01)
+        Rp, _ = tk.local_rates(tw, tk.beam(pcp, ex, ey, sp, ss, N, particle=P), 0.01, 0.01)
+        np.testing.assert_allclose(Rp / Re, k2, rtol=1e-12)
+        self.assertNotIn("r", tk.beam(1000.0, ex, ey, sp, ss, N))       # словарь электрона — прежний
+
+    def test_dualrf_and_acceptance_proton(self):
+        from synchrotronsim import dualrf as dr, longitudinal as lg
+        import touschek as tk
+        for pc in (1000.0, 5000.0):
+            m = dr.DoubleRF(E_mev=pc, U0_mev=0.0, alphac=0.2165, circumference=52.8, h=4, V1_mv=0.05,
+                            sigma_delta=1e-4, particle="proton")
+            s = m.solve(span=0.6)
+            b = lg.bucket(0.05, 0.0, pc, 4, 0.2165, math.degrees(m.phi1), m.frf, m.frf, particle="proton")
+            self.assertEqual(m.eta < 0, pc == 1000.0)
+            self.assertAlmostEqual(s["nus0"] / b["nus"], 1.0, delta=1e-9)
+            self.assertAlmostEqual(s["delta_acc"] / b["delta_max"], 1.0, delta=1e-5)
+            self.assertAlmostEqual(s["sigma_t"] / s["sigma_t0"], 1.0, delta=2e-3)      # малый сгусток — гаусс
+            self.assertAlmostEqual(tk.rf_acceptance(0.05, 0.0, 0.2165, 4, pc, particle="proton") / b["delta_max"],
+                                   1.0, delta=1e-9)
+
+    # ---- 6. паспорт
+    def test_passport_particle_transition(self):
+        from synchrotronsim import passport as pp, energy as en
+        _PA1_LID[0] += 1
+        d = pp.passport(_pa1_fodo(1000.0).machine(_PA1_LID[0]), particle="proton")
+        tr = d["transition"]
+        self.assertEqual(d["particle"]["name"], "proton")
+        self.assertTrue(tr["below"])
+        self.assertAlmostEqual(tr["gamma_t"], 2.149168, delta=1e-5)
+        self.assertAlmostEqual(tr["pc_t_mev"], en.transition_pc(tr["alphac"], "proton"), delta=1e-9)
+        self.assertAlmostEqual(tr["eta1"], tr["alpha1"] - tr["eta0"] / tr["gamma"] ** 2
+                               + 1.5 * (1 - 1 / tr["gamma"] ** 2) / tr["gamma"] ** 2, delta=1e-12)
+        self.assertIn("критическая энергия", pp._transition_html(d))
+
+
+def _pa2_fodo_machine(lid=941, sc=False):
+    import ramp_check as rk
+    from synchrotronsim import lenses as ls
+    lat = rk.fodo_proton()
+    if sc:
+        lat = ls.with_space_charge_slots(lat, max_ds=0.25)
+    return lat.machine(lid)
+
+
+def _pa2_ring(M, pc, particle="proton", rf=None, radiation="off"):
+    import ring_cpp as rc
+    return rc.CppRing(machine=M, design_mev=pc, nsl=16, backend="ext", particle=particle, start_before_first_m=1.0,
+                      apertures=None, radiation=radiation, rf=rf)
+
+
+class TestA2Ramp(unittest.TestCase):
+    def test_scaling_particle_and_branch(self):
+        """RingScaling по частице кольца: γₜ ≈ 2,149, p0c перехода ≈ 1785 МэВ; ветвь фазы программы по знаку η:
+        ниже перехода asin, выше 180° − asin; без скачка — ветвь старта; числовая фаза со скачком — 180° − φ."""
+        from synchrotronsim import ramp as rp
+        r = _pa2_ring(_pa2_fodo_machine(), 1500.0, rf=dict(volt_mv=0.2, harmonic=8, phase_deg=0.0))
+        try:
+            sc = rp.RingScaling.from_ring(r)
+        finally:
+            r.close()
+        self.assertAlmostEqual(sc.alphac, 0.2165, places=4)
+        self.assertAlmostEqual(float(sc.gamma_t), 2.149, places=3)
+        self.assertAlmostEqual(float(sc.pc_t), 1785.0, delta=1.0)
+        self.assertGreater(sc.alpha1, 0.1)                     # ring_map: α1 ≈ 0,1575
+        self.assertTrue(sc.follow_beta)
+        self.assertAlmostEqual(sc.T(1500.0), 52.8 / (1500.0 / math.hypot(1500.0, 938.27208816) * 299792458.0),
+                               delta=1e-18)
+        U = 0.05
+        rf = rp.RfProgram(volt=0.2)
+        rf.begin(1500.0, sc)
+        self.assertAlmostEqual(rf.phase_deg(0.2, U, 1500.0, sc), math.degrees(math.asin(0.25)), places=12)
+        self.assertAlmostEqual(rf.phase_deg(0.2, U, 2000.0, sc), 180 - math.degrees(math.asin(0.25)), places=12)
+        nj = rp.RfProgram(volt=0.2, transition_jump=False).begin(1500.0, sc)
+        self.assertAlmostEqual(nj.phase_deg(0.2, U, 2000.0, sc), math.degrees(math.asin(0.25)), places=12)
+        fx = rp.RfProgram(volt=0.2, phase=20.0).begin(1500.0, sc)
+        self.assertEqual(fx.phase_deg(0.2, U, 1600.0, sc), 20.0)
+        self.assertEqual(fx.phase_deg(0.2, U, 2000.0, sc), 160.0)
+        self.assertTrue(rp.stable_branch(sc, 1500.0, 20.0) and not rp.stable_branch(sc, 2000.0, 20.0))
+        # электронный путь без scal — прежняя ветвь (выше перехода)
+        self.assertEqual(rp.RfProgram(volt=2.0).phase_deg(2.0, 0.5), 180.0 - math.degrees(math.asin(0.25)))
+        # ν_s и сепаратриса — по |η| по обе стороны
+        self.assertTrue(float(sc.nu_s(1500.0, 0.2, 0.0)) > 0 and float(sc.nu_s(2200.0, 0.2, 0.0)) > 0)
+        self.assertTrue(math.isfinite(float(sc.delta_max(1500.0, 0.2, 0.05))))
+
+    def test_universal_transition_constants(self):
+        """Универсальная задача φ′ = x·w, w′ = ±φ: эмиттанс сохраняется (PW − R² = 1), у перехода σφ² = 0,8418·ε_u,
+        σw² = 1,5838·ε_u, ⟨φw⟩ = ε_u/√3; со скачком — симметрично (сгусток выходит согласованным), без — рост
+        ~exp((4/3)x^{3/2})."""
+        import numpy as np
+        from synchrotronsim import ramp as rp
+        C0, D0, R0 = rp.transition_constants()
+        self.assertAlmostEqual(C0, 0.8418, delta=3e-4)
+        self.assertAlmostEqual(D0, 1.5838, delta=3e-4)
+        self.assertAlmostEqual(R0, 1 / math.sqrt(3), delta=3e-4)
+        x = np.array([-3.0, -1.0, 0.0, 1.0, 3.0])
+        P, R, W = rp.transition_moments(x, True)
+        np.testing.assert_allclose(P * W - R * R, 1.0, atol=1e-8)
+        np.testing.assert_allclose(P[3:], P[:2][::-1], rtol=1e-6)
+        P2, _, _ = rp.transition_moments(np.array([3.0]), False)
+        self.assertGreater(P2[0], 1000.0)
+
+    def test_proton_adiabatic_invariant_and_nus(self):
+        """Протон, подъём далеко от перехода (1000 → 1300 МэВ/c, γ < γₜ): продольный эмиттанс выборки ∝ 1/(β·p)
+        (∮ΔE·dt; не 1/p), как огибающая (A = β·E·εz/c); ν_s трекингом при неподвижной энергии ≡ RingScaling.nu_s
+        (η < 0, фаза на подъёме)."""
+        import numpy as np
+        import ring_analysis as ra
+        from synchrotronsim import ramp as rp, beam as bm, chain as cx, energy as en
+        pc0, pc1, V, h = 1000.0, 1300.0, 0.2, 8
+        r = _pa2_ring(_pa2_fodo_machine(942), pc0, rf=dict(volt_mv=V, harmonic=h, phase_deg=0.0))
+        try:
+            sc = rp.RingScaling.from_ring(r)
+            # ν_s: малая амплитуда по z, стационарная корзина (U = 0, φ = 0 — ниже перехода)
+            z = np.zeros((1, 6)); z[0, 4] = 1e-3
+            zs = []
+            for _ in range(1024):
+                z = r.track(z, 1); zs.append(z[0, 4])
+            nus = ra.naff(np.asarray(zs) - np.mean(zs), 1)[0][0]
+            self.assertAlmostEqual(abs(nus), float(sc.nu_s(pc0, V, 0.0)), delta=2e-3 * float(sc.nu_s(pc0, V, 0.0)))
+            tw = cx.ring_twiss(r)
+            prog = rp.EnergyProgram.cosine(pc0, pc1, 5000 * 0.5 * (sc.T(pc0) + sc.T(pc1)))
+            nus0 = float(sc.nu_s(pc0, V, 0.0))
+            sz0 = abs(float(sc.eta(pc0))) * 3e-4 * sc.T(pc0) * rp.C_LIGHT / (2 * math.pi * nus0)
+            Z0 = bm.twiss_gaussian(64, tw, 1e-7, 1e-7, 3e-4, sz0, None, 5)
+            _, rec = rp.track_ramp(r, prog, Z0, rf=rp.RfProgram(volt=V), record_every=100, scal=sc)
+        finally:
+            r.close()
+        ratio = rec["eps"][-1, 2] / rec["eps"][0, 2]
+        want = en.beta(pc0, "proton") * pc0 / (en.beta(pc1, "proton") * pc1)
+        self.assertAlmostEqual(ratio, want, delta=0.02 * want)         # нелинейность корзины у 64 частиц ~1 %
+        self.assertGreater(abs(ratio - pc0 / pc1), 0.05)          # 1/p отличим
+        self.assertAlmostEqual(rec["t"][-1], prog.duration, delta=sc.T(pc1))   # время — по оборотам C/(β0·c)
+        env = rp.envelope(sc, prog, rp.RfProgram(volt=V), 1e-7, 1e-7, None, eps_z0=rec["eps"][0, 2],
+                          radiation=False, n_out=5)
+        e_env = env["sigma_delta"][-1] * env["sigma_z"][-1]
+        self.assertAlmostEqual(e_env / rec["eps"][0, 2], want, delta=1e-3 * want)
+
+    def test_transition_crossing_proton(self):
+        """Протон через γₜ (FODO, 1500 → 2200 МэВ/c): со скачком фазы φs → π − φs сгусток проходит (весь в корзине,
+        εz ~ сохраняется), длина и разброс у перехода — по неадиабатической теории (±15 %); без скачка — распад
+        (εz ×>20, в корзине < 5 %)."""
+        import ramp_check as rk
+        out = rk.transition(n=64, turns=4000, volt=0.4, h=8, save_out=False)
+        j, nj = out["cases"]["jump"], out["cases"]["no_jump"]
+        self.assertGreater(j["in_bucket_ref"], 0.95)
+        self.assertLess(j["eps_z_growth"], 1.0)                  # адиабатическое ∝ 1/(βp) ≈ 0,63 плюс рост на переходе
+        th = j["theory"]
+        self.assertAlmostEqual(j["sigma_z_min_window"] / th["sigma_z"], 1.0, delta=0.15)
+        self.assertAlmostEqual(j["sigma_delta_max_window"] / th["sigma_delta"], 1.0, delta=0.15)
+        self.assertGreater(nj["eps_z_growth"], 20.0)
+        self.assertLess(nj["in_bucket_ref"], 0.05)
+        self.assertAlmostEqual(th["pc_t"], 1784.92, delta=0.5)
+
+    def test_transition_crossing_errors(self):
+        """Программа не проходит переход / кольцо без перехода — понятные ValueError."""
+        from synchrotronsim import ramp as rp
+        sc = rp.RingScaling([1.0, 1.0, 1.0, 0.0, 1.0], 0.2165, 52.8, 8, 2e-7, particle="proton")
+        with self.assertRaises(ValueError):
+            rp.transition_crossing(sc, rp.EnergyProgram.linear(1000.0, 1200.0, 1e-3), rp.RfProgram(volt=0.2))
+        sc2 = rp.RingScaling([1.0, 1.0, 1.0, 0.0, 1.0], -0.01, 52.8, 8, 2e-7, particle="proton")
+        with self.assertRaises(ValueError):
+            rp.transition_crossing(sc2, rp.EnergyProgram.linear(1000.0, 3000.0, 1e-3), rp.RfProgram(volt=0.2))
+
+
+class TestA2Spin(unittest.TestCase):
+    def test_spin_tune_G_gamma(self):
+        """Плоское FODO: ν (матрица спина за оборот) и угол трекинга горизонтального спина ≡ Gγ частицы — протон
+        (G = 1,79), дейтрон (G < 0), гелион (q = 2, G < 0); электрон — прежняя aγ (A_E)."""
+        import numpy as np
+        import ring_analysis as ra
+        from synchrotronsim import spin as sp
+        M = _pa2_fodo_machine(943)
+        for name, pc in (("proton", 1500.0), ("deuteron", 2000.0), ("helion", 3000.0), ("electron", 1500.0)):
+            r = _pa2_ring(M, pc, name)
+            try:
+                s = sp.SpinRing(r)
+                co = np.asarray(ra.closed_orbit(r, dims=4), float)
+                b = s.closed_orbit_spin(co)
+                ag = sp.agamma(pc, name)
+                self.assertAlmostEqual(b["nu"], ag, delta=1e-12, msg=name)
+                S = s.to_global(np.array([[1.0, 0.0, 0.0]]))[None]
+                _, S = s.turn(co[None], S)
+                loc = s.to_local(S[0, 0])
+                d = math.atan2(loc[2], loc[0]) - 2 * math.pi * ag
+                self.assertAlmostEqual((d + math.pi) % (2 * math.pi) - math.pi, 0.0, delta=1e-12, msg=name)
+            finally:
+                r.close()
+        self.assertEqual(sp.agamma(1500.0, "electron"), sp.agamma(1500.0))
+        self.assertLess(sp.agamma(2000.0, "deuteron"), 0.0)
+        self.assertAlmostEqual(sp.energy_of_spin_tune(sp.agamma(3000.0, "proton"), "proton"), 3000.0, places=8)
+        self.assertTrue(sp.is_lepton("muon") and sp.is_lepton("e+") and not sp.is_lepton("proton"))
+        # Фруассар–Стора: α по Gγ частицы
+        a = sp.fs_crossing_rate("proton", 1.0, 3000.0)
+        self.assertAlmostEqual(a, 1.79284734463 * (3000 / math.hypot(3000, 938.27208816)) / 938.27208816
+                               / (2 * math.pi), delta=1e-15)
+
+    def test_polarization_hadron_vs_lepton(self):
+        """Соколов–Тернов: у протона τ = ∞, P = nan (lepton=False); у мюона при том же γ, что у электрона, τ_ST
+        больше ровно в (m_μ/m_e)² (c_ST ∝ r·ħ/m)."""
+        import numpy as np
+        import ring_analysis as ra
+        from synchrotronsim import spin as sp, particles as pt
+        M = _pa2_fodo_machine(944)
+        res = {}
+        g = 10.0
+        for name, m in (("electron", pt.M_E_MEV), ("muon", pt.M_MU_MEV), ("proton", pt.M_P_MEV)):
+            pc = m * math.sqrt(g * g - 1)
+            r = _pa2_ring(M, pc, name, rf=dict(volt_mv=0.2 * pc / 1000, harmonic=8, phase_deg=180.0))
+            try:
+                s = sp.SpinRing(r)
+                co = np.asarray(ra.closed_orbit(r, dims=6), float)
+                res[name] = s.polarization(co=co)
+            finally:
+                r.close()
+        self.assertTrue(math.isinf(res["proton"]["tau_ST"]) and math.isnan(res["proton"]["P_DK"]))
+        self.assertFalse(res["proton"]["lepton"])
+        self.assertAlmostEqual(res["muon"]["tau_ST"] / res["electron"]["tau_ST"], (pt.M_MU_MEV / pt.M_E_MEV) ** 2,
+                               delta=1e-9 * (pt.M_MU_MEV / pt.M_E_MEV) ** 2)
+
+
+class TestA2Lenses(unittest.TestCase):
+    def test_space_charge_laslett_tracking(self):
+        """Пространственный заряд протонов (500 МэВ/c, FODO с линзами SC_LENS через 0,25 м): сдвиг тюна трекингом ядра
+        ≡ сумме tune_shift по линзам = формуле Ласлетта для эллиптического пучка (±1,5 %); у круглого пучка
+        laslett_tune_shift — та же формула."""
+        import numpy as np
+        import ring_analysis as ra
+        from synchrotronsim import lenses as ls
+        N, sz, ex, ey, pc = 5e9, 1.0, 5e-6, 5e-6, 500.0
+        r = _pa2_ring(_pa2_fodo_machine(945, sc=True), pc)
+        try:
+            tw0 = ra.twiss(r)
+
+            def tune(n=512):
+                z = np.zeros((1, 6)); z[0, 0] = 1e-6; z[0, 2] = 1e-6
+                B = []
+                for _ in range(n):
+                    z = r.track(z, 1); B.append(z[0].copy())
+                B = np.array(B)
+                return (ra.naff(B[:, 0] - 1j * B[:, 1] * tw0["betax"][-1], 1)[0][0] % 1,
+                        ra.naff(B[:, 2] - 1j * B[:, 3] * tw0["betay"][-1], 1)[0][0] % 1)
+            t0 = tune()
+            p = ls.set_space_charge(r, N, sz, ex, ey)
+            t1 = tune()
+        finally:
+            r.close()
+        js = sorted(p)
+        sx = sum(ls.tune_shift(p[j]["lens_K"], tw0["betax"][j], tw0["betay"][j], p[j]["lens_sx"], p[j]["lens_sy"])[0]
+                 for j in js)
+        sy = sum(ls.tune_shift(p[j]["lens_K"], tw0["betax"][j], tw0["betay"][j], p[j]["lens_sx"], p[j]["lens_sy"])[1]
+                 for j in js)
+        self.assertAlmostEqual((t1[0] - t0[0]) / sx, 1.0, delta=0.015)
+        self.assertAlmostEqual((t1[1] - t0[1]) / sy, 1.0, delta=0.015)
+        # круглый пучок постоянных размеров: Σ по кольцу tune_shift ≡ Ласлетт
+        C = 52.8
+        K = ls.space_charge_K(N, sz, C, pc, particle="proton")
+        sig = math.sqrt(ex * 10.0)
+        self.assertAlmostEqual(ls.tune_shift(K, 10.0, 10.0, sig, sig)[0],
+                               ls.laslett_tune_shift(N, C, sz, ex, pc, particle="proton"), delta=1e-15)
+
+    def test_beam_beam_and_electron_lens_particles(self):
+        """Встречный пучок протон–протон (LHC: N = 1,15·10¹¹, εn = 3,75 мкм, 7 ТэВ): ξ = N·r_p/(4π·εn) ≈ 0,0037;
+        электронная линза на протонах фокусирует (K > 0), на электронах — расталкивает; электрон бит в бит."""
+        from synchrotronsim import lenses as ls, particles as pt
+        pc = 7e6
+        g = math.hypot(pc, pt.M_P_MEV) / pt.M_P_MEV
+        en_ = 3.75e-6
+        bstar = 0.55
+        sig = math.sqrt(en_ / math.sqrt(g * g - 1) * bstar)
+        K = ls.beam_beam_K(1.15e11, pc, particle="proton", opposing_particle="proton")
+        xi = ls.tune_shift(K, bstar, bstar, sig, sig)[0]
+        self.assertAlmostEqual(xi, -1.15e11 * pt.PROTON.classical_radius / (4 * math.pi * en_), delta=1e-6)
+        self.assertAlmostEqual(abs(xi), 0.0037, delta=1e-4)        # p–p отталкиваются (одинаковые заряды) — ξ < 0
+        self.assertGreater(ls.electron_lens_K(1.0, 2.0, 5.0, 980e3, particle="proton"), 0.0)
+        self.assertLess(ls.electron_lens_K(1.0, 2.0, 5.0, 3000.0), 0.0)
+        self.assertEqual(ls.beam_beam_K(1e11, 3000.0, particle="electron"), ls.beam_beam_K(1e11, 3000.0))
+        self.assertEqual(ls.space_charge_K(1e10, 0.01, 0.5, 300.0, particle=pt.ELECTRON),
+                         ls.space_charge_K(1e10, 0.01, 0.5, 300.0))
+
+
+class TestA2Collective(unittest.TestCase):
+    def test_lumped_ring_proton_below_transition(self):
+        """LumpedRing протона ниже перехода: фаза на подъёме синуса, T0 = C/(βc), ν_s трекингом сосредоточенной карты
+        ≡ nu_s() (|η|, |q|V/(β²E)) ≡ ramp.RingScaling.nu_s; гелий (q = 2) — ν_s ∝ √|q|."""
+        import numpy as np
+        import ring_analysis as ra
+        from synchrotronsim import collective as co, energy as en, ramp as rp
+        pc = 1500.0
+        E = en.total_energy(pc, "proton") * 1e6
+        eta = 0.2165 - 1 / en.gamma(pc, "proton") ** 2
+        out = {}
+        for name in ("proton", "helion"):
+            E_ = en.total_energy(pc, name) * 1e6
+            lr = co.LumpedRing(E=E_, C=52.8, h=8, alphac=0.2165, U0=0.0,
+                               rf=[(2e5, 1, co.LumpedRing.phase_for(2e5, 0.0, -1.0))], particle=name)
+            self.assertLess(lr.eta, 0)
+            fill = np.zeros(8); fill[0] = 1e-12
+            b = co.Beam(lr, fill, n_macro=1, rigid=True)
+            b.tau[:] = 1e-10
+            tr = co.Tracker(lr, b, None, radiation=False, transverse=False)
+            taus = []
+            for _ in range(1024):
+                tr.step(); taus.append(b.tau[0])
+            out[name] = (abs(ra.naff(np.array(taus), 1)[0][0]), lr.nu_s())
+            self.assertAlmostEqual(out[name][0], out[name][1], delta=2e-3 * out[name][1])
+        self.assertAlmostEqual(lr.T0 if False else co.LumpedRing(E=E, C=52.8, h=8, alphac=0.2165, U0=0.0,
+                                                                 particle="proton").T0,
+                               52.8 / (en.beta(pc, "proton") * 299792458.0), delta=1e-20)
+        sc = rp.RingScaling([1, 1, 1, 0, 1], 0.2165, 52.8, 8, 0.0, particle="proton")
+        self.assertAlmostEqual(out["proton"][1], float(sc.nu_s(pc, 0.2, 0.0)), delta=1e-9)
+        self.assertAlmostEqual(eta, sc.eta(pc), delta=1e-15)
+
+    def test_ions_sign_and_thresholds(self):
+        """FBII: положительный пучок (протоны, позитроны) — ValueError (ионы выталкиваются, e-cloud не моделируется);
+        антипротоны — работают. Буссар/TMCI: E → β²E/|q|; по умолчанию — электронная арифметика."""
+        import numpy as np
+        from synchrotronsim import collective as co, ions as io_, impedance as im, energy as en
+        pts = [dict(s=0.0, betax=10.0, betay=5.0, alphax=0.0, alphay=0.0, psix=0.0, psiy=0.0, etax=0.0)]
+        fill = np.zeros(8); fill[:4] = 1e-9
+        for name in ("proton", "positron"):
+            lr = co.LumpedRing(E=3e9, C=52.8, h=8, alphac=0.2, U0=0.0, eps_x=1e-7, eps_y=1e-9, particle=name)
+            with self.assertRaises(ValueError):
+                io_.IonRing(lr, pts, fill, eps=(1e-7, 1e-9), backend="py")
+        lr = co.LumpedRing(E=3e9, C=52.8, h=8, alphac=0.2, U0=0.0, particle="antiproton")
+        ir = io_.IonRing(lr, pts, fill, eps=(1e-6, 1e-7), n_macro=2, backend="py")
+        ir.step()
+        self.assertGreater(ir.ions_total(), 0.0)
+        b2 = en.beta(1500.0, "proton") ** 2
+        self.assertAlmostEqual(im.boussard_threshold(1.0, 0.05, 1e9, 1e-3, 1e-9, 1e-6, beta=math.sqrt(b2), charge=2.0)
+                               / im.boussard_threshold(1.0, 0.05, 1e9, 1e-3, 1e-9, 1e-6), b2 / 2, delta=1e-12)
+        self.assertAlmostEqual(im.tmci_threshold(1e15, 10.0, 0.005, 1e9, 1e-6, beta=0.5, charge=1.0)
+                               / im.tmci_threshold(1e15, 10.0, 0.005, 1e9, 1e-6), 0.25, delta=1e-12)
+
+    def test_beamloading_proton(self):
+        """MultiBunch протона ниже перехода (идеальная ВЧ на подъёме синуса): T0 = C/(βc), центроид колеблется с ν_s
+        = √(|η|·|q|·V·ω·T0·cos φ/(β²E))/(2π)."""
+        import numpy as np
+        import ring_analysis as ra
+        from synchrotronsim import beamloading as bl, energy as en
+        pc = 1500.0
+        E = en.total_energy(pc, "proton") * 1e6
+        V = 2e5
+        mb = bl.MultiBunch(E, 0.0, 0.2165, 52.8, 8, np.r_[1e-12, np.zeros(7)], [], ideal=dict(V=V, phi=0.0),
+                           tau0=1e-10, particle="proton")
+        taus = []
+        for _ in range(1024):
+            mb.step(); taus.append(mb.tau[0])
+        nu = ra.naff(np.array(taus), 1)[0][0] % 1
+        nu = min(nu, 1.0 - nu)                               # вещественный сигнал: ±ν
+        want = math.sqrt(abs(mb.eta) * V * mb.w * mb.T0 / mb.bE) / (2 * math.pi)
+        self.assertAlmostEqual(nu, want, delta=2e-3 * want)
+        self.assertAlmostEqual(mb.T0, 52.8 / (en.beta(pc, "proton") * 299792458.0), delta=1e-20)
+
+
+class TestA2Chain(unittest.TestCase):
+    def test_chain_particle(self):
+        """Цепочка: частица одна — источник берёт частицу кольца; кольцо другой частицы — ValueError; время звена —
+        по оборотам C/(β0c); перевод энергии — по p0c."""
+        import numpy as np
+        from synchrotronsim import chain as cx, particles as pt
+        M = _pa2_fodo_machine(946)
+        r = _pa2_ring(M, 1500.0)
+        try:
+            tw = cx.ring_twiss(r)
+            src = cx.Source.twiss("src", 8, 1490.0, tw, 1e-7, 1e-7, 1e-4, 1e-2)
+            res = cx.Complex([src, cx.Transfer("t", energy_mev=1500.0), cx.RingStage("p", r, turns=5)]).run()
+            self.assertEqual(res.beam.particle, pt.PROTON)
+            self.assertAlmostEqual(res.beam.t_s, 5 * 52.8 / (r.beta(0.0) * 299792458.0), delta=1e-18)
+            self.assertEqual(res.stages[1]["E_mev"], 1500.0)
+            src_e = cx.Source.twiss("e", 8, 1500.0, tw, 1e-7, 1e-7, 0.0, 0.0, particle="electron")
+            with self.assertRaises(ValueError):
+                cx.Complex([src_e, cx.RingStage("p", r, turns=1)]).run()
+        finally:
+            r.close()
+
+
+def _fodo_particle(pc=1500.0, particle=None, rf=(1.0, 10)):
+    """Протонное кольцо брифа: 8×[Drift 1, QF 0,3 (k1 1,2), Drift 0,5, B 1,5 (2π/16), Drift 0,5, QD, Drift 0,5, B,
+    Drift 0,5] — γₜ ≈ 2,149: при p0c = 1500 МэВ протон ниже перехода, при 6000 — выше."""
+    from synchrotronsim import lattice as lt
+    cell = [lt.Drift(1.0), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5),
+            lt.Quad("QD", 0.3, -1.2), lt.Drift(0.5), lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5)]
+    return lt.Lattice("FODO", cell * 8, energy_mev=pc, rf=rf, particle=particle)
+
+
+def _toy_cells_p(E=1000.0, ncell=8):
+    """Как _toy_cells test_synchrotronsim (BPM и корректор в каждой ячейке)."""
+    from synchrotronsim import lattice as lt
+    ang = 2 * math.pi / (2 * ncell)
+    lat = lt.Lattice("toy", energy_mev=E, rf=(1.0, 20))
+    for i in range(ncell):
+        lat.extend([lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                    lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3), lt.Monitor("BPM"),
+                    lt.Drift(0.05), lt.Kicker("HC"), lt.Drift(0.15)])
+    return lat
+
+
+def _qs_eig(M):
+    """Синхротронный тюн — наименьшая фаза собственных чисел матрицы оборота 6×6."""
+    return min(abs(np.angle(z)) / (2 * math.pi) for z in np.linalg.eigvals(np.asarray(M, float)))
+
+
+class TestParticleMachine(unittest.TestCase):
+    """Частица в паспорте машины (MachineMeta.particle, таблица machines, конструктор, документ): электрон — None и
+    прежний отпечаток; пресет — имя, прочие — Particle; переживает from_machine, write_tables → open_db, .ssmachine,
+    срезы хранилища, правки и копии кольца; CppRing берёт её из паспорта."""
+
+    def test_canon_and_fingerprint(self):
+        from synchrotronsim import particles as pt
+        from synchrotronsim.model import MachineMeta, particle_canon, with_particle
+        self.assertIsNone(particle_canon(None)); self.assertIsNone(particle_canon("")); self.assertIsNone(particle_canon("e-"))
+        self.assertIsNone(particle_canon(pt.ELECTRON))
+        self.assertEqual(particle_canon("p"), "proton"); self.assertEqual(particle_canon(pt.POSITRON), "positron")
+        self.assertEqual(particle_canon(dict(name="x", mass_mev=pt.M_P_MEV, charge=1.0, anomaly=pt.PROTON.anomaly)),
+                         "proton")                                                   # пресет — по числам, не по имени
+        c = particle_canon(dict(name="p_el", mass_mev=938.2865, charge=1.0))
+        self.assertIsInstance(c, pt.Particle)
+        meta = MachineMeta("x", 1500.0, 1.0, 10, 1, particle="pbar")
+        self.assertEqual(meta.particle, "antiproton")
+        hash(MachineMeta("x", 1500.0, 1.0, 10, 1, particle=dict(name="q", mass_mev=10.0, charge=2.0)))
+        M0 = _fodo_particle().machine()
+        Me = _fodo_particle(particle="electron").machine()
+        Mp = _fodo_particle(particle="proton").machine()
+        self.assertIsNone(M0.meta.particle)
+        self.assertEqual(Me.fingerprint, M0.fingerprint)                          # явный электрон — прежний отпечаток
+        self.assertNotEqual(Mp.fingerprint, M0.fingerprint)
+        self.assertEqual(Mp.meta.particle, "proton"); self.assertEqual(Mp.particle, pt.PROTON)
+        self.assertIs(with_particle(Mp, "p"), Mp)
+        self.assertEqual(with_particle(Mp, None).fingerprint, M0.fingerprint)
+        self.assertEqual(with_particle(M0, "proton").fingerprint, Mp.fingerprint)
+        from synchrotronsim import db
+        m2 = db.open_db().machine(2)                                               # решётка БД: без частицы
+        self.assertIsNone(m2.meta.particle)
+        self.assertEqual(m2.compute_fingerprint(), m2.fingerprint)
+        self.assertIs(with_particle(m2, "electron"), m2)
+
+    def test_passport_table(self):
+        import tempfile, shutil
+        from synchrotronsim import machines
+        tmp = tempfile.mkdtemp(prefix="ss_mpart_"); self.addCleanup(shutil.rmtree, tmp, True)
+        info = {k: dict(v) for k, v in machines._BUILTIN.items()}
+        info[2]["particle"] = "proton"
+        info[25]["particle"] = dict(name="ion", mass_mev=1000.0, charge=2.0, anomaly=0.0, spin=0.0)
+        p = machines.write_table(info, os.path.join(tmp, "machines.csv"))
+        self.assertEqual(machines.load_table(p), info)                             # имя и словарь (JSON) — без потерь
+        back = machines.load_table(p)
+        self.assertNotIn("particle", back[26])                                     # пусто — электрон, ключа нет
+        self.assertEqual(machines.particle_of_cell(""), None)
+        self.assertEqual(machines.particle_of_cell("e+"), "positron")
+        self.assertEqual(machines.particle_cell("electron"), "")
+
+    def test_lattice_machine_roundtrip(self):
+        import tempfile, shutil
+        import ring_cpp
+        from synchrotronsim import lattice as lt, db, particles as pt
+        from synchrotronsim.machines import info_of
+        from synchrotronsim.documents import save_machine, load_machine
+        tmp = tempfile.mkdtemp(prefix="ss_lpart_"); self.addCleanup(shutil.rmtree, tmp, True)
+        L = _fodo_particle(particle="proton")
+        M = L.machine(905)
+        self.assertEqual(L.passport()["particle"], "proton")
+        self.assertEqual(info_of(M)["particle"], "proton")
+        self.assertNotIn("particle", info_of(_fodo_particle().machine()))
+        t = L.tables(905)["machines"]
+        self.assertEqual(t["rows"][0][t["header"].index("particle")], "proton")
+        r = ring_cpp.CppRing(machine=M, design_mev=1500.0, backend="ext")         # частица — из паспорта
+        self.addCleanup(r.close)
+        self.assertEqual(r.particle, pt.PROTON)
+        self.assertEqual(lt.from_machine(M).particle, "proton")
+        tb = L.write_tables(tmp, 905)
+        m3 = db.open_db(overlay=tb).machine(905)
+        self.assertEqual((m3.meta.particle, m3.fingerprint), ("proton", M.fingerprint))
+        Mc = _fodo_particle(particle=dict(name="ion", mass_mev=1000.0, charge=2.0)).machine(906)
+        for m in (M, Mc):
+            m2 = load_machine(save_machine(m, os.path.join(tmp, f"m{m.lattice_id}.ssmachine")))
+            self.assertEqual((m2.meta.particle, m2.fingerprint), (m.meta.particle, m.fingerprint))
+        self.assertEqual(Mc.particle.charge, 2.0)
+        from synchrotronsim import tableset as ts                                    # срез хранилища (паспорт)
+        sl = ts.machine_slice(tmp, 905)
+        self.assertEqual(sl["passport"]["particle"], "proton")
+        try:
+            lib = ts.library_slice(tmp)
+        except Exception:                                                           # noqa: BLE001
+            lib = None
+        if lib is not None and lib.get("tables"):
+            self.assertEqual(ts.machine_from_slices(sl, lib).meta.particle, "proton")
+
+    def test_edits_and_variant_keep_particle(self):
+        from synchrotronsim import edits as ed, particles as pt
+        from synchrotronsim.variant import MachineVariant
+        from synchrotronsim import response as rs
+        M = _toy_cells_p().machine(1813)
+        from synchrotronsim.model import with_particle
+        Mp = with_particle(M, "proton")
+        j = int(np.where(np.asarray(Mp.elements.kind) == "quad")[0][0])
+        keys = tuple(ed.element_rows(Mp, j)[:1])
+        e = ed.Edit(column="mat_G", keys=keys, old=("",), new=("0.5",), element=j)
+        M2 = ed.apply_machine(Mp, e)
+        self.assertEqual(M2.meta.particle, "proton")
+        r = rs.make_ring(Mp, nsl=4)
+        self.addCleanup(r.close)
+        v = MachineVariant.random(Mp, {"quad": {"dx": 1e-5}}, seed=1)
+        r2 = v.on(r)
+        self.addCleanup(r2.close)
+        self.assertEqual((r.particle, r2.particle), (pt.PROTON, pt.PROTON))
+        r3 = rs.make_ring(M, nsl=4, particle="antiproton")                         # аргумент поверх паспорта
+        self.addCleanup(r3.close)
+        self.assertEqual(r3.particle, pt.ANTIPROTON)
+        from synchrotronsim import commissioning as cm
+        r4 = cm.ring(M, particle="proton")
+        self.addCleanup(r4.close)
+        self.assertEqual(r4.particle, pt.PROTON)
+
+    def test_matter_dedx_proton(self):
+        """Вещество у протона: ионизационная потеря matter_dedx (ΔE = dedx·t) — параметр конструктора, таблиц и
+        ручка; экспонента тормозного у протона — ошибка сборки ядра."""
+        import ring_cpp
+        from synchrotronsim import lattice as lt, particles as pt, knobs
+        self.assertIn("matter_dedx", lt._MATTER_KEYS)
+        self.assertEqual(knobs.param_attr("matter_dedx"), ("matter_dedx", 1.0, "МэВ/м"))
+        pc, t, dedx = 1500.0, 1e-3, 2.0
+        L = _fodo_particle(pc, "proton")
+        L.elements.insert(0, lt.Matter("FOIL", 0.0, "Al", thickness=t, dedx=dedx, scatter=False))
+        M = L.machine(907)
+        r = ring_cpp.CppRing(machine=M, design_mev=pc, backend="ext")
+        self.addCleanup(r.close)
+        d = float(np.asarray(r.track([np.zeros(6)]), float)[0, 5])
+        m = pt.M_P_MEV
+        E1 = math.hypot(pc, m) - dedx * t
+        self.assertAlmostEqual(d, math.sqrt(E1 * E1 - m * m) / pc - 1.0, delta=1e-13)
+        L2 = _fodo_particle(pc, "proton")
+        L2.elements.insert(0, lt.Matter("FOIL", 0.0, "Al", thickness=t, scatter=False))
+        with self.assertRaises(Exception):                                           # экспонента тормозного у p
+            r2 = ring_cpp.CppRing(machine=L2.machine(908), design_mev=pc, backend="ext")
+            r2.track([np.zeros(6)])
+            r2.close()
+
+    def test_from_lte_rf_harmonic(self):
+        import tempfile, shutil
+        from synchrotronsim import lattice as lt, particles as pt
+        tmp = tempfile.mkdtemp(prefix="ss_lte_"); self.addCleanup(shutil.rmtree, tmp, True)
+        C, h, pc = 52.8, 10, 1500.0
+        b0 = pc / math.hypot(pc, pt.M_P_MEV)
+        f_p, f_e = h * b0 * 299792458.0 / C, h * 299792458.0 / C
+        for f, part, want in ((f_p, "proton", h), (f_e, None, h), (f_p, None, round(h * b0))):
+            path = os.path.join(tmp, "r.lte")
+            with open(path, "w") as fh:
+                fh.write(f"D: DRIF, L=1.0\nQF: KQUAD, L=0.3, K1=1.2\nQD: KQUAD, L=0.3, K1=-1.2\n"
+                         f"B: CSBEND, L=1.5, ANGLE={2 * math.pi / 16!r}\nD5: DRIF, L=0.5\n"
+                         f"RF: RFCA, L=0, VOLT=1e6, FREQ={f!r}, PHASE=180\n"
+                         f"CELL: LINE=(D,QF,D5,B,D5,QD,D5,B,D5)\nRING: LINE=(8*CELL,RF)\n")
+            L = lt.from_lte(path, energy_mev=pc, particle=part)
+            self.assertAlmostEqual(L.length, C, delta=1e-12)
+            self.assertEqual(L.rf[1], want)
+            self.assertEqual(L.machine().meta.particle, None if part is None else "proton")
+
+
+class TestParticleExperiment(unittest.TestCase):
+    """Частица опыта (kernel["particle"]): JSON/TOML без потерь, сборка — машина с частицей в паспорте, кольца plant'а
+    с ней; фаза ВЧ по умолчанию у протона ниже перехода 180° − 165° (устойчивая яма), у электрона прежняя."""
+
+    def test_kernel_particle(self):
+        from synchrotronsim import particles as pt
+        from synchrotronsim.experiment import Experiment, PlantSpec
+        from synchrotronsim.simulation import build_session
+        import ring_analysis as ra
+        d = dict(name="ion", mass_mev=1000.0, charge=2.0, anomaly=0.0, spin=0.0)
+        for p, want in (("proton", "proton"), (pt.PROTON, "proton"), (pt.ELECTRON, "electron"), (d, d)):
+            e = Experiment(name="k", lattice_id=1812, kernel=dict(nsl=4, particle=p))
+            self.assertEqual(e.kernel["particle"], want)
+            self.assertEqual(Experiment.from_dict(e.to_dict()).kernel, e.kernel)
+            self.assertEqual(Experiment.from_toml(e.to_toml()).kernel, e.kernel)
+        with self.assertRaises(ValueError):
+            Experiment(name="k", kernel=dict(particle="pion"))
+        m = _toy_cells_p().machine(1812)
+        S0 = build_session(Experiment(name="e", lattice_id=1812, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=5)),
+                                      kernel=dict(radiation="off")), machine=m)
+        self.addCleanup(S0.close)
+        self.assertEqual(S0.machine.fingerprint, m.fingerprint)
+        self.assertEqual((S0.plant.ring.particle, S0.plant.ring.rf["phase_deg"]), (pt.ELECTRON, 165.0))
+        S = build_session(Experiment(name="p", lattice_id=1812, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=5)),
+                                     kernel=dict(radiation="off", particle="proton")), machine=m)
+        self.addCleanup(S.close)
+        self.assertEqual(S.machine.meta.particle, "proton")
+        self.assertNotEqual(S.machine.fingerprint, m.fingerprint)
+        pl = S.plant
+        self.assertEqual(pl.ring.particle, pt.PROTON)
+        self.assertEqual(pl.ring.rf["phase_deg"], 15.0)                           # 1 ГэВ: γ 1,7 < γₜ — ниже перехода
+        b0 = 1000.0 / math.hypot(1000.0, pt.M_P_MEV)
+        self.assertAlmostEqual(pl.TREV, pl.ring.circumference / (b0 * 299792458.0), delta=1e-20)
+        self.assertAlmostEqual(pl.F0, 20 * b0 * 299792458.0 / pl.ring.circumference, delta=1e-6)
+        _, M6 = ra.one_turn_matrix(pl.ring, orbit=pl.CO)
+        self.assertLess(max(abs(np.linalg.eigvals(np.asarray(M6)))), 1.0 + 1e-9)  # яма устойчива
+        S2 = build_session(Experiment(name="o", lattice_id=1812, plant=PlantSpec("optics", dict(nsl=2)),
+                                      kernel=dict(particle="proton")), machine=m)
+        self.addCleanup(S2.close)
+        self.assertEqual(S2.plant.rm.ring.particle, pt.PROTON)                     # optics — машина с частицей
+
+    def test_jsonapi_open_particle(self):
+        from synchrotronsim.jsonapi import SimService, ApiError
+        svc = SimService()
+        els = [dict(type="drift", L=1.0), dict(type="quad", name="QF", L=0.3, k1=1.2), dict(type="drift", L=0.5),
+               dict(type="bend", name="B", L=1.5, angle=2 * math.pi / 16), dict(type="drift", L=0.5),
+               dict(type="quad", name="QD", L=0.3, k1=-1.2), dict(type="drift", L=0.5),
+               dict(type="bend", name="B", L=1.5, angle=2 * math.pi / 16), dict(type="drift", L=0.5)] * 8
+        r = svc.call(dict(op="open", elements=els, energy_mev=1500.0, particle="proton"))
+        self.assertEqual(r["particle"]["name"], "proton")
+        r0 = svc.call(dict(op="open", elements=els, energy_mev=1500.0))
+        self.assertEqual(r0["particle"]["name"], "electron")
+        self.assertNotEqual(r["fingerprint"], r0["fingerprint"])
+        with self.assertRaises(ApiError):
+            svc.call(dict(op="open", elements=els, particle="pion"))
+        for s in (r["session"], r0["session"]):
+            svc.call(dict(op="close", session=s))
+
+
+class TestParticleExchange(unittest.TestCase):
+    """Обмен с частицей: протонное FODO (p0c 1500 МэВ — ниже перехода, 6000 — выше) — тюны, αc, γₜ и
+    синхротронный тюн SynchrotronSim ≡ MAD-X (twiss summary; EMIT — 6D, с ВЧ) до ~2·10⁻⁵ (как у электрона: толстые
+    элементы MAD-X); pyAT — частица, полная энергия и f_RF = h·β0c/C точно, 4D-оптика; openPMD — mass/charge."""
+
+    @classmethod
+    def setUpClass(cls):
+        warnings.filterwarnings("ignore")
+
+    def _ring(self, pc, part, rf=None):
+        import ring_cpp
+        r = ring_cpp.CppRing(machine=_fodo_particle(pc, part).machine(), design_mev=pc, backend="ext", rf=rf)
+        self.addCleanup(r.close)
+        return r
+
+    def test_madx_proton(self):
+        from synchrotronsim import exchange as ex, particles as pt
+        from synchrotronsim.energy import slip_factor, gamma_t
+        import ring_analysis as ra
+        try:
+            import cpymad  # noqa: F401
+        except ImportError:
+            self.skipTest("нет cpymad")
+        for pc in (1500.0, 6000.0):
+            r = self._ring(pc, "proton")
+            txt = ex.to_madx(r, rf=dict(volt_mv=1.0, harmonic=10))
+            self.assertIn(f"beam, particle=proton, mass={pt.M_P_MEV / 1e3!r}, charge=1.0, pc={pc / 1e3!r};", txt)
+            tw = ra.twiss(r)
+            ac = float(tw["alphac"])
+            eta = float(slip_factor(ac, pc, "proton"))
+            self.assertIn(f"lag={0.0 if eta < 0 else 0.5!r};", txt)                   # ниже перехода — lag 0
+            mx = ex.madx(r)
+            mx.twiss()
+            sm = mx.table.summ
+            self.assertAlmostEqual(sm.q1[0], tw["psix"][-1] / (2 * math.pi), delta=5e-5)
+            self.assertAlmostEqual(sm.q2[0], tw["psiy"][-1] / (2 * math.pi), delta=5e-5)
+            self.assertAlmostEqual(sm.alfa[0] / ac, 1.0, delta=5e-5)
+            self.assertAlmostEqual(sm.gammatr[0] / float(gamma_t(ac)), 1.0, delta=5e-5)
+            self.assertAlmostEqual(mx.sequence["SSRING"].beam.gamma, pt.PROTON.gamma(pc), delta=1e-9)
+            rr = self._ring(pc, "proton", rf=dict(volt_mv=1.0, harmonic=10, phase_deg=0.0 if eta < 0 else 180.0))
+            _, M6 = ra.one_turn_matrix(rr, orbit=ra.closed_orbit(rr, dims=6))
+            qs = _qs_eig(M6)
+            m2 = ex.madx(r, rf=dict(volt_mv=1.0, harmonic=10))
+            m2.input("emit, deltap=0.0;")
+            self.assertAlmostEqual(m2.table.emitsumm.qs[0] / qs, 1.0, delta=5e-5)   # SS 8,998565e-3 / MAD-X 8,998470e-3
+        re_ = self._ring(1500.0, None)                                              # электрон — прежняя строка beam
+        self.assertIn("beam, particle=electron, pc=1.5;", ex.to_madx(re_))
+
+    def test_pyat_proton(self):
+        from synchrotronsim import exchange as ex, particles as pt
+        import ring_analysis as ra
+        try:
+            import at
+        except ImportError:
+            self.skipTest("нет pyAT")
+        pc = 1500.0
+        r = self._ring(pc, "proton", rf=dict(volt_mv=1.0, harmonic=10, phase_deg=0.0))
+        ring = ex.to_pyat(r, rf=dict(volt_mv=1.0, harmonic=10))
+        self.assertEqual(float(ring.particle.rest_energy), pt.M_P_MEV * 1e6)
+        self.assertEqual(float(ring.particle.charge), 1.0)
+        self.assertAlmostEqual(ring.energy, math.hypot(pc, pt.M_P_MEV) * 1e6, delta=1e-3)
+        self.assertAlmostEqual(ring.get_rf_frequency(), r.rf_frequency(), delta=1e-6)   # h·β0c/C
+        r4 = ring.disable_6d(copy=True)
+        _, rd, _ = at.get_optics(r4)
+        tw = ra.twiss(self._ring(pc, "proton"))
+        self.assertAlmostEqual(rd.tune[0], (tw["psix"][-1] / (2 * math.pi)) % 1.0, delta=5e-5)
+        self.assertAlmostEqual(r4.get_mcf() / float(tw["alphac"]), 1.0, delta=5e-5)
+        re_ = ex.to_pyat(self._ring(pc, None))                                      # электрон — как прежде
+        self.assertEqual(str(re_.particle), "relativistic")
+
+    def test_openpmd_particle(self):
+        import tempfile, shutil
+        try:
+            import h5py  # noqa: F401
+        except ImportError:
+            self.skipTest("нет h5py")
+        from synchrotronsim import exchange as ex, particles as pt
+        tmp = tempfile.mkdtemp(prefix="ss_opmd_"); self.addCleanup(shutil.rmtree, tmp, True)
+        rng = np.random.default_rng(3)
+        st = rng.normal(0, 1e-3, (50, 6))
+        for part, want in ((None, pt.ELECTRON), ("proton", pt.PROTON), (pt.ion(208, 82, 54), None)):
+            p = ex.write_openpmd(os.path.join(tmp, "b.h5"), st, 1500.0, particle=part)
+            back, meta = ex.read_openpmd(p)
+            P = meta["particle"]
+            if want is not None:
+                self.assertIs(P, want)
+            else:
+                self.assertEqual((P.mass_mev, P.charge), (pt.ion(208, 82, 54).mass_mev, 54.0))
+            self.assertLess(float(np.max(np.abs(back - st))), 1e-15)
+            import h5py
+            with h5py.File(p) as f:
+                g = f["data/0/particles/" + P.name]
+                m_kg = g["mass"].attrs["value"] * g["mass"].attrs["unitSI"]
+                self.assertAlmostEqual(m_kg / (P.mass_mev * 1.78266192e-30), 1.0, delta=1e-8)
+
+
+class TestParticleRadiationEnv(unittest.TestCase):
+    """matrix_tracker: коэффициенты СИ Magnet по частице из окружения (SS_PARTICLE_MASS/CHARGE) ≡ ядру C++
+    (×q²·m_e/m·β0, ×|q|·m_e/m) до 1 ULP — как у электрона; e± и пустое окружение — прежние бит в бит;
+    radiation_params: столбцы particle / particle_mass_mev / particle_charge."""
+
+    def test_env_vs_cpp(self):
+        import ring_analysis as ra
+        import ring_cpp
+        from synchrotronsim import particles as pt
+
+        def py_ring(**env):
+            old = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                return ra.Ring(lattice=2, sr=True, isr=True, design_mev=3000.0)
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        coef = lambda r: np.array([(m.rad_coef, m.isr_coef) for m in r.mags])
+        e0 = coef(py_ring())
+        self.assertTrue(np.array_equal(coef(py_ring(SS_PARTICLE_MASS=repr(pt.M_E_MEV), SS_PARTICLE_CHARGE="1")), e0))
+        pp = coef(py_ring(SS_PARTICLE_MASS=repr(pt.M_P_MEV), SS_PARTICLE_CHARGE="1"))
+        D = ring_cpp.CppRing(lattice=2, sr=True, isr=True, design_mev=3000.0, particle="proton", backend="ext")
+        self.addCleanup(D.close)
+        d = D.describe()
+        cp = np.c_[np.asarray(d["rad_coef"], float), np.asarray(d["isr_coef"], float)]
+        nz = cp[:, 0] != 0
+        self.assertGreater(int(nz.sum()), 10)
+        self.assertTrue(np.array_equal(pp[~nz], cp[~nz]))
+        self.assertLess(float(np.max(np.abs(pp[nz] / cp[nz] - 1.0))), 5e-16)
+        g = pt.PROTON.gamma(3000.0); ge = math.hypot(3000.0, pt.M_E_MEV) / pt.M_E_MEV
+        b0 = 3000.0 / math.hypot(3000.0, pt.M_P_MEV)
+        k = nz.argmax()
+        self.assertAlmostEqual(pp[k, 0] / e0[k, 0] / ((g / ge) ** 3 * pt.M_E_MEV / pt.M_P_MEV * b0), 1.0, delta=1e-12)
+
+    def test_rad_particle_columns(self):
+        import matrix_tracker as mt
+        from synchrotronsim import particles as pt
+        g = lambda d: (lambda k: d.get(k, ""))
+        self.assertIsNone(mt._rad_particle(g({})))
+        self.assertIsNone(mt._rad_particle(g({"particle": "electron"})))
+        self.assertEqual(mt._rad_particle(g({"particle": "proton"})), "proton")
+        self.assertEqual(pt.get(mt._rad_particle(g({"particle_mass_mev": "938.2865", "particle_charge": "1"}))).mass_mev,
+                         938.2865)
+        self.assertEqual(mt._rad_particle(g({"particle": '{"name": "q", "mass_mev": 10, "charge": 2}'}))["charge"], 2.0)
+        self.assertIsNone(mt._rad_particle(g({"particle_mass_mev": repr(pt.M_E_MEV)})))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -1156,6 +1156,13 @@ std::exp в гауссовом интеграле оставлен (его ра�
 обмен (pyAT — полная энергия, MAD-X — pc=, openPMD — p0c), цепочка машин. Функции — synchrotronsim/energy.py.
 Вне сведения: модели СИ ондуляторов (undulator_sr, undulators/) — свои параметры энергии.
 
+Вид частицы (2026-12-03): synchrotronsim/particles.py (Particle, пресеты, ion); масса и заряд — RingConfig ядра
+(команда PARTICLE, Ring.set_particle, переживают RESET и копии), Settings.mass_mev/charge при сборке, Element.pmass_/
+pcharge_ (СИ, вещество, сепаратор), Injection/RfSpec/KickClock .mass/.qabs (часы, ВЧ). MachineMeta.particle
+(machines.csv, столбец particle; в отпечаток — только не-электрон), Lattice(particle=), Experiment.kernel["particle"].
+Электрон — путь бит-в-бит прежний (масштабы применяются только к не-электрону). Частота ВЧ по умолчанию у не-электрона
+h·β0c/C. Критическая энергия: energy.gamma_t/slip_factor/transition_pc, RingMap.slip_factor, RfProgram(transition_jump).
+
 ## 9. Открытые вопросы
 
 1. ~~**Хранение рядов.**~~ **Решено шагом 4:** `npz` + JSON манифест (`Run`: `signals.npz`, `manifest.json`), без

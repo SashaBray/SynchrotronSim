@@ -33,6 +33,8 @@
 //     теми же локальными координатами (следующий «оборот» — снова линия). Замыкающего стыка нет.
 //   FSE j v → OK 0 (ошибка поля секторного изгиба: поле и краевые линзы ×(1+v), рамки и грани неподвижны — FSE elegant)
 //   ENERGY E → OK 0 (опорная энергия, МэВ, на ходу: СИ изгибов, удар ВЧ, β часов; подъём энергии; переживает RESET)
+//   PARTICLE m q → OK 0 (частица пучка: масса, МэВ, и заряд в e со знаком; СИ, β часов, удар ВЧ, вещество, сепаратор;
+//     переживает RESET; электрон — 0.51099895069 −1)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
@@ -89,6 +91,7 @@ struct RingConfig {
     double finish = std::numeric_limits<double>::quiet_NaN(); // NaN ⇒ кольцо; иначе открытая линия: финиш в finish м
                                                               //   за выходом последнего магнита (портал)
     double design_mev = 6000.0;
+    double mass_mev = MC2_MEV, charge = -1.0;        // частица пучка (масса, МэВ; заряд, e); переживает RESET
     bool sr = false, isr = false;
     int nsl = SECTOR_NSLICES, order = 4;
     int edge_order = 1;                              // грани изгибов: 1 — линза (elegant), 2 — + TRANSPORT 2-го порядка
@@ -155,6 +158,7 @@ struct RingModel {
     void build() {
         Settings stg;
         stg.edge_order = cfg.edge_order;
+        stg.mass_mev = cfg.mass_mev; stg.charge = cfg.charge;
         std::vector<Aperture> csv_ap;
         if (spec) {
             mags = buildLineFrom(*spec, cfg.design_mev, cfg.sr || cfg.isr, stg, cfg.nsl, cfg.order, cfg.isr,
@@ -294,11 +298,15 @@ struct RingModel {
         return false;
     }
     // Длина «часового» оборота: на неё сдвигается t за оборот (ВЧ — C_RF, без ВЧ — периметр); T = turn0·L + t.
-    double clockLen() const { return cfg.rf ? c_rf : circumference; }
+    // Длина оборота опорной частицы для часов, м: c·T0 = C/β0. У электрона — периметр (прежнее соглашение: часы
+    // и ВЧ по умолчанию на β = 1; разница C/(2γ²)); у прочих частиц β0 < 1 существенна — C/β0.
+    bool electron() const { return cfg.mass_mev == MC2_MEV && (cfg.charge == -1.0 || cfg.charge == 1.0); }
+    double revLen() const { return electron() ? circumference : circumference / beta(0.0); }
+    double clockLen() const { return cfg.rf ? c_rf : revLen(); }
 
     // Длина ВЧ-оборота из конфига: без частоты — ровно периметр (бит-в-бит прежнее поведение).
     void updateRf() {
-        c_rf = (cfg.freq_hz > 0) ? cfg.harmonic * C_LIGHT / cfg.freq_hz : circumference;
+        c_rf = (cfg.freq_hz > 0) ? cfg.harmonic * C_LIGHT / cfg.freq_hz : revLen();   // f_RF = h·β0c/C
     }
 
     // RF on V h φ f — параметры ВЧ на лету (контур ВЧ-частоты); живут в cfg ⇒ переживают RESET.
@@ -322,9 +330,23 @@ struct RingModel {
     void setEnergy(double mev) {
         if (!(mev > 0.0)) throw std::runtime_error("ENERGY: опорный импульс p0c (МэВ) должен быть > 0");
         cfg.design_mev = mev;
+        updateRf();                                  // f_RF по умолчанию = h·β0c/C (у не-электрона β0 зависит от E)
+        refreshRadiation();
+    }
+    // PARTICLE m q — частица пучка (масса, МэВ; заряд, e); живёт в cfg ⇒ переживает RESET.
+    void setParticle(double mass_mev, double charge) {
+        if (!(mass_mev > 0.0) || !std::isfinite(mass_mev)) throw std::runtime_error("PARTICLE: масса > 0, МэВ");
+        if (!(charge != 0.0) || !std::isfinite(charge)) throw std::runtime_error("PARTICLE: заряд ≠ 0, e");
+        cfg.mass_mev = mass_mev; cfg.charge = charge;
+        updateRf();                                  // f_RF по умолчанию = h·β0c/C — от массы
+        for (auto& m : mags) {
+            m.phys.pmass_ = mass_mev; m.phys.pcharge_ = charge;
+            if (m.phys.matter_on) m.phys.checkParams();
+        }
         refreshRadiation();
     }
     void refreshRadiation() {
+        for (auto& m : mags) { m.phys.pmass_ = cfg.mass_mev; m.phys.pcharge_ = cfg.charge; }
         for (auto& m : mags) m.phys.setRadiation(cfg.design_mev, cfg.sr || cfg.isr, cfg.isr);
         pieces_stale = true;
     }
@@ -392,7 +414,7 @@ struct RingModel {
 
     double beta(double d) const {
         double pc = cfg.design_mev * (1.0 + d);
-        return pc / std::sqrt(pc * pc + MC2_MEV * MC2_MEV);
+        return pc / std::sqrt(pc * pc + cfg.mass_mev * cfg.mass_mev);
     }
 
     // RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются — Ring.rf_kick.
@@ -412,8 +434,9 @@ struct RingModel {
             dE += (cfg.harm_volt_mv * share) * std::sin(cfg.harm_phase_deg * PI / 180.0
                                                         + 2.0 * PI * cfg.harm_n * cfg.harmonic * t / c_rf);
         double pc = cfg.design_mev * (1.0 + d);
-        double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
-        return std::sqrt(E * E - MC2_MEV * MC2_MEV) / cfg.design_mev - 1.0;
+        if (cfg.charge != -1.0 && cfg.charge != 1.0) dE *= std::fabs(cfg.charge);   // удар |q|·V
+        double E = std::sqrt(pc * pc + cfg.mass_mev * cfg.mass_mev) + dE;
+        return std::sqrt(E * E - cfg.mass_mev * cfg.mass_mev) / cfg.design_mev - 1.0;
     }
 
     // Резонатор со своими параметрами (RfSpec::kickOwn): V_c, φ_c, h_c (NaN — общие V·доля, φ, h); без RFH.
@@ -429,8 +452,9 @@ struct RingModel {
         }
         double dE = V * std::sin(ph * PI / 180.0 + 2.0 * PI * hc * t / c_rf);
         double pc = cfg.design_mev * (1.0 + d);
-        double E = std::sqrt(pc * pc + MC2_MEV * MC2_MEV) + dE;
-        return std::sqrt(E * E - MC2_MEV * MC2_MEV) / cfg.design_mev - 1.0;
+        if (cfg.charge != -1.0 && cfg.charge != 1.0) dE *= std::fabs(cfg.charge);   // удар |q|·V
+        double E = std::sqrt(pc * pc + cfg.mass_mev * cfg.mass_mev) + dE;
+        return std::sqrt(E * E - cfg.mass_mev * cfg.mass_mev) / cfg.design_mev - 1.0;
     }
     // CAV id V φ h — свои параметры резонатора id (NaN — общие ВЧ); переживает RESET. Узлы пути — заново.
     void setCavity(const std::string& id, double v, double ph, double hc) {
@@ -462,7 +486,7 @@ struct RingModel {
                 ph += rfmod.phase.empty() ? 0.0 : rfmod.phase(ts);
                 V = rfmod.amp.empty() ? V : V * (1.0 + rfmod.amp(ts));
             }
-            crabKick(s, V, ph * PI / 180.0, hc, c_rf, cfg.design_mev, c.cav_crab, tau);
+            crabKick(s, V, ph * PI / 180.0, hc, c_rf, cfg.design_mev, c.cav_crab, tau, cfg.mass_mev, std::fabs(cfg.charge));
             return;
         }
         s.delta = c.cavOwn() ? rfKickOwn(tau, s.delta, c, Tabs) : rfKick(tau, s.delta, c.cav_share, Tabs);
@@ -488,7 +512,7 @@ struct RingModel {
                           : t0 + (s.t - t0) / beta(s.delta) - c_rf;
             if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share, Tabs);
         } else {
-            s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
+            s.t = t0 + (s.t - t0) / beta(s.delta) - clockLen();   // запаздывание от часов ВЧ
             if (cfg.rf) s.delta = rfKick(s.t, s.delta, 1.0, Tabs);
         }
     }
@@ -520,7 +544,7 @@ struct RingModel {
     bool turn(State& st, IsrRng* rng, double* T = nullptr, Loss* L = nullptr, Rec* rec = nullptr) const {
         double t0 = st.t;
         KickClock kc; KickClock* kp = nullptr;
-        if (T && clockOn()) { kc.design = cfg.design_mev; kc.start(st, *T); kp = &kc; }
+        if (T && clockOn()) { kc.design = cfg.design_mev; kc.mass = cfg.mass_mev; kc.start(st, *T); kp = &kc; }
         State s = st;
         const long n = (long)mags.size();
         if (cavOn() || kp) {
@@ -567,7 +591,7 @@ struct RingModel {
             if (L) L->elem = n;
             s = modified_drift(s, mags.back().fr_out, fin.fr_in, false);
             if (rec) rec->at(n, s);
-            s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);   // запаздывание от часов ВЧ
+            s.t = t0 + (s.t - t0) / beta(s.delta) - clockLen();   // запаздывание от часов ВЧ
             if (cfg.rf) s.delta = rfKick(s.t, s.delta);
             if (!finite(s)) return lostNumeric(L, s);
             st = s;
@@ -591,7 +615,7 @@ struct RingModel {
             const Frame* prev = &mags[k].fr_out;
             KickClock kk; KickClock* kp = nullptr;
             if (T && clockOn()) {                                 // путь до k часы кикеров считают пройденным
-                kk.design = cfg.design_mev; kk.T0 = *T; kk.acc = (s.t - t0) / beta(s.delta); kk.raw = s.t; kp = &kk;
+                kk.design = cfg.design_mev; kk.mass = cfg.mass_mev; kk.T0 = *T; kk.acc = (s.t - t0) / beta(s.delta); kk.raw = s.t; kp = &kk;
             }
             if (cavOn() || kp) {
                 RfClock kc; kc.start(t0);
@@ -620,7 +644,7 @@ struct RingModel {
                 }
                 if (L) L->elem = (long)mags.size();
                 s = modified_drift(s, *prev, fin.fr_in, false);
-                s.t = t0 + (s.t - t0) / beta(s.delta) - (cfg.rf ? c_rf : circumference);
+                s.t = t0 + (s.t - t0) / beta(s.delta) - clockLen();
                 if (cfg.rf) s.delta = rfKick(s.t, s.delta);
             }
             if (!finite(s)) return lostNumeric(L, s);
@@ -852,7 +876,7 @@ struct RingModel {
                 try {
                     RfClock k; k.start(in[p].t);
                     KickClock kc; KickClock* kp = nullptr; double T = 0.0;
-                    if (clockOn()) { kc.design = cfg.design_mev; kc.start(in[p], (double)turn0 * clockLen() + in[p].t); kp = &kc; }
+                    if (clockOn()) { kc.design = cfg.design_mev; kc.mass = cfg.mass_mev; kc.start(in[p], (double)turn0 * clockLen() + in[p].t); kp = &kc; }
                     State s = in[p]; const Frame* prev = &plane.fr_out; bool ok = true;
                     for (size_t j = 0; j < n && ok; ++j) {
                         passEvents(s, prev, j, k, kp);
@@ -1306,6 +1330,10 @@ inline int serveRing(RingModel& R) {
                 int j; double v; is >> j >> v;
                 if (is.fail()) throw std::runtime_error("FSE: ожидается j v");
                 R.fse(j, v); sendText({});
+            } else if (cmd == "PARTICLE") {                  // частица пучка: масса, МэВ; заряд, e
+                double m, q; is >> m >> q;
+                if (is.fail()) throw std::runtime_error("PARTICLE: ожидается масса, МэВ, и заряд, e");
+                R.setParticle(m, q); sendText({});
             } else if (cmd == "ENERGY") {                    // опорная энергия на ходу (подъём энергии), МэВ
                 double e; is >> e;
                 if (is.fail()) throw std::runtime_error("ENERGY: ожидается энергия, МэВ");

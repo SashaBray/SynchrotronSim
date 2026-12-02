@@ -124,16 +124,20 @@ def build_session(exp: Experiment, store=None, machine=None) -> Session:
         sensors.append(RfFrequencyLoop())                  # датчик энергии δ̂ для записи без контура ВЧ
     kw = dict(exp.plant.kwargs)
     kind = exp.plant.kind
-    KERNEL = ("nsl", "order", "nsl_dev", "radiation", "edge_order", "apertures", "rf_phase_deg")
+    KERNEL = ("nsl", "order", "nsl_dev", "radiation", "edge_order", "apertures", "rf_phase_deg", "particle")
     bad = set(exp.kernel) - set(KERNEL)
     if bad:
         raise ValueError(f"kernel: неизвестные {sorted(bad)}; есть {KERNEL}")
+    if exp.kernel.get("particle") is not None:             # частица опыта — в паспорт машины: её берут ВСЕ кольца
+        from .model import with_particle                   # plant'ов (CppRing ← MachineMeta.particle), и прогон
+        machine = with_particle(machine, exp.kernel["particle"])   # фиксирует машину с этой частицей
+    kern = {k: v for k, v in exp.kernel.items() if k != "particle"}
     if kind == "optics":                                   # квазистатика оптики: из ядра — только срезы
-        kw.update({k: v for k, v in exp.kernel.items() if k == "nsl"})
+        kw.update({k: v for k, v in kern.items() if k == "nsl"})
         if exp.beam:
             raise ValueError("пучок опыта (beam) — у plant tbt/composite; у optics частиц нет")
     else:
-        kw.update(exp.kernel)
+        kw.update(kern)
         if exp.beam:
             kw["beam"] = dict(exp.beam)
     if kind == "optics":

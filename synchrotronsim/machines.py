@@ -3,7 +3,8 @@
 пределы проб амплитуды для паспорта.
 
 ИСТОЧНИК — таблица БД `workspace/tables/machines.csv` (lattice_id;label;energy_mev;rf_volt_mv;rf_harmonic;
-superperiods;x_probe_mm;y_probe_mm;d_probe_pct;loss_m; docs/LIBRARY_ARCHITECTURE.md §7.11): строка решётки там главнее.
+superperiods;x_probe_mm;y_probe_mm;d_probe_pct;loss_m[;start_m;finish_m;finish_roll;particle];
+docs/LIBRARY_ARCHITECTURE.md §7.11; particle — частица пучка, пусто — электрон): строка решётки там главнее.
 Ниже — встроенные значения (прежний facility_report.LATTICE_INFO) на случай БД без этой таблицы (чистая копия
 репозитория). `LATTICE_INFO` — их слияние при импорте; модель (`synchrotronsim.db`) читает таблицу сама, с учётом
 рабочей папки (overlay) и правок на ходу."""
@@ -24,11 +25,31 @@ _BUILTIN = {
              x_probe_mm=30.0, y_probe_mm=20.0, d_probe_pct=12.0, loss_m=0.05),
 }
 COLUMNS = ("lattice_id", "label", "energy_mev", "rf_volt_mv", "rf_harmonic", "superperiods", "x_probe_mm",
-           "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m", "finish_roll")
+           "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m", "finish_roll", "particle")
 _PROBES = ("x_probe_mm", "y_probe_mm", "d_probe_pct", "loss_m", "start_m", "finish_m",
            "finish_roll")                                                     # необязательные числа
 # start_m/finish_m — открытая линия (порталы): старт перед первым магнитом, финиш за последним, м; пусто — кольцо;
 # finish_roll — крен рамки финиша (плоскости поворота за последним магнитом), рад
+# particle — частица пучка (synchrotronsim.particles): имя пресета («proton», «e+», …) или JSON
+# {"name": …, "mass_mev": …, "charge": …[, "anomaly": …, "spin": …]}; пусто — электрон (паспорт и отпечаток прежние)
+
+
+def particle_cell(p) -> str:
+    """Частица паспорта → ячейка таблицы machines: "" (электрон), имя пресета или JSON словаря."""
+    import json
+    from .model import particle_json
+    v = particle_json(p)
+    return "" if v is None else (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, sort_keys=True))
+
+
+def particle_of_cell(s):
+    """Ячейка particle → значение паспорта: None (пусто/электрон), имя пресета или словарь (JSON)."""
+    import json
+    from .model import particle_json
+    s = (s or "").strip()
+    if not s:
+        return None
+    return particle_json(json.loads(s) if s.startswith("{") else s)
 
 
 def info_from_row(get) -> dict:
@@ -40,6 +61,9 @@ def info_from_row(get) -> dict:
         v = (get(k) or "").strip()
         if v:
             d[k] = num(v)
+    p = particle_of_cell(get("particle"))
+    if p is not None:                                  # частица — только не электрон (паспорт прежний)
+        d["particle"] = p
     return d
 
 
@@ -70,7 +94,8 @@ def write_table(info: dict, path=None) -> str:
         for lat in sorted(info):
             d = info[lat]
             w.writerow([lat, d["label"], repr(float(d["energy_mev"])), repr(float(d["rf"][0])), int(d["rf"][1]),
-                        int(d["superperiods"])] + [repr(float(d[k])) if k in d else "" for k in _PROBES])
+                        int(d["superperiods"])] + [repr(float(d[k])) if k in d else "" for k in _PROBES]
+                       + [particle_cell(d.get("particle"))])
     return path
 
 
@@ -96,6 +121,12 @@ def info_of(machine) -> dict:
         v = getattr(meta, k, None)
         if v is not None:
             inf[k] = float(v)
+    from .model import particle_json
+    p = particle_json(getattr(meta, "particle", None))
+    if p is not None:                                     # частица пучка (не электрон): имя пресета или словарь
+        inf["particle"] = p
+    else:
+        inf.pop("particle", None)
     inf["_id"] = int(machine.lattice_id)
     return inf
 

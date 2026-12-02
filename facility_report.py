@@ -74,9 +74,10 @@ def geometry(ring, inf):
     """Паспортные величины машины из геометрии и энергии."""
     C = ring.circumference
     from synchrotronsim import energy as en                # energy_mev паспорта — p0c (как ядро)
-    gamma = en.gamma(inf["energy_mev"])
-    brho = en.brho(inf["energy_mev"])                     # Тл·м
-    T0 = C / C_LIGHT
+    P = getattr(ring, "particle", None)                   # частица кольца (synchrotronsim.particles)
+    gamma = en.gamma(inf["energy_mev"], P)
+    brho = en.brho(inf["energy_mev"], P)                  # Тл·м (p/|q|e)
+    T0 = C / (C_LIGHT * en.beta(inf["energy_mev"], P))    # оборот опорной частицы
     f0 = 1.0 / T0
     volt, harm = inf["rf"]
     kinds = {}
@@ -134,9 +135,14 @@ def radiation(ring, inf):
         ring.rf = None
     volt, harm = inf["rf"]
     q = volt / d["U0"] if d["U0"] > 0 else 0.0                 # перенапряжение ВЧ
-    if q > 1:                                                  # энергетический аксептанс ВЧ-сепаратрисы
-        F = math.sqrt(q * q - 1) - math.acos(1.0 / q)
-        d["delta_rf"] = math.sqrt(2 * d["U0"] / (math.pi * d["alphac"] * harm * inf["energy_mev"]) * F)
+    import touschek as _tk                                     # аксептанс ВЧ — по частице (|q|V, |η|, β²E)
+    try:
+        dr = float(_tk.rf_acceptance(volt, d["U0"], d["alphac"], harm, inf["energy_mev"],
+                                     particle=getattr(ring, "particle", None)))
+        if (q > 1 or d["U0"] == 0) and math.isfinite(dr):
+            d["delta_rf"] = dr
+    except Exception:                                          # noqa: BLE001 — нет ямы: без аксептанса
+        pass
     d["overvoltage"] = q
     return d
 

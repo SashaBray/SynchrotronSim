@@ -53,8 +53,8 @@ _MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
 _LENS_KEYS = ("lens_K", "lens_sx", "lens_sy", "lens_x0", "lens_y0", "lens_prof", "lens_r1", "lens_r2", "lens_sz",
               "lens_z0", "nl_k", "nl_c", "bb6_K", "bb6_sx", "bb6_sy", "bb6_sz", "bb6_n", "bb6_phi", "bb6_bx", "bb6_by",
               "bb6_ax", "bb6_ay", "bb6_x0", "bb6_y0")
-_MATTER_KEYS = ("matter_X0", "matter_t", "matter_decay", "matter_scatter", "scat_x", "scat_xp", "scat_y", "scat_yp",
-                "scat_dp")
+_MATTER_KEYS = ("matter_X0", "matter_t", "matter_decay", "matter_scatter", "matter_dedx", "scat_x", "scat_xp",
+                "scat_y", "scat_yp", "scat_dp")
 # радиационные длины X0, м (PDG «Atomic and nuclear properties of materials»; графит — плотность 2,21 г/см³)
 X0_M = {"Be": 0.3528, "C": 0.1932, "Al": 0.08897, "Si": 0.0937, "Ti": 0.0356, "Fe": 0.01757, "Cu": 0.01436,
         "Ta": 0.004094, "W": 0.003504, "Au": 0.003344, "Pb": 0.005612, "kapton": 0.2857, "mylar": 0.2854,
@@ -197,21 +197,23 @@ def RoundLens(name, K, r2, r1=0.0, x0=0.0, y0=0.0, L=0.0, **kw) -> Element:
 
 
 def BeamBeam(name, n_particles, sigma_x, sigma_y=None, energy_mev=None, x0=0.0, y0=0.0, opposing_charge=1.0,
-             opposing_energy_mev=None, particle_charge=-1.0, **kw) -> Element:
+             opposing_energy_mev=None, particle_charge=-1.0, particle=None, opposing_particle=None, **kw) -> Element:
     """Встречный пучок (слабый–сильный, 4D, тонкий удар в точке встречи): жёсткий гауссов сгусток n_particles
     частиц заряда opposing_charge (e; +1 — позитроны: притягивают электроны кольца), размеры σx, σy, центр (x0, y0).
     K = −2·r_e·q·q_o·N·(1+ββ_o)/(γβ(β+β_o)) — synchrotronsim.lenses.beam_beam_K; energy_mev — опорная энергия
-    решётки (обязательна: K ∝ 1/γ). Сверено с MAD-X beambeam и elegant BEAMBEAM."""
+    решётки (обязательна: K ∝ 1/γ). particle — частица кольца (synchrotronsim.particles; иначе электрон с зарядом
+    particle_charge), opposing_particle — встречного пучка (масса и заряд). Сверено с MAD-X beambeam и elegant BEAMBEAM."""
     if energy_mev is None:
         raise ValueError(f"{name}: BeamBeam — нужна энергия решётки energy_mev (сила ∝ 1/γ)")
     from .lenses import beam_beam_K
-    K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge)
+    K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge,
+                    particle=particle, opposing_particle=opposing_particle)
     return GaussLens(name, K, sigma_x, sigma_y, x0=x0, y0=y0, **kw)
 
 
 def BeamBeam6D(name, n_particles, sigma_x, sigma_y, sigma_z, energy_mev=None, phi=0.0, n_slices=11, beta_x=0.0,
                beta_y=0.0, alpha_x=0.0, alpha_y=0.0, x0=0.0, y0=0.0, opposing_charge=1.0, opposing_energy_mev=None,
-               particle_charge=-1.0, L=0.0, **kw) -> Element:
+               particle_charge=-1.0, L=0.0, particle=None, opposing_particle=None, **kw) -> Element:
     """Встречный пучок 6D (слабый–сильный, синхро-бета Хираты): сильный гауссов сгусток n_particles частиц, σx, σy в
     точке встречи, σz; phi — половина угла пересечения в плоскости x элемента (вертикальное — tilt=π/2), рад;
     n_slices равнозарядных срезов; beta_x/beta_y — β* сильного (0 — без «песочных часов»), alpha_* — α*; x0, y0 —
@@ -221,7 +223,8 @@ def BeamBeam6D(name, n_particles, sigma_x, sigma_y, sigma_z, energy_mev=None, ph
     if energy_mev is None:
         raise ValueError(f"{name}: BeamBeam6D — нужна энергия решётки energy_mev (сила ∝ 1/γ)")
     from .lenses import beam_beam_K
-    K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge)
+    K = beam_beam_K(n_particles, energy_mev, opposing_charge, opposing_energy_mev, particle_charge,
+                    particle=particle, opposing_particle=opposing_particle)
     p = {"bb6_sx": float(sigma_x), "bb6_sy": float(sigma_y), "bb6_sz": float(sigma_z), "bb6_n": float(int(n_slices)),
          "bb6_K": float(K)}
     for k, v in (("bb6_phi", phi), ("bb6_bx", beta_x), ("bb6_by", beta_y), ("bb6_ax", alpha_x), ("bb6_ay", alpha_y),
@@ -232,7 +235,7 @@ def BeamBeam6D(name, n_particles, sigma_x, sigma_y, sigma_z, energy_mev=None, ph
 
 
 def ElectronLens(name, L, current_a, e_energy_kev, sigma=None, sigma_x=None, sigma_y=None, r1=0.0, r2=None,
-                 energy_mev=None, x0=0.0, y0=0.0, counter=True, particle_charge=-1.0, **kw) -> Element:
+                 energy_mev=None, x0=0.0, y0=0.0, counter=True, particle_charge=-1.0, particle=None, **kw) -> Element:
     """Электронная линза: пучок электронов тока current_a (А) и энергии e_energy_kev (кэВ) на длине L, навстречу
     (counter) или попутно. Профиль: гаусс (sigma или sigma_x/sigma_y) или однородный (r2; r1 > 0 — полая линза).
     K — synchrotronsim.lenses.electron_lens_K (электроны на электронах — расталкивают, K < 0); energy_mev —
@@ -240,7 +243,7 @@ def ElectronLens(name, L, current_a, e_energy_kev, sigma=None, sigma_x=None, sig
     if energy_mev is None:
         raise ValueError(f"{name}: ElectronLens — нужна энергия решётки energy_mev")
     from .lenses import electron_lens_K
-    K = electron_lens_K(current_a, L, e_energy_kev, energy_mev, counter, particle_charge)
+    K = electron_lens_K(current_a, L, e_energy_kev, energy_mev, counter, particle_charge, particle=particle)
     if r2 is not None:
         return RoundLens(name, K, r2, r1, x0=x0, y0=y0, L=L, **kw)
     sx = sigma_x if sigma_x is not None else sigma
@@ -310,17 +313,21 @@ def Scraper(name, edge, side="+x", L=0.0, **kw) -> Element:
     return Element(name, "marker", L, aperture=(sd, ax, ay, 0.0, 0.0), **kw)
 
 
-def Matter(name, L, X0, thickness=None, decay=True, scatter=True, **kw) -> Element:
+def Matter(name, L, X0, thickness=None, decay=True, scatter=True, dedx=None, **kw) -> Element:
     """Вещество на пути пучка (MATTER elegant): дрейф по длине L; многократное рассеяние по Хайленду/PDG
-    θ0 = 13,6 МэВ/(βcp)·√(t/X0)·(1 + 0,038·ln(t/(X0β²))) с совместным распределением смещения и угла; средняя
-    потеря импульса p → p·exp(−t/X0) (тормозное излучение электронов; ≡ ENERGY_DECAY). X0 — радиационная длина, м
-    (lt.X0_M["Al"] …) или название материала; thickness — толщина вещества (None — L). Рассеяние — случайное,
-    действует при шуме (режим излучения quantum); потеря — всегда. Формула Хайленда точна ~11 % при
-    10⁻⁵ < t/X0 < 100 (PDG). Ручки element.<имя>.matter_X0|matter_t."""
+    θ0 = 13,6 МэВ/(βcp)·√(t/X0)·(1 + 0,038·ln(t/(X0β²))) с совместным распределением смещения и угла (заряд |q|);
+    средняя потеря импульса p → p·exp(−t/X0) (тормозное излучение электронов; ≡ ENERGY_DECAY). X0 — радиационная
+    длина, м (lt.X0_M["Al"] …) или название материала; thickness — толщина вещества (None — L). dedx — средняя
+    ионизационная потеря энергии, МэВ на метр толщины (ΔE = dedx·t, Бете; > 0 — вместо экспоненты): для протонов,
+    мюонов, ионов задавайте dedx или decay=False — экспонента тормозного у не-e± — ошибка сборки ядра. Рассеяние —
+    случайное, действует при шуме (режим излучения quantum); потеря — всегда. Формула Хайленда точна ~11 % при
+    10⁻⁵ < t/X0 < 100 (PDG). Ручки element.<имя>.matter_X0|matter_t|matter_dedx."""
     x0 = X0_M[X0] if isinstance(X0, str) else float(X0)
     p = {"matter_X0": x0}
     if thickness is not None:
         p["matter_t"] = float(thickness)
+    if dedx is not None:
+        p["matter_dedx"] = float(dedx)
     if not decay:
         p["matter_decay"] = 0.0
     if not scatter:
@@ -601,8 +608,12 @@ class Lattice:
 
     def __init__(self, name: str = "lattice", elements: Iterable[Element] = (), energy_mev: float = 6000.0,
                  rf: Optional[Tuple[float, int]] = None, superperiods: int = 1, report: Optional[dict] = None,
-                 line: Optional[bool] = None, aperture: Optional[tuple] = None):
+                 line: Optional[bool] = None, aperture: Optional[tuple] = None, particle=None):
         self.name = str(name)
+        # частица пучка (synchrotronsim.particles: имя, Particle, словарь; None — электрон) → паспорт машины
+        # (MachineMeta.particle) → ядро. Силы элементов k = qB/p — уже для своей частицы (как MAD-X/elegant)
+        from .model import particle_canon
+        self.particle = particle_canon(particle)
         self.screens: List[Screen] = []
         self.girders: List[Tuple[str, List[int]]] = []  # опоры: (имя, индексы элементов в self.elements)
         self.aperture_rules: Dict[str, tuple] = {}     # match (* | kind:<вид> | <тип>) → (форма, ax, ay, dx, dy), м
@@ -967,11 +978,11 @@ class Lattice:
                                          "dist_m", "extract_mrad", "los_h_mrad", "los_v_mrad", "tilt_h_mrad",
                                          "tilt_v_mrad", "roll_mrad"],
                               "rows": [self._screen_row(sc, groups, iid_of, geo, lid) for sc in self.screens]}
-        from .machines import COLUMNS as M_COLS, _PROBES   # паспорт (энергия, ВЧ, порталы линии) — строка machines:
-        ps = self.passport()                                # без неё write_tables → open_db давали машину без паспорта
-        out["machines"] = {"header": list(M_COLS), "rows": [[
+        from .machines import COLUMNS as M_COLS, _PROBES, particle_cell   # паспорт (энергия, ВЧ, порталы линии,
+        ps = self.passport()                                # частица) — строка machines: без неё write_tables → open_db
+        out["machines"] = {"header": list(M_COLS), "rows": [[   # давали машину без паспорта
             lid, ps["label"], f(ps["energy_mev"]), f(ps["rf"][0]), str(int(ps["rf"][1])), str(int(ps["superperiods"]))]
-            + [f(ps[k]) if k in ps else "" for k in _PROBES]]}
+            + [f(ps[k]) if k in ps else "" for k in _PROBES] + [particle_cell(ps.get("particle"))]]}
         return out
 
     def _groups(self, iid_of, geo, lid):
@@ -1139,6 +1150,10 @@ class Lattice:
                     tail += TILT_SIGN * float(e.tilt)
             if tail:
                 out["finish_roll"] = tail
+        from .model import particle_json
+        p = particle_json(getattr(self, "particle", None))
+        if p is not None:                                  # частица пучка (не электрон): имя пресета или словарь
+            out["particle"] = p
         return out
 
     def machine(self, lattice_id: int = 900):
@@ -1445,7 +1460,8 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         rf = (float(inf["rf"][0]), int(inf["rf"][1])) if inf["rf"][1] else None
         lat = Lattice(name or (meta.label if meta else f"machine {machine.lattice_id}"), out,
                       energy_mev=float(inf["energy_mev"]), rf=rf, superperiods=int(inf["superperiods"]),
-                      report=dict(report), line=bool(meta is not None and meta.is_line))
+                      report=dict(report), line=bool(meta is not None and meta.is_line),
+                      particle=getattr(meta, "particle", None))
         j_of = {}                                          # instance_id (любой обмотки) → элемент машины
         for j in range(n):
             for iid in machine.instances.instance_id[E.members(j)]:
@@ -1740,10 +1756,12 @@ def _ematrix_params(p: dict, report) -> Dict[str, float]:
 
 def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
              rf: Optional[Tuple[float, int]] = None, superperiods: int = 1, keep_markers: bool = False,
-             name: Optional[str] = None) -> Lattice:
+             name: Optional[str] = None, particle=None) -> Lattice:
     """Решётка из .lte: линия line (по умолчанию RING/R/LATTICE/MACHINE/ALL или последняя объявленная),
     элементы — по типам elegant (матричные SBEN/QUAD/… — как киковые: тело ядра всегда симплектическое).
-    rf — (МВ, кратность); не задано, а в линии есть RFCA, — напряжение Σ VOLT, кратность — FREQ·C/c."""
+    rf — (МВ, кратность); не задано, а в линии есть RFCA, — напряжение Σ VOLT, кратность — FREQ·C/c.
+    particle — частица пучка (synchrotronsim.particles; None — электрон, как &change_particle elegant): у
+    не-электрона кратности резонаторов по FREQ — f·C/(β0·c) (период обращения C/(β0·c), β0 при energy_mev = p0c)."""
     elems, lines, order = read_lte(path)
     if line is None:
         for cand in ("RING", "R", "LATTICE", "MACHINE", "ALL"):
@@ -1779,8 +1797,15 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
                 e.aperture = amp
             out.append(e)
     lat = Lattice(name or f"{os.path.basename(path)}:{line}", out, energy_mev=energy_mev, rf=rf,
-                  superperiods=superperiods, report=dict(report))
+                  superperiods=superperiods, report=dict(report), particle=particle)
     c_light = 299792458.0
+    # путь света за оборот опорной частицы c·T0: у электрона — периметр (соглашение β = 1, прежняя арифметика),
+    # у прочих частиц — C/β0 (частота ВЧ f = h·β0c/C, как ядро и elegant)
+    rev = lat.length
+    from .particles import get as _get_particle
+    P = _get_particle(lat.particle)
+    if not P.is_electron:                                  # e± — прежняя арифметика (как ядро: electron())
+        rev = lat.length / (float(energy_mev) / math.sqrt(float(energy_mev) ** 2 + P.mass_mev ** 2))
     # ускоряющие резонаторы (RFCA…; ВЧ-дефлекторы RFDF/CRABCAVITY — не основная ВЧ)
     cav = [elems[t] for t in seq if _KICKIFY.get(elems[t]["type"]) == "cavity"
            and elems[t]["type"] not in ("RFDF", "CRABCAVITY")]
@@ -1788,18 +1813,18 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
     if rf is None and cav:
         main = [c for c in cav if float(c.get("FREQ", 0.0) or 0.0) == freq]
         volt = sum(float(c.get("VOLT", 0.0)) for c in main) * 1e-6
-        harm = int(round(freq * lat.length / c_light)) if freq else 0
+        harm = int(round(freq * rev / c_light)) if freq else 0
         lat.rf = (volt, harm)
     for e in lat.elements:                                  # краб: кратность ТОЧНО FREQUENCY·C/c (не округляем:
         f_c = getattr(e, "_lte_crab_freq", None)            # наклон удара ∝ k = 2πf/c, а линия бывает короткой)
         if f_c:
-            e.harmonic = f_c * lat.length / c_light
+            e.harmonic = f_c * rev / c_light
     f_main = None if rf is not None else freq               # rf задан — основная ВЧ на кратности h паспорта
     for e in lat.elements:                                  # резонатор на ИНОЙ частоте (гармонический) — свои
         f_e = getattr(e, "_lte_freq", None)                 # параметры: кратность FREQ·C/c, фаза PHASE, VOLT
         if e.kind != "cavity" or not f_e:
             continue
-        h_e = round(f_e * lat.length / c_light)
+        h_e = round(f_e * rev / c_light)
         other = (f_e != f_main) if rf is None else (bool(rf[1]) and h_e != int(rf[1]))
         if other:
             e.cav_own = True

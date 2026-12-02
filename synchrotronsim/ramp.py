@@ -1,7 +1,24 @@
 # -*- coding: utf-8 -*-
 """Подъём энергии (инструмент 14 обзора «Обзор кодов и опытов ускорителей»): программа E(t) и ВЧ, трекинг ядра с
 опорной энергией на каждом обороте, огибающая (вторые моменты) с излучением, рассогласование магнитов и секступоль
-вихревых токов камеры.
+вихревых токов камеры, прохождение критической энергии (переход γₜ) у адронов.
+
+Частица — частица кольца (CppRing(particle=…), synchrotronsim.particles; электрон по умолчанию — его арифметика
+бит в бит прежняя): γ, β, Bρ по её массе; потеря на излучение U0 ∝ q²·(m_e/m)⁴·E_tot⁴ (как коэффициенты СИ ядра),
+квантовые C_q ∝ m_e/m; удар ВЧ |q|·V (напряжение программы — В на заряд e, энергия на прирост — |q|·V·sin φ);
+время оборота у не-электрона T0 = C/(β0·c) — частота ВЧ ядра по умолчанию h·β0c/C следует энергии (у электрона
+прежнее C_RF/c).
+
+ПЕРЕХОД (критическая энергия γₜ = 1/√αc). η = αc − 1/γ² меняет знак: ниже перехода (η < 0) устойчивая фаза — на
+подъёме синуса (φs = asin(U/|q|V)), выше — на спаде (π − φs). Программа ВЧ (RfProgram, transition_jump=True по
+умолчанию) делает СКАЧОК ФАЗЫ φs → π − φs на обороте, где η опорной частицы меняет знак; transition_jump=False —
+опыт «без скачка» (фаза остаётся на ветви старта ⇒ после перехода сгусток на неустойчивой точке). Огибающая
+(envelope) по обе стороны перехода берёт |η| (ν_s, сепаратриса, σδ, σt); в окне ~T_c около перехода адиабатика
+неверна — там transition_crossing: неадиабатическое время T_c = [π·β²E·γₜ³/(h·ω0²·|q|V·|cos φs|·γ̇)]^{1/3}
+(E — полная энергия, эВ; вывод — линейные уравнения φ̇ = h·ω0·η·δ, δ̇ = |q|V·cos φs·ω0·φ/(2π·β²E) с η = η̇·t,
+η̇ = 2γ̇/γₜ³, t = T_c·x ⇒ универсальная система φ′ = x·w, w′ = ±φ), длины и разброса у перехода — по
+универсальному решению вторых моментов (σφ² = C0·ε_u, σw² = D0·ε_u, ε_u = εφδ·h·ω0·η̇·T_c²), нелинейное время
+Джонсена T_nl = |η1|·σδ/η̇ (η1 = α1 + 3β²/(2γₜ²) при η0 = 0; α1 из ring_map: ΔC/C = αc·δ + α1·δ²).
 
 Принцип. Поля магнитов в ядре нормированы на опорную жёсткость (k = QP·mat_*), поэтому кольцо «идеально следует»
 энергии: при смене опорной энергии меняются только СИ изгибов (∝ γ³ и γ^2.5), нормировка удара ВЧ (ΔE/E) и
@@ -49,10 +66,22 @@ C_GAMMA = 8.846273435551005e-5      # м/ГэВ³ — потеря энерги�
 C_Q = 3.8319402812e-13              # м — квантовое возбуждение (ring_matrix.C_Q)
 
 
-def momentum(E):
-    """p·c, МэВ, по полной энергии E, МэВ."""
+def momentum(E, particle=None):
+    """p·c, МэВ, по полной энергии E, МэВ (particle — частица; None — электрон)."""
     E = np.asarray(E, float)
-    return np.sqrt(E * E - MC2_MEV ** 2)
+    if particle is None:
+        return np.sqrt(E * E - MC2_MEV ** 2)
+    return np.sqrt(E * E - _en._m(particle) ** 2)
+
+
+def _pp(particle):
+    """Частица для synchrotronsim.energy: None у e± (масса и |q| электрона — та же арифметика, что раньше; знак
+    заряда здесь не входит), иначе Particle."""
+    if particle is None:
+        return None
+    from . import particles as _pt
+    p = _pt.get(particle)
+    return None if p.is_electron else p
 
 
 # ============================================================================ программа энергии
@@ -124,9 +153,13 @@ class EnergyProgram:
 class RingScaling:
     """Константы решётки для огибающей и программы ВЧ: интегралы излучения I1…I5 (не зависят от энергии при
     идеальном слежении магнитов), αc, кратность h, период ВЧ-часов T0. Масштабы: U0 ∝ E⁴, τ ∝ E⁻³, ε_eq ∝ γ²,
-    σ_δ,eq ∝ γ. eps_y_ratio — ε_y,eq/ε_x,eq (связь и вертикальная дисперсия; у плоского кольца без ошибок ≈ 0)."""
+    σ_δ,eq ∝ γ. eps_y_ratio — ε_y,eq/ε_x,eq (связь и вертикальная дисперсия; у плоского кольца без ошибок ≈ 0).
+    particle — частица (None — электрон); alpha1 — второй порядок расширения орбиты ΔC/C = αc·δ + α1·δ² (η(δ),
+    эффект Джонсена); follow_beta — время оборота T(E) = C/(β(E)·c) (у не-электрона при частоте ВЧ по умолчанию —
+    она следует β0), иначе постоянное T0. Напряжения — В на заряд e (МВ), энергии — МэВ: энергия от ВЧ |q|·V."""
 
-    def __init__(self, I, alphac, circumference, harmonic, T0, eps_y_ratio=0.0):
+    def __init__(self, I, alphac, circumference, harmonic, T0, eps_y_ratio=0.0, particle=None, alpha1=0.0,
+                 follow_beta=None):
         self.I1, self.I2, self.I3, self.I4, self.I5 = map(float, I)
         self.alphac = float(alphac)
         self.C = float(circumference)
@@ -136,94 +169,199 @@ class RingScaling:
         self.Jy = 1.0
         self.Jd = 2.0 + self.I4 / self.I2
         self.eps_y_ratio = float(eps_y_ratio)
+        from . import particles as _pt
+        self.particle = _pt.get(particle)                    # Particle (электрон по умолчанию)
+        self.pp = _pp(particle)                              # для synchrotronsim.energy: None у e±
+        self.qabs = abs(self.particle.charge)
+        self.alpha1 = float(alpha1)
+        self.follow_beta = (self.pp is not None) if follow_beta is None else bool(follow_beta)
+        me = MC2_MEV / self.particle.mass_mev
+        self._u0_scale = self.particle.charge ** 2 * me ** 4   # U0 ∝ q²·r_e·m_e·γ⁴ = q²·(m_e/m)⁴·E⁴ (у e± не входит)
+        self._cq_scale = me                                  # C_q ∝ ƛ = ħ/(mc)
 
     @classmethod
-    def from_ring(cls, ring, harmonic=None, eps_y_ratio=0.0):
+    def from_ring(cls, ring, harmonic=None, eps_y_ratio=0.0, alpha1=None):
+        """Константы по кольцу ядра: интегралы излучения, αc, кратность (ВЧ кольца), частица кольца. alpha1 — None:
+        у не-электрона α1 из отображения оборота (ring_map.RingMap(…, order=3).momentum_compaction, точное тело),
+        у e± 0 (не нужен); число — как задано."""
         import ring_matrix as rmx
+        from . import particles as _pt
         ri = rmx.radiation_integrals(ring)
         h = harmonic if harmonic is not None else float((ring.rf or {}).get("harmonic", 0.0))
         T0 = (ring.rf_circumference() if ring.rf else ring.circumference) / C_LIGHT
-        return cls([ri[f"I{k}"] for k in range(1, 6)], ri["alphac"], ring.circumference, h, T0, eps_y_ratio)
+        p = _pt.of_ring(ring)
+        if alpha1 is None:
+            alpha1 = 0.0
+            if not p.is_electron:
+                import ring_map as rm
+                alpha1 = float(rm.RingMap(ring, order=3).momentum_compaction()[1][1])
+        fixed = bool(ring.rf) and float((ring.rf or {}).get("freq_hz") or 0.0) > 0   # частота ВЧ задана — T постоянно
+        return cls([ri[f"I{k}"] for k in range(1, 6)], ri["alphac"], ring.circumference, h, T0, eps_y_ratio,
+                   particle=None if p.is_electron and p.charge == -1.0 else p, alpha1=alpha1,
+                   follow_beta=(not p.is_electron) and not fixed)
 
-    def eta(self, E):
-        g = _en.gamma(E)
-        return self.alphac - 1.0 / (g * g)
+    def T(self, E):
+        """Время оборота, с, при опорном p0c = E: C/(β·c) при follow_beta, иначе T0."""
+        if not self.follow_beta:
+            return self.T0
+        return self.C / (_en.beta(E, self.pp) * C_LIGHT)
+
+    @property
+    def gamma_t(self):
+        return _en.gamma_t(self.alphac)
+
+    @property
+    def pc_t(self):
+        """Опорный p0c перехода, МэВ (nan — перехода нет: αc ≤ 0)."""
+        return _en.transition_pc(self.alphac, self.pp)
+
+    def eta(self, E, delta=0.0):
+        """η(δ) = η0 + η1·δ (energy.slip_factor; у e± при δ = 0 — прежняя формула αc − 1/γ²)."""
+        if self.pp is None and self.alpha1 == 0.0 and np.all(np.asarray(delta) == 0.0):
+            g = _en.gamma(E)
+            return self.alphac - 1.0 / (g * g)
+        return _en.slip_factor(self.alphac, E, self.pp, self.alpha1, delta)
 
     def U0(self, E):
-        """Потеря энергии за оборот, МэВ (E — опорный p0c; излучение ∝ E_tot⁴)."""
-        return C_GAMMA * (_en.total_energy(E) / 1e3) ** 4 * self.I2 / (2 * math.pi) * 1e3
+        """Потеря энергии за оборот, МэВ (E — опорный p0c; излучение ∝ q²·(m_e/m)⁴·E_tot⁴; у не-электрона — точная
+        потеря ×β0³, как ядро и ring_matrix.radiation_integrals)."""
+        if self.pp is None:
+            return C_GAMMA * (_en.total_energy(E) / 1e3) ** 4 * self.I2 / (2 * math.pi) * 1e3
+        b0 = _en.beta(E, self.pp)
+        return (C_GAMMA * (_en.total_energy(E, self.pp) / 1e3) ** 4 * self.I2 / (2 * math.pi) * 1e3 * self._u0_scale
+                * b0 ** 3)
+
+    def Jd_of(self, E):
+        """Продольное число разделения: у e± 2 + D (прежнее), у прочих + 1/γ² (radiation_integrals, ядро)."""
+        if self.pp is None:
+            return self.Jd
+        g = _en.gamma(E, self.pp)
+        return self.Jd + 1.0 / (g * g)
 
     def taus(self, E):
-        """(τ_x, τ_y, τ_δ), с — затухание амплитуд от излучения."""
-        Et = _en.total_energy(E)
+        """(τ_x, τ_y, τ_δ), с — затухание амплитуд от излучения (у не-электрона 2·β²E·T0/(J·U0))."""
+        Et = _en.total_energy(E, self.pp)
+        if self.pp is not None:
+            Et = _en.beta(E, self.pp) ** 2 * Et
         u = self.U0(E)
-        return (2 * Et * self.T0 / (self.Jx * u), 2 * Et * self.T0 / (self.Jy * u), 2 * Et * self.T0 / (self.Jd * u))
+        T0 = self.T(E)
+        return (2 * Et * T0 / (self.Jx * u), 2 * Et * T0 / (self.Jy * u), 2 * Et * T0 / (self.Jd_of(E) * u))
 
     def eps_x_eq(self, E):
-        g = _en.gamma(E)
-        return C_Q * g * g * self.I5 / (self.Jx * self.I2)
+        g = _en.gamma(E, self.pp)
+        if self.pp is None:
+            return C_Q * g * g * self.I5 / (self.Jx * self.I2)
+        return C_Q * self._cq_scale * g * g * self.I5 / (self.Jx * self.I2 * _en.beta(E, self.pp))
 
     def sigma_delta_eq(self, E):
-        g = _en.gamma(E)
-        return np.sqrt(C_Q * g * g * self.I3 / (self.Jd * self.I2))
+        g = _en.gamma(E, self.pp)
+        if self.pp is None:
+            return np.sqrt(C_Q * g * g * self.I3 / (self.Jd * self.I2))
+        return np.sqrt(C_Q * self._cq_scale * g * g * self.I3 / (self.Jd_of(E) * self.I2 * _en.beta(E, self.pp)))
+
+    def _qv(self, V):
+        """Энергия ВЧ за оборот на единицу sin φ, МэВ: |q|·V."""
+        V = np.asarray(V, float)
+        return V if self.qabs == 1.0 else self.qabs * V
 
     def nu_s(self, E, V, U):
-        """Синхротронная частота (малые амплитуды): √(h·η·√(V² − U²)/(2πE)); V, U в МэВ (МВ·e)."""
+        """Синхротронная частота (малые амплитуды): √(h·|η|·√((|q|V)² − U²)/(2π·β²E)); V в МВ, U в МэВ. |η| — по
+        обе стороны перехода (на устойчивой ветви фазы); η = 0 — 0."""
         E = np.asarray(E, float)
-        return np.sqrt(self.h * self.eta(E) * np.sqrt(np.maximum(np.asarray(V) ** 2 - np.asarray(U) ** 2, 0.0))
-                       / (2 * math.pi * _en.beta2E(E)))
+        return np.sqrt(self.h * np.abs(self.eta(E)) * np.sqrt(np.maximum(self._qv(V) ** 2 - np.asarray(U) ** 2, 0.0))
+                       / (2 * math.pi * _en.beta2E(E, self.pp)))
 
     def delta_max(self, E, V, U):
-        """Полувысота сепаратрисы по δ; NaN, если V ≤ |U| (сепаратрисы нет). U < 0 — замедление (спуск энергии):
-        формула чётна по U; U = 0 — стационарная сепаратриса, δ_max² = 2V/(π·h·η·β²E)."""
-        E = np.asarray(E, float); V = np.asarray(V, float); U = np.abs(np.asarray(U, float))
+        """Полувысота сепаратрисы по δ; NaN, если |q|V ≤ |U| (сепаратрисы нет). U < 0 — замедление (спуск энергии):
+        формула чётна по U; U = 0 — стационарная сепаратриса, δ_max² = 2|q|V/(π·h·|η|·β²E). По обе стороны
+        перехода — |η| (η = 0: inf)."""
+        E = np.asarray(E, float); V = self._qv(V); U = np.abs(np.asarray(U, float))
         with np.errstate(invalid="ignore", divide="ignore"):
             q = V / U
             F = np.sqrt(q * q - 1.0) - np.arccos(1.0 / q)
-            d2 = 2 * U / (math.pi * self.h * self.eta(E) * _en.beta2E(E)) * F
-            d2 = np.where(U == 0.0, 2 * V / (math.pi * self.h * self.eta(E) * _en.beta2E(E)), d2)
+            ae = np.abs(self.eta(E))
+            d2 = 2 * U / (math.pi * self.h * ae * _en.beta2E(E, self.pp)) * F
+            d2 = np.where(U == 0.0, 2 * V / (math.pi * self.h * ae * _en.beta2E(E, self.pp)), d2)
         return np.where(q > 1.0, np.sqrt(np.maximum(d2, 0.0)), np.nan)
 
     def volt_for_acceptance(self, E, U, delta):
         """Напряжение (МВ), при котором полувысота сепаратрисы = delta (U < 0 — замедление: по |U|)."""
         from scipy.optimize import brentq
         U = abs(float(U))
-        k = float(delta) ** 2 * math.pi * self.h * float(self.eta(E)) * float(_en.beta2E(E)) / 2
+        k = float(delta) ** 2 * math.pi * self.h * abs(float(self.eta(E))) * float(_en.beta2E(E, self.pp)) / 2
         if U == 0.0:                                         # стационарная сепаратриса
-            return k
+            return k if self.qabs == 1.0 else k / self.qabs
         need = k / U
         q = brentq(lambda q: math.sqrt(q * q - 1.0) - math.acos(1.0 / q) - need, 1.0 + 1e-15, 1e9, xtol=1e-14)
-        return q * U
+        return q * U if self.qabs == 1.0 else q * U / self.qabs
 
 
 class RfProgram:
     """Программа ВЧ: ровно одно из volt (МВ: число или функция V(t)), overvoltage (q: V = q·|U|, U = U0(E) + ΔE за
     оборот; U < 0 — спуск энергии), acceptance (полувысота сепаратрисы δ_rf — V подбирается). phase: "follow" — синхронная фаза ведётся
-    программой (синхронная частица на t = 0 ядра), число — фиксированная фаза ядра, градусы."""
+    программой (синхронная частица на t = 0 ядра), число — фиксированная фаза ядра, градусы (для ветви старта:
+    после перехода со скачком — 180° − число).
 
-    def __init__(self, volt=None, overvoltage=None, acceptance=None, phase="follow"):
+    transition_jump — скачок фазы на переходе (по умолчанию включён): ветвь фазы — по знаку η(E) опорной частицы
+    (ниже перехода asin, выше 180° − asin). False — фаза остаётся на ветви старта (begin), опыт «без скачка».
+    Ветвь знает η только при переданных E и scal (RingScaling); без них — выше перехода (электронное кольцо)."""
+
+    def __init__(self, volt=None, overvoltage=None, acceptance=None, phase="follow", transition_jump=True):
         if sum(v is not None for v in (volt, overvoltage, acceptance)) != 1:
             raise ValueError("RfProgram: задать ровно одно из volt, overvoltage, acceptance")
         self.volt_spec, self.q, self.acc = volt, overvoltage, acceptance
         self.phase = phase
+        self.transition_jump = bool(transition_jump)
+        self._below0 = None                                 # ветвь старта (ниже перехода?) — begin / первый вызов
+
+    def begin(self, E, scal=None):
+        """Запомнить ветвь старта программы (energy p0c E): нужна опыту без скачка и числовой фазе. Возврат self."""
+        self._below0 = self.below(E, scal)
+        return self
+
+    @staticmethod
+    def below(E, scal=None):
+        """Ниже перехода (η(E) < 0)? Без E или scal — нет."""
+        if E is None or scal is None:
+            return False
+        return bool(float(scal.eta(E)) < 0.0)
 
     def volt(self, t, E, U, scal=None):
         if self.volt_spec is not None:
             v = self.volt_spec(t) if callable(self.volt_spec) else self.volt_spec
             return float(v)
         if self.q is not None:
-            return float(self.q) * abs(float(U))
+            qa = 1.0 if scal is None else scal.qabs
+            return float(self.q) * abs(float(U)) if qa == 1.0 else float(self.q) * abs(float(U)) / qa
         if scal is None:
             raise ValueError("RfProgram(acceptance=…): нужны константы решётки (RingScaling)")
         return scal.volt_for_acceptance(E, U, self.acc)
 
-    def phase_deg(self, V, U):
+    def branch_below(self, E=None, scal=None):
+        """Ветвь фазы на энергии E: True — подъём синуса (asin), False — спад (180° − asin)."""
+        if self._below0 is None:
+            self._below0 = self.below(E, scal)
+        return self.below(E, scal) if self.transition_jump else self._below0
+
+    def phase_deg(self, V, U, E=None, scal=None):
+        """Фаза ВЧ ядра, градусы: "follow" — синхронная |q|·V·sin φ = U на ветви branch_below(E); число — как есть
+        на ветви старта, после перехода со скачком — 180° − число."""
+        b = self.branch_below(E, scal)
         if self.phase != "follow":
-            return float(self.phase)
-        s = float(U) / float(V)
+            ph = float(self.phase)
+            return ph if b == self._below0 else 180.0 - ph
+        qa = 1.0 if scal is None else scal.qabs
+        s = float(U) / float(V) if qa == 1.0 else float(U) / (qa * float(V))
         if not (abs(s) < 1.0):
             raise ValueError(f"RfProgram: напряжения {V:.4g} МВ не хватает на {U:.4g} МэВ за оборот (потеря + прирост)")
+        if b:
+            return math.degrees(math.asin(s))            # ниже перехода — на подъёме синуса
         return 180.0 - math.degrees(math.asin(s))       # выше перехода — синхронная фаза на падающем склоне
+
+
+def stable_branch(scal, E, phase_deg):
+    """Устойчива ли фаза ВЧ φ (градусы, ядро) при энергии E: η·cos φ < 0 (ниже перехода cos φ > 0, выше < 0)."""
+    return bool(float(scal.eta(E)) * math.cos(math.radians(float(phase_deg))) < 0.0)
 
 
 # ============================================================================ огибающая
@@ -231,37 +369,55 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
              n_out=1000, radiation=True, eps_z0=None):
     """Огибающая подъёма энергии (см. шапку). eps_* — геометрические эмиттансы, м·рад, при E(t0); sigma_z0 — м
     (None — согласованная с сепаратрисой длина); eps_z0 — продольный собственный эмиттанс в единицах ядра (м пути ×
-    δ) вместо sigma_delta0/sigma_z0: A = E·εz/c — у выборки частиц σδ·σt ≠ εz, пока она не согласована с
+    δ) вместо sigma_delta0/sigma_z0: A = β·E·εz/c — у выборки частиц σδ·σt ≠ εz, пока она не согласована с
     сепаратрисой (σδ колеблется на 2ν_s), а εz — тот самый инвариант. radiation=False — без СИ (только адиабатика; U0 = 0). Шаг — точная экспонента линейного уравнения на отрезке (константы
     по середине). Возврат dict массивов по n_out точкам: t, E, V, U0, U (потеря + прирост), phi_s (град), nu_s,
-    delta_max, tau_x, tau_y, tau_d, eps_x_eq, sigma_delta_eq, eps_x, eps_y, sigma_delta, sigma_z, tau_q, survival."""
+    delta_max, tau_x, tau_y, tau_d, eps_x_eq, sigma_delta_eq, eps_x, eps_y, sigma_delta, sigma_z, tau_q, survival,
+    eta, stable.
+    Переход: η, ν_s, сепаратриса — по |η|, фаза φs — ветвь программы rf (скачок на переходе — rf.transition_jump);
+    stable — η·cos φs < 0. На неустойчивой ветви (опыт без скачка после перехода) размеров нет (NaN), survival = 0.
+    Это адиабатическое приближение: в окне ~T_c около перехода (η → 0: σδ → ∞, σt → 0) оно неверно — там
+    transition_crossing (конечные длина и разброс у перехода по неадиабатической теории)."""
     t1 = program.duration if t1 is None else float(t1)
     ts = np.linspace(float(t0), t1, int(n_steps) + 1)
-    T0 = scal.T0
+    pp = getattr(scal, "pp", None)
+
+    def bE(E):                                              # σ_E/σδ = β·p0c (у e± — p0c, как раньше)
+        return E if pp is None else float(_en.beta(E, pp)) * E
+    rf.begin(float(program(ts[0])), scal)
 
     def state(t):
         E = float(program(t)); Ed = float(program.rate(t))
         u0 = float(scal.U0(E)) if radiation else 0.0
-        U = u0 + float(_en.beta(E)) * Ed * T0               # dE_tot/dt = β·d(p0c)/dt
+        U = u0 + float(_en.beta(E, pp)) * Ed * scal.T(E)   # dE_tot/dt = β·d(p0c)/dt
         V = rf.volt(t, E, U, scal)
         return E, Ed, u0, U, V
 
+    def phis(E, V, U):
+        """Фаза программы (град) и устойчивость ветви."""
+        qa = scal.qabs
+        s = max(min(U / V if qa == 1.0 else U / (qa * V), 1.0), -1.0)
+        b = rf.branch_below(E, scal)
+        ph = math.degrees(math.asin(s)) if b else 180.0 - math.degrees(math.asin(s))
+        return ph, stable_branch(scal, E, ph)
+
     E, Ed, u0, U, V = state(ts[0])
+    T0 = scal.T(E)
     nus = float(scal.nu_s(E, V, U))
     ex, ey = float(eps_x0), float(eps_y0)
     if eps_z0 is not None:
-        A = E * float(eps_z0) / C_LIGHT
+        A = bE(E) * float(eps_z0) / C_LIGHT
     else:
         sd = float(sigma_delta0)
         if sigma_z0 is not None:
             st = sigma_z0 / C_LIGHT
         else:                                               # V ≤ |U| (ν_s = 0) — сепаратрисы нет, длины нет
-            st = sd * float(scal.eta(E)) * T0 / (2 * math.pi * nus) if nus > 0 else math.nan
-        A = E * sd * st
+            st = sd * abs(float(scal.eta(E))) * T0 / (2 * math.pi * nus) if nus > 0 else math.nan
+        A = bE(E) * sd * st
     out_idx = set(np.linspace(0, len(ts) - 1, int(n_out)).round().astype(int).tolist())
     rec = {k: [] for k in ("t", "E", "V", "U0", "U", "phi_s", "nu_s", "delta_max", "tau_x", "tau_y", "tau_d",
                            "eps_x_eq", "sigma_delta_eq", "eps_x", "eps_y", "sigma_delta", "sigma_z", "tau_q",
-                           "survival")}
+                           "survival", "eta", "stable")}
     loss = 0.0
 
     def taus(E):
@@ -270,20 +426,23 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
     def put(t, E, u0, U, V, ex, ey, A):
         nus = float(scal.nu_s(E, V, U))
         tx, ty, td = taus(E)
-        if nus > 0:
-            sd = math.sqrt(A * 2 * math.pi * nus / (E * float(scal.eta(E)) * T0))
-            st = A / (E * sd)
-        else:                                               # V ≤ |U| — сепаратрисы нет: размеров нет, пучок потерян
+        ph, ok = phis(E, V, U)
+        eta = float(scal.eta(E))
+        if nus > 0 and ok:
+            sd = math.sqrt(A * 2 * math.pi * nus / (bE(E) * abs(eta) * scal.T(E)))
+            st = A / (bE(E) * sd)
+        else:                                               # V ≤ |U|, η = 0 или неустойчивая ветвь — размеров нет
             sd = st = math.nan
         dm = float(scal.delta_max(E, V, U))
-        xi = dm * dm / (2 * sd * sd) if np.isfinite(dm) else 0.0
+        xi = dm * dm / (2 * sd * sd) if np.isfinite(dm) else (math.inf if dm == math.inf else 0.0)   # inf: η = 0
         tq = (td / 2) * math.exp(xi) / xi if 0 < xi < 700 else (math.inf if xi >= 700 else 0.0)
         tq = tq if radiation else math.inf
         for k, v in (("t", t), ("E", E), ("V", V), ("U0", u0), ("U", U),
-                     ("phi_s", 180.0 - math.degrees(math.asin(max(min(U / V, 1.0), -1.0)))), ("nu_s", nus), ("delta_max", dm),
+                     ("phi_s", ph), ("nu_s", nus), ("delta_max", dm),
                      ("tau_x", tx), ("tau_y", ty), ("tau_d", td), ("eps_x_eq", float(scal.eps_x_eq(E))),
                      ("sigma_delta_eq", float(scal.sigma_delta_eq(E))), ("eps_x", ex), ("eps_y", ey),
-                     ("sigma_delta", sd), ("sigma_z", st * C_LIGHT), ("tau_q", tq), ("survival", math.exp(-loss))):
+                     ("sigma_delta", sd), ("sigma_z", st * C_LIGHT), ("tau_q", tq), ("survival", math.exp(-loss)),
+                     ("eta", eta), ("stable", ok)):
             rec[k].append(v)
 
     put(ts[0], E, u0, U, V, ex, ey, A)
@@ -291,6 +450,7 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
         ta, tb = ts[n], ts[n + 1]
         dt = tb - ta
         E, Ed, u0, U, V = state(0.5 * (ta + tb))
+        T0 = scal.T(E)
         tx, ty, td = taus(E)
         pdot = Ed / E                                           # ṗ/p (программа — p0c)
         exq = float(scal.eps_x_eq(E))
@@ -306,22 +466,132 @@ def envelope(scal, program, rf, eps_x0, eps_y0, sigma_delta0, sigma_z0=None, t0=
                 ey = new
         nus = float(scal.nu_s(E, V, U))
         sdq = float(scal.sigma_delta_eq(E))
-        if nus > 0:
-            Aeq = E * sdq * sdq * float(scal.eta(E)) * T0 / (2 * math.pi * nus)
+        ae = abs(float(scal.eta(E)))
+        ok = phis(E, V, U)[1]
+        if nus > 0 and ok:
+            Aeq = bE(E) * sdq * sdq * ae * T0 / (2 * math.pi * nus)
             A = Aeq + (A - Aeq) * math.exp(-2.0 * dt / td)
-        sd = math.sqrt(A * 2 * math.pi * nus / (E * float(scal.eta(E)) * T0))
+            sd = math.sqrt(A * 2 * math.pi * nus / (bE(E) * ae * T0))
+        else:
+            sd = math.nan
         dm = float(scal.delta_max(E, V, U))                    # NaN — сепаратрисы нет (V ≤ |U|); U < 0 — спуск
-        if not radiation:
+        if nus > 0 and not ok:
+            loss = math.inf                                     # неустойчивая ветвь фазы: сгусток распадается
+        elif not radiation:
             pass
-        elif np.isfinite(dm):
+        elif np.isfinite(dm) and np.isfinite(sd):
             xi = dm * dm / (2 * sd * sd)
             loss += dt * (2.0 / td) * xi * math.exp(-xi) if xi < 700 else 0.0
-        else:
+        elif np.isnan(dm):                                      # сепаратрисы нет (η = 0: dm = inf — не потеря)
             loss = math.inf
         if (n + 1) in out_idx:
             E2, _, u02, U2, V2 = state(tb)
             put(tb, E2, u02, U2, V2, ex, ey, A)
     return {k: np.array(v) for k, v in rec.items()}
+
+
+# ============================================================================ прохождение перехода
+_UNIV_CACHE = {}
+
+
+def transition_moments(x, jump=True, X=200.0):
+    """Универсальная задача перехода (см. шапку): φ′ = x·w, w′ = b(x)·φ, b = +1 при x < 0; при x > 0 b = −1 со
+    скачком фазы и +1 без него. Вторые моменты P = ⟨φ²⟩, R = ⟨φw⟩, W = ⟨w²⟩ на единицу эмиттанса ε_u
+    (P·W − R² = 1): старт согласован с адиабатическим эллипсом при x = −X (P = √X, W = 1/√X; ошибка ~X^{−3/2}).
+    x — точки (возрастающие, ≥ −X). Возврат (P, R, W) массивами."""
+    from scipy.integrate import solve_ivp
+    x = np.atleast_1d(np.asarray(x, float))
+    if np.any(np.diff(x) < 0) or x[0] < -X:
+        raise ValueError("transition_moments: x возрастают и ≥ −X")
+
+    def rhs(s, y):
+        b = 1.0 if (s < 0.0 or not jump) else -1.0
+        P, R, W = y
+        return [2.0 * s * R, s * W + b * P, 2.0 * b * R]
+    y0 = [math.sqrt(X), 0.0, 1.0 / math.sqrt(X)]
+    out = np.empty((3, x.size))
+    neg = x[x <= 0.0]
+    pos = x[x > 0.0]
+    s1 = solve_ivp(rhs, (-X, 0.0), y0, method="DOP853", rtol=1e-11, atol=1e-14, dense_output=True)
+    if neg.size:
+        out[:, :neg.size] = s1.sol(neg)
+    if pos.size:
+        s2 = solve_ivp(rhs, (0.0, pos[-1]), s1.y[:, -1], method="DOP853", rtol=1e-11, atol=1e-14,
+                       dense_output=True)
+        out[:, neg.size:] = s2.sol(pos)
+    return out[0], out[1], out[2]
+
+
+def transition_constants(X=200.0):
+    """(C0, D0, R0): σφ²/ε_u, σw²/ε_u и ⟨φw⟩/ε_u в момент перехода (x = 0) — от скачка не зависят."""
+    if X not in _UNIV_CACHE:
+        P, R, W = transition_moments([0.0], True, X)
+        _UNIV_CACHE[X] = (float(P[0]), float(W[0]), float(R[0]))
+    return _UNIV_CACHE[X]
+
+
+def transition_time(program, pc_t, n=4001):
+    """Момент t (с), когда программа p0c(t) проходит pc_t; None — не проходит."""
+    from scipy.optimize import brentq
+    ts = np.linspace(0.0, program.duration, int(n))
+    f = np.asarray(program(ts), float) - float(pc_t)
+    k = np.flatnonzero(np.sign(f[:-1]) * np.sign(f[1:]) <= 0)
+    if not k.size:
+        return None
+    i = int(k[0])
+    if f[i] == 0.0:
+        return float(ts[i])
+    return float(brentq(lambda t: float(program(t)) - float(pc_t), ts[i], ts[i + 1], xtol=1e-15))
+
+
+def transition_crossing(scal, program, rf, eps_z=None, sigma_delta=None, radiation=False):
+    """Неадиабатическая теория прохождения перехода (см. шапку) по константам кольца scal (RingScaling: частица,
+    αc, α1, h, T(E)), программе p0c(t) и программе ВЧ. eps_z — продольный эмиттанс сгустка в единицах ядра (м пути ×
+    δ) — для длины и разброса у перехода; sigma_delta — разброс для времени Джонсена (None — теоретический у перехода).
+    Возврат dict: t_c (с), pc_t (МэВ), gamma_t, beta_t, gamma_dot (1/с), eta_dot (1/с), T0 (с), V (МВ), phi_s (град,
+    ниже перехода), T_c (с), T_c_turns, eta1, а при eps_z: sigma_z (м), sigma_delta (у перехода), sigma_phi (рад),
+    eps_u; T_nl (с) — Джонсен."""
+    pp = scal.pp
+    pc_t = float(scal.pc_t)
+    if not np.isfinite(pc_t):
+        raise ValueError("transition_crossing: у кольца нет перехода (αc ≤ 0)")
+    t_c = transition_time(program, pc_t)
+    if t_c is None:
+        raise ValueError(f"transition_crossing: программа не проходит p0c перехода {pc_t:.6g} МэВ")
+    m = scal.particle.mass_mev
+    g_t = float(_en.gamma(pc_t, pp))
+    b_t = float(_en.beta(pc_t, pp))
+    T0 = float(scal.T(pc_t))
+    w0 = 2 * math.pi / T0
+    pdot = float(program.rate(t_c))                         # d(p0c)/dt, МэВ/с
+    gdot = pdot * b_t / m                                   # dγ/dt = β·d(pc)/dt / m
+    etadot = 2.0 * gdot / g_t ** 3
+    u0 = float(scal.U0(pc_t)) if radiation else 0.0
+    U = u0 + b_t * pdot * T0                                # МэВ за оборот
+    V = float(rf.volt(t_c, pc_t, U, scal))
+    s = U / (scal.qabs * V)
+    if not abs(s) < 1.0:
+        raise ValueError("transition_crossing: напряжения не хватает на прирост за оборот")
+    cphi = math.sqrt(1.0 - s * s)
+    E_ev = float(_en.total_energy(pc_t, pp)) * 1e6
+    A = scal.h * w0 * abs(etadot)                            # φ̇ = A·t·δ
+    B = scal.qabs * V * 1e6 * cphi * w0 / (2 * math.pi * b_t * b_t * E_ev)   # δ̇ = B·φ
+    Tc = (1.0 / (A * B)) ** (1.0 / 3.0)
+    eta1 = scal.alpha1 + 1.5 * b_t * b_t / (g_t * g_t)     # η1 при η0 = 0 (energy.slip_factor)
+    out = dict(t_c=t_c, pc_t=pc_t, gamma_t=g_t, beta_t=b_t, gamma_dot=gdot, eta_dot=etadot, T0=T0, V=V,
+               phi_s=math.degrees(math.asin(s)), T_c=Tc, T_c_turns=Tc / T0, eta1=eta1)
+    if eps_z is not None:
+        c_rf = T0 * C_LIGHT                                 # путь опорной частицы за оборот (часы ВЧ ядра)
+        k = 2 * math.pi * scal.h / c_rf                     # φ = k·z
+        eps_u = k * float(eps_z) * A * Tc * Tc
+        C0, D0, _ = transition_constants()
+        sphi = math.sqrt(C0 * eps_u)
+        sdel = math.sqrt(D0 * eps_u) / (A * Tc * Tc)
+        out.update(eps_u=eps_u, sigma_phi=sphi, sigma_z=sphi / k, sigma_delta=sdel)
+    sd = sigma_delta if sigma_delta is not None else out.get("sigma_delta")
+    if sd is not None:
+        out["T_nl"] = abs(eta1) * float(sd) / abs(etadot)
+    return out
 
 
 # ============================================================================ рассогласование и вихревые токи
@@ -443,14 +713,32 @@ def track_ramp(ring, program, Z, rf=None, t_start=0.0, n_turns=None, turn0=0, re
     кольца при энергии program(t_start). rf — RfProgram (None — ВЧ кольца как есть). Возмущения рассогласования и
     вихревых токов — раз в update_every оборотов (по середине отрезка). Возврат (Z, rec): rec — dict массивов по
     записям раз в record_every оборотов: turn, t, E, V, phi, alive, mean (k, 6), sigma (k, 6), eps (k, 3).
-    Кольцо после вызова остаётся на конечной энергии и с последними ВЧ/возмущениями."""
+    Кольцо после вызова остаётся на конечной энергии и с последними ВЧ/возмущениями.
+    Частица — кольца (ring.particle). У не-электрона при частоте ВЧ по умолчанию время оборота T(E) = C/(β0·c)
+    меняется с энергией — время программы набирается по оборотам (у e± и при заданной freq_hz — t = k·T, как
+    раньше). Переход γₜ: фаза программы "follow" — по ветви rf.branch_below (скачок фазы на обороте смены знака η
+    опорной частицы при rf.transition_jump)."""
     if rf is not None and not ring.rf:
         raise ValueError("track_ramp: программа ВЧ на кольце без ВЧ (rf=None)")
+    from . import particles as _pt
+    pp = _pp(_pt.of_ring(ring))
+    fixed_T = pp is None or float((ring.rf or {}).get("freq_hz") or 0.0) > 0
     T = (ring.rf_circumference() if ring.rf else ring.circumference) / C_LIGHT
+
+    def T_of(E):                                            # оборот опорной частицы на p0c = E (ядро: C/β0)
+        return T if fixed_T else ring.circumference / (_en.beta(E, pp) * C_LIGHT)
     if n_turns is None:
-        n_turns = int(math.ceil((program.duration - t_start) / T))
+        if fixed_T:
+            n_turns = int(math.ceil((program.duration - t_start) / T))
+        else:
+            n_turns, tt = 0, float(t_start)
+            while tt < program.duration:
+                tt += T_of(float(program(tt)))
+                n_turns += 1
     if scal is None and rf is not None:
         scal = RingScaling.from_ring(ring)
+    if rf is not None:
+        rf.begin(float(program(t_start)), scal)
     pert = bool(mistrack) or eddy is not None
     strengths = _strengths(ring) if pert else None
     Z = np.array(Z, float).reshape(-1, 6)
@@ -459,19 +747,26 @@ def track_ramp(ring, program, Z, rf=None, t_start=0.0, n_turns=None, turn0=0, re
     ph = float(ring.rf["phase_deg"]) if ring.rf else 0.0
     E_now = None
     En = float(program(t_start))                            # нет оборотов (n_turns = 0) — энергия старта
+    t_next = float(t_start)
     for k in range(int(n_turns)):
-        t = t_start + k * T
-        E = float(program(t)); En = float(program(t + T))
+        if fixed_T:
+            t = t_start + k * T
+            Tk = T
+        else:
+            t = t_next
+            Tk = T_of(float(program(t)))
+            t_next = t + Tk
+        E = float(program(t)); En = float(program(t + Tk))
         if E != E_now:
             ring.set_energy(E)
             E_now = E
         if pert and k % int(update_every) == 0:
-            tm = t + 0.5 * update_every * T
+            tm = t + 0.5 * update_every * Tk
             ring.apply_perturb(**perturbation(strengths, float(program(tm)), float(program.rate(tm)), mistrack, eddy))
         if rf is not None:
-            U = (float(scal.U0(E)) if ring.sr else 0.0) + (_en.total_energy(En) - _en.total_energy(E))
+            U = (float(scal.U0(E)) if ring.sr else 0.0) + (_en.total_energy(En, pp) - _en.total_energy(E, pp))
             V = rf.volt(t, E, U, scal)
-            ph = rf.phase_deg(V, U)
+            ph = rf.phase_deg(V, U, E, scal)
             ring.set_rf(volt_mv=V, phase_deg=ph)
         if k % int(record_every) == 0:
             s = beam_stats(Z, J)
@@ -488,7 +783,8 @@ def track_ramp(ring, program, Z, rf=None, t_start=0.0, n_turns=None, turn0=0, re
     if En != E_now:
         ring.set_energy(En)
     s = beam_stats(Z, J)
-    for key, v in (("turn", turn0 + n_turns), ("t", t_start + n_turns * T), ("E", En), ("V", V), ("phi", ph),
+    t_end = t_start + n_turns * T if fixed_T else t_next
+    for key, v in (("turn", turn0 + n_turns), ("t", t_end), ("E", En), ("V", V), ("phi", ph),
                    ("alive", s["alive"]), ("mean", s["mean"]), ("sigma", s["sigma"]), ("eps", s["eps"])):
         rec[key].append(v)
     return Z, {k: np.array(v) for k, v in rec.items()}
@@ -501,6 +797,7 @@ def _nodes(ring, nodes=8):
     первого порядка, где вклады F и D гасятся и усреднение по краям элемента не годится."""
     import ring_analysis as ra
     import ring_matrix as rmx
+    pk = rmx._particle_kw(ring)                       # сепаратор, вещество — по частице кольца (электрон — пусто)
     u_n, w_n = np.polynomial.legendre.leggauss(nodes)
     accC, accR = np.zeros(6), np.eye(6)
     prev = ring.plane
@@ -516,7 +813,7 @@ def _nodes(ring, nodes=8):
             for uu, ww in zip(u_n, w_n):
                 Rn.append(rmx.sector_body(0.5 * (uu + 1.0) * L, h, k1) @ e1 @ accR)
                 meta.append((j, 0.5 * ww * L))
-        accC, accR = rmx.compose((accC, accR), rmx.element_matrix(m))
+        accC, accR = rmx.compose((accC, accR), rmx.element_matrix(m, **pk))
         prev = m
     accC, accR = rmx.compose((accC, accR), rmx.junction_matrix(prev, ring.plane))
     tw = ra.twiss_from_matrices(np.array(Rn + [accR]), np.arange(len(Rn) + 1), ring.circumference)

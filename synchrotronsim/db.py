@@ -510,7 +510,8 @@ def _meta_from_info(inf) -> Optional[MachineMeta]:
     opt = lambda k: None if inf.get(k) in (None, "") else float(inf[k])
     return MachineMeta(label=inf["label"], design_energy_mev=float(inf["energy_mev"]),
                        rf_volt_mv=float(volt), rf_harmonic=int(harm), superperiods=int(inf["superperiods"]),
-                       start_m=opt("start_m"), finish_m=opt("finish_m"), finish_roll=opt("finish_roll"))
+                       start_m=opt("start_m"), finish_m=opt("finish_m"), finish_roll=opt("finish_roll"),
+                       particle=inf.get("particle") or None)          # частица пучка; нет — электрон
 
 
 class MemoryRepository(Repository):

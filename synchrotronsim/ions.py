@@ -15,6 +15,14 @@
   частота ионов: ω_i,y = c·√(4N_e·r_p/(3A·S_b·σy(σx + σy)));
   рост по линейной теории Раубенгеймера–Циммермана (огибающая e^{√(t/τ_c)} у хвоста цуга):
     1/τ_c = 4·d·σ_i·β·N_e^{3/2}·n_b²·r_e·√(r_p·S_b)·c / (3√3·γ·σy^{3/2}(σx + σy)^{3/2}·√A),  d — плотность газа.
+
+ЗНАК ПУЧКА. Ионы (положительные) захватываются только ОТРИЦАТЕЛЬНЫМ пучком (e⁻, антипротоны, μ⁻, H⁻): его поле
+притягивает их к оси. Положительный пучок (e⁺, протоны, ионы) ионы выталкивает — FBII нет, а его аналог —
+электронное облако (e-cloud: вторичная эмиссия, умножение на стенках) — другая физика, здесь не моделируется:
+IonRing на положительном пучке — ValueError. Отрицательный не-электрон (LumpedRing.particle): удар по иону
+∝ N·|q|/β пучка (импульс поля сгустка, пролетающего со скоростью βc), рождение ионов ∝ N·q² (сечение — по β, γ своей
+частицы), удар по сгустку 2·r_e·(m_e/m)·|q|/(γβ²) — передаются в ядро IonPoint как эффективные N_e, скорости
+рождения и γ (ядро src/ions.h не меняется; электрон — бит в бит прежний).
 """
 from __future__ import annotations
 
@@ -269,18 +277,40 @@ class IonRing:
     def __init__(self, ring, points: Sequence[dict], fill, mix=None, P_ntorr=1.0, eps=None, n_macro=5,
                  clear_nsig=10.0, feedback=(), radiation=True, seed=11, backend="cpp", T=300.0):
         self.r = ring
+        from . import particles as _pt
+        part = _pt.get(getattr(ring, "particle", None))
+        if part.charge > 0:
+            raise ValueError(f"IonRing: пучок {part.name} положительный (q = {part.charge:+g}) — ионы остаточного газа он "
+                             "выталкивает, быстрой ионной неустойчивости нет; аналог для положительных пучков — "
+                             "электронное облако (e-cloud), в этой модели его нет")
+        self.particle = part
         self.points = list(points)
         self.fill = np.asarray(fill, float)
         self.buckets = np.flatnonzero(self.fill > 0)
         self.Ne = self.fill[self.buckets] / 1.602176634e-19
+        eff = not part.is_electron                           # не-электрон: эффективные N, скорость рождения, γ
+        if eff:
+            qa = abs(part.charge)
+            g_b = ring.E / (part.mass_mev * 1e6)
+            b_b = math.sqrt(1.0 - 1.0 / (g_b * g_b))
+            self.Ne = self.Ne / qa                           # число частиц (fill — заряд, Кл)
+            self.Ne_kick = self.Ne * qa / b_b                # для удара по иону: N·|q|/β
+            rate_scale = qa * qa / (qa / b_b)                # рождение ∝ N·q²; ядро умножает на Ne_kick
+            gamma_eff = g_b * b_b * b_b * part.mass_mev / (0.51099895069 * qa)   # 2r_e/γ_eff = 2r_e(m_e/m)|q|/(γβ²)
+        else:
+            self.Ne_kick = self.Ne
         M = self.buckets.size
         self.ux = np.zeros(M); self.px = np.zeros(M); self.uy = np.zeros(M); self.py = np.zeros(M)
         ex, ey = eps if eps is not None else (ring.eps_x, ring.eps_y)
         if not (ex > 0 and ey > 0):                           # LumpedRing.from_ring даёт eps_y = 0 — нужен eps=
             raise ValueError(f"IonRing: эмиттансы пучка должны быть > 0 (εx = {ex}, εy = {ey}) — задайте eps=(εx, εy)")
         self.eps = (ex, ey)
-        gamma = ring.E / ME_EV
-        self.rates = ion_rates(mix or MIXES["CO"], P_ntorr, gamma, T)
+        if eff:
+            self.rates = [(A, r * rate_scale) for A, r in ion_rates(mix or MIXES["CO"], P_ntorr, g_b, T)]
+            gamma = gamma_eff
+        else:
+            gamma = ring.E / ME_EV
+            self.rates = ion_rates(mix or MIXES["CO"], P_ntorr, gamma, T)
         L = ring.C / len(self.points)
         self.ip = []
         for k, p in enumerate(self.points):
@@ -305,9 +335,10 @@ class IonRing:
         r = self.r
         Trf = r.T0 / r.h
         for j, (P, ip) in enumerate(zip(self.points, self.ip)):
-            t = self.turn * r.T0 + P["s"] / C_LIGHT + self.buckets * Trf
+            t = self.turn * r.T0 + P["s"] / (C_LIGHT if self.particle.is_electron else C_LIGHT * r.beta) \
+                + self.buckets * Trf
             bx, by = math.sqrt(P["betax"]), math.sqrt(P["betay"])
-            dxp, dyp = ip.pass_bunches(t, self.Ne, bx * self.ux, by * self.uy)
+            dxp, dyp = ip.pass_bunches(t, self.Ne_kick, bx * self.ux, by * self.uy)
             self.px += bx * np.asarray(dxp)
             self.py += by * np.asarray(dyp)
             nxt = self.points[j + 1] if j + 1 < len(self.points) else None

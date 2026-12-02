@@ -211,6 +211,11 @@ def main():
         os.environ["SS_ISR"] = "1"
     if design_mev is not None:
         os.environ["SS_DESIGN_MEV"] = str(design_mev)
+    if rad and rad.get("particle"):                         # частица опыта (radiation_params) — СИ Python-ядра
+        from synchrotronsim import particles as _pt
+        _p = _pt.get(rad["particle"])
+        os.environ["SS_PARTICLE_MASS"] = repr(_p.mass_mev)
+        os.environ["SS_PARTICLE_CHARGE"] = repr(_p.charge)
     if isr_on and not sr_on:
         ap.error("ISR (квантовое возбуждение) требует включённого СИ (--sr или строки в radiation_params.csv)")
     if a.rf != "none" and not a.long:

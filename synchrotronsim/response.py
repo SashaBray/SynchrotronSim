@@ -107,7 +107,8 @@ def _element_attr(attr):
     if pa is not None:                                    # параметр элемента: соленоид Bs/ksol, матрица R/C/T
         return ({"Bs": 1e-4, "ksol": 1e-3, "lens_K": 1e-6, "lens_sx": 1e-7, "lens_sy": 1e-7, "lens_x0": 1e-7,
                  "lens_y0": 1e-7, "lens_r1": 1e-7, "lens_r2": 1e-7, "lens_sz": 1e-5, "lens_z0": 1e-5, "nl_k": 1e-6,
-                 "nl_c": 1e-5, "matter_X0": 1e-4, "matter_t": 1e-6, "es_Ex": 1e-4, "es_Ey": 1e-4,
+                 "nl_c": 1e-5, "matter_X0": 1e-4, "matter_t": 1e-6, "matter_dedx": 1e-3, "es_Ex": 1e-4,
+                 "es_Ey": 1e-4,
                  "bb6_K": 1e-6, "bb6_sx": 1e-7, "bb6_sy": 1e-7, "bb6_sz": 1e-5, "bb6_phi": 1e-5, "bb6_bx": 1e-4,
                  "bb6_by": 1e-4, "bb6_x0": 1e-7, "bb6_y0": 1e-7}.get(attr, 1e-5),
                 pa[2])
@@ -174,9 +175,10 @@ class Observable:
 
 
 # ============================================================================== кольцо
-def make_ring(machine=26, nsl=8, radiation="off", rf=False, **kw):
+def make_ring(machine=26, nsl=8, radiation="off", rf=False, particle=None, **kw):
     """Кольцо ring_cpp.CppRing для откликов: машина (Machine) или номер решётки из хранилища; энергия и ВЧ — из
-    паспорта машины. rf=True — ВЧ установки (dict — свои параметры); radiation — off | mean | quantum."""
+    паспорта машины. rf=True — ВЧ установки (dict — свои параметры); radiation — off | mean | quantum; particle —
+    частица пучка (synchrotronsim.particles; None — из паспорта машины, нет — электрон)."""
     import ring_cpp
     from synchrotronsim.machines import info_of
     if isinstance(machine, (int, np.integer, str)):
@@ -187,6 +189,9 @@ def make_ring(machine=26, nsl=8, radiation="off", rf=False, **kw):
     inf = info_of(m)
     if rf:
         kw["rf"] = dict(volt_mv=inf["rf"][0], harmonic=inf["rf"][1]) if rf is True else dict(rf)
+    if particle is not None:                                # частица — в паспорт: кольцо и его копии (clone) — с ней
+        from synchrotronsim.model import with_particle
+        m = with_particle(m, particle)
     return ring_cpp.CppRing(lattice=int(m.lattice_id), machine=m, design_mev=float(inf["energy_mev"]),
                             nsl=nsl, order=4, radiation=radiation, **kw)
 

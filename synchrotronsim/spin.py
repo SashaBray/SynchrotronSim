@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Спин и поляризация электронов: Т-БМТ по траектории ядра, ось n0 и спиновый тюн, линейная спин-орбитальная
+"""Спин и поляризация: Т-БМТ по траектории ядра, ось n0 и спиновый тюн, линейная спин-орбитальная
 связь (SLIM: d = ∂n/∂δ), Соколов–Тернов и Дербенев–Кондратенко, Монте-Карло с квантовым излучением ядра,
 резонансная деполяризация (инструмент 13 обзора).
 
@@ -22,6 +22,13 @@ W·e_δ: фотон меняет δ при неизменных x, x′, y, y′
   P_DK = −(8/(5√3))·⟨|h|³·b·(n0 − d)⟩ / ⟨|h|³·(1 − (2/9)(n0·ŝ)² + (11/18)|d|²)⟩,
   1/τ_DK = c_ST·γ⁵·⟨|h|³·(1 − (2/9)(n0·ŝ)² + (11/18)|d|²)⟩;  1/τ_dep = c_ST·γ⁵·⟨|h|³·(11/18)|d|²⟩ = ½·|d|²·dσδ²/dt.
 b = (ŝ×ŝ′)/|ŝ′| — ось поворота скорости. Знак P — относительно n0 (выбрана с n0·v̂ > 0).
+
+ЧАСТИЦА — частица кольца (ring.particle, synchrotronsim.particles) или аргумент particle: аномалия G (a) и γ по её
+массе, спиновый тюн плоского кольца ν = G·γ (у дейтрона G < 0 — ν < 0, спин вращается против скорости; у протона
+G = 1,79 ⇒ ν ≈ 1,8·γ). Т-БМТ записан через поворот скорости по траектории ядра, поэтому знак и величина заряда
+входят сами. Соколов–Тернов/ДК — для лептонов (e±, μ±: c_ST ∝ r·ħ/m ⇒ ×q²·(m_e/m)², γ по своей массе); у адронов
+радиационная самополяризация ничтожна (τ ~ 10¹⁵ с и больше, а P = 92,4 % выведена для g ≈ 2) — polarization
+возвращает τ = ∞ и P = nan (lepton=False): это поведение, не ошибка. Электрон — бит в бит прежний (A_E ниже).
 """
 from __future__ import annotations
 
@@ -34,9 +41,9 @@ A_E = 0.00115965218059                 # аномальный магнитный
 ME_MEV = 0.51099895069
 
 
-def _gam(pc_mev):
+def _gam(pc_mev, pp=None):
     from .energy import gamma
-    return gamma(pc_mev)
+    return gamma(pc_mev) if pp is None else gamma(pc_mev, pp)
 R_E = 2.8179403262e-15
 HBAR = 1.054571817e-34
 M_E = 9.1093837015e-31
@@ -44,16 +51,47 @@ C_ST = 5 * math.sqrt(3) / 8 * R_E * HBAR / M_E      # 1/с · м³ на γ⁵
 P_ST = 8 / (5 * math.sqrt(3))
 
 
-def agamma(E_mev):
-    """aγ; E_mev — опорная энергия в смысле ядра (p0c)."""
+def _part(particle):
+    """(Particle, аномалия, частица для energy): у e± — A_E и None (прежняя арифметика)."""
+    from . import particles as _pt
+    p = _pt.get(particle)
+    if p.is_electron:
+        return p, A_E, None
+    return p, float(p.anomaly), p
+
+
+def is_lepton(particle) -> bool:
+    """e± или μ± (|q| = 1, масса электрона или мюона): радиационная самополяризация осмыслена."""
+    from . import particles as _pt
+    p = _pt.get(particle)
+    return abs(p.charge) == 1.0 and (p.mass_mev == _pt.M_E_MEV or p.mass_mev == _pt.M_MU_MEV)
+
+
+def agamma(E_mev, particle=None):
+    """Gγ (aγ); E_mev — опорная энергия в смысле ядра (p0c); particle — частица (None — электрон)."""
     from .energy import gamma
-    return A_E * gamma(E_mev)
+    if particle is None:
+        return A_E * gamma(E_mev)
+    _, a, pp = _part(particle)
+    return a * gamma(E_mev, pp)
 
 
-def energy_of_spin_tune(nu):
-    """Опорная энергия (p0c, МэВ) по спиновому тюну плоского кольца ν = aγ."""
-    g = nu / A_E
-    return ME_MEV * math.sqrt(g * g - 1.0)
+def energy_of_spin_tune(nu, particle=None):
+    """Опорная энергия (p0c, МэВ) по спиновому тюну плоского кольца ν = Gγ (знак ν — знак G)."""
+    if particle is None:
+        g = nu / A_E
+        return ME_MEV * math.sqrt(g * g - 1.0)
+    p, a, _ = _part(particle)
+    g = nu / a
+    return p.mass_mev * math.sqrt(g * g - 1.0)
+
+
+def fs_crossing_rate(particle, dpc_per_turn, pc_mev):
+    """Скорость пересечения α = d(Gγ)/dθ (θ = 2π·оборот) при подъёме p0c на dpc_per_turn МэВ за оборот — для
+    froissart_stora: dγ = β·dp/m."""
+    from .energy import beta
+    p, a, pp = _part(particle)
+    return a * float(beta(pc_mev, pp)) * float(dpc_per_turn) / p.mass_mev / (2 * math.pi)
 
 
 # ---------------------------------------------------------------- геометрия
@@ -161,10 +199,12 @@ def _qrot(q, v):
 class SpinRing:
     """Спин на кольце CppRing (или ra.Ring с track_elements): кэш рамок, трекинг спинов за оборот."""
 
-    def __init__(self, ring, energy_mev=None):
+    def __init__(self, ring, energy_mev=None, particle=None):
+        from . import particles as _pt
         self.r = ring
         self.E = float(energy_mev or ring.design_mev)
-        self.ag = agamma(self.E)
+        self.particle, self.a, self._pp = _part(particle if particle is not None else _pt.of_ring(ring))
+        self.ag = agamma(self.E) if self._pp is None else self.a * _gam(self.E, self._pp)
         self.ax, self.u, self.v, self.start, self.s_mid = _frames(ring)
         self.n_rows = self.ax.shape[0]
         M = ring.mags
@@ -201,8 +241,8 @@ class SpinRing:
         V = np.concatenate([_velocity(z0, ax0, u0, v0)[:, None, :], _velocity(rows, self.ax, self.u, self.v)], axis=1)
         dd = np.concatenate([z0[:, None, 5], rows[..., 5]], axis=1)
         g = 0.5 * (dd[:, :-1] + dd[:, 1:])                               # δ на элементе
-        ag = A_E * _gam(self.E * (1.0 + g))                               # aγ частицы
-        a_gm1 = A_E * (_gam(self.E * (1.0 + g)) - 1.0)                     # a(γ − 1), γ частицы по p0c(1+δ)
+        ag = self.a * _gam(self.E * (1.0 + g), self._pp)                  # Gγ частицы
+        a_gm1 = self.a * (_gam(self.E * (1.0 + g), self._pp) - 1.0)        # G(γ − 1), γ частицы по p0c(1+δ)
         rot = element_rotations(V[:, :-1], V[:, 1:], self.s_mid[None], ag, a_gm1)
         out = np.empty((n, self.n_rows, S.shape[1], 3)) if path else None
         for j in range(self.n_rows):
@@ -239,8 +279,9 @@ class SpinRing:
             V = np.concatenate([_velocity(Z0, ax0, u0, v0)[:, :, None], _velocity(B, self.ax, self.u, self.v)], axis=2)
             dd = np.concatenate([Z0[..., None, 5], B[..., 5]], axis=2)
             gd = 0.5 * (dd[..., :-1] + dd[..., 1:])
-            rot = element_rotations(V[..., :-1, :], V[..., 1:, :], self.s_mid, A_E * _gam(self.E * (1.0 + gd)),
-                                    A_E * (_gam(self.E * (1.0 + gd)) - 1.0))
+            rot = element_rotations(V[..., :-1, :], V[..., 1:, :], self.s_mid,
+                                    self.a * _gam(self.E * (1.0 + gd), self._pp),
+                                    self.a * (_gam(self.E * (1.0 + gd), self._pp) - 1.0))
             q1 = _quat(rot[0], rot[1], rot[2]); q2 = _quat(rot[3], rot[4], rot[5])
             Q = _qreduce(np.stack([q1, q2], axis=-2).reshape(q1.shape[:-2] + (-1, 4)))   # (g, T, 4) за оборот
             S = S0[a:b].copy()
@@ -273,8 +314,8 @@ class SpinRing:
         l0 = np.cross(n0, m0)
         th = math.atan2(float(l0 @ R @ m0), float(m0 @ R @ m0))          # поворот вокруг n0 за оборот
         frac = th / (2 * math.pi)
-        cand = [k + frac for k in range(int(self.ag) - 2, int(self.ag) + 3)] + \
-            [k - frac for k in range(int(self.ag) - 2, int(self.ag) + 3)]
+        k0 = int(math.floor(self.ag))                    # ν = Gγ любого знака (у дейтрона G < 0)
+        cand = [k + frac for k in range(k0 - 2, k0 + 4)] + [k - frac for k in range(k0 - 2, k0 + 4)]
         nu = min(cand, key=lambda x: abs(x - self.ag))
         # базис вдоль кольца: n0, m0, l0 переносятся спином замкнутой орбиты
         G = self.to_global(np.array([n0, m0, l0]))[None]
@@ -324,7 +365,9 @@ class SpinRing:
         return np.asarray(S) @ bas[1] - wz[..., 0], np.asarray(S) @ bas[2] - wz[..., 1]
 
     def polarization(self, lin=None, co=None):
-        """Соколов–Тернов и Дербенев–Кондратенко по изгибам. lin — итог linear() (иначе считается по co)."""
+        """Соколов–Тернов и Дербенев–Кондратенко по изгибам. lin — итог linear() (иначе считается по co).
+        Лептоны (e±, μ±): c_ST ×q²·(m_e/m)², γ по своей массе. Адроны: τ = ∞, P = nan, lepton=False (самополяризация
+        излучением ничтожна, P = 92,4 % — для g ≈ 2); ось n0, ν и d² — как у всех."""
         lin = lin if lin is not None else self.linear(co)
         base = lin["base"]
         nj = base["basis"][:, 0]                                          # n0 по строкам (глоб.)
@@ -347,22 +390,27 @@ class SpinRing:
         d2 = np.einsum("ij,ij->i", d_mid, d_mid)
         num = np.sum(w * np.einsum("ij,ij->i", b, n_mid - d_mid))
         den = np.sum(w * (1 - 2.0 / 9.0 * ns ** 2 + 11.0 / 18.0 * d2))
-        g5 = _gam(self.E) ** 5
         I3 = float(np.sum(w))
-        rate_st = C_ST * g5 * I3 / self.C
-        rate_dk = C_ST * g5 * den / self.C
-        rate_dep = C_ST * g5 * float(np.sum(w * 11.0 / 18.0 * d2)) / self.C
+        extra = dict(I3=I3, nu=base["nu"], n0=base["n0"], d2_max=float(np.max(d2)),
+                     d2_weighted=float(np.sum(w * d2) / I3), lepton=is_lepton(self.particle))
+        if not extra["lepton"]:                                           # адрон: самополяризации нет (см. шапку)
+            return dict(P_ST=math.nan, tau_ST=math.inf, P_DK=math.nan, tau_DK=math.inf, tau_dep=math.inf, **extra)
+        g5 = _gam(self.E, self._pp) ** 5
+        cst = C_ST if self._pp is None else C_ST * self.particle.charge ** 2 * (ME_MEV / self.particle.mass_mev) ** 2
+        rate_st = cst * g5 * I3 / self.C
+        rate_dk = cst * g5 * den / self.C
+        rate_dep = cst * g5 * float(np.sum(w * 11.0 / 18.0 * d2)) / self.C
         return dict(P_ST=P_ST, tau_ST=1.0 / rate_st, P_DK=-P_ST * num / den, tau_DK=1.0 / rate_dk,
-                    tau_dep=(1.0 / rate_dep if rate_dep > 0 else math.inf), I3=I3, nu=base["nu"], n0=base["n0"],
-                    d2_max=float(np.max(d2)), d2_weighted=float(np.sum(w * d2) / I3))
+                    tau_dep=(1.0 / rate_dep if rate_dep > 0 else math.inf), **extra)
 
 
 # ---------------------------------------------------------------- резонансная деполяризация (модель за оборот)
 def depolarizer_model(nu0, f0, n_turns, kick_rad, freq_hz, sigma_delta=0.0, nus=0.0, n_part=1, seed=1,
-                      sweep_hz_per_turn=0.0, ag=None):
+                      sweep_hz_per_turn=0.0, ag=None, beta2=1.0):
     """Спин за оборот: поворот вокруг n0 = вертикали на 2π·ν(δ), ν(δ) = ν0·(1 + δ) (плоское кольцо, ν = aγ);
     деполяризатор — тонкий удар радиальным полем: скорость поворачивается по вертикали на θ_k·cos(2π f_k t), спин —
-    вокруг радиальной оси на (1 + aγ)·θ. δ — синхротронное движение с частотой ν_s и амплитудой ~σδ (гауссов
+    вокруг радиальной оси на (1 + aγ)·θ (aγ = Gγ своей частицы; у адрона ν(δ) = ν0·(1 + β²δ) — beta2 = β², так как
+    dγ/γ = β²·dp/p; у электрона β² = 1). δ — синхротронное движение с частотой ν_s и амплитудой ~σδ (гауссов
     ансамбль, случайные фазы). freq_hz — начальная частота, sweep_hz_per_turn — Гц за оборот.
     Возврат dict: P_y по оборотам (средняя вертикальная проекция), частота по оборотам."""
     rng = np.random.default_rng(seed)
@@ -374,13 +422,13 @@ def depolarizer_model(nu0, f0, n_turns, kick_rad, freq_hz, sigma_delta=0.0, nus=
     phase = 0.0                                                         # фаза деполяризатора — интеграл частоты
     for t in range(n_turns):
         d = amp * np.cos(2 * math.pi * nus * t + ph)
-        mu = 2 * math.pi * nu0 * (1.0 + d)
+        mu = 2 * math.pi * nu0 * (1.0 + (d if beta2 == 1.0 else beta2 * d))
         c, s = np.cos(mu), np.sin(mu)                                     # поворот вокруг y: (x, s)
         x = c * S[:, 0] + s * S[:, 2]; z = -s * S[:, 0] + c * S[:, 2]
         S[:, 0], S[:, 2] = x, z
         f = freq_hz + sweep_hz_per_turn * t
         fr[t] = f
-        a = (1.0 + ag * (1.0 + d)) * kick_rad * math.cos(phase)
+        a = (1.0 + ag * (1.0 + (d if beta2 == 1.0 else beta2 * d))) * kick_rad * math.cos(phase)
         phase += 2 * math.pi * f / f0
         ca, sa = np.cos(a), np.sin(a)                                     # поворот вокруг x (радиальная ось): (y, s)
         y = ca * S[:, 1] - sa * S[:, 2]; z = sa * S[:, 1] + ca * S[:, 2]
@@ -390,5 +438,6 @@ def depolarizer_model(nu0, f0, n_turns, kick_rad, freq_hz, sigma_delta=0.0, nus=
 
 
 def froissart_stora(eps, alpha):
-    """P_f/P_i при пересечении изолированного резонанса силы ε со скоростью α = d(ν − ν_r)/dθ (θ = 2π·оборот)."""
+    """P_f/P_i при пересечении изолированного резонанса силы ε со скоростью α = d(ν − ν_r)/dθ (θ = 2π·оборот);
+    ν = Gγ своей частицы — α по fs_crossing_rate."""
     return 2.0 * math.exp(-math.pi * eps * eps / (2.0 * alpha)) - 1.0

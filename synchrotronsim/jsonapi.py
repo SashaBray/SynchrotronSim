@@ -18,8 +18,9 @@ HTTP: GET /v1/ping — служба и протокол; POST /v1/call — те�
             marker, cavity). У lte и elements — паспорт: energy_mev, superperiods, rf_passport: [МВ, кратность]
             (то же — rf списком; ВЧ в ядре он НЕ включает — для этого rf: true вместе с rf_passport).
             Параметры ядра: nsl, order, radiation (off|mean|quantum), rf (true — ВЧ паспорта), line (true/false —
-            открытая линия с порталами; по умолчанию по геометрии), twiss0, orbit0 (вход пучка линии).
-            → session, n_elements, names, kinds, s_in, s_out, length, line, fingerprint
+            открытая линия с порталами; по умолчанию по геометрии), twiss0, orbit0 (вход пучка линии); particle —
+            частица пучка (имя «proton», «e+», … или {name, mass_mev, charge}; по умолчанию — из паспорта, электрон).
+            → session, n_elements, names, kinds, s_in, s_out, length, line, fingerprint, particle
   set       values: {адрес ручки: значение | массив} — воздействия (element.<сел>.<атр>, rf.freq, …; как
             synchrotronsim.knobs); живут до reset. → текущие значения
   get       knobs: [адреса] → значения
@@ -88,6 +89,17 @@ def _elements(spec):
     return out
 
 
+def _particle(p):
+    """Частица запроса: имя («proton», «e+», …) или {name, mass_mev, charge[, anomaly, spin]}; None — электрон."""
+    if p is None:
+        return None
+    from . import particles as _pt
+    try:
+        return _pt.get(p)
+    except (ValueError, KeyError, TypeError) as e:
+        raise ApiError(f"open: частица {p!r}: {e}")
+
+
 def _machine(req):
     from . import lattice as lt
     n_src = sum(k in req for k in ("lattice_id", "lte", "elements"))
@@ -95,10 +107,14 @@ def _machine(req):
         raise ApiError("open: задайте ровно один источник машины — lattice_id | lte | elements")
     if "lattice_id" in req:
         from .store import open_store
-        return open_store().machine(int(req["lattice_id"]))
+        m = open_store().machine(int(req["lattice_id"]))
+        if req.get("particle") is not None:                       # частица поверх паспорта решётки
+            from .model import with_particle
+            m = with_particle(m, _particle(req["particle"]))
+        return m
     rf = req.get("rf_passport") or (req.get("rf") if isinstance(req.get("rf"), list) else None)
     kw = dict(energy_mev=float(req.get("energy_mev", 6000.0)), rf=tuple(rf) if rf else None,
-              superperiods=int(req.get("superperiods", 1)))
+              superperiods=int(req.get("superperiods", 1)), particle=_particle(req.get("particle")))
     if "lte" in req:
         import tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".lte", delete=False, encoding="utf-8") as f:
@@ -171,7 +187,7 @@ class SimService:
         return dict(session=sid, n_elements=int(ring.n_mag), names=list(ring.names), kinds=list(ring.kinds),
                     s_in=np.asarray(ring.s_in, float), s_out=np.asarray(ring.s_out, float),
                     length=float(ring.circumference), line=bool(ra.is_line(ring)), fingerprint=m.fingerprint,
-                    label=inf["label"], energy_mev=float(inf["energy_mev"]))
+                    label=inf["label"], energy_mev=float(inf["energy_mev"]), particle=ring.particle.as_dict())
 
     def op_set(self, s, req):
         vals = req.get("values") or {}

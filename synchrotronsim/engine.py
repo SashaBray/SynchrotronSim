@@ -271,11 +271,21 @@ class ExtRing:
 
     def rf_circumference(self):
         f = float((self.rf or {}).get("freq_hz") or 0.0)
-        return self.rf["harmonic"] * C_LIGHT / f if f > 0 else self.circumference
+        return self.rf["harmonic"] * C_LIGHT / f if f > 0 else self.rev_length()
+
+    def _mass_charge(self):
+        return tuple(self._r.particle())
+
+    def rev_length(self):
+        """c·T0 опорной частицы, м: периметр у электрона (соглашение β = 1), C/β0 у прочих частиц."""
+        m, q = self._mass_charge()
+        if m == MC2_MEV and abs(q) == 1.0:
+            return self.circumference
+        return self.circumference / self.beta(0.0)
 
     def rf_frequency(self):
         f = float((self.rf or {}).get("freq_hz") or 0.0)
-        return f if f > 0 else self.rf["harmonic"] * C_LIGHT / self.circumference
+        return f if f > 0 else self.rf["harmonic"] * C_LIGHT / self.rev_length()
 
     # ---- трекинг (пакеты; GIL отпущен внутри) -------------------------------------------------------
     @staticmethod
@@ -321,7 +331,13 @@ class ExtRing:
 
     def beta(self, delta):
         pc = self.design_mev * (1.0 + delta)
-        return pc / math.sqrt(pc * pc + MC2_MEV ** 2)
+        m = self._r.particle()[0]                                  # частица кольца (set_particle; электрон по умолчанию)
+        return pc / math.sqrt(pc * pc + m * m)
+
+    def set_particle(self, mass_mev, charge):
+        """Частица пучка: масса, МэВ, и заряд в e со знаком (synchrotronsim.particles); переживает RESET и копии."""
+        self._r.set_particle(float(mass_mev), float(charge))
+        return self
 
     # ---- возмущения (семантика CppRing) ----------------------------------------------------------
     _CMD = {"KICK": "kick", "VKICK": "vkick", "YAW": "yaw", "DK": "dk", "DKV": "dkv", "DSK": "dsk",

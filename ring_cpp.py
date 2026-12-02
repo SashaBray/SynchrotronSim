@@ -335,6 +335,9 @@ class _PipeBackend:
     def energy(self, mev):
         self._text(f"ENERGY {float(mev)!r}")
 
+    def particle(self, mass_mev, charge):
+        self._text(f"PARTICLE {float(mass_mev)!r} {float(charge)!r}")
+
     def kickers(self, tup):
         """Команда PULSES: n строк «id shape D rise θx θy delay period cx cy cz nx ny nz [aj tj seed nw]», за строкой
         с nw > 0 — nw чисел плоского сигнала двоично."""
@@ -518,6 +521,9 @@ class _ExtBackend:
     def energy(self, mev):
         self.x.set_energy(float(mev))
 
+    def particle(self, mass_mev, charge):
+        self.x._r.set_particle(float(mass_mev), float(charge))
+
     def kickers(self, tup):
         self.x._r.set_kickers(tup)
 
@@ -590,7 +596,7 @@ class CppRing:
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, timeout=None, nsl_dev=None,
                  backend=None, machine=None, radiation=None, kickers=None, apertures="db", rf_mod=None,
-                 edge_order=1, finish_m=None, twiss0=None, orbit0=None):
+                 edge_order=1, finish_m=None, twiss0=None, orbit0=None, particle=None):
         self.backend = choose_backend(backend, timeout)   # "ext" (в процессе) | "pipe" (сервер) — см. шапку
         dn, do = _default_slices()
         # машина (synchrotronsim.model.Machine): готовый документ — ядро ext строится из него, таблиц не читает;
@@ -627,6 +633,11 @@ class CppRing:
         from synchrotronsim.modes import radiation_flags
         sr, isr = radiation_flags(radiation, sr, isr)                # radiation=off|mean|quantum — вместо флагов
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
+        # частица пучка (synchrotronsim.particles): аргумент → паспорт машины (MachineMeta.particle) → электрон
+        from synchrotronsim import particles as _pt
+        if particle is None and meta is not None and getattr(meta, "particle", None):
+            particle = meta.particle
+        self.particle = _pt.get(particle)
         self.kickers = list(kickers or [])                           # импульсные кикеры опыта (переживают RESET)
         if int(edge_order) not in (1, 2):
             raise ValueError("edge_order: 1 (линза, как elegant) или 2 (+ TRANSPORT 2-го порядка)")
@@ -704,6 +715,9 @@ class CppRing:
         else:
             self._be = _PipeBackend(self)
         be = self._be
+        pt_ = getattr(self, "particle", None)
+        if pt_ is not None and not (pt_.mass_mev == MC2_MEV and pt_.charge == -1.0):   # не электрон — PARTICLE
+            be.particle(pt_.mass_mev, pt_.charge)
         self.n_mag, self.circumference, self.n_pieces = be.n_mag, be.circumference, be.n_pieces
         self.s_in, self.s_out, self.kinds, self.names = be.s_in, be.s_out, list(be.kinds), list(be.names)
         if self.rf and float(self.rf.get("freq_hz") or 0.0) > 0:     # расстроенный ВЧ: частота — командой RF
@@ -741,7 +755,7 @@ class CppRing:
         как pyAT IdTablePass: Δpx = K/((Bρ)²(1+δ)) + K1/Bρ. nslice — число ударов по длине элемента. Переживает
         RESET и копии кольца. Карта действует, только пока у магнита нет поля: если базовые возмущения заменить
         без BSCALE 0 (полюс снова изгиб), магнит идёт своим телом, а карта ждёт. Возврат self."""
-        kx, ky, k1x, k1y = km.scaled(self.design_mev)
+        kx, ky, k1x, k1y = km.scaled(self.design_mev, getattr(self, "particle", None))
         tables = (np.asarray(km.x, float), np.asarray(km.y, float), kx, ky, k1x, k1y)
         self._be.kickmap(int(j), tables, int(nslice))
         self._kmaps[int(j)] = (tables, int(nslice))
@@ -936,12 +950,23 @@ class CppRing:
     def rf_circumference(self):
         """Длина ВЧ-оборота C_RF (м): h·c/f_RF при заданной частоте, иначе периметр."""
         f = float((self.rf or {}).get("freq_hz") or 0.0)
-        return self.rf["harmonic"] * 299792458.0 / f if f > 0 else self.circumference
+        return self.rf["harmonic"] * 299792458.0 / f if f > 0 else self.rev_length()
+
+    def _mass_charge(self):
+        p = getattr(self, "particle", None)
+        return (MC2_MEV, -1.0) if p is None else (p.mass_mev, p.charge)
+
+    def rev_length(self):
+        """c·T0 опорной частицы, м: периметр у электрона (соглашение β = 1), C/β0 у прочих частиц."""
+        m, q = self._mass_charge()
+        if m == MC2_MEV and abs(q) == 1.0:
+            return self.circumference
+        return self.circumference / self.beta(0.0)
 
     def rf_frequency(self):
         """Текущая частота ВЧ, Гц: заданная freq_hz или h·c/C (резонатор на геометрическом периметре)."""
         f = float((self.rf or {}).get("freq_hz") or 0.0)
-        return f if f > 0 else self.rf["harmonic"] * 299792458.0 / self.circumference
+        return f if f > 0 else self.rf["harmonic"] * 299792458.0 / self.rev_length()
 
     def _replay(self, perturb):
         _check_finite(perturb)                       # до первой команды: ядро не остаётся с половиной набора
@@ -1162,7 +1187,8 @@ class CppRing:
 
     def beta(self, delta):
         pc = self.design_mev * (1.0 + delta)
-        return pc / math.sqrt(pc * pc + MC2_MEV ** 2)
+        m = self.particle.mass_mev
+        return pc / math.sqrt(pc * pc + m * m)
 
     def _nsl_dev_env(self):
         return ",".join(f"{k}={v}" for k, v in sorted(self.nsl_dev.items()))
@@ -1284,6 +1310,7 @@ class CppRing:
             fp.fr_in = tuple(fin_[q].copy() for q in range(4)); fp.fr_out = tuple(fout[q].copy() for q in range(4))
             r.finish = fp
         r.sr, r.isr, r.rf, r.design_mev = False, False, None, float(self.design_mev)
+        r.set_particle(self.particle, rescale=False)               # коэффициенты СИ — уже из ядра
         r.lattice = self.lattice
         r.s_in, r.s_out = np.array(self.s_in, float), np.array(self.s_out, float)
         r.circumference = float(self.circumference)

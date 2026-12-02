@@ -64,10 +64,31 @@ class Ring:
 
     label = "SynchrotronSim"
     MC2_MEV = 0.51099895069
+    QABS = 1.0                                          # |заряд| частицы, e: удар ВЧ |q|·V
     C_LIGHT = 299792458.0
 
+    def set_particle(self, particle, rescale=True):
+        """Частица пучка (synchrotronsim.particles: имя/Particle/None — электрон): масса часов и ВЧ, |q| удара ВЧ;
+        rescale — пересчитать коэффициенты СИ своих магнитов (как ядро: ×q²·m_e/m и ×|q|·m_e/m при γ = E/m).
+        Возврат self."""
+        from synchrotronsim import particles as _pt
+        p = _pt.get(particle)
+        self.particle = p
+        self.MC2_MEV = p.mass_mev
+        self.QABS = abs(p.charge)
+        if rescale and not (p.mass_mev == 0.51099895069 and abs(p.charge) == 1.0):
+            for m in getattr(self, "mags", ()):
+                if getattr(m, "rad_coef", 0.0) or getattr(m, "isr_coef", 0.0):
+                    rho0 = -m.Leff / m.theta0
+                    g_ = mt._design_gamma(self.design_mev, p.mass_mev)
+                    b_ = math.sqrt(1.0 - 1.0 / (g_ * g_))
+                    m.rad_coef = mt._RAD_K * g_ ** 3 / rho0 ** 2 * (p.rad_scale * b_)   # ×β0 — как ядро
+                    if m.isr_coef:
+                        m.isr_coef = mt._ISR_K * g_ ** 2.5 / abs(rho0) ** 1.5 * p.isr_scale
+        return self
+
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
-                 design_mev=6000.0, finish_m=None):
+                 design_mev=6000.0, finish_m=None, particle=None):
         eff, phys, coup, trans = mt.load_db()
         env = {"SS_SR": "1" if (sr or isr) else "", "SS_ISR": "1" if isr else "", "SS_DESIGN_MEV": str(design_mev)}
         saved = {k: os.environ.get(k) for k in env}
@@ -82,6 +103,8 @@ class Ring:
                 else:
                     os.environ[k] = v
         self.sr, self.isr, self.rf, self.design_mev = bool(sr or isr), bool(isr), rf, float(design_mev)
+        if particle is not None:
+            self.set_particle(particle)
         m0, m1 = self.mags[0], self.mags[-1]
         gap = float((m0.fr_in[0] - m1.fr_out[0]) @ m1.fr_out[1])
         d0 = gap / 2.0 if start_before_first_m is None else float(start_before_first_m)
@@ -154,10 +177,12 @@ class Ring:
         psi = math.radians(float(c.crab_deg))
         cs, sn = math.cos(psi), math.sin(psi)
         a = V / self.design_mev * math.sin(th)
+        if self.QABS != 1.0:
+            a *= self.QABS                                  # удар ∝ |q|·V (ΔE масштабируется ниже)
         xc = x * cs + y * sn
         dE = -V * k * xc * math.cos(th)
         pc = self.design_mev * (1.0 + d)
-        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + dE
+        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + (dE if self.QABS == 1.0 else self.QABS * dE)
         return (x, px + a * cs, y, py + a * sn, t, math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0)
 
     def rf_kick_own(self, t, d, c):
@@ -168,7 +193,7 @@ class Ring:
         h = rf["harmonic"] if c.harmonic is None else float(c.harmonic)
         dE = V * math.sin(math.radians(ph) + 2 * math.pi * h * t / self.rf_circumference())
         pc = self.design_mev * (1.0 + d)
-        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + dE
+        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + (dE if self.QABS == 1.0 else self.QABS * dE)
         return math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0
 
     def _pass_cavities(self, st, prev, j, clk):
@@ -205,7 +230,7 @@ class Ring:
             st = mt.modified_drift(st, mags[j - 1], mags[j]); st = mags[j].body(st)
         x, px, y, py, t, d = mt.modified_drift(st, mags[-1], self._end())
         # запаздывание от часов ВЧ, м: за оборот часы уходят на C_RF (без ВЧ/без частоты — ровно периметр)
-        t = t0 + (t - t0) / self.beta(d) - (self.rf_circumference() if self.rf else self.circumference)
+        t = t0 + (t - t0) / self.beta(d) - (self.rf_circumference() if self.rf else self.rev_length())
         if self.rf:
             d = self.rf_kick(t, d)
         return (x, px, y, py, t, d)
@@ -214,7 +239,13 @@ class Ring:
         """Длина ВЧ-оборота C_RF: rf['freq_hz'] > 0 ⇒ h·c/f_RF (расстроенный резонатор), иначе периметр C
         (f_RF = h·c/C — как было). Как RingModel::updateRf в C++ (matrix_ring_serve.h)."""
         f = float((self.rf or {}).get("freq_hz") or 0.0)
-        return self.rf["harmonic"] * self.C_LIGHT / f if f > 0 else self.circumference
+        return self.rf["harmonic"] * self.C_LIGHT / f if f > 0 else self.rev_length()
+
+    def rev_length(self):
+        """c·T0 опорной частицы, м: периметр у электрона (соглашение β = 1), C/β0 у прочих частиц (как ядро)."""
+        if self.MC2_MEV == 0.51099895069 and self.QABS == 1.0:
+            return self.circumference
+        return self.circumference / self.beta(0.0)
 
     def set_rf(self, **kw):
         """Сменить параметры ВЧ (volt_mv/harmonic/phase_deg/freq_hz) — новый dict (копии кольца не задеваются)."""
@@ -231,7 +262,7 @@ class Ring:
             dE += (rf["harm_volt_mv"] * share) * math.sin(math.radians(rf["harm_phase_deg"])
                                                           + 2 * math.pi * hn * rf["harmonic"] * t / crf)
         pc = self.design_mev * (1.0 + d)
-        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + dE
+        E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + (dE if self.QABS == 1.0 else self.QABS * dE)
         return math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0
 
     def track(self, states, n_turns=1):
@@ -729,16 +760,18 @@ def isr_diffusion_matrix(ring, orbit, eps=None):
 
     σ² среза — дисперсия скачка δ, которую даёт ядро SynchrotronSim в изгибе (ISR: isr_coef²·F^1.5·ds по
     подшагам среза), r — столбец δ матрицы переноса от середины среза до плоскости после ВЧ. Матрицы до
-    срезов снимаются трекингом разностями, как и прочие матрицы; излучение при этом только классическое."""
-    gam = mt._design_gamma(getattr(ring, "design_mev", None))
+    срезов снимаются трекингом разностями, как и прочие матрицы; излучение при этом только классическое.
+    Частица кольца (ring.particle; нет — электрон): γ = E/m, коэффициент ×|q|·m_e/m (как ядро: ƛ ∝ 1/m, √r ∝ |q|);
+    затухание — в матрице оборота M самого ядра (у не-электрона rad_coef ×q²·m_e/m·β0)."""
+    gam, isr_k = _isr_scale(ring)
     eps = fd_eps(ring) if eps is None else eps
     if hasattr(ring, "track_pieces"):
-        return _isr_diffusion_cpp(ring, orbit, gam, eps)
+        return _isr_diffusion_cpp(ring, orbit, gam, eps, isr_k)
     pieces = []                                              # (магнит-кусок, стык перед ним?, isr σ²/ds)
     for j, m in enumerate(ring.mags):
         if m.sector:
             rho0 = -m.Leff / m.theta0
-            isr = mt._ISR_K * gam ** 2.5 / abs(rho0) ** 1.5
+            isr = isr_k * gam ** 2.5 / abs(rho0) ** 1.5
             for i, c in enumerate(_bend_slices(m)):
                 pieces.append((c, i == 0, isr, j))
         else:
@@ -776,8 +809,20 @@ def isr_diffusion_matrix(ring, orbit, eps=None):
     return M, B
 
 
-def _isr_diffusion_cpp(ring, orbit, gam, eps):
+def _isr_scale(ring):
+    """(γ, K) квантового коэффициента isr = K·γ^2.5/|ρ|^1.5 у частицы кольца: электрон — прежние _design_gamma и
+    _ISR_K (бит в бит); прочие — γ = E/m и K = _ISR_K·|q|·m_e/m (как ядро, matrix_core.h setRadiation)."""
+    from synchrotronsim import particles as _pt
+    p = _pt.of_ring(ring)
+    mev = getattr(ring, "design_mev", None)
+    if p.is_electron:
+        return mt._design_gamma(mev), mt._ISR_K
+    return mt._design_gamma(mev, p.mass_mev), mt._ISR_K * p.isr_scale
+
+
+def _isr_diffusion_cpp(ring, orbit, gam, eps, isr_k=None):
     """isr_diffusion_matrix на C++-ядре: срезы изгибов и траектории по ним считает сервер кольца."""
+    isr_k = mt._ISR_K if isr_k is None else isr_k
     meta = ring.piece_meta()                                 # (магнит, стык, изгиб, Leff, θ0, k1, k2, k3)
     cols = [0, 1, 2, 3, 5]
     epsv = np.full(6, float(eps))
@@ -792,7 +837,7 @@ def _isr_diffusion_cpp(ring, orbit, gam, eps):
         if not sector:
             continue
         rho0 = -Leff / th
-        isr = mt._ISR_K * gam ** 2.5 / abs(rho0) ** 1.5
+        isr = isr_k * gam ** 2.5 / abs(rho0) ** 1.5
         mid = 0.5 * (np.linalg.inv(R[q]) + np.linalg.inv(R[q + 1]))
         r = M @ mid[:, 5]
         x, y, d = 0.5 * (rec[0, q, 0] + rec[0, q + 1, 0]), 0.5 * (rec[0, q, 2] + rec[0, q + 1, 2]), rec[0, q, 5]

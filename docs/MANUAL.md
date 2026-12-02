@@ -18,7 +18,9 @@ matplotlib). Диффурное ядро — бинарь `build\SynchrotronTrac
 > программа подъёма E(t), `set_energy`) — это p0·c, МэВ, как в ядре (pc = design·(1+δ), δ = Δp/p). Полная энергия,
 > γ, β, Bρ и β²E (вместо «E» в формулах при δ) — `synchrotronsim.energy`. У MAD-X `energy` — полная (экспорт пишет
 > `pc=`), у pyAT `Energy` — полная (экспорт передаёт E = √(p0c² + m²)), у elegant `p_central_mev` — импульс. Разница
-> E и p0c — m²/2E²: 4·10⁻⁹ при 6 ГэВ, 6·10⁻⁷ при 450 МэВ, 5·10⁻⁵ при 50 МэВ.
+> E и p0c — m²/2E²: 4·10⁻⁹ при 6 ГэВ, 6·10⁻⁷ при 450 МэВ, 5·10⁻⁵ при 50 МэВ. Частица — параметр машины и опыта
+> (по умолчанию электрон; протоны, мюоны, ионы — §4 «Вид частицы и критическая энергия»), массу и заряд дают
+> `synchrotronsim.particles` и аргумент `particle=` у функций `energy`.
 
 **Установки в БД:** `1` — СИЛА, полное кольцо (2082 магнита, замкнутое); `2` — Сибирь (сторонний
 импорт, 144 магнита); `3` — SP1, первый супериод СИЛЫ (53 магнита). Эксперименты `1`/`2`/`3` ссылаются
@@ -1019,6 +1021,62 @@ C++ `MatrixTracker --track/--full` раньше `isr` не читал (всег�
 бит-в-бит как раньше (симплектика). Флаги-переопределения: `--sr`/`--isr`/`--rf`/`--design-mev` (env
 `SS_SR`/`SS_ISR`/`SS_DESIGN_MEV`). Диффурное ядро (`--mode diff`) радиацию не моделирует — правило только
 для матричного. См. `matrix_tracker._body_sector_symplectic` и `load_radiation`.
+
+### Вид частицы и критическая энергия (`synchrotronsim.particles`, `energy.gamma_t`, `RfProgram(transition_jump=)`)
+
+Частица пучка — параметр машины и опыта; электрон по умолчанию (его числа бит в бит прежние). Пресеты:
+`electron`, `positron`, `proton`, `antiproton`, `muon` (μ⁻), `antimuon`, `deuteron`, `helion`, `alpha`; ионы —
+`particles.ion(A, Z, q=None, mass_mev=None)` (масса по умолчанию A·u − (Z − q)·m_e); своя —
+`Particle(name, mass_mev, charge, anomaly, spin)`.
+
+```python
+from synchrotronsim import particles as pt, energy as en, lattice as lt
+lat = lt.Lattice("booster", elements, energy_mev=1500.0, particle="proton")    # паспорт: machines.csv, столбец particle
+ring = CppRing(machine=lat.machine(900), rf=dict(volt_mv=0.2, harmonic=8, phase_deg=0.0))   # частица — из паспорта
+ring = CppRing(2, particle=pt.ion(A=12, Z=6), design_mev=3000.0)               # или явно
+exp.kernel["particle"] = "proton"                                              # опыт (JSON/TOML)
+en.gamma_t(alphac), en.transition_pc(alphac, "proton"), en.slip_factor(alphac, pc, "proton", alpha1, delta)
+```
+
+Что учитывает ядро (C++ и Python-эталон, ext ≡ pipe бит в бит): β(δ) часов и ВЧ по массе; удар ВЧ и краба |q|·V;
+СИ — классический радиус r = q²·r_e·m_e/m, комптоновская длина ƛ = ħ/mc, γ = E/m, у не-электрона множитель β0
+(потеря за оборот — Лармор, U0 ∝ r·m·β³γ⁴); рассеяние в веществе ×|q|; сепаратор — удар q·E; вещество: экспонента
+тормозного p·e^{−t/X0} — только у e±, у прочих — `Matter(..., dedx=МэВ/м)` (ионизационная, Бете) или `decay=False`,
+иначе ошибка сборки. Нормированные силы магнитов k = qB/p задаются для своей частицы (как MAD-X/elegant); Bρ = p/|q|e.
+
+**Частота ВЧ по умолчанию** (без `freq_hz`): у не-электрона f_RF = h·β0·c/C (длина ВЧ-оборота C/β0), у электрона —
+прежнее соглашение h·c/C (β0 ≈ 1). Автоматическая синхронная фаза трекера опытов (`rf_phase_deg` пусто) — по знаку η:
+выше перехода φs = π − asin(U0/V), ниже (η < 0) — asin(U0/V).
+
+**Критическая энергия.** γₜ = 1/√αc; η = αc − 1/γ² (ниже перехода η < 0: устойчивая фаза — подъём синуса);
+нелинейный коэффициент η1 = α1 − η0/γ² + 3β²/(2γ²) (α1 = αc2 из `ring_map.RingMap.momentum_compaction()`,
+`RingMap.slip_factor()`). Паспорт (`passport`) — раздел «Частица и критическая энергия»: γₜ, p0c перехода, η0, η1,
+режим (ниже/выше). `longitudinal.bucket(..., particle=)` — яма по обе стороны перехода.
+
+**Прохождение перехода** (`synchrotronsim.ramp`): `RfProgram(transition_jump=True)` — скачок фазы φs → π − φs на
+обороте смены знака η (по умолчанию включён; `False` — опыт «без скачка»); `envelope` и `track_ramp` по |η|;
+`transition_crossing(scal, prog, rf, eps_z=)` — неадиабатическое время T_c, σz и σδ у перехода, T_nl Джонсена.
+Опыт `ramp_check.py transition` (протон, FODO, 1500 → 2200 МэВ/c через γₜ = 2,149, 200 частиц): со скачком доля в
+яме 1,000, σz min 85,5 мм (теория 87,3), σδ max 1,93e-3 (теория 2,02e-3); без скачка сгусток разгруппирован.
+Адиабатический инвариант подъёма — β·E·εz.
+
+**Аналитика по частице:** `ring_matrix.radiation_integrals` (Cγ = C_γ·q²(m_e/m)⁴, Cq ∝ m_e/m, U0 ×β0³,
+Js = 2 + D + 1/γ²), диффузия ISR, IBS (r частицы, кулоновский логарифм с ƛ), Тушек (r², |η|, |q|V), двойная ВЧ,
+`lenses.*_K(particle=, opposing_particle=)`, `lenses.laslett_tune_shift`, спин (`SpinRing(particle=)`: Gγ; поляризация
+Соколова–Тернова — только лептоны, у адронов τ = ∞), коллективные (`LumpedRing.particle`), нагрузка пучком, ионы
+(`IonRing` — только отрицательный пучок; у положительного — e-cloud, вне модели).
+
+**Обмен:** MAD-X — `beam, particle=…, mass=…, charge=…, pc=…` (lag ВЧ по знаку η); pyAT — `at.Particle` с явными
+массой и зарядом (внимание: 6D-трекинг pyAT 0.9 предполагает β = 1 — для адронов неверен, синхротронный тюн сверять
+с MAD-X); openPMD — `mass`/`charge`. Импорт `.lte` — `from_lte(..., particle=)` (кратность RFCA = f·C/(β0c)).
+Трекер опытов — столбцы `particle_mass_mev`, `particle_charge` (или `particle`) в `radiation_params.csv`; Python-ядро —
+переменные окружения `SS_PARTICLE_MASS`, `SS_PARTICLE_CHARGE`.
+
+**Сверка.** Протонное кольцо без ВЧ ≡ elegant (`&change_particle`): поперечные до 1e-7, время пролёта до 1e-8 м
+(у elegant масса протона 938,2865 МэВ — для сверки берите её; у SynchrotronSim CODATA 938,27208816). Синхротронный тюн
+протона ниже и выше перехода ≡ MAD-X EMIT до 1e-5; спиновый тюн протона, дейтрона (G < 0), гелиона, мюона ≡ Gγ до 1e-15;
+сдвиг тюна Ласлетта трекингом против формулы — 0,6–1 %. Тесты: `TestParticleKernel`, `TestParticleAnalytics`,
+`TestA2*`, `TestParticleMachine/Experiment/Exchange/RadiationEnv`.
 
 ### Автономное матричное ядро на C++ (MatrixTracker)
 

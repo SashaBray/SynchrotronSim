@@ -25,6 +25,11 @@ k = V_h/V1 = √(1/n² − (U0/V1)²/(n² − 1)),  k·sin φ_h = −U0/(V1·(n�
 
 Итог — самосогласованная итерация ρ → V_b → Φ → ρ (с релаксацией). Сверка: elegant `haissinski` (активный
 резонатор), 6D-трекинг ядра с квантовым излучением (активный), продольный макрочастичный трекинг (пассивный).
+
+ЧАСТИЦА (DoubleRF(..., particle=); None — электрон, числа прежние бит в бит): γ, β²E по её массе, T0 = C/(β0c),
+энергия от резонаторов — |q|·V (напряжения V — в МВ, как прежде), U0 — потеря частицы. Ниже перехода (η < 0)
+потенциал перевёрнут: H/sgn η = |η|·T0·δ²/2 + sgn η·Φ ⇒ равновесие ρ ∝ exp(−sgn η·Φ/(|η|·T0·σδ²)), фаза основной ВЧ
+острая (φ1 = asin), плоский потенциал flat_potential(..., below=True).
 """
 import math
 
@@ -34,12 +39,13 @@ C_LIGHT = 299792458.0
 ME_MEV = 0.51099895069
 
 
-def flat_potential(V1, U0, n):
-    """Условия плоского потенциала: dict(phi1, phih (рад), k, Vh) для V = V1 sin(φ1 + ωt) + Vh sin(nωt + φh)."""
+def flat_potential(V1, U0, n, below=False):
+    """Условия плоского потенциала: dict(phi1, phih (рад), k, Vh) для V = V1 sin(φ1 + ωt) + Vh sin(nωt + φh).
+    V1, U0 — в одних единицах энергии частицы (у иона — |q|·V1). below — ниже перехода (η < 0): φ1 острая."""
     s1 = n * n / (n * n - 1.0) * U0 / V1
     if not abs(s1) < 1:
         raise ValueError("плоский потенциал: напряжения основной ВЧ не хватает (n²/(n²−1)·U0/V1 ≥ 1)")
-    phi1 = math.pi - math.asin(s1)                         # выше критической энергии: cos φ1 < 0
+    phi1 = math.asin(s1) if below else math.pi - math.asin(s1)   # выше критической энергии: cos φ1 < 0
     ks = -U0 / (V1 * (n * n - 1.0))
     kc = -math.cos(phi1) / n
     k = math.hypot(ks, kc)
@@ -51,17 +57,25 @@ class DoubleRF:
 
     E_mev, U0_mev, alphac, circumference [м], h, V1_mv, sigma_delta (равновесный, без сил сгустка).
     active — dict(n, V_mv, phi (рад)) или None; passive — список dict(n, Rs_ohm, Q, detune_hz); current_a — ток
-    пучка I0 [А]; nb — число сгустков (равномерно; по умолчанию h); phi1 — фаза основной ВЧ [рад] (None — баланс)."""
+    пучка I0 [А]; nb — число сгустков (равномерно; по умолчанию h); phi1 — фаза основной ВЧ [рад] (None — баланс);
+    particle — частица (None — электрон)."""
 
     def __init__(self, E_mev, U0_mev, alphac, circumference, h, V1_mv, sigma_delta, active=None, passive=(),
-                 current_a=0.0, nb=None, phi1=None):
+                 current_a=0.0, nb=None, phi1=None, particle=None):
         self.E, self.U0, self.alphac, self.C, self.h = float(E_mev), float(U0_mev), float(alphac), float(circumference), float(h)
         self.V1, self.sd = float(V1_mv), float(sigma_delta)
-        from .energy import gamma, beta2E                    # E_mev — опорный p0c (как ядро)
-        g = gamma(self.E)
-        self.Eb = beta2E(self.E)                             # β²E — вместо «E» при δ = Δp/p
+        from .energy import gamma, beta2E, beta              # E_mev — опорный p0c (как ядро)
+        from . import particles as _pt
+        p = _pt.get(particle)
+        self.particle = p
+        pe = None if p.is_electron else p                    # электрон — прежняя арифметика
+        g = gamma(self.E, pe)
+        self.Eb = beta2E(self.E, pe)                         # β²E — вместо «E» при δ = Δp/p
         self.eta = self.alphac - 1.0 / (g * g)
-        self.T0 = self.C / C_LIGHT
+        self.q = 1.0 if pe is None else abs(p.charge)        # энергия от резонаторов: |q|·V
+        self.sgn = 1.0 if self.eta > 0 else -1.0             # ниже перехода потенциал перевёрнут
+        self.Etrk = self.E if pe is None else self.Eb        # знаменатель δ-удара в продольном трекинге
+        self.T0 = self.C / C_LIGHT if pe is None else self.C / (beta(self.E, pe) * C_LIGHT)
         self.frf = self.h / self.T0
         self.w = 2 * math.pi * self.frf
         self.active = dict(active) if active else None
@@ -69,7 +83,11 @@ class DoubleRF:
         self.I0 = float(current_a)
         self.nb = int(nb or round(self.h))
         self.phi1_fixed = phi1
-        self.phi1 = phi1 if phi1 is not None else math.pi - math.asin(self.U0 / self.V1)
+        self.phi1 = phi1 if phi1 is not None else self._phis(self.U0 / (self.q * self.V1))
+
+    def _phis(self, s):
+        """Синхронная фаза основной ВЧ по sin φ = s: выше перехода π − asin s, ниже — asin s."""
+        return math.pi - math.asin(s) if self.eta > 0 else math.asin(s)
 
     # ---- напряжения
     def v_main(self, t, phi1=None):
@@ -148,7 +166,8 @@ class DoubleRF:
 
     def _profile(self, t, V, kT):
         dt = t[1] - t[0]
-        Phi = -np.concatenate([[0.0], np.cumsum(0.5 * (V[1:] + V[:-1]) - self.U0) * dt]) / self.Eb
+        Phi = -np.concatenate([[0.0], np.cumsum(0.5 * self.q * (V[1:] + V[:-1]) - self.U0) * dt]) / self.Eb
+        Phi = self.sgn * Phi                                   # ниже перехода — перевёрнутый (×1 у η > 0)
         Phi -= Phi[np.argmin(np.abs(t))]
         m, _ = self._bucket_mask(t, Phi)
         w = np.where(m, np.exp(-(Phi - Phi[m].min()) / kT), 0.0)
@@ -204,8 +223,8 @@ class DoubleRF:
                 rho = rho_new
                 if self.phi1_fixed is None:                           # баланс энергии: синхронная частица у t ≈ 0
                     Vp, _ = self.v_passive(t, rho)
-                    need = self.U0 - float(np.sum(rho * (Vp + self.v_active(t))) * dt)
-                    phi_new = math.pi - math.asin(max(-1.0, min(1.0, need / self.V1)))
+                    need = self.U0 - self.q * float(np.sum(rho * (Vp + self.v_active(t))) * dt)
+                    phi_new = self._phis(max(-1.0, min(1.0, need / (self.q * self.V1))))
                     dphi = abs(phi_new - self.phi1)
                     self.phi1 = phi_new
                 else:
@@ -227,17 +246,18 @@ class DoubleRF:
         Trf = 1.0 / self.frf
         t = np.linspace(-span * Trf, span * Trf, int(n_grid))
         dt = t[1] - t[0]
-        kT = self.eta * self.T0 * self.sd ** 2
-        cos1 = math.cos(math.pi - math.asin(self.U0 / self.V1))
-        nus = math.sqrt(self.h * self.eta * self.V1 * abs(cos1) / (2 * math.pi * self.Eb))
-        sig0 = self.eta * self.T0 * self.sd / (2 * math.pi * nus)
+        aeta = abs(self.eta)                                   # η > 0 — прежнее значение бит в бит
+        kT = aeta * self.T0 * self.sd ** 2
+        cos1 = math.cos(self._phis(self.U0 / (self.q * self.V1)))
+        nus = math.sqrt(self.h * aeta * self.q * self.V1 * abs(cos1) / (2 * math.pi * self.Eb))
+        sig0 = aeta * self.T0 * self.sd / (2 * math.pi * nus)
         rho = np.exp(-0.5 * (t / sig0) ** 2); rho /= np.sum(rho) * dt
         Vp = np.zeros_like(t); info = []
         it, ok = 0, False
         d_prev, relax_min = float("inf"), 1e-3
         if self.passive and self.I0:                           # пассивные: корень по формфакторам + продолжение по току
             if self.phi1_fixed is None:
-                self.phi1 = math.pi - math.asin(self.U0 / self.V1)
+                self.phi1 = self._phis(self.U0 / (self.q * self.V1))
             r0, _ = self._profile(t, self.v_main(t) + self.v_active(t), kT)
             rho, it, ok = self._solve_passive(t, kT, r0, verbose=verbose)
             Vp, info = self.v_passive(t, rho)
@@ -246,9 +266,9 @@ class DoubleRF:
             max_iter = 0                                        # итерация ниже не нужна
         for it in range(it + 1, it + max_iter + 1):
             Vp, info = self.v_passive(t, rho)
-            if self.phi1_fixed is None:                        # баланс энергии: ⟨V⟩ = U0 у синхронного сгустка
-                need = self.U0 - float(np.sum(rho * (Vp + self.v_active(t))) * dt)
-                self.phi1 = math.pi - math.asin(max(-1.0, min(1.0, need / self.V1)))
+            if self.phi1_fixed is None:                        # баланс энергии: ⟨|q|V⟩ = U0 у синхронного сгустка
+                need = self.U0 - self.q * float(np.sum(rho * (Vp + self.v_active(t))) * dt)
+                self.phi1 = self._phis(max(-1.0, min(1.0, need / (self.q * self.V1))))
             V = self.v_main(t) + self.v_active(t) + Vp
             new, Phi = self._profile(t, V, kT)
             d = float(np.max(np.abs(new - rho)) / np.max(new))
@@ -273,7 +293,7 @@ class DoubleRF:
         # полувысота ямы: сепаратриса — ниже из двух максимумов Φ по сторонам от минимума
         mk, Phi_sep = self._bucket_mask(t, Phi)
         j = int(np.argmin(np.where(mk, Phi, np.inf)))
-        dacc = math.sqrt(max(0.0, 2.0 * (Phi_sep - Phi[j]) / (self.eta * self.T0)))
+        dacc = math.sqrt(max(0.0, 2.0 * (Phi_sep - Phi[j]) / (aeta * self.T0)))
         edge = bool(mk[0] or mk[-1])
         return dict(t=t, rho=rho, V=V, Phi=Phi, sigma_t=st, mean_t=m, fwhm=fwhm, sigma_eff_t=s_eff, n_peaks=n_peaks,
                     sigma_t0=sig0, nus0=nus,
@@ -286,7 +306,9 @@ def synchrotron_tune(res, eta, T0, amplitudes):
     """ν_s(амплитуды) по потенциалу Φ(t) решения solve: частица с запаздыванием t_a = t_min + a при δ = 0 —
     энергия H = Φ(t_a); период T = ∮ dt/(η·T0·δ), δ(t) = √(2(H − Φ)/(η·T0)); ν_s = 1/T (в оборотах).
     Φ — кубический сплайн по сетке, точки поворота — корни Φ = H; интеграл — заменой t = середина + полуширина·sin θ
-    (снимает 1/√ у краёв). amplitudes — a [с]. NaN — за сепаратрисой."""
+    (снимает 1/√ у краёв). amplitudes — a [с]. NaN — за сепаратрисой. Ниже перехода (η < 0) Φ решения уже
+    перевёрнут (sgn η·Φ) — берётся |η|."""
+    eta = abs(eta)
     from scipy.interpolate import CubicSpline
     from scipy.optimize import brentq
     t, Phi = np.asarray(res["t"]), np.asarray(res["Phi"])
@@ -334,9 +356,11 @@ def track_longitudinal(model, n_particles=200000, n_turns=20000, tau_delta_s=Non
         grid = np.linspace(-0.6 * Trf, 0.6 * Trf, 4801)
     dt = grid[1] - grid[0]
     edges = np.concatenate([grid - 0.5 * dt, [grid[-1] + 0.5 * dt]])
-    cos1 = math.cos(math.pi - math.asin(model.U0 / model.V1))
-    nus = math.sqrt(model.h * model.eta * model.V1 * abs(cos1) / (2 * math.pi * model.E))
-    sig0 = model.eta * model.T0 * model.sd / (2 * math.pi * nus)
+    q = getattr(model, "q", 1.0)
+    Etrk = getattr(model, "Etrk", model.E)                   # у электрона — E (прежнее), у прочих — β²E
+    cos1 = math.cos(model._phis(model.U0 / (q * model.V1)))
+    nus = math.sqrt(model.h * abs(model.eta) * q * model.V1 * abs(cos1) / (2 * math.pi * Etrk))
+    sig0 = abs(model.eta) * model.T0 * model.sd / (2 * math.pi * nus)
     t = rng.normal(0.0, sig0, n_particles) if t_init is None else np.array(t_init, float)
     d = rng.normal(0.0, model.sd, n_particles)
     a = 2 * model.T0 / tau_delta_s
@@ -349,13 +373,13 @@ def track_longitudinal(model, n_particles=200000, n_turns=20000, tau_delta_s=Non
             rho = h / (n_particles * dt)
             Vp_grid, _ = model.v_passive(grid, rho)
             if model.phi1_fixed is None:
-                need = model.U0 - float(np.sum(rho * (Vp_grid + model.v_active(grid))) * dt)
-                model.phi1 = math.pi - math.asin(max(-1.0, min(1.0, need / model.V1)))
+                need = model.U0 - q * float(np.sum(rho * (Vp_grid + model.v_active(grid))) * dt)
+                model.phi1 = model._phis(max(-1.0, min(1.0, need / (q * model.V1))))
             Vp = np.interp(t, grid, Vp_grid)
         else:
             Vp = 0.0
         V = model.v_main(t) + model.v_active(t) + Vp
-        d += (V - model.U0) / model.E - a * d + b * rng.standard_normal(n_particles)
+        d += (q * V - model.U0) / Etrk - a * d + b * rng.standard_normal(n_particles)
         t += model.eta * model.T0 * d
         if n >= n_turns - n_avg:
             h, _ = np.histogram(t, bins=edges); acc += h; n_acc += 1

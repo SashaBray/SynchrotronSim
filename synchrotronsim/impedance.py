@@ -33,6 +33,11 @@
   cb_tune_shifts_wake: жёсткие точечные сгустки, M равных через T_b = T0/M, мода μ:
       Δν_μ = −(κ/4π)·Σ_{k≥1} W⊥(kT_b)·e^{−2πi·k(μ + ν)/M},  κ = q·β/(E/e);   рост 1/τ = −2π·Im Δν_μ / T0.
   cb_tune_shifts_impedance — то же через Σ_p Z⊥(ω_p), ω_p = (pM + μ + ν)·ω0 (Пуассон): Δν_μ = (jκ/(4πT_b))·ΣZ⊥.
+
+ЧАСТИЦА. Формулы выше записаны для e (|q| = 1, β = 1, «E/e»). У частицы заряда q и скорости β: δ = |q|·ΔV/(β²E),
+поперечный удар |q|·Q·x·W⊥/(β²E/e) (Q — модуль заряда сгустка) ⇒ везде E → β²E/|q| (κ = |q|·Q·β_f/(β²E/e));
+η со знаком (ниже перехода < 0). boussard_threshold, haissinski, tmci_threshold принимают beta= и charge=
+(по умолчанию 1 — электронная арифметика бит в бит).
 """
 from __future__ import annotations
 
@@ -424,19 +429,23 @@ def wake_voltage(lam, dt, kernel, Q):
     return -Q * np.convolve(lam, kernel[:n])[:n] * dt
 
 
-def haissinski(tau, V_rf, U0, E, eta, T0, sigma_delta, Q, kernel, tol=1e-10, lam0=None, steps=None):
+def haissinski(tau, V_rf, U0, E, eta, T0, sigma_delta, Q, kernel, tol=1e-10, lam0=None, steps=None, beta=1.0,
+               charge=1.0):
     """Равновесие Хаиссински с продольным вейком: λ(τ) ∝ exp(∫₀^τ (V_rf + V_w[λ] − U0)dτ'/(η·T0·σδ²·E)).
     tau — равномерная сетка [с] (вейк — усреднённый по корзине `kernel` той же dt); V_rf(τ) [В]; U0, E [эВ/В];
-    η > 0 над критической. Решение — Ньютон–Крылов по ln λ с продолжением по заряду (steps ступеней от нуля);
+    η > 0 над критической (ниже — η < 0, V_rf на подъёме); частица: beta, charge — λ ∝ exp(∫(|q|(V_rf + V_w) − U0)dτ'/
+    (η·T0·σδ²·β²E)). Решение — Ньютон–Крылов по ln λ с продолжением по заряду (steps ступеней от нуля);
     существование равновесия НЕ означает его устойчивость (выше порога микроволновой трекинг уходит от него).
     Возврат (λ, V_w, info)."""
     from scipy.optimize import newton_krylov
     dt = tau[1] - tau[0]
-    c = 1.0 / (eta * T0 * sigma_delta ** 2 * E)
+    c = 1.0 / (eta * T0 * sigma_delta ** 2 * E) if (beta == 1.0 and charge == 1.0) else \
+        1.0 / (eta * T0 * sigma_delta ** 2 * beta * beta * E)
+    qa = abs(float(charge))
     i0 = int(np.argmin(np.abs(tau)))
 
     def logdens(Vw):
-        f = (V_rf + Vw - U0) * c
+        f = (V_rf + Vw - U0) * c if qa == 1.0 else (qa * (V_rf + Vw) - U0) * c
         F = np.concatenate([[0.0], np.cumsum(0.5 * (f[1:] + f[:-1]) * dt)])
         F = F - F[i0]
         F = F - F.max()
@@ -470,11 +479,23 @@ def moments(tau, lam):
     return m, s
 
 
-def boussard_threshold(Z_over_n, eta, E, sigma_delta, sigma_t, T0):
-    """Порог микроволновой по Буссару (Кейл–Шнелл для сгустка): I_peak ≤ 2π|η|(E/e)σδ²/|Z/n|, I_peak = Q/(√(2π)σ_t);
-    возврат — ток сгустка I_b = Q/T0 [А]. Оценка порядка (множитель ~1–3, см. обзор)."""
-    Ipk = 2 * math.pi * abs(eta) * E * sigma_delta ** 2 / abs(Z_over_n)
+def boussard_threshold(Z_over_n, eta, E, sigma_delta, sigma_t, T0, beta=1.0, charge=1.0):
+    """Порог микроволновой по Буссару (Кейл–Шнелл для сгустка): I_peak ≤ 2π|η|(β²E/(|q|e))σδ²/|Z/n|,
+    I_peak = Q/(√(2π)σ_t); возврат — ток сгустка I_b = Q/T0 [А]. Оценка порядка (множитель ~1–3, см. обзор).
+    beta, charge — скорость и заряд частицы (E — полная энергия, эВ; η со знаком — порог по |η|)."""
+    Ee = E if (beta == 1.0 and charge == 1.0) else beta * beta * E / abs(charge)
+    Ipk = 2 * math.pi * abs(eta) * Ee * sigma_delta ** 2 / abs(Z_over_n)
     Q = Ipk * math.sqrt(2 * math.pi) * sigma_t
+    return Q / T0
+
+
+def tmci_threshold(kick_factor_w, beta_func, nu_s, E, T0, beta=1.0, charge=1.0, factor=1.0):
+    """Оценка порога TMCI (поперечная связь мод 0 и −1, короткий сгусток, широкополосный импеданс): сдвиг моды 0
+    Δν = −|q|·Q·β_f·k⊥/(4π·β²E/e) (kick_factor; E — полная энергия, эВ) достигает factor·ν_s ⇒
+    Q_th = factor·4π·ν_s·(β²E/e)/(|q|·β_f·k⊥); возврат — ток сгустка Q_th/T0 [А]. kick_factor_w — k⊥ [В/Кл/м],
+    beta_func — β-функция в месте импеданса (или средняя). Оценка порядка (у трекинга — множитель ~1–2)."""
+    Ee = E if (beta == 1.0 and charge == 1.0) else beta * beta * E / abs(charge)
+    Q = factor * 4 * math.pi * abs(nu_s) * Ee / (abs(beta_func) * abs(kick_factor_w))
     return Q / T0
 
 

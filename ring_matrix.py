@@ -191,8 +191,48 @@ def _with_kick(CR, m):
     return C, R
 
 
-def element_matrix(m):
+def matter_momentum(m, particle=None, design_mev=None):
+    """Средняя потеря импульса в веществе (Element::body_matter без шума) — функция P1(P0) от P0 = 1 + δ на входе, или
+    None (вещества нет). Как ядро: matter_dedx > 0 (МэВ/м, ионизационная, любая частица) — ΔE = dedx·t, направление
+    прежнее, P1 = √((√(p0c²P0² + m²) − ΔE)² − m²)/p0c; иначе экспонента тормозного p → p·e^{−t/X0} — только у e±
+    (у прочих ядро требует matter_dedx или matter_decay = 0 — здесь ValueError). Возврат (вид, параметр):
+    ("exp", f) — P1 = f·P0; ("dedx", (ΔE, p0c, m)) — по формуле выше."""
+    pr = getattr(m, "params", None) or {}
+    dedx = float(pr.get("matter_dedx", 0.0) or 0.0) if getattr(m, "kind", "matter") == "matter" else 0.0
+    if dedx > 0.0:
+        from synchrotronsim import particles as _pt
+        p = _pt.get(particle)
+        if not design_mev:
+            raise ValueError("вещество с matter_dedx: нужна опорная энергия кольца (design_mev)")
+        th = float(pr.get("matter_t", -1.0))
+        thick = th if th >= 0 else float(getattr(m, "Leff", 0.0) or 0.0)
+        return "dedx", (dedx * thick, float(design_mev), p.mass_mev)
+    f = float(getattr(m, "matter_f", 1.0))
+    if f == 1.0:
+        return None
+    if particle is not None:
+        from synchrotronsim import particles as _pt
+        if _pt.get(particle).mass_mev != _pt.M_E_MEV:
+            raise ValueError("вещество: экспонента тормозного излучения e^{−t/X0} — только у e±; у прочих частиц "
+                             "задайте matter_dedx (ионизационная, МэВ/м) или matter_decay = 0 (как ядро)")
+    return "exp", f
+
+
+def _dedx_P1(dE, pc, mass, P0=1.0):
+    """P1(P0) ионизационной потери и производная dP1/dP0 = (E1/E0)·(P0/P1) (E — полные энергии)."""
+    E0 = math.sqrt((pc * P0) ** 2 + mass * mass)
+    E1 = E0 - dE
+    if not (E1 > mass):
+        raise ValueError("вещество: частица остановилась (dE/dx·t ≥ кинетической)")
+    P1 = math.sqrt(E1 * E1 - mass * mass) / pc
+    return P1, (E1 / E0) * (P0 / P1)
+
+
+def element_matrix(m, particle=None, design_mev=None):
     """(C, R) элемента решётки SynchrotronSim по его физкоэффициентам.
+
+    particle — частица кольца (synchrotronsim.particles; None — электрон), design_mev — опорный p0c: нужны сепаратору
+    (поле q·E, масса) и веществу (ионизационная потеря matter_dedx; экспонента — только e±).
 
     ТОЛЬКО секторный режим ядра (SS_SECTOR=1). В боксовой модели грани изгиба ⊥ оси ящика, опорная орбита
     входит в них под углом θ/2, и телу соответствует другая матрица — здесь она не реализована. Ядро в секторном режиме:
@@ -233,17 +273,29 @@ def element_matrix(m):
     if getattr(m, "esep", None) is not None:            # сепаратор: опорная частица отклоняется — C; R — якобиан
         import lens_field as lf
         Ex, Ey, E0 = m.esep
-        fz = lambda z: np.array(lf.esep_track(list(z), Ex, Ey, L, E0), float)
+        if particle is None:
+            fz = lambda z: np.array(lf.esep_track(list(z), Ex, Ey, L, E0), float)
+        else:                                           # частица кольца: масса и заряд (как Element::body_esep)
+            from synchrotronsim import particles as _pt
+            p_ = _pt.get(particle)
+            fz = lambda z: np.array(lf.esep_track(list(z), Ex, Ey, L, E0, mass_mev=p_.mass_mev, charge=p_.charge),
+                                    float)
         C0 = fz(np.zeros(6))
         R, h = np.eye(6), 1e-7
         for k in (0, 1, 2, 3, 5):
             e = np.zeros(6); e[k] = h
             R[:, k] = (-fz(2 * e) + 8 * fz(e) - 8 * fz(-e) + fz(-2 * e)) / (12 * h)
         return _with_kick((C0, R), m)
-    f = float(getattr(m, "matter_f", 1.0))
-    if f != 1.0:                                        # вещество: дрейф, затем p → f·p (рассеяние — шум, не оптика)
+    mat_ = matter_momentum(m, particle, design_mev)
+    if mat_ is not None and mat_[0] == "exp":           # вещество: дрейф, затем p → f·p (рассеяние — шум, не оптика)
+        f = mat_[1]
         S = np.diag([1.0, f, 1.0, f, 1.0, f])
         C2 = C.copy(); C2[5] = f - 1.0
+        return _with_kick((C2, S @ drift(L)), m)
+    if mat_ is not None:                                # ионизационная: P1(P0), px, py ×P1/P0 (направление прежнее)
+        P1, dP = _dedx_P1(*mat_[1])
+        S = np.diag([1.0, P1, 1.0, P1, 1.0, dP])
+        C2 = C.copy(); C2[5] = P1 - 1.0
         return _with_kick((C2, S @ drift(L)), m)
     hk = float(getattr(m, "hkick", 0.0) or 0.0); vk = float(getattr(m, "vkick", 0.0) or 0.0)
     ks = float(getattr(m, "ks", 0.0) or 0.0)
@@ -354,6 +406,14 @@ def _finish(ring):
     return fin if fin is not None else ring.plane
 
 
+def _particle_kw(ring):
+    """Частица и опорный p0c кольца для element_matrix (электрон — пусто: прежний путь бит в бит)."""
+    from synchrotronsim import particles as _pt
+    p = _pt.of_ring(ring)
+    return dict(design_mev=getattr(ring, "design_mev", None),
+                particle=None if (p.is_electron and p.charge == -1.0) else p)
+
+
 def line_matrices(ring):
     """Матрицы от точки наблюдения до выхода каждого магнита и за оборот. Строки — в опорной рамке (проектный
     крен магнита m.row_tilt снимается, как у строк трекинга). Возврат dict: C, R (n_mag+1, …), one_turn_C,
@@ -362,9 +422,10 @@ def line_matrices(ring):
     accC = np.zeros(6); accR = np.eye(6)
     Cs = np.empty((len(mags) + 1, 6)); Rs = np.empty((len(mags) + 1, 6, 6))
     prev = ring.plane
+    pk = _particle_kw(ring)
     for j, m in enumerate(mags):
         accC, accR = compose((accC, accR), junction_matrix(prev, m))
-        accC, accR = compose((accC, accR), element_matrix(m))
+        accC, accR = compose((accC, accR), element_matrix(m, **pk))
         Cs[j] = accC; Rs[j] = accR
         psi = float(getattr(m, "row_tilt", 0.0) or 0.0)
         if psi:
@@ -384,8 +445,8 @@ def line_matrices(ring):
 # ============================================================================ интегралы излучения
 C_LIGHT = 299792458.0
 MC2_MEV = 0.51099895069
-C_GAMMA = 8.846273435551005e-5      # 4π·r_e/3/(m c²)³, м/ГэВ³ — потеря энергии
-C_Q = 3.8319402812e-13              # 55/(32√3)·ħ/(m c), м — квантовое возбуждение
+C_GAMMA = 8.846273435551005e-5      # 4π·r_e/3/(m c²)³, м/ГэВ³ — потеря энергии (электрон; частица — lg.c_gamma)
+C_Q = 3.8319402812e-13              # 55/(32√3)·ħ/(m c), м — квантовое возбуждение (электрон; частица — lg.c_q)
 
 
 def radiation_integrals(ring, nodes=8):
@@ -415,13 +476,25 @@ def radiation_integrals(ring, nodes=8):
     из 24 изгибов по 15° Jx = 1,006 здесь и 0,076 у ядра. Правка ядра — излучение клина грани (elegant: CSBEND
     с EDGE_ORDER и изл. в краевом поле) — не сделана.
 
+    ЧАСТИЦА кольца (ring.particle; нет — электрон, числа прежние бит в бит): классический радиус r = q²·r_e·m_e/m и
+    ƛ = ħ/mc ⇒ Cγ = 4πr/(3(mc²)³) = C_GAMMA·q²(m_e/m)⁴, Cq = 55/(32√3)·ƛ = C_Q·m_e/m; γ = E/m (E — полная энергия).
+    Как ядро (matrix_core.h setRadiation): у не-электрона потеря точная, U0 = Cγ·E⁴·β0³·I2/(2π) (Лармор за время
+    пролёта; формула elegant — при β = 1), декремент δ = Δp/p за оборот U0/(β0²E), T0 = C/(β0c) ⇒
+    τ = 2·β0²E·T0/(J·U0); квантовая накачка в ядре — без β0 ⇒ εx, σδ² ×1/β0; Js = 2 + D + 1/γ² (ВЧ отдаёт энергию,
+    импульс U0/v(δ) — член 1/γ², см. ниже). При β0 → 1 — обычные формулы. ОГОВОРКА: у ядра (как elegant) потеря
+    Δp/p0 ∝ (1+δ)²; точная ∝ γ²(δ) дала бы в Js 2β² вместо 2 — разница 2/γ², существенна лишь при γ ~ 1, где СИ
+    пренебрежимо.
+    Удар ВЧ — |q|·V; η = αc − 1/γ², синхронная фаза по знаку η (ниже перехода — острая).
+
     Возврат dict: I1…I5 (I4, I5 — горизонталь), I4y, I5y, U0 (МэВ), Jx/Jy/Js, taux/tauy/taudelta (с),
-    ex0, ey0 (м·рад; ey0 — от вертикальных изгибов), Sdelta0, alphac, coupled_bends; при rf=dict(volt_mv, harmonic) —
+    ex0, ey0 (м·рад; ey0 — от вертикальных изгибов), Sdelta0, alphac, coupled_bends, particle, gamma_t (1/√αc);
+    при rf=dict(volt_mv, harmonic) —
     ещё eta = αc − 1/γ², Qs, phi_s (°, по знаку η — как longitudinal.bucket) и Sz0 (м). Открытая линия — ValueError."""
     if ra.is_line(ring):                                # равновесие — свойство замкнутого кольца, у линии его нет
         raise ValueError("radiation_integrals: открытая линия — периодических функций Твисса и равновесного пучка нет; "
                          "интегралы излучения считаются только для кольца")
     mags = ring.mags
+    pk = _particle_kw(ring)
     u_n, w_n = np.polynomial.legendre.leggauss(nodes)
     accC = np.zeros(6); accR = np.eye(6)
     prev = ring.plane
@@ -443,7 +516,7 @@ def radiation_integrals(ring, nodes=8):
                 wn.append(0.5 * ww * L); hn.append(h); kn.append(m.k1); pn.append(psi)
             if m.kEdge1:                                # −η·h·k_края на входной грани (k = tg(E)·h)
                 Re.append(accR if Q is None else Q @ accR); fe.append(h * m.kEdge1); pe.append(psi)
-        accC, accR = compose((accC, accR), element_matrix(m))
+        accC, accR = compose((accC, accR), element_matrix(m, **pk))
         if L > 0 and getattr(m, "nonzero", False) and th and m.kEdge2:
             Re.append(accR if Q is None else Q @ accR); fe.append((-th / L) * m.kEdge2); pe.append(psi)
         prev = m
@@ -484,28 +557,52 @@ def radiation_integrals(ring, nodes=8):
         i5y = float(np.sum(w * np.abs(h) ** 3 * Hy))
         coupled = bool(np.any(np.abs(np.sin(2.0 * psi_n)) > 1e-9))
     from synchrotronsim import energy as en             # design_mev — p0c (как ядро)
-    E_tot = en.total_energy(ring.design_mev)
+    from synchrotronsim import longitudinal as lg
+    pp = pk["particle"]                                 # None — электрон (прежняя арифметика)
+    E_tot = en.total_energy(ring.design_mev, pp)
     E_gev = E_tot / 1e3
-    gamma = en.gamma(ring.design_mev)
-    u0 = C_GAMMA * E_gev ** 4 * I[1] / (2 * math.pi) * 1e3          # МэВ
+    gamma = en.gamma(ring.design_mev, pp)
+    if pp is None:
+        u0 = C_GAMMA * E_gev ** 4 * I[1] / (2 * math.pi) * 1e3      # МэВ
+        cq, Ed, t0, bq = C_Q, E_tot, ring.circumference / C_LIGHT, 1.0
+    else:                                               # частица: Cγ ∝ q²/m⁴ и β0³ (точная потеря, как ядро)
+        b0 = en.beta(ring.design_mev, pp)
+        u0 = lg.c_gamma(pp) * b0 ** 3 * E_gev ** 4 * I[1] / (2 * math.pi) * 1e3
+        cq, Ed, t0, bq = lg.c_q(pp), b0 * b0 * E_tot, ring.circumference / (b0 * C_LIGHT), b0
     jx = 1.0 - I[3] / I[1]; jy = 1.0 - i4y / I[1]; js = 2.0 + (I[3] + i4y) / I[1]
-    if coupled:                                         # раздельные плоскости связанной машины не определены
+    if pp is not None:
+        # ВЧ возвращает энергию U0, импульс — U0/v(δ): прибавка Δp/p0 ∝ 1/β(δ) убывает с δ (d ln β/dδ = 1/γ²) —
+        # продольный декремент ещё L0/γ² за оборот (L0 = U0/(β²E)) ⇒ Js = 2 + D + 1/γ² (так трекает ядро; Робинсон
+        # Jx + Jy + Js = 4 + 1/γ²). У электрона член 1/γ² ~ 1e-8 опущен (прежние числа бит в бит).
+        js += 1.0 / (gamma * gamma)
+    if coupled:                                        # раздельные плоскости связанной машины не определены
         nan = float("nan")
         I[3], I[4] = I[3] + i4y, nan                    # I4 — сумма (для Js), I5 — нет
         i4y = i5y = jx = jy = nan
-    t0 = ring.circumference / C_LIGHT
     out = dict(zip(("I1", "I2", "I3", "I4", "I5"), I))
     out.update(I4y=i4y, I5y=i5y, coupled_bends=coupled)
-    out.update(U0=u0, Jx=jx, Jy=jy, Jdelta=js,
-               taux=2 * E_tot * t0 / (jx * u0), tauy=2 * E_tot * t0 / (jy * u0),
-               taudelta=2 * E_tot * t0 / (js * u0),
-               ex0=C_Q * gamma ** 2 * I[4] / (jx * I[1]),
-               ey0=C_Q * gamma ** 2 * i5y / (jy * I[1]),
-               Sdelta0=math.sqrt(C_Q * gamma ** 2 * I[2] / (js * I[1])),
-               alphac=I[0] / ring.circumference)
+    if pp is None:                                      # электрон — прежние выражения (бит в бит)
+        out.update(U0=u0, Jx=jx, Jy=jy, Jdelta=js,
+                   taux=2 * E_tot * t0 / (jx * u0), tauy=2 * E_tot * t0 / (jy * u0),
+                   taudelta=2 * E_tot * t0 / (js * u0),
+                   ex0=C_Q * gamma ** 2 * I[4] / (jx * I[1]),
+                   ey0=C_Q * gamma ** 2 * i5y / (jy * I[1]),
+                   Sdelta0=math.sqrt(C_Q * gamma ** 2 * I[2] / (js * I[1])),
+                   alphac=I[0] / ring.circumference)
+    else:
+        out.update(U0=u0, Jx=jx, Jy=jy, Jdelta=js,
+                   taux=2 * Ed * t0 / (jx * u0), tauy=2 * Ed * t0 / (jy * u0), taudelta=2 * Ed * t0 / (js * u0),
+                   ex0=cq * gamma ** 2 * I[4] / (jx * I[1] * bq),
+                   ey0=cq * gamma ** 2 * i5y / (jy * I[1] * bq),
+                   Sdelta0=math.sqrt(cq * gamma ** 2 * I[2] / (js * I[1] * bq)),
+                   alphac=I[0] / ring.circumference)
+    from synchrotronsim import particles as _pt
+    out.update(particle=_pt.of_ring(ring).name, gamma_t=float(en.gamma_t(out["alphac"])))
     rf = getattr(ring, "rf", None)
     if rf:
         volt = float(rf["volt_mv"]); harm = float(rf["harmonic"])
+        if pp is not None:
+            volt *= abs(pp.charge)                                  # удар резонатора по частице — |q|·V, МэВ
         if not (volt > u0 > 0 and harm > 0):                        # ВЧ не покрывает потери (или её нет):
             out.update(Qs=float("nan"), phi_s=float("nan"), Sz0=float("nan"), rf_below_U0=True)
             return out                                              #   синхронной фазы и сепаратрисы нет
@@ -515,7 +612,7 @@ def radiation_integrals(ring, nodes=8):
             return out
         # синхронная фаза — по знаку η, как longitudinal.bucket: выше перехода тупая, ниже — острая
         phi_s = math.pi - math.asin(u0 / volt) if eta > 0 else math.asin(u0 / volt)
-        qs = math.sqrt(harm * abs(eta) * volt * abs(math.cos(phi_s)) / (2 * math.pi * en.beta2E(ring.design_mev)))
+        qs = math.sqrt(harm * abs(eta) * volt * abs(math.cos(phi_s)) / (2 * math.pi * en.beta2E(ring.design_mev, pp)))
         out.update(Qs=qs, phi_s=math.degrees(phi_s), eta=eta,
                    Sz0=abs(eta) * ring.circumference * out["Sdelta0"] / (2 * math.pi * qs))
     return out
@@ -564,7 +661,8 @@ def main():
     else:
         lm = line_matrices(ring)
         el = ra.element_matrices(ring)                  # из трекинга (конечное число срезов)
-        an = [compose(junction_matrix(ring.plane if j == 0 else ring.mags[j - 1], m), element_matrix(m))[1]
+        an = [compose(junction_matrix(ring.plane if j == 0 else ring.mags[j - 1], m),
+                      element_matrix(m, **_particle_kw(ring)))[1]
               for j, m in enumerate(ring.mags)]
         d = np.array([np.max(np.abs(a_ - e[:6, :6])) for a_, e in zip(an, el)])
         print(f"матрицы элементов: медиана |Δ| {np.median(d):.2e}, максимум {d.max():.2e} "

@@ -40,6 +40,11 @@ inline double qp() {
 constexpr double MC2_MEV       = 0.51099895069;              // энергия покоя электрона, МэВ
 constexpr double R_E           = 2.8179403262e-15;           // классический радиус электрона, м
 constexpr double RAD_K         = 2.0 / 3.0 * R_E;            // rad_coef = (2/3)·r_e·γ³/ρ²
+// ЧАСТИЦА пучка: масса m (МэВ) и заряд q (в e, со знаком; электрон −1). Классический радиус r = q²·r_e·m_e/m,
+// приведённая комптоновская длина ∝ 1/m ⇒ коэффициенты СИ: классический ×q²·m_e/m, квантовый ×|q|·m_e/m (γ = E/m).
+// Нормированные силы магнитов (k = qB/p) — уже для своей частицы; заряд входит в поле сепаратора, удар ВЧ (|q|·V)
+// и рассеяние в веществе (|q|). Электрон — по умолчанию; его арифметика бит в бит прежняя.
+inline bool isElectronMass(double m) { return m == MC2_MEV; }
 // квантовое возбуждение: isr_coef = ISR_K·γ^2.5/|ρ|^1.5 — дословно matrix_tracker._ISR_K
 const double ISR_K = R_E * std::sqrt(55.0 / (24.0 * std::sqrt(3.0)) * 137.0359895);
 constexpr double YOSHIDA_BETA  = 1.25992104989487316477;     // 2^(1/3) — расщепление Йошиды 4-го порядка
@@ -191,6 +196,10 @@ struct Element {
     double matter_X0 = 0, matter_t = -1.0, scat_x = 0, scat_xp = 0, scat_y = 0, scat_yp = 0, scat_dp = 0;
     bool   matter_decay = true, matter_scatter = true;
     double design_mev_ = 0.0;
+    double pmass_ = MC2_MEV, pcharge_ = -1.0;             // частица пучка (масса МэВ, заряд в e) — ставит make/ring
+    //   matter_dedx — средняя потеря энергии, МэВ на метр толщины (ионизационная, Бете; для адронов и мюонов, у
+    //   которых тормозное излучение p → p·e^{−t/X0} неприменимо); > 0 — вместо экспоненты у любой частицы
+    double matter_dedx = 0.0;
     //   электростатический сепаратор (вид esep; MAD-X ELSEPARATOR): es_Ex, es_Ey — поле, МВ/м, в рамке элемента
     //   (наклон — креном элемента). Точное решение: p⊥ = p⊥0 + qE·t, p_s = const (цепная линия), края жёсткие
     //   (потенциал φ = −E·r: на входе меняется только p_s, у выхода энергия возвращается — δ прежний).
@@ -226,7 +235,7 @@ struct Element {
     static Element make(const std::string& kind, double Leff, double B, double G, double Gv,
                         double S, double O, double edge1, double edge2, int nsl,
                         double design_mev, bool sr, int order = 4, bool isr = false, int nsl_box = 40,
-                        double lf1 = 0.0, double lf2 = 0.0) {
+                        double lf1 = 0.0, double lf2 = 0.0, double mass_mev = MC2_MEV, double charge = -1.0) {
         // nsl < 1: циклы срезов не выполнялись бы — тело молча превращалось в «только края» с нулевым путём
         if (nsl < 1) throw std::runtime_error("элемент «" + kind + "»: число срезов сектор/кик-тела (nsl) должно быть ≥ 1");
         // силы на единицу длины у элемента нулевой длины не действуют (кик-тело — только при Leff > 0): молча не теряем
@@ -239,6 +248,7 @@ struct Element {
         double QP = qp();
         e.k1 = QP * g; e.k1v = QP * gv; e.k2 = QP * s; e.k3 = QP * o;
         e.lf1 = lf1; e.lf2 = lf2;
+        e.pmass_ = mass_mev; e.pcharge_ = charge;
         e.setBend(QP * b * Leff, edge1, edge2, design_mev, sr, isr);
         return e;
     }
@@ -289,10 +299,12 @@ struct Element {
             else if (key == "scat_y") scat_y = v;
             else if (key == "scat_yp") scat_yp = v;
             else if (key == "scat_dp") scat_dp = v;
+            else if (key == "matter_dedx") matter_dedx = v;
             else throw std::runtime_error("параметр вещества: неизвестный ключ «" + key + "» (matter_X0, matter_t, "
-                                          "matter_decay, matter_scatter, scat_x, scat_xp, scat_y, scat_yp, scat_dp)");
+                                          "matter_decay, matter_dedx, matter_scatter, scat_x, scat_xp, scat_y, scat_yp, "
+                                          "scat_dp)");
             matter_on = matter_X0 != 0.0 || scat_x != 0.0 || scat_xp != 0.0 || scat_y != 0.0 || scat_yp != 0.0
-                        || scat_dp != 0.0;
+                        || scat_dp != 0.0 || matter_dedx != 0.0;
             return;
         }
         if (key.rfind("bb6_", 0) == 0) {
@@ -394,6 +406,10 @@ struct Element {
             if (matter_X0 < 0.0) throw std::runtime_error("вещество: радиационная длина matter_X0 ≥ 0 (0 — нет вещества)");
             if (scat_x < 0 || scat_xp < 0 || scat_y < 0 || scat_yp < 0 || scat_dp < 0)
                 throw std::runtime_error("случайные удары: СКО scat_* ≥ 0");
+            if (matter_dedx < 0.0) throw std::runtime_error("вещество: matter_dedx ≥ 0 (МэВ/м)");
+            if (matter_X0 > 0.0 && matter_decay && matter_dedx == 0.0 && !isElectronMass(pmass_))
+                throw std::runtime_error("вещество: потеря p·e^{−t/X0} (тормозное) — только у e±; для этой частицы "
+                                         "задайте matter_dedx (ионизационная, МэВ/м) или matter_decay = 0");
         }
     }
     void initMatrix() {
@@ -462,9 +478,18 @@ struct Element {
     void setRadiation(double design_mev, bool sr, bool isr) {
         rad_coef = 0.0; isr_coef = 0.0; design_mev_ = design_mev;
         if (sector && sr) {                                          // распределённое СИ (классическое)
-            double gamma = std::sqrt(design_mev * design_mev + MC2_MEV * MC2_MEV) / MC2_MEV;   // design — p0c
+            const double m = pmass_;
+            double gamma = std::sqrt(design_mev * design_mev + m * m) / m;   // design — p0c
             rad_coef = RAD_K * gamma * gamma * gamma / (rho0 * rho0);
             if (isr) isr_coef = ISR_K * pow_2p5(gamma) / pow_1p5(std::fabs(rho0));
+            if (!(isElectronMass(m) && std::fabs(pcharge_) == 1.0)) {       // не электрон: r ∝ q²/m, ƛ ∝ 1/m
+                const double rm = MC2_MEV / m;
+                // потеря импульса Δp/p = −rad_coef·L (формула elegant, выведена при β = 1) даёт ΔE ∝ β²γ⁴; точная
+                // (Лармор за время пролёта L/βc) — β³γ⁴ ⇒ ×β0 (у электрона β0 ≈ 1 − 1/2γ², формула прежняя)
+                const double b0 = design_mev / std::sqrt(design_mev * design_mev + m * m);
+                rad_coef *= pcharge_ * pcharge_ * rm * b0;
+                isr_coef *= std::fabs(pcharge_) * rm;
+            }
         }
     }
 
@@ -807,8 +832,13 @@ public:
         if (rng) {
             const double P = 1.0 + p.delta;
             if (tx > 0.0 && matter_scatter) {
-                const double pc = design_mev_ * P, beta = pc / std::sqrt(pc * pc + MC2_MEV * MC2_MEV);
-                const double th = 13.6 / (beta * pc) * std::sqrt(tx) * (1.0 + 0.038 * std::log(tx / (beta * beta)));
+                const double pc = design_mev_ * P, beta = pc / std::sqrt(pc * pc + pmass_ * pmass_);
+                double th = 13.6 / (beta * pc) * std::sqrt(tx) * (1.0 + 0.038 * std::log(tx / (beta * beta)));
+                if (std::fabs(pcharge_) != 1.0) {                      // PDG: ×|z|, логарифм от x·z²/(X0·β²)
+                    const double z2 = pcharge_ * pcharge_;
+                    th = 13.6 / (beta * pc) * std::fabs(pcharge_) * std::sqrt(tx)
+                         * (1.0 + 0.038 * std::log(tx * z2 / (beta * beta)));
+                }
                 const double r12 = 1.0 / std::sqrt(12.0);
                 double z1 = (*rng)(), z2 = (*rng)(), z3 = (*rng)(), z4 = (*rng)();
                 p.x += Leff * th * (z1 * r12 + 0.5 * z2);
@@ -822,20 +852,27 @@ public:
             if (scat_yp != 0.0) p.py += P * scat_yp * (*rng)();
             if (scat_dp != 0.0) p.delta += scat_dp * (*rng)();
         }
-        if (tx > 0.0 && matter_decay) {                    // p → p·e^{−t/X0}: направление прежнее
+        if (matter_dedx > 0.0) {                           // средняя ионизационная потеря ΔE = dE/dx·t: направление прежнее
+            const double P0 = 1.0 + p.delta, pc = design_mev_ * P0;
+            const double E1 = std::sqrt(pc * pc + pmass_ * pmass_) - matter_dedx * thick;
+            if (!(E1 > pmass_)) throw ParticleLost("вещество: частица остановилась (dE/dx·t ≥ кинетической)");
+            const double f = std::sqrt(E1 * E1 - pmass_ * pmass_) / pc;
+            p.px *= f; p.py *= f; p.delta = P0 * f - 1.0;
+        } else if (tx > 0.0 && matter_decay) {             // p → p·e^{−t/X0}: направление прежнее
             const double f = std::exp(-tx);
             p.px *= f; p.py *= f; p.delta = (1.0 + p.delta) * f - 1.0;
         }
         return p;
     }
 
-    // Сепаратор: κ⃗ = q·E⃗/(p0c) (q = −1, электрон), m̂ = mc²/(p0c); вдоль κ⃗: a(s) = A·sh(w0 + κs/p_s), sh w0 = a0/A,
+    // Сепаратор: κ⃗ = q·E⃗/(p0c) (q — заряд частицы в e; электрон −1), m̂ = mc²/(p0c); вдоль κ⃗: a(s) = A·sh(w0 + κs/p_s), sh w0 = a0/A,
     // A² = m̂² + p_s² + b², b — импульс поперёк κ⃗; смещение вдоль (ê − ê0)/κ, поперёк b·s/p_s; cΔt = (a − a0)/κ;
     // часы ядра t — путь/β ⇒ t += β(δ)·cΔt (δ у выхода прежний). κ → 0 — ровно дрейф ядра.
     State body_esep(const State& st) const {
-        const double kx = -es_Ex / design_mev_, ky = -es_Ey / design_mev_;
+        const double kx = pcharge_ == -1.0 ? -es_Ex / design_mev_ : pcharge_ * es_Ex / design_mev_;
+        const double ky = pcharge_ == -1.0 ? -es_Ey / design_mev_ : pcharge_ * es_Ey / design_mev_;
         const double kap = std::hypot(kx, ky);
-        const double ux = kx / kap, uy = ky / kap, m = MC2_MEV / design_mev_;
+        const double ux = kx / kap, uy = ky / kap, m = pmass_ / design_mev_;
         const double P = 1.0 + st.delta, etot = std::sqrt(P * P + m * m);
         const double e_in = etot + kx * st.x + ky * st.y;           // кинетическая у точки входа
         const double pt2 = st.px * st.px + st.py * st.py;

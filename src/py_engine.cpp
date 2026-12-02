@@ -15,6 +15,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/tuple.h>
@@ -215,7 +216,7 @@ struct Ring {
         R.requests = rq; R.cfg = cfg; R.threads = th; R.rfmod = std::move(rm);
         R.updateRf();
         for (auto& m : R.mags) m.phys.edge_order = R.cfg.edge_order;   // порядок граней (cfg) — поверх снимка
-        R.refreshRadiation();                                          // опорная энергия (cfg) — поверх снимка
+        R.refreshRadiation();                                          // опорная энергия и частица (cfg) — поверх снимка
         R.kmaps = km;                                                  // кик-карты переживают откат
         for (auto& kv : R.kmaps)
             if (kv.first >= 0 && kv.first < (int)R.mags.size()) R.mags[kv.first].phys.kmap = kv.second;
@@ -411,6 +412,12 @@ struct Ring {
     double energy() {
         std::lock_guard<std::mutex> g(mu); return R.cfg.design_mev;
     }
+    void set_particle(double mass_mev, double charge) {
+        std::lock_guard<std::mutex> g(mu); R.setParticle(mass_mev, charge);
+    }
+    std::pair<double, double> particle() {
+        std::lock_guard<std::mutex> g(mu); return {R.cfg.mass_mev, R.cfg.charge};
+    }
     void set_rf_harm(double n, double volt_mv, double phase_deg) {
         std::lock_guard<std::mutex> g(mu); R.setRfHarm(n, volt_mv, phase_deg);
     }
@@ -572,6 +579,9 @@ NB_MODULE(_engine, m) {
         .def("set_energy", &Ring::set_energy, "mev"_a,
              "опорная энергия на ходу (подъём энергии): СИ изгибов, удар ВЧ, β часов; переживает RESET")
         .def("energy", &Ring::energy, "текущая опорная энергия, МэВ")
+        .def("set_particle", &Ring::set_particle, "mass_mev"_a, "charge"_a,
+             "частица пучка: масса, МэВ, и заряд в e со знаком (электрон 0.51099895069, −1); переживает RESET")
+        .def("particle", &Ring::particle, "(масса, МэВ; заряд, e) частицы пучка")
         .def("set_rf_harm", &Ring::set_rf_harm, "n"_a, "volt_mv"_a, "phase_deg"_a,
              "гармонический резонатор: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — снять")
         .def("set_rf_mod", &Ring::set_rf_mod, "phase"_a, "amp"_a,
