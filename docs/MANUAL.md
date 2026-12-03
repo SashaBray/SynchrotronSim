@@ -473,7 +473,7 @@ lat.set_undulator_gaps(ring, 12.0)                 # всем 12 мм
 lat.set_undulator_gaps(ring, {"U05": 8.0, "U19": 6.5})   # отдельным (остальные не меняются)
 ```
 
-- **Манифест** (`lt.read_placements`) — CSV с разделителем «;»: `name;type;straight;offset_m;gap_mm;on`. Здесь
+- **Манифест** (`lt.read_placements`, запись — `lt.write_placements(path, placements, header=[…])`) — CSV с разделителем «;»: `name;type;straight;offset_m;gap_mm;on`. Здесь
   `straight` — id промежутка из `straights()`, `offset_m` — сдвиг центра устройства от входа промежутка по ходу
   пучка в метрах (или `center`), `gap_mm` — зазор (пусто — опорный), `on` — 1 или 0. Десятичная запятая и точка
   обе годятся. Вместо файла можно передать список словарей с ключами `name, type, straight, offset, gap, on`.

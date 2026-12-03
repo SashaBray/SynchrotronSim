@@ -606,6 +606,25 @@ def read_placements(path: str) -> List[dict]:
     return out
 
 
+def write_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
+    """Манифест ондуляторов в CSV (обратное read_placements): name;type;straight;offset_m;gap_mm;on, разделитель «;»,
+    десятичная запятая (открывается в Excel; read_placements читает и запятую, и точку). header — строки-комментарии
+    в начало файла («# …»). Возврат пути."""
+    num = lambda v: repr(float(v)).replace(".", ",")
+    lines = [h if h.startswith("#") else "# " + h for h in header]
+    lines.append("name;type;straight;offset_m;gap_mm;on")
+    for p in placements:
+        off = p.get("offset", "center")
+        gap = p.get("gap")
+        lines.append(";".join([str(p["name"]), str(p["type"]), str(p["straight"]),
+                               "center" if off == "center" else num(off),
+                               "" if gap is None else num(gap), "1" if p.get("on", True) else "0"]))
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
 def set_undulator_gaps(ring, gaps, names: Optional[Sequence[str]] = None) -> Dict[str, float]:
     """Зазоры ондуляторов кольца, мм (ручки undulator.und_NN.gap ядра; und_NN — порядок вдоль кольца).
     gaps — число (всем), список (по порядку вдоль кольца) или словарь {ондулятор: зазор} (ключ — und_NN или имя из

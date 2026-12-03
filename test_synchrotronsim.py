@@ -15817,6 +15817,13 @@ class TestUndulatorPlacement(unittest.TestCase):
             rows = lt.read_placements(p)
         self.assertEqual(rows[0], dict(name="U1", type="CPMU18", straight="S02", offset=1.25, gap=7.5, on=True))
         self.assertEqual(rows[1]["offset"], "center"); self.assertIsNone(rows[1]["gap"]); self.assertFalse(rows[1]["on"])
+        with tempfile.TemporaryDirectory() as d:                   # запись ↔ чтение
+            p = lt.write_placements(os.path.join(d, "x", "m.csv"), rows, header=["СИЛА-26, проба"])
+            self.assertEqual(lt.read_placements(p), rows)
+            with open(p, encoding="utf-8") as fh:
+                txt = fh.read()
+        self.assertTrue(txt.startswith("# СИЛА-26, проба\n"))
+        self.assertIn("U1;CPMU18;S02;1,25;7,5;1", txt)
 
 
 if __name__ == "__main__":
