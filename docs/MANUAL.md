@@ -455,6 +455,38 @@ E) — ОБЩИЕ на процесс; `Undulator(…, set_model=True)` став
 возвращает CPMU18 СИЛА. В одной машине — один тип ондулятора. Экраны — геометрия undulators/build_screens.py (экран
 смотрит на источник). Тест — `TestBuilderUndulatorScreens`.
 
+**Ондуляторы отдельно от решётки: тип, промежутки, манифест, зазоры.** Основная решётка хранится без ондуляторов,
+устройство — своим файлом, места установки и зазоры — манифестом; кольцо с ондуляторами собирается перед расчётом.
+
+```python
+cpmu = lt.UndulatorType("CPMU18", period=0.018, n_periods=30, B0_ref=1.1, gap_ref=5.0)  # м, шт., Т, мм
+cpmu.to_lte("workspace/lte/cpmu18.lte")            # файл устройства: полюса при опорном поле + параметры типа
+cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")
+
+base = lt.from_lte("workspace/lte/sila26.lte", energy_mev=6000.0)
+for d in base.straights():                         # пустые промежутки (дрейфы подряд ≥ 1 м): S01, S02…
+    print(d["id"], d["s_start"], d["length"], d["left"], d["right"])
+lat = base.with_undulators("placements.csv", cpmu) # новая решётка; base не меняется
+ring = ring_of(lat.machine())
+lat.set_undulator_gaps(ring)                       # зазоры из манифеста
+lat.set_undulator_gaps(ring, 12.0)                 # всем 12 мм
+lat.set_undulator_gaps(ring, {"U05": 8.0, "U19": 6.5})   # отдельным (остальные не меняются)
+```
+
+- **Манифест** (`lt.read_placements`) — CSV с разделителем «;»: `name;type;straight;offset_m;gap_mm;on`. Здесь
+  `straight` — id промежутка из `straights()`, `offset_m` — сдвиг центра устройства от входа промежутка по ходу
+  пучка в метрах (или `center`), `gap_mm` — зазор (пусто — опорный), `on` — 1 или 0. Десятичная запятая и точка
+  обе годятся. Вместо файла можно передать список словарей с ключами `name, type, straight, offset, gap, on`.
+- **Проверки.** Устройство обязано поместиться в промежуток, иначе ValueError с допустимым диапазоном центра. Один
+  промежуток — одно устройство. Промежуток через начало кольца (`wrap=True`) годится, только если устройство
+  целиком по одну сторону от s = 0.
+- **Зазор** не меняет геометрию полюсов: это множитель поля K(g)/K(gap_ref), ручка `undulator.und_NN.gap`. Номера
+  und_NN идут по порядку вдоль кольца; соответствие имён манифеста номерам — `lat.undulators`. Зазоры ставятся
+  транзитом ядра, `apply_perturb`/RESET их сбрасывают.
+- **Ограничения.** В машине один тип ондулятора: модель зазора общая на процесс. Зазоры — в рабочем диапазоне модели;
+  при масштабе поля около 1e-15 (зазор порядка 200 мм у CPMU18) ядро теряет точность (известная ошибка).
+- **Тест** — `TestUndulatorPlacement`.
+
 ### Паспорт любой машины и визуализация по ядру (`synchrotronsim.passport`, `synchrotronsim.viz`)
 
 ```python

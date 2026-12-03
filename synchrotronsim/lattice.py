@@ -440,11 +440,11 @@ def Undulator(period, n_periods, B0=None, K=None, energy_mev=6000.0, name="", n_
     ang, Lp, gap, _ = undulator_poles(period, n_periods, B0, energy_mev)
     M = len(ang)
     grp = name or "und"
-    els: List[Element] = [Drift(gap / 2.0)]
+    els: List[Element] = [Drift(gap / 2.0, "und_UDH")]           # полупромежуток на торце, промежуток между полюсами
     for i, a in enumerate(ang):
         dev = "und_UE0" if i == 0 else ("und_UE1" if i == M - 1 else ("und_UPP" if a > 0 else "und_UPM"))
         els.append(Element(dev, "dipole", Lp, angle=a, e1=a / 2.0, e2=a / 2.0, n_slices=n_slices, group=grp))
-        els.append(Drift(gap if i < M - 1 else gap / 2.0))
+        els.append(Drift(gap, "und_UDG") if i < M - 1 else Drift(gap / 2.0, "und_UDH"))
     if set_model:
         undulator_model(period=period, n_periods=n_periods, B0=float(B0), gap_mm=gap_mm, energy_mev=energy_mev)
     return els
@@ -478,6 +478,124 @@ def undulator_model(period=None, n_periods=None, B0=None, gap_mm=None, energy_me
             raise ValueError(f"undulator_model: нет параметра {k}")
         setattr(usr.P, k, v)
     return {k: getattr(usr.P, k) for k in usr._P_DEFAULTS}
+
+
+_UTYPE_TAG = "! UNDULATOR_TYPE"
+
+
+@dataclasses.dataclass
+class UndulatorType:
+    """Тип ондулятора — устройство, которое хранится ОТДЕЛЬНО от решётки и вставляется в её пустые промежутки
+    (Lattice.with_undulators). Полюса строятся при опорном поле B0_ref (зазор gap_ref) и энергии решётки, в которую
+    вставляются; зазор конкретного ондулятора — множитель поля его полюсов K(зазор)/K(gap_ref) (модель
+    undulator_sr: B0 ∝ exp(−π·g/λ_u)), ставится ручкой undulator.<id>.gap (set_undulator_gaps).
+    period — м, B0_ref — Т, gap_ref — мм."""
+    name: str
+    period: float
+    n_periods: int
+    B0_ref: float
+    gap_ref: float = 5.0
+
+    @property
+    def length(self) -> float:
+        """Длина устройства (полюса с промежутками), м."""
+        return float(self.period) * int(self.n_periods)
+
+    @property
+    def K_ref(self) -> float:
+        return 0.0934 * float(self.B0_ref) * float(self.period) * 1e3
+
+    def elements(self, energy_mev: float, group: str = "") -> List[Element]:
+        """Полюса и промежутки устройства при опорном поле; group — имя ондулятора (und_… — его id в машине)."""
+        return Undulator(self.period, self.n_periods, B0=self.B0_ref, energy_mev=energy_mev, name=group or self.name,
+                         gap_mm=self.gap_ref)
+
+    def to_lte(self, path: str, energy_mev: float = 6000.0) -> str:
+        """Файл устройства .lte: линия полюсов при опорном поле и энергии energy_mev (годна для elegant) и строка
+        параметров типа в шапке (по ней from_lte восстанавливает тип для любой энергии)."""
+        tag = (f"{_UTYPE_TAG} name={self.name} period={float(self.period)!r} n_periods={int(self.n_periods)} "
+               f"B0_ref={float(self.B0_ref)!r} gap_ref={float(self.gap_ref)!r}")
+        info = (f"! ондулятор {self.name}: λ_u = {self.period * 1e3:g} мм, N = {self.n_periods}, L = {self.length:g} м, "
+                f"B0 = {self.B0_ref:g} Т при зазоре {self.gap_ref:g} мм (K = {self.K_ref:.4g}); зазор — множитель "
+                f"поля полюсов K(g)/K({self.gap_ref:g} мм), в файл не входит")
+        lat = Lattice(self.name, self.elements(energy_mev), energy_mev=energy_mev, line=True)
+        return lat.to_lte(path, line=re.sub(r"[^A-Za-z0-9_]", "_", self.name).upper(), header=[tag, info])
+
+    @classmethod
+    def from_lte(cls, path: str) -> "UndulatorType":
+        """Тип ондулятора из файла устройства, записанного to_lte (строка UNDULATOR_TYPE шапки)."""
+        with io.open(path, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith(_UTYPE_TAG):
+                    kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_UTYPE_TAG):]))
+                    return cls(kv["name"], float(kv["period"]), int(kv["n_periods"]), float(kv["B0_ref"]),
+                               float(kv.get("gap_ref", 5.0)))
+        raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
+
+
+def read_placements(path: str) -> List[dict]:
+    """Манифест ондуляторов (CSV «;», десятичная запятая или точка; строки с «#» — комментарии):
+    name;type;straight;offset_m;gap_mm[;on]
+      name     — имя ондулятора (в машине ондуляторы нумеруются по порядку вдоль кольца: und_01, und_02…;
+                 Lattice.with_undulators хранит соответствие имя → номер);
+      type     — имя типа (UndulatorType.name);
+      straight — пустой промежуток решётки: id из Lattice.straights() (S01…);
+      offset_m — сдвиг центра устройства от входа промежутка по ходу пучка, м, или center;
+      gap_mm   — зазор, мм (пусто — опорный зазор типа);
+      on       — 1 установлен / 0 нет (по умолчанию 1)."""
+    import csv
+    with io.open(path, encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
+    if not rows:
+        return []
+    head = [h.strip().lower() for h in rows[0]]
+    need = ("name", "type", "straight", "offset_m")
+    miss = [h for h in need if h not in head]
+    if miss:
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;type;straight;offset_m;gap_mm[;on])")
+    out = []
+    for r in rows[1:]:
+        d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
+        num = lambda v: float(v.replace(",", "."))
+        out.append(dict(name=d["name"], type=d["type"], straight=d["straight"],
+                        offset=("center" if d["offset_m"].lower() in ("", "center", "центр") else num(d["offset_m"])),
+                        gap=(num(d["gap_mm"]) if d.get("gap_mm") else None),
+                        on=(d.get("on", "1") or "1").strip() not in ("0", "нет", "no", "false")))
+    return out
+
+
+def set_undulator_gaps(ring, gaps, names: Optional[Sequence[str]] = None) -> Dict[str, float]:
+    """Зазоры ондуляторов кольца, мм (ручки undulator.und_NN.gap ядра; und_NN — порядок вдоль кольца).
+    gaps — число (всем), список (по порядку вдоль кольца) или словарь {ондулятор: зазор} (ключ — und_NN или имя из
+    names: имена ондуляторов по порядку, их даёт Lattice.with_undulators — lat.set_undulator_gaps(ring, …)
+    подставляет сам; не названные не трогаются). Возврат {und_NN: зазор}. Ставятся транзитом ядра (как все
+    ручки): RESET/apply_perturb их сбросят."""
+    from .response import Index
+    from .knobs import knob
+    idx = Index(ring)
+    ids = [g for g, _ in idx.undulators()]
+    if not ids:
+        raise ValueError("в кольце нет ондуляторов")
+    alias = {g: g for g in ids}
+    if names is not None:
+        if len(names) != len(ids):
+            raise ValueError(f"имён ондуляторов {len(names)}, в кольце {len(ids)}")
+        alias.update({str(n): g for n, g in zip(names, ids)})
+    if isinstance(gaps, dict):
+        bad = [str(k) for k in gaps if str(k) not in alias]
+        if bad:
+            raise ValueError(f"нет ондуляторов {', '.join(bad)}; есть: {', '.join(names or ids)}")
+        want = {alias[str(k)]: float(v) for k, v in gaps.items()}
+    elif isinstance(gaps, (int, float)):
+        want = {g: float(gaps) for g in ids}
+    else:
+        gl = [float(v) for v in gaps]
+        if len(gl) != len(ids):
+            raise ValueError(f"зазоров {len(gl)}, ондуляторов {len(ids)}")
+        want = dict(zip(ids, gl))
+    for g, v in want.items():
+        knob(ring, f"undulator.{g}.gap", idx=idx).set(v)
+    return want
 
 
 @dataclasses.dataclass
@@ -1255,7 +1373,151 @@ class Lattice:
                 w.writerow(t["header"]); w.writerows(t["rows"])
         return tb
 
-    def to_lte(self, path: str, line: str = "RING") -> str:
+    def straights(self, min_length: float = 1.0) -> List[dict]:
+        """Пустые промежутки — подряд идущие дрейфы общей длиной ≥ min_length, м, по ходу пучка: id S01, S02…;
+        i_first/i_last — индексы крайних дрейфов в self.elements, s_start/s_end — края по пути, м, length, left/right —
+        соседние элементы (имена). У кольца промежуток через начало отсчёта (дрейфы в конце и в начале списка) —
+        один промежуток, последний по номеру (wrap=True): s_start — его вход в конце кольца, s_end — выход за s = 0."""
+        els = self.elements
+        n = len(els)
+        s_in, s = [], 0.0
+        for e in els:
+            s_in.append(s)
+            s += e.L
+        C = s
+        runs, i = [], 0
+        while i < n:
+            if els[i].kind == "drift":
+                j = i
+                while j + 1 < n and els[j + 1].kind == "drift":
+                    j += 1
+                runs.append((i, j))
+                i = j + 1
+            else:
+                i += 1
+        wrap = None
+        if len(runs) >= 2 and runs[0][0] == 0 and runs[-1][1] == n - 1 and not self.is_line():
+            wrap = (runs.pop(), runs.pop(0))                  # (в конце списка, в начале списка)
+        name = lambda k: els[k].name if 0 <= k < n else None
+        out = []
+        for a, b in runs:
+            L = sum(els[k].L for k in range(a, b + 1))
+            if L >= min_length:
+                out.append(dict(i_first=a, i_last=b, s_start=s_in[a], s_end=s_in[a] + L, length=L,
+                                left=name(a - 1), right=name(b + 1), wrap=False))
+        if wrap:
+            (a1, b1), (a2, b2) = wrap
+            L1 = sum(els[k].L for k in range(a1, b1 + 1))
+            L2 = sum(els[k].L for k in range(a2, b2 + 1))
+            if L1 + L2 >= min_length:
+                out.append(dict(i_first=a1, i_last=b2, s_start=s_in[a1], s_end=L2, length=L1 + L2,
+                                left=name(a1 - 1), right=name(b2 + 1), wrap=True, pieces=((a1, b1), (a2, b2))))
+        for k, d in enumerate(out, 1):
+            d["id"] = f"S{k:02d}"
+        return [{"id": d.pop("id"), **d} for d in out]
+
+    def with_undulators(self, placements, types, min_length: float = 1.0) -> "Lattice":
+        """Новая решётка с ондуляторами в пустых промежутках (сама решётка не меняется). placements — путь к
+        манифесту (read_placements) или список словарей {name, type, straight, offset, gap[, on]}: straight — id из
+        self.straights(min_length); offset — сдвиг ЦЕНТРА устройства от входа промежутка по ходу пучка, м, или
+        "center"; gap — зазор, мм (None — опорный). types — UndulatorType, их список или {имя: тип}. Устройство
+        обязано поместиться в промежуток (иначе ValueError); дрейфы промежутка заменяются двумя: до и после него.
+        Промежуток через начало кольца — только если устройство целиком по одну сторону от s = 0.
+        Результат: .undulators — [{name, id (und_NN — номер вдоль кольца), type, straight, offset, gap}],
+        .undulator_gaps — {имя: зазор}; зазоры ставятся в ядро — lat.set_undulator_gaps(ring) (по манифесту) или
+        lat.set_undulator_gaps(ring, {"U05": 8.0, …}). В машине — один тип ондулятора (модель зазора общая)."""
+        if isinstance(placements, (str, os.PathLike)):
+            placements = read_placements(str(placements))
+        if isinstance(types, UndulatorType):
+            types = [types]
+        if not isinstance(types, dict):
+            types = {t.name: t for t in types}
+        st = {d["id"]: d for d in self.straights(min_length)}
+        rows = [dict(p) for p in placements if p.get("on", True)]
+        used = {}
+        for p in rows:
+            if p["type"] not in types:
+                raise ValueError(f"{p['name']}: тип {p['type']!r} не задан (есть: {', '.join(types)})")
+            if p["straight"] not in st:
+                raise ValueError(f"{p['name']}: нет промежутка {p['straight']!r} (Lattice.straights(min_length="
+                                 f"{min_length}): {', '.join(st)})")
+            if p["straight"] in used:
+                raise ValueError(f"{p['name']}: промежуток {p['straight']} уже занят ({used[p['straight']]})")
+            used[p["straight"]] = p["name"]
+        kinds = {p["type"] for p in rows}
+        if len(kinds) > 1:
+            raise ValueError(f"в машине один тип ондулятора (модель зазора общая), а заданы: {', '.join(sorted(kinds))}")
+        names = [p["name"] for p in rows]
+        if len(set(names)) != len(names):
+            raise ValueError("имена ондуляторов в манифесте повторяются")
+        # замены: индекс первого дрейфа куска → (индекс последнего, новые элементы)
+        repl = {}
+        for p in rows:
+            t, d = types[p["type"]], st[p["straight"]]
+            Ld, Ls = t.length, d["length"]
+            c = Ls / 2.0 if p["offset"] == "center" else float(p["offset"])
+            a, b = c - Ld / 2.0, Ls - c - Ld / 2.0
+            tol = 1e-12 * max(1.0, Ls)
+            if a < -tol or b < -tol:
+                raise ValueError(f"{p['name']}: устройство {Ld:g} м с центром {c:g} м от входа не помещается в "
+                                 f"промежуток {p['straight']} длиной {Ls:g} м (центр — от {Ld / 2:g} до {Ls - Ld / 2:g} м)")
+            a, b = max(a, 0.0), max(b, 0.0)
+            dev = t.elements(self.energy_mev, group=p["name"])
+            if d["wrap"]:
+                (a1, b1), (a2, b2) = d["pieces"]
+                L1 = sum(self.elements[k].L for k in range(a1, b1 + 1))
+                if c + Ld / 2.0 <= L1 + tol:                  # целиком в конце кольца
+                    repl[a1] = (b1, self._split_drift(p["name"], a, L1 - a - Ld, dev))
+                elif c - Ld / 2.0 >= L1 - tol:                # целиком в начале кольца
+                    repl[a2] = (b2, self._split_drift(p["name"], c - Ld / 2.0 - L1, b, dev))
+                else:
+                    raise ValueError(f"{p['name']}: устройство пересекает начало кольца s = 0 (промежуток "
+                                     f"{p['straight']}) — сдвиньте его или начните кольцо в другом месте")
+            else:
+                repl[d["i_first"]] = (d["i_last"], self._split_drift(p["name"], a, b, dev))
+        new, old_to_new, k = [], {}, 0
+        while k < len(self.elements):
+            if k in repl:
+                last, part = repl[k]
+                new += part
+                k = last + 1
+            else:
+                old_to_new[k] = len(new)
+                new.append(self.elements[k])
+                k += 1
+        out = Lattice(self.name, new, energy_mev=self.energy_mev, rf=self.rf, superperiods=self.superperiods,
+                      report=self.report, line=self.line, particle=self._particle)
+        out.screens = list(self.screens)
+        out.aperture_rules = dict(self.aperture_rules)
+        out.girders = [(g, [old_to_new[i] for i in ks if i in old_to_new]) for g, ks in self.girders]
+        # номер вдоль кольца: порядок вставленных устройств по положению
+        pos = {}
+        for kk, e in enumerate(new):
+            if e.group and e.group in names and e.group not in pos:
+                pos[e.group] = kk
+        order = sorted(names, key=lambda nm: pos[nm])
+        by = {p["name"]: p for p in rows}
+        out.undulators = [dict(name=nm, id=f"und_{i:02d}", type=by[nm]["type"], straight=by[nm]["straight"],
+                               offset=by[nm]["offset"], gap=(by[nm]["gap"] if by[nm].get("gap") is not None
+                                                             else types[by[nm]["type"]].gap_ref))
+                          for i, nm in enumerate(order, 1)]
+        out.undulator_gaps = {u["name"]: u["gap"] for u in out.undulators}
+        return out
+
+    @staticmethod
+    def _split_drift(name, a, b, dev):
+        """Дрейф a + устройство + дрейф b (нулевые дрейфы не ставятся)."""
+        return ([Drift(a, f"{name}_DA")] if a > 0 else []) + list(dev) + ([Drift(b, f"{name}_DB")] if b > 0 else [])
+
+    def set_undulator_gaps(self, ring, gaps=None) -> Dict[str, float]:
+        """Зазоры ондуляторов этой решётки в кольце ring (собранном из неё): gaps — число (всем), список (по порядку
+        вдоль кольца), словарь {имя: зазор}; None — зазоры манифеста (self.undulator_gaps)."""
+        names = [u["name"] for u in getattr(self, "undulators", [])]
+        if not names:
+            raise ValueError("в решётке нет ондуляторов, вставленных with_undulators")
+        return set_undulator_gaps(ring, self.undulator_gaps if gaps is None else gaps, names=names)
+
+    def to_lte(self, path: str, line: str = "RING", header: Sequence[str] = ()) -> str:
         """Решётка → файл .lte elegant (обратное from_lte: from_lte(to_lte(lat)) даёт ту же решётку). Определения —
         по одному на различный элемент (одинаковые по параметрам — одно имя; разные с одним именем — имя_2, имя_3…),
         затем линия line плоским списком. Типы: DRIF, KQUAD, KSEXT, KOCT, MULT, CSBEND (грани, градиенты, фриндж
@@ -1362,6 +1624,7 @@ class Lattice:
                 f"! энергия, частица и ВЧ в формат .lte не входят — при чтении задайте их явно:",
                 f"!   synchrotronsim.lattice.from_lte(path, energy_mev={pc:g}, particle=\"{P.name}\""
                 + (f", rf={tuple(self.rf)})" if self.rf else ")")]
+        head += [h if h.startswith("!") else "! " + h for h in header]
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(head + defs + out) + "\n")

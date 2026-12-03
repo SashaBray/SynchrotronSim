@@ -15693,5 +15693,102 @@ class TestLatticeToLte(unittest.TestCase):
             lat.to_lte(os.path.join(d, "c.lte"))
 
 
+class TestUndulatorPlacement(unittest.TestCase):
+    """Ондуляторы отдельно от решётки: UndulatorType (файл устройства .lte с параметрами типа), Lattice.straights,
+    with_undulators по манифесту (промежуток, сдвиг центра от входа, зазор), зазоры ручками ядра."""
+
+    @staticmethod
+    def _base():
+        from synchrotronsim import lattice as lt
+        sup = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4),
+               lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4),
+               lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+        return lt.Lattice("ring", 8 * sup, energy_mev=3000.0)
+
+    def test_straights(self):
+        st = self._base().straights()
+        self.assertEqual(len(st), 8)                       # 7 внутренних по 3 м + 1 через начало кольца
+        self.assertEqual([d["id"] for d in st[:2]], ["S01", "S02"])
+        self.assertTrue(st[-1]["wrap"]); self.assertFalse(st[0]["wrap"])
+        for d in st:
+            self.assertAlmostEqual(d["length"], 3.0, places=12)
+
+    def test_type_file_roundtrip(self):
+        import tempfile
+        from synchrotronsim import lattice as lt
+        t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        with tempfile.TemporaryDirectory() as d:
+            p = t.to_lte(os.path.join(d, "cpmu18.lte"), energy_mev=3000.0)
+            self.assertEqual(lt.UndulatorType.from_lte(p), t)
+            dev = lt.from_lte(p, energy_mev=3000.0)
+        self.assertAlmostEqual(dev.length, t.length, places=12)
+        self.assertEqual(sum(e.kind == "dipole" for e in dev.elements), 60)
+
+    def test_insert_offset_and_gaps(self):
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.passport import ring_of
+        import ring_matrix as rm
+        base = self._base()
+        t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        pl = [dict(name="UA", type="CPMU18", straight="S03", offset=0.5, gap=5.0),
+              dict(name="UB", type="CPMU18", straight="S01", offset="center", gap=12.0),
+              dict(name="UC", type="CPMU18", straight="S05", offset=1.0, gap=8.0, on=False)]
+        lat = base.with_undulators(pl, t)
+        self.assertEqual(len(base.elements), 8 * 12)           # исходная решётка не меняется
+        self.assertAlmostEqual(lat.length, base.length, places=9)
+        self.assertEqual([u["name"] for u in lat.undulators], ["UB", "UA"])     # порядок вдоль кольца
+        self.assertEqual([u["id"] for u in lat.undulators], ["und_01", "und_02"])
+        st = {d["id"]: d for d in base.straights()}
+        s_in, s = {}, 0.0
+        for e in lat.elements:                                 # центр UA: 0,5 м от входа S03
+            if e.group == "UA" and "first" not in s_in:
+                s_in["first"] = s
+            if e.group == "UA":
+                s_in["last"] = s + e.L
+            s += e.L
+        hdh = lat.elements[[k for k, e in enumerate(lat.elements) if e.group == "UA"][0] - 1].L
+        self.assertAlmostEqual(0.5 * (s_in["first"] - hdh + s_in["last"] + hdh) - st["S03"]["s_start"], 0.5,
+                               places=9)
+        ring = ring_of(lat.machine())
+        nu5 = rm.twiss(ring)["nuy"]
+        got = lat.set_undulator_gaps(ring)                     # по манифесту: UB 12 мм, UA 5 мм
+        self.assertEqual(got, {"und_01": 12.0, "und_02": 5.0})
+        lat.set_undulator_gaps(ring, 40.0)                     # поле ×1e-3 — почти как без ондуляторов
+        nu0 = rm.twiss(ring_of(base.machine()))["nuy"]
+        self.assertAlmostEqual(rm.twiss(ring)["nuy"], nu0, delta=1e-7)
+        lat.set_undulator_gaps(ring, {"UA": 5.0, "UB": 5.0})
+        self.assertAlmostEqual(rm.twiss(ring)["nuy"], nu5, delta=1e-12)
+        self.assertGreater(nu5 - nu0, 1e-5)                    # вертикальная фокусировка ондуляторов
+        with self.assertRaises(ValueError):
+            lat.set_undulator_gaps(ring, {"UZ": 5.0})
+
+    def test_errors(self):
+        from synchrotronsim import lattice as lt
+        base, t = self._base(), lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        bad = [[dict(name="U", type="CPMU18", straight="S02", offset=0.2, gap=5.0)],          # не помещается
+               [dict(name="U", type="X", straight="S02", offset="center", gap=5.0)],          # нет типа
+               [dict(name="U", type="CPMU18", straight="S99", offset="center", gap=5.0)],     # нет промежутка
+               [dict(name="U", type="CPMU18", straight="S02", offset="center", gap=5.0),
+                dict(name="V", type="CPMU18", straight="S02", offset="center", gap=5.0)],     # занят
+               [dict(name="U", type="CPMU18", straight="S08", offset="center", gap=5.0)]]     # через s = 0
+        for pl in bad:
+            with self.assertRaises(ValueError):
+                base.with_undulators(pl, t)
+        ok = base.with_undulators([dict(name="U", type="CPMU18", straight="S08", offset=2.5, gap=5.0)], t)
+        self.assertEqual(len(ok.undulators), 1)                # в начальной части промежутка через s = 0
+
+    def test_manifest_file(self):
+        import tempfile
+        from synchrotronsim import lattice as lt
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.csv")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("name;type;straight;offset_m;gap_mm;on\n# комментарий\nU1;CPMU18;S02;1,25;7,5;1\n"
+                         "U2;CPMU18;S04;center;;0\n")
+            rows = lt.read_placements(p)
+        self.assertEqual(rows[0], dict(name="U1", type="CPMU18", straight="S02", offset=1.25, gap=7.5, on=True))
+        self.assertEqual(rows[1]["offset"], "center"); self.assertIsNone(rows[1]["gap"]); self.assertFalse(rows[1]["on"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
