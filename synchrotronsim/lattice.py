@@ -489,16 +489,35 @@ class UndulatorType:
     (Lattice.with_undulators). Полюса строятся при опорном поле B0_ref (зазор gap_ref) и энергии решётки, в которую
     вставляются; зазор конкретного ондулятора — множитель поля его полюсов K(зазор)/K(gap_ref) (модель
     undulator_sr: B0 ∝ exp(−π·g/λ_u)), ставится ручкой undulator.<id>.gap (set_undulator_gaps).
-    period — м, B0_ref — Т, gap_ref — мм."""
+    period — м, B0_ref — Т, gap_ref — мм.
+    poles — решётка устройства, заданная ЯВНО (список элементов: изгибы-полюса и дрейфы, углы — при опорном поле и
+    энергии energy_mev, МэВ/c); вставляется как есть. Не задана — полюса строятся моделью «жёсткий край» (Undulator).
+    Роли полюсов для инструментов (und_UE0 / und_UPP / und_UPM / und_UE1) ставятся по порядку и знаку угла, имена
+    элементов — любые. При вставке в решётку другой энергии углы и грани полюсов × energy_mev/E (поле то же)."""
     name: str
     period: float
     n_periods: int
     B0_ref: float
     gap_ref: float = 5.0
+    poles: Optional[List[Element]] = None
+    energy_mev: Optional[float] = None
+
+    def __post_init__(self):
+        if self.poles is not None:
+            self.poles = list(self.poles)
+            if self.energy_mev is None:
+                raise ValueError(f"{self.name}: для явной решётки ондулятора нужна energy_mev — при ней заданы углы")
+            bad = [e.name for e in self.poles if e.kind not in ("dipole", "drift")]
+            if bad:
+                raise ValueError(f"{self.name}: в решётке ондулятора только изгибы и дрейфы, а есть {', '.join(bad)}")
+            if sum(e.kind == "dipole" for e in self.poles) < 2:
+                raise ValueError(f"{self.name}: в решётке ондулятора меньше двух полюсов")
 
     @property
     def length(self) -> float:
         """Длина устройства (полюса с промежутками), м."""
+        if self.poles is not None:
+            return float(sum(e.L for e in self.poles))
         return float(self.period) * int(self.n_periods)
 
     @property
@@ -506,31 +525,54 @@ class UndulatorType:
         return 0.0934 * float(self.B0_ref) * float(self.period) * 1e3
 
     def elements(self, energy_mev: float, group: str = "") -> List[Element]:
-        """Полюса и промежутки устройства при опорном поле; group — имя ондулятора (und_… — его id в машине)."""
-        return Undulator(self.period, self.n_periods, B0=self.B0_ref, energy_mev=energy_mev, name=group or self.name,
-                         gap_mm=self.gap_ref)
+        """Полюса и промежутки устройства при опорном поле и энергии решётки energy_mev — новые объекты (свои у
+        каждого вставленного ондулятора); group — имя ондулятора. Ставит модель зазора (undulator_model) по типу."""
+        if self.poles is None:
+            return Undulator(self.period, self.n_periods, B0=self.B0_ref, energy_mev=energy_mev,
+                             name=group or self.name, gap_mm=self.gap_ref)
+        undulator_model(period=self.period, n_periods=self.n_periods, B0=float(self.B0_ref), gap_mm=self.gap_ref,
+                        energy_mev=energy_mev)
+        f = float(self.energy_mev) / float(energy_mev)
+        dip = [k for k, e in enumerate(self.poles) if e.kind == "dipole"]
+        out = []
+        for k, e in enumerate(self.poles):
+            if e.kind == "drift":
+                out.append(dataclasses.replace(e))
+                continue
+            a = e.angle * f
+            role = ("und_UE0" if k == dip[0] else "und_UE1" if k == dip[-1]
+                    else "und_UPP" if a > 0 else "und_UPM")
+            out.append(dataclasses.replace(e, angle=a, e1=e.e1 * f, e2=e.e2 * f, device=role,
+                                           group=group or self.name))
+        return out
 
-    def to_lte(self, path: str, energy_mev: float = 6000.0) -> str:
-        """Файл устройства .lte: линия полюсов при опорном поле и энергии energy_mev (годна для elegant) и строка
-        параметров типа в шапке (по ней from_lte восстанавливает тип для любой энергии)."""
+    def to_lte(self, path: str, energy_mev: Optional[float] = None) -> str:
+        """Файл устройства .lte: линия полюсов при опорном поле и энергии energy_mev (по умолчанию — энергия явной
+        решётки, иначе 6000 МэВ/c; годна для elegant) и строка параметров типа в шапке (from_lte)."""
+        E = float(energy_mev if energy_mev is not None else (self.energy_mev or 6000.0))
         tag = (f"{_UTYPE_TAG} name={self.name} period={float(self.period)!r} n_periods={int(self.n_periods)} "
-               f"B0_ref={float(self.B0_ref)!r} gap_ref={float(self.gap_ref)!r}")
+               f"B0_ref={float(self.B0_ref)!r} gap_ref={float(self.gap_ref)!r} energy_mev={E!r}")
         info = (f"! ондулятор {self.name}: λ_u = {self.period * 1e3:g} мм, N = {self.n_periods}, L = {self.length:g} м, "
                 f"B0 = {self.B0_ref:g} Т при зазоре {self.gap_ref:g} мм (K = {self.K_ref:.4g}); зазор — множитель "
                 f"поля полюсов K(g)/K({self.gap_ref:g} мм), в файл не входит")
-        lat = Lattice(self.name, self.elements(energy_mev), energy_mev=energy_mev, line=True)
+        lat = Lattice(self.name, self.elements(E), energy_mev=E, line=True)
         return lat.to_lte(path, line=re.sub(r"[^A-Za-z0-9_]", "_", self.name).upper(), header=[tag, info])
 
     @classmethod
     def from_lte(cls, path: str) -> "UndulatorType":
-        """Тип ондулятора из файла устройства, записанного to_lte (строка UNDULATOR_TYPE шапки)."""
+        """Тип ондулятора из файла устройства, записанного to_lte: параметры — из строки UNDULATOR_TYPE шапки,
+        решётка устройства (полюса и дрейфы) — из линии файла, как есть."""
         with io.open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
                 if ln.startswith(_UTYPE_TAG):
                     kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_UTYPE_TAG):]))
-                    return cls(kv["name"], float(kv["period"]), int(kv["n_periods"]), float(kv["B0_ref"]),
-                               float(kv.get("gap_ref", 5.0)))
-        raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
+                    break
+            else:
+                raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
+        E = float(kv.get("energy_mev", 6000.0))
+        dev = from_lte(path, energy_mev=E)
+        return cls(kv["name"], float(kv["period"]), int(kv["n_periods"]), float(kv["B0_ref"]),
+                   float(kv.get("gap_ref", 5.0)), poles=list(dev.elements), energy_mev=E)
 
 
 def read_placements(path: str) -> List[dict]:

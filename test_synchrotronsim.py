@@ -15719,10 +15719,39 @@ class TestUndulatorPlacement(unittest.TestCase):
         t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
         with tempfile.TemporaryDirectory() as d:
             p = t.to_lte(os.path.join(d, "cpmu18.lte"), energy_mev=3000.0)
-            self.assertEqual(lt.UndulatorType.from_lte(p), t)
+            t2 = lt.UndulatorType.from_lte(p)
             dev = lt.from_lte(p, energy_mev=3000.0)
+        self.assertEqual((t2.name, t2.period, t2.n_periods, t2.B0_ref, t2.gap_ref, t2.energy_mev),
+                         (t.name, t.period, t.n_periods, t.B0_ref, t.gap_ref, 3000.0))
         self.assertAlmostEqual(dev.length, t.length, places=12)
         self.assertEqual(sum(e.kind == "dipole" for e in dev.elements), 60)
+        F = lambda e: (e.kind, e.L, e.angle, e.e1, e.e2, e.n_slices, e.dev if e.kind == "dipole" else "")
+        for E in (3000.0, 6000.0):                        # решётка из файла ≡ модели, в т. ч. при другой энергии
+            self.assertEqual([F(e) for e in t2.elements(E, "X")], [F(e) for e in t.elements(E, "X")])
+
+    def test_explicit_poles(self):
+        """Решётка ондулятора, заданная явно (свои имена): роли полюсов по порядку и знаку, вставляется как есть."""
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.passport import ring_of
+        import ring_matrix as rm
+        gen = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        src = gen.elements(3000.0)
+        mine = [lt.Drift(e.L, "G") if e.kind == "drift" else
+                lt.Bend(f"P{k}", e.L, e.angle, e1=e.e1, e2=e.e2, n_slices=1) for k, e in enumerate(src)]
+        t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0, poles=mine, energy_mev=3000.0)
+        self.assertEqual([e.dev for e in t.elements(3000.0) if e.kind == "dipole"],
+                         [e.dev for e in src if e.kind == "dipole"])
+        pl = [dict(name="UA", type="CPMU18", straight="S03", offset=0.5, gap=7.0)]
+        nus = []
+        for tt in (gen, t):
+            lat = self._base().with_undulators(pl, tt)
+            r = ring_of(lat.machine()); lat.set_undulator_gaps(r)
+            nus.append(rm.twiss(r)["nuy"])
+        self.assertEqual(nus[0], nus[1])
+        with self.assertRaises(ValueError):
+            lt.UndulatorType("X", 0.018, 30, 1.1, poles=mine)              # нет энергии явной решётки
+        with self.assertRaises(ValueError):
+            lt.UndulatorType("X", 0.018, 30, 1.1, poles=mine + [lt.Quad("Q", 0.1, 1.0)], energy_mev=3000.0)
 
     def test_insert_offset_and_gaps(self):
         from synchrotronsim import lattice as lt
