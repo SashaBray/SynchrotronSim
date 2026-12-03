@@ -492,6 +492,28 @@ lat.set_undulator_gaps(ring, {"U05": 8.0, "U19": 6.5})   # отдельным (�
   при масштабе поля около 1e-15 (зазор порядка 200 мм у CPMU18) ядро теряет точность (известная ошибка).
 - **Тест** — `TestUndulatorPlacement`.
 
+**Манифест экранов.** Экраны задаются относительно источника и хранятся своим файлом, как ондуляторы.
+
+```python
+screens = [lt.Screen("SCR_U05", "U05", dist_m=20.0, width_mm=40, height_mm=20),              # по оси ондулятора
+           lt.Screen("SCR_SBM5", "SBM[5]", dist_m=15.0, mode="bend"),                         # пятый SBM по ходу пучка
+           lt.Screen("SCR_DL", "DL1A_5[5]", dist_m=15.0, mode="bend", extract_mrad=2.0),     # точка дуги 2 мрад от входа
+           lt.Screen("SCR_GEO", "U05", mode="global", gx=150.0, gy=-40.0, gz=0.0)]            # центр по геодезии, м
+lt.write_screens("workspace/lte/screens.csv", screens, header=["СИЛА-26: экраны"])
+lat_id.add_screens("workspace/lte/screens.csv")    # или список Screen
+```
+
+- **Формат** — тот же, что `undulators/screens.csv`: `screen_id;source;mode;dist_m;los_h_mrad;los_v_mrad;
+  tilt_h_mrad;tilt_v_mrad;roll_mrad;width_mm;height_mm;gx;gy;gz;extract_mrad`. Разделитель «;», десятичная запятая
+  или точка, пустое поле — значение по умолчанию.
+- **Источник.** Ондулятор — имя из манифеста (`U05`) или `und_NN`. Изгиб — `ИМЯ` (первое вхождение), `ИМЯ[k]`
+  (k-е по ходу пучка, с 1) или instance_id.
+- **Режимы.** `axis` — центр в dist_m вдоль оси от середины ондулятора. `bend` — центр в dist_m по касательной в
+  точке дуги `extract_mrad` от входа (пусто — середина дуги). `global` — центр (gx, gy, gz) в рамке решётки, экран
+  смотрит на середину ондулятора.
+- **Сохранение машины целиком** — `lat_id.save("…ssmachine")`: туда входят и ондуляторы, и экраны.
+- **Тест** — `TestScreenManifest`.
+
 ### Паспорт любой машины и визуализация по ядру (`synchrotronsim.passport`, `synchrotronsim.viz`)
 
 ```python

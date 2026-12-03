@@ -625,6 +625,57 @@ def write_placements(path: str, placements: Sequence[dict], header: Sequence[str
     return path
 
 
+_SCREEN_COLS = ("screen_id", "source", "mode", "dist_m", "los_h_mrad", "los_v_mrad", "tilt_h_mrad", "tilt_v_mrad",
+                "roll_mrad", "width_mm", "height_mm", "gx", "gy", "gz", "extract_mrad")
+
+
+def read_screens(path: str) -> List[Screen]:
+    """Манифест экранов (CSV «;», десятичная запятая или точка, «#» — комментарий; формат undulators/screens.csv):
+    screen_id;source;mode;dist_m;los_h_mrad;los_v_mrad;tilt_h_mrad;tilt_v_mrad;roll_mrad;width_mm;height_mm;gx;gy;gz;
+    extract_mrad. Обязательны screen_id, source, mode; пустые поля — по умолчанию (см. Screen)."""
+    import csv
+    with io.open(path, encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
+    if not rows:
+        return []
+    head = [h.strip().lower() for h in rows[0]]
+    miss = [h for h in ("screen_id", "source", "mode") if h not in head]
+    if miss:
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (формат: {';'.join(_SCREEN_COLS)})")
+    unknown = [h for h in head if h not in _SCREEN_COLS]
+    if unknown:
+        raise ValueError(f"{path}: неизвестные колонки {', '.join(unknown)}")
+    out = []
+    for r in rows[1:]:
+        d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
+        kw = {}
+        for h in _SCREEN_COLS[3:]:
+            if d.get(h):
+                kw[h] = float(d[h].replace(",", "."))
+        out.append(Screen(d["screen_id"], d["source"], mode=d["mode"].lower(), **kw))
+    return out
+
+
+def write_screens(path: str, screens: Sequence[Screen], header: Sequence[str] = ()) -> str:
+    """Манифест экранов в CSV (обратное read_screens; формат undulators/screens.csv, десятичная запятая).
+    header — строки-комментарии в начало файла. Возврат пути."""
+    num = lambda v: repr(float(v)).replace(".", ",")
+    lines = [h if h.startswith("#") else "# " + h for h in header]
+    lines.append(";".join(_SCREEN_COLS))
+    for s in screens:
+        vals = [s.name, s.source, s.mode,
+                "" if s.mode == "global" else num(s.dist_m),
+                num(s.los_h_mrad), num(s.los_v_mrad), num(s.tilt_h_mrad), num(s.tilt_v_mrad), num(s.roll_mrad),
+                num(s.width_mm), num(s.height_mm),
+                *("" if v is None else num(v) for v in (s.gx, s.gy, s.gz)),
+                "" if s.extract_mrad is None else num(s.extract_mrad)]
+        lines.append(";".join(vals))
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
 def set_undulator_gaps(ring, gaps, names: Optional[Sequence[str]] = None) -> Dict[str, float]:
     """Зазоры ондуляторов кольца, мм (ручки undulator.und_NN.gap ядра; und_NN — порядок вдоль кольца).
     gaps — число (всем), список (по порядку вдоль кольца) или словарь {ондулятор: зазор} (ключ — und_NN или имя из
@@ -661,13 +712,16 @@ def set_undulator_gaps(ring, gaps, names: Optional[Sequence[str]] = None) -> Dic
 
 @dataclasses.dataclass
 class Screen:
-    """Фотонный экран (не элемент трека — таблица screens): source — ондулятор (имя группы Undulator(name=…) или
-    und_NN) при mode="axis", либо имя/номер изгиба при mode="bend" (точка дуги под углом отбора extract_mrad от
-    входа; None — середина дуги). Центр — dist_m вдоль оси/касательной (± увод los_h/los_v), экран смотрит на
-    источник (± наклон tilt_h/tilt_v, крен roll). Как undulators/build_screens.py."""
+    """Фотонный экран (не элемент трека — таблица screens). Режимы:
+      axis   — source: ондулятор (имя из манифеста / группы Undulator(name=…) или und_NN); центр — dist_m вдоль его
+               оси от середины ондулятора (± увод линии визирования los_h/los_v);
+      bend   — source: изгиб — «ИМЯ» (первое вхождение), «ИМЯ[k]» (k-е по ходу пучка, с 1) или instance_id; точка
+               дуги под углом отбора extract_mrad от входа (None — середина), центр — dist_m по касательной;
+      global — source: ондулятор; центр — явно (gx, gy, gz), м, в рамке решётки (геодезия), dist_m не нужен.
+    Экран смотрит на источник (± наклон tilt_h/tilt_v, крен roll). Как undulators/build_screens.py."""
     name: str
     source: str
-    dist_m: float
+    dist_m: float = 0.0
     width_mm: float = 50.0
     height_mm: float = 50.0
     mode: str = "axis"
@@ -677,11 +731,17 @@ class Screen:
     tilt_h_mrad: float = 0.0
     tilt_v_mrad: float = 0.0
     roll_mrad: float = 0.0
+    gx: Optional[float] = None
+    gy: Optional[float] = None
+    gz: Optional[float] = None
 
     def __post_init__(self):
-        if self.mode not in ("axis", "bend"):
-            raise ValueError(f"экран {self.name}: mode axis | bend")
-        if not self.dist_m > 0:
+        if self.mode not in ("axis", "bend", "global"):
+            raise ValueError(f"экран {self.name}: mode axis | bend | global")
+        if self.mode == "global":
+            if None in (self.gx, self.gy, self.gz):
+                raise ValueError(f"экран {self.name}: mode=global — нужны gx, gy, gz (м)")
+        elif not self.dist_m > 0:
             raise ValueError(f"экран {self.name}: dist_m > 0")
 
 
@@ -830,9 +890,20 @@ class Lattice:
         """Добавить ондулятор (Undulator) при энергии решётки."""
         return self.extend(Undulator(period, n_periods, B0=B0, K=K, energy_mev=self.energy_mev, name=name, **kw))
 
-    def screen(self, name, source, dist_m, **kw) -> "Lattice":
-        """Фотонный экран (Screen) — в таблицу screens машины."""
+    def screen(self, name, source, dist_m=0.0, **kw) -> "Lattice":
+        """Фотонный экран (Screen) — в таблицу screens машины (dist_m не нужен при mode="global")."""
         self.screens.append(Screen(name, str(source), float(dist_m), **kw))
+        return self
+
+    def add_screens(self, screens) -> "Lattice":
+        """Экраны из манифеста: путь к CSV (read_screens) или список Screen. Имена не должны повторяться."""
+        if isinstance(screens, (str, os.PathLike)):
+            screens = read_screens(str(screens))
+        names = [s.name for s in self.screens] + [s.name for s in screens]
+        dup = sorted({n for n in names if names.count(n) > 1})
+        if dup:
+            raise ValueError(f"экраны с одинаковыми именами: {', '.join(dup)}")
+        self.screens.extend(screens)
         return self
 
     def add_girder(self, members, name: Optional[str] = None) -> "Lattice":
@@ -1255,21 +1326,36 @@ class Lattice:
         import numpy as np
         f = lambda v: repr(float(v))
         up = np.array([0.0, 0.0, 1.0])
-        if sc.mode == "axis":
+        dist = float(sc.dist_m)
+        if sc.mode in ("axis", "global"):
             g = next((g for g in groups if sc.source in (g["gid"], g["name"])), None)
             if g is None:
                 raise ValueError(f"экран {sc.name}: нет ондулятора {sc.source!r} (есть: "
                                  f"{', '.join(g['gid'] + '/' + g['name'] for g in groups) or 'нет'})")
             axis = g["axis"]; uhat = np.cross(up, axis) if g["vhat"][2] == 1.0 else g["uhat"]
             vup = up if g["vhat"][2] == 1.0 else g["vhat"]
-            d = _rotv(_rotv(axis, vup, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
-            C = g["pivot"] + sc.dist_m * d
+            if sc.mode == "global":                        # центр задан явно; экран смотрит на середину ондулятора
+                C = np.array([float(sc.gx), float(sc.gy), float(sc.gz)])
+                d = C - g["pivot"]
+                dist = float(np.linalg.norm(d))
+                if not dist > 0:
+                    raise ValueError(f"экран {sc.name}: центр совпадает с серединой ондулятора")
+                d = d / dist
+            else:
+                d = _rotv(_rotv(axis, vup, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
+                C = g["pivot"] + sc.dist_m * d
             src, skind, extract = g["gid"], "undulator", 0.0
         else:
+            src_s = str(sc.source).strip()
+            m_k = re.fullmatch(r"(.+?)\[(\d+)\]", src_s)
+            nm, kth = (m_k.group(1).strip(), int(m_k.group(2))) if m_k else (src_s, 1)
             ks = [k for k, e in enumerate(self.elements) if k in iid_of and e.kind == "dipole" and e.angle
-                  and (e.name == sc.source or str(iid_of[k]) == str(sc.source))]
+                  and (e.name == nm or (not m_k and str(iid_of[k]) == nm))]
             if not ks:
-                raise ValueError(f"экран {sc.name}: нет изгиба {sc.source!r} (имя элемента или instance_id)")
+                raise ValueError(f"экран {sc.name}: нет изгиба {sc.source!r} (ИМЯ, ИМЯ[k] или instance_id)")
+            if not 1 <= kth <= len(ks):
+                raise ValueError(f"экран {sc.name}: изгиб {nm} встречается {len(ks)} раз, а запрошен [{kth}]")
+            ks = ks[kth - 1:]
             ps = geo[ks[0]]
             xc, yc, yaw, L, ang = float(ps.center[0]), float(ps.center[1]), ps.yaw, ps.L, ps.angle
             th0 = -ang                                     # знак изгиба ядра (θ0 < 0 при изгибе влево)
@@ -1296,7 +1382,7 @@ class Lattice:
         n = _rotv(_rotv(n0, vs, sc.tilt_h_mrad * 1e-3), us, sc.tilt_v_mrad * 1e-3)
         us, vs = _screen_frame(n, sc.roll_mrad * 1e-3)
         return [lid, sc.name, src, skind, *(f(x) for x in C), *(f(x) for x in n), *(f(x) for x in us),
-                *(f(x) for x in vs), f(sc.width_mm), f(sc.height_mm), sc.mode, f(sc.dist_m), f(extract),
+                *(f(x) for x in vs), f(sc.width_mm), f(sc.height_mm), sc.mode, f(dist), f(extract),
                 f(sc.los_h_mrad), f(sc.los_v_mrad), f(sc.tilt_h_mrad), f(sc.tilt_v_mrad), f(sc.roll_mrad)]
 
     def is_line(self) -> bool:
@@ -1948,7 +2034,8 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                        extract_mrad=float(sc.extract) * 1e3 if sc.mode == "bend" else None,
                        los_h_mrad=float(sc.los_h) * 1e3, los_v_mrad=float(sc.los_v) * 1e3,
                        tilt_h_mrad=float(sc.tilt_h) * 1e3, tilt_v_mrad=float(sc.tilt_v) * 1e3,
-                       roll_mrad=float(sc.roll) * 1e3)
+                       roll_mrad=float(sc.roll) * 1e3,
+                       **(dict(zip(("gx", "gy", "gz"), (float(c) for c in sc.center))) if sc.mode == "global" else {}))
         for what, items in (("датчики BPM (bpm_config)", getattr(machine, "bpms", ())),
                             ("импульсные кикеры (pulsed_kickers)", getattr(machine, "kickers", ()))):
             if items:                                      # в конструкторе их нет — честно в report

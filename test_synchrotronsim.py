@@ -15697,6 +15697,10 @@ class TestUndulatorPlacement(unittest.TestCase):
     """Ондуляторы отдельно от решётки: UndulatorType (файл устройства .lte с параметрами типа), Lattice.straights,
     with_undulators по манифесту (промежуток, сдвиг центра от входа, зазор), зазоры ручками ядра."""
 
+    def tearDown(self):                                   # модель ондулятора общая на процесс — вернуть CPMU18 СИЛА
+        from synchrotronsim import lattice as lt
+        lt.undulator_model(reset=True)
+
     @staticmethod
     def _base():
         from synchrotronsim import lattice as lt
@@ -15824,6 +15828,65 @@ class TestUndulatorPlacement(unittest.TestCase):
                 txt = fh.read()
         self.assertTrue(txt.startswith("# СИЛА-26, проба\n"))
         self.assertIn("U1;CPMU18;S02;1,25;7,5;1", txt)
+
+
+class TestScreenManifest(unittest.TestCase):
+    """Манифест экранов: read_screens/write_screens (формат undulators/screens.csv), Lattice.add_screens, изгиб
+    «ИМЯ[k]» (k-е вхождение), mode=global (центр явно, экран смотрит на середину ондулятора)."""
+
+    def tearDown(self):                                   # модель ондулятора общая на процесс — вернуть CPMU18 СИЛА
+        from synchrotronsim import lattice as lt
+        lt.undulator_model(reset=True)
+
+    def _lat(self):
+        from synchrotronsim import lattice as lt
+        base = TestUndulatorPlacement._base()
+        t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        return base.with_undulators([dict(name="UA", type="CPMU18", straight="S03", offset="center", gap=5.0)], t)
+
+    def test_roundtrip_and_rows(self):
+        import tempfile
+        import numpy as np
+        from synchrotronsim import lattice as lt
+        scr = [lt.Screen("S1", "UA", dist_m=20.0, width_mm=40, height_mm=20, tilt_v_mrad=5.0),
+               lt.Screen("S2", "B", dist_m=10.0, mode="bend"),
+               lt.Screen("S3", "B[3]", dist_m=10.0, mode="bend", extract_mrad=50.0),
+               lt.Screen("S4", "UA", mode="global", gx=30.0, gy=-5.0, gz=0.1),
+               lt.Screen("S5", "UA", dist_m=20.0)]
+        with tempfile.TemporaryDirectory() as d:
+            p = lt.write_screens(os.path.join(d, "s", "screens.csv"), scr, header=["проба"])
+            self.assertEqual(lt.read_screens(p), scr)
+            lat = self._lat().add_screens(p)
+        t = lat.tables(900)["screens"]
+        rows = {r[1]: dict(zip(t["header"], r)) for r in t["rows"]}
+        self.assertEqual(rows["S1"]["source_kind"], "undulator")
+        self.assertNotEqual(rows["S2"]["source_ref"], rows["S3"]["source_ref"])    # первый и третий изгиб B
+        bends = [k for k, e in enumerate(lat.elements) if e.name == "B"]
+        self.assertEqual(len(bends), 16)
+        g = rows["S4"]
+        C = np.array([float(g[k]) for k in ("cx", "cy", "cz")])
+        self.assertTrue(np.allclose(C, [30.0, -5.0, 0.1]))
+        n = np.array([float(g[k]) for k in ("nx", "ny", "nz")])
+        s5 = rows["S5"]                                    # экран без наклона: нормаль = −ось ондулятора
+        a = -np.array([float(s5[k]) for k in ("nx", "ny", "nz")])
+        piv = np.array([float(s5[k]) for k in ("cx", "cy", "cz")]) - 20.0 * a    # середина ондулятора
+        self.assertAlmostEqual(float(g["dist_m"]), float(np.linalg.norm(C - piv)), places=9)
+        self.assertTrue(np.allclose(n, -(C - piv) / np.linalg.norm(C - piv)))     # смотрит на источник
+        self.assertAlmostEqual(np.linalg.norm(n), 1.0, places=12)
+
+    def test_errors(self):
+        from synchrotronsim import lattice as lt
+        with self.assertRaises(ValueError):
+            lt.Screen("X", "UA", mode="global", gx=1.0)                      # нет gy, gz
+        with self.assertRaises(ValueError):
+            lt.Screen("X", "UA", dist_m=0.0)                                  # axis без расстояния
+        for bad in (lt.Screen("X", "B[99]", dist_m=1.0, mode="bend"), lt.Screen("Y", "UZ", dist_m=1.0)):
+            lat = self._lat().add_screens([bad])
+            with self.assertRaises(ValueError):
+                lat.tables(900)
+        lat = self._lat().add_screens([lt.Screen("D", "UA", dist_m=1.0)])
+        with self.assertRaises(ValueError):
+            lat.add_screens([lt.Screen("D", "UA", dist_m=2.0)])               # повтор имени
 
 
 if __name__ == "__main__":
