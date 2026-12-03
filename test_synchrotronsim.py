@@ -14448,7 +14448,7 @@ class TestParticleMachine(unittest.TestCase):
         r = ring_cpp.CppRing(machine=M, design_mev=1500.0, backend="ext")         # частица — из паспорта
         self.addCleanup(r.close)
         self.assertEqual(r.particle, pt.PROTON)
-        self.assertEqual(lt.from_machine(M).particle, "proton")
+        self.assertEqual(lt.from_machine(M).particle.name, "proton")
         tb = L.write_tables(tmp, 905)
         m3 = db.open_db(overlay=tb).machine(905)
         self.assertEqual((m3.meta.particle, m3.fingerprint), ("proton", M.fingerprint))

@@ -612,8 +612,7 @@ class Lattice:
         self.name = str(name)
         # частица пучка (synchrotronsim.particles: имя, Particle, словарь; None — электрон) → паспорт машины
         # (MachineMeta.particle) → ядро. Силы элементов k = qB/p — уже для своей частицы (как MAD-X/elegant)
-        from .model import particle_canon
-        self.particle = particle_canon(particle)
+        self.particle = particle                       # свойство: хранится каноническая запись (электрон — None)
         self.screens: List[Screen] = []
         self.girders: List[Tuple[str, List[int]]] = []  # опоры: (имя, индексы элементов в self.elements)
         self.aperture_rules: Dict[str, tuple] = {}     # match (* | kind:<вид> | <тип>) → (форма, ax, ay, dx, dy), м
@@ -633,6 +632,17 @@ class Lattice:
                 raise TypeError(f"элемент решётки — Element, не {type(e).__name__}")
             self.elements.append(e)
         return self
+
+    @property
+    def particle(self):
+        """Частица пучка — объект synchrotronsim.particles.Particle (не задана — электрон)."""
+        from .particles import get as _get
+        return _get(self._particle)
+
+    @particle.setter
+    def particle(self, p):
+        from .model import particle_canon
+        self._particle = particle_canon(p)
 
     def extend(self, elements: Iterable[Element]) -> "Lattice":
         return self.add(*list(elements))
