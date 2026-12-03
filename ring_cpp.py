@@ -449,6 +449,11 @@ class _PipeBackend:
     def multipoles(self):
         return parse_multipoles(self._doubles("MPOLES", None), self.n_mag)
 
+    def analytic(self, what, payload):
+        """Команда ANALYTIC: линейная аналитика ядра (src/analytic_linear.h) — плоский ответ, разбор в ring_matrix."""
+        pay = np.ascontiguousarray(payload, dtype=float)
+        return self._doubles(f"ANALYTIC {int(what)} {pay.size}", pay if pay.size else None)
+
     def fresh_copy(self, ring):
         return _PipeBackend(ring)
 
@@ -576,6 +581,9 @@ class _ExtBackend:
 
     def multipoles(self):
         return parse_multipoles(self.x._r.multipoles_flat(), self.n_mag)
+
+    def analytic(self, what, payload):
+        return self.x.analytic(what, payload)
 
     def fresh_copy(self, ring):
         """Новое кольцо той же конфигурации без возмущений: клон + откат к свежему (без сборки, ~30 мс)."""
@@ -1492,6 +1500,12 @@ class CppRing:
         (центры, оси, рамки, Leff, θ0, k1, k1v, k2, k3, ks, hkick, vkick, грани, флаги…). Один вызов ядра, без
         сборки Python-описания кольца (`mags`) — для живых ручек (synchrotronsim.knobs)."""
         return self._be.describe()
+
+    def analytic_flat(self, what, payload):
+        """Линейная аналитика ядра по ТЕКУЩЕМУ состоянию (src/analytic_linear.h, команда ANALYTIC / Ring.analytic):
+        плоский массив; раскладку входа и выхода разбирает ring_matrix (engine="cpp"). Модуль, собранный до
+        аналитики, — AttributeError/RuntimeError (ring_matrix тогда считает Python-эталоном)."""
+        return np.asarray(self._be.analytic(int(what), np.asarray(payload, float)), float)
 
     def fingerprint(self):
         """Отпечаток ТЕКУЩЕГО состояния ядра: описание всех узлов (геометрия, силы, кики, грани — со всеми

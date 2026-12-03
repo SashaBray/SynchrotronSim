@@ -97,6 +97,38 @@ def _edges(m):
     return edge(m.kEdge1, edge_kv(m, 1)), edge(m.kEdge2, edge_kv(m, 2))
 
 
+def _edges_fs(m):
+    """Краевые линзы изгиба с FSE (Element::body_sector при fse ≠ 0): kE·fs, верт. tg(E − ψ·fs)/ρ·fs, fs = 1 + fse."""
+    fs = 1.0 + float(getattr(m, "fse", 0.0) or 0.0)
+    out = []
+    for i in (1, 2):
+        k = getattr(m, f"kEdge{i}")
+        psi = getattr(m, f"psi{i}", 0.0) * fs
+        kv = mt._edge_kv(getattr(m, f"edge{i}"), psi, m.rinv, k, 0.0) * fs
+        out.append(edge(k * fs, kv))
+    return out[0], out[1]
+
+
+def _sector_gen(m, h):
+    """Генератор (A, c) связанного тела изгиба: скью ks, линейный полином (множитель 1 + h·x), FSE — поле ×fs,
+    постоянная сила −fse·h (геометрия неподвижна). Линеаризация около z = 0 — как кики коррекции."""
+    ks = float(getattr(m, "ks", 0.0) or 0.0)
+    B0, B1, A0, A1 = _mp_linear(m)
+    fse = float(getattr(m, "fse", 0.0) or 0.0)
+    A = np.zeros((6, 6))
+    A[0, 1] = A[2, 3] = 1.0
+    if not fse:                                         # = путь element_matrix (связанное тело без FSE)
+        A[1, 0] = -(h * h + m.k1) - B1 - B0 * h; A[1, 5] = h; A[1, 2] = -ks + A1
+        A[3, 2] = m.k1 + B1; A[3, 0] = -ks + A1 + A0 * h
+        A[4, 0] = h
+        return A, np.array([0.0, -B0, 0.0, A0, 0.0, 0.0])
+    fs = 1.0 + fse
+    A[1, 0] = -fs * (h * h + m.k1 + B1 + B0 * h); A[1, 5] = h; A[1, 2] = -fs * (ks - A1)
+    A[3, 2] = fs * (m.k1 + B1); A[3, 0] = fs * (-ks + A1 + A0 * h)
+    A[4, 0] = h
+    return A, np.array([0.0, -fse * h - fs * B0, 0.0, fs * A0, 0.0, 0.0])
+
+
 def solenoid(L, ks):
     """Линейная матрица соленоида (δ = 0): k = ks/2, φ = 2kL; π = (px + k·y, py − k·x) вращается на φ —
     линеаризация тела ядра body_solenoid (жёсткий край входит: канонические координаты)."""
@@ -309,6 +341,11 @@ def element_matrix(m, particle=None, design_mev=None):
         return np.array([0.0, th, 0.0, vk, 0.0, 0.0]), drift(0.0)
     if getattr(m, "sector", False):                    # изгиб: h > 0 в рамке ядра (rho0 = −Leff/θ0)
         h = -m.theta0 / L
+        if float(getattr(m, "fse", 0.0) or 0.0):        # FSE: поле ×(1+fse) при неподвижной геометрии (как ядро)
+            e1, e2 = _edges_fs(m)
+            Cb, Rb = _body_affine(*_sector_gen(m, h), L)
+            Ct, Rt = compose(compose((np.zeros(6), e1), (Cb, Rb)), (np.zeros(6), e2))
+            return _with_kick((C + Ct, Rt), m)
         e1, e2 = _edges(m)
         if not (ks or B0 or B1 or A0 or A1):
             R = e2 @ sector_body(L, h, m.k1) @ e1      # прежний путь (бит-в-бит)
@@ -414,10 +451,18 @@ def _particle_kw(ring):
                 particle=None if (p.is_electron and p.charge == -1.0) else p)
 
 
-def line_matrices(ring):
+def line_matrices(ring, engine=None):
     """Матрицы от точки наблюдения до выхода каждого магнита и за оборот. Строки — в опорной рамке (проектный
     крен магнита m.row_tilt снимается, как у строк трекинга). Возврат dict: C, R (n_mag+1, …), one_turn_C,
-    one_turn_R, s."""
+    one_turn_R, s.
+
+    engine — "cpp" (C++-ядро: src/analytic_linear.h, единицы мс; по умолчанию у CppRing), "py" (этот Python-эталон)
+    или None/"auto" (env SS_ANALYTIC=py|cpp, иначе cpp, если кольцо умеет). Элементы, которых C++ не знает (линзы-
+    пучки, 6D встречный, сепаратор) и все ошибки — молча через эталон: результат и исключения те же."""
+    if _use_cpp(ring, engine):
+        r = _cpp_linear(ring)
+        if r is not None:
+            return r
     mags = ring.mags
     accC = np.zeros(6); accR = np.eye(6)
     Cs = np.empty((len(mags) + 1, 6)); Rs = np.empty((len(mags) + 1, 6, 6))
@@ -449,7 +494,7 @@ C_GAMMA = 8.846273435551005e-5      # 4π·r_e/3/(m c²)³, м/ГэВ³ — по
 C_Q = 3.8319402812e-13              # 55/(32√3)·ħ/(m c), м — квантовое возбуждение (электрон; частица — lg.c_q)
 
 
-def radiation_integrals(ring, nodes=8):
+def radiation_integrals(ring, nodes=8, engine=None):
     """Интегралы излучения I1…I5 по АНАЛИТИЧЕСКОЙ оптике (без трекинга) и всё, что из них следует.
 
     Подынтегральные функции нужны ВНУТРИ изгибов, поэтому каждый изгиб проходится узлами Гаусса–Лежандра:
@@ -489,10 +534,15 @@ def radiation_integrals(ring, nodes=8):
     Возврат dict: I1…I5 (I4, I5 — горизонталь), I4y, I5y, U0 (МэВ), Jx/Jy/Js, taux/tauy/taudelta (с),
     ex0, ey0 (м·рад; ey0 — от вертикальных изгибов), Sdelta0, alphac, coupled_bends, particle, gamma_t (1/√αc);
     при rf=dict(volt_mv, harmonic) —
-    ещё eta = αc − 1/γ², Qs, phi_s (°, по знаку η — как longitudinal.bucket) и Sz0 (м). Открытая линия — ValueError."""
+    ещё eta = αc − 1/γ², Qs, phi_s (°, по знаку η — как longitudinal.bucket) и Sz0 (м). Открытая линия — ValueError.
+    engine — как у line_matrices ("cpp" у CppRing по умолчанию; "py" — этот эталон)."""
     if ra.is_line(ring):                                # равновесие — свойство замкнутого кольца, у линии его нет
         raise ValueError("radiation_integrals: открытая линия — периодических функций Твисса и равновесного пучка нет; "
                          "интегралы излучения считаются только для кольца")
+    if _use_cpp(ring, engine):
+        r = _cpp_radiation(ring, nodes)
+        if r is not None:
+            return r
     mags = ring.mags
     pk = _particle_kw(ring)
     u_n, w_n = np.polynomial.legendre.leggauss(nodes)
@@ -625,10 +675,20 @@ def closed_orbit(one_turn_C, one_turn_R):
     return np.array([z[0], z[1], z[2], z[3], 0.0, 0.0])
 
 
-def twiss(ring, lm=None):
+def twiss(ring, lm=None, engine=None):
     """Функции Твисса и частоты по перемноженным матрицам (тот же разбор, что у матриц из трекинга). Открытая
-    линия — от начальных twiss0 (ra.optics_from_matrices), «орбита» — вход пучка (ra.line_start)."""
-    lm = lm or line_matrices(ring)
+    линия — от начальных twiss0 (ra.optics_from_matrices), «орбита» — вход пучка (ra.line_start).
+    engine — как у line_matrices: у C++ Твисс считается в том же вызове ядра (lm от line_matrices этого кольца
+    несёт его с собой), иначе — разбор матриц ниже."""
+    if lm is None:
+        lm = line_matrices(ring, engine=engine)
+    tw = getattr(lm, "_tw", None)
+    if tw is not None and getattr(lm, "_ring_id", None) == id(ring):
+        out = dict(tw)
+        if ra.is_line(ring):
+            out["closed_orbit"] = ra.line_start(ring)
+        out["C"] = lm["C"]
+        return out
     if ra.is_line(ring):
         tw = ra.optics_from_matrices(ring, lm["R"])
         tw["closed_orbit"] = ra.line_start(ring)
@@ -638,6 +698,401 @@ def twiss(ring, lm=None):
     tw["closed_orbit"] = closed_orbit(lm["one_turn_C"], lm["one_turn_R"])
     tw["C"] = lm["C"]
     return tw
+
+
+# ============================================================================ хроматизм первого порядка (эталон)
+def _kick_gen(m):
+    """Генератор (A, c) связанного прямого кик-тела — путь element_matrix (kick_sector, не «прежний»)."""
+    L = float(m.Leff)
+    ks = float(getattr(m, "ks", 0.0) or 0.0)
+    B0, B1, A0, A1 = _mp_linear(m)
+    b0 = float(getattr(m, "theta0", 0.0) or 0.0) + float(getattr(m, "hkick", 0.0) or 0.0)
+    vk = float(getattr(m, "vkick", 0.0) or 0.0)
+    A = np.zeros((6, 6))
+    A[0, 1] = A[2, 3] = 1.0
+    A[1, 0] = -m.k1 - B1; A[1, 2] = -ks + A1
+    A[3, 2] = m.k1v + B1; A[3, 0] = -ks + A1
+    return A, np.array([0.0, b0 / L - B0, 0.0, vk / L + A0, 0.0, 0.0])
+
+
+def _sector_plain(m):
+    B0, B1, A0, A1 = _mp_linear(m)
+    return not (float(getattr(m, "ks", 0.0) or 0.0) or B0 or B1 or A0 or A1 or float(getattr(m, "fse", 0.0) or 0.0))
+
+
+def _kick_plain(m):
+    B0, B1, A0, A1 = _mp_linear(m)
+    b0 = float(getattr(m, "theta0", 0.0) or 0.0) + float(getattr(m, "hkick", 0.0) or 0.0)
+    return not (float(getattr(m, "ks", 0.0) or 0.0) or B0 or B1 or A0 or A1 or b0
+                or float(getattr(m, "vkick", 0.0) or 0.0))
+
+
+def _mp2(m):
+    """Квадратичные члены полинома мультиполей (B2, A2): подача по дисперсии в градиент."""
+    if not getattr(m, "mp_on", False):
+        return 0.0, 0.0
+    B, A = list(getattr(m, "mpB", ()) or ()), list(getattr(m, "mpA", ()) or ())
+    return (float(B[2]) if len(B) > 2 else 0.0), (float(A[2]) if len(A) > 2 else 0.0)
+
+
+def _chroma_partial(m, sub, t):
+    """Матрица части тела длиной t от входной грани (после неё): sub 0 — прямое, 1 — сектор, 2 — соленоид."""
+    if sub == 2:
+        return solenoid(t, m.sol_ks)
+    if sub == 1:
+        h = -m.theta0 / m.Leff
+        if _sector_plain(m):
+            return sector_body(t, h, m.k1)
+        return _body_affine(*_sector_gen(m, h), t)[1]
+    if _kick_plain(m):
+        return quad(t, m.k1, m.k1v) if (m.k1 or m.k1v) else drift(t)
+    return _body_affine(*_kick_gen(m), t)[1]
+
+
+def _edge_dR(m, which, D):
+    """(R0, dR) 4×4 грани изгиба (which −1 — вход, +1 — выход): производная линейной части по δ — фриндж
+    tg(E − ψ·fs/(1+δ)) и 2-й порядок TRANSPORT (edge_order = 2, как Element::applyEdge2) с подачей по дисперсионной
+    орбите на входе грани D = (ηx, η′x, …)."""
+    fse = float(getattr(m, "fse", 0.0) or 0.0)
+    fs = 1.0 + fse
+    i = 1 if which < 0 else 2
+    k = getattr(m, f"kEdge{i}")
+    kE = k * fs
+    psi, ed = getattr(m, f"psi{i}", 0.0), getattr(m, f"edge{i}")
+    kv = edge_kv(m, i) if not fse else mt._edge_kv(ed, psi * fs, m.rinv, k, 0.0) * fs
+    R0 = np.eye(4); R0[1, 0] = kE; R0[3, 2] = -kv
+    dR = np.zeros((4, 4))
+    if psi * fs:
+        cE = math.cos(ed - psi * fs)
+        dR[3, 2] = -(m.rinv * fs * psi * fs / (cE * cE))
+    if int(getattr(m, "edge_order", 1) or 1) >= 2:
+        h = -m.theta0 / m.Leff
+        sg = -1.0 if h < 0.0 else 1.0
+        ha0 = abs(h); ha = ha0 * fs
+        if ha != 0.0:
+            xo, xpo = sg * D[0], sg * D[1]
+            hh = ha; t = kE / ha; t2 = t * t; s2 = 1.0 + t2; n = -m.k1 / (ha0 * ha0); e = float(which); h2 = hh * hh
+            T111 = e * hh / 2.0 * t2
+            T211 = -n * h2 * t if which == -1 else -h2 * (n + t2 / 2.0) * t
+            T221 = -e * hh * t2; T331 = T221; T441 = -T331
+            T432 = e * hh * s2
+            T431 = h2 * (2.0 * n + (s2 if which == 1 else 0.0)) * t
+            dR[0, 0] += 2 * T111 * xo; dR[1, 0] += 2 * T211 * xo + T221 * xpo; dR[1, 1] += T221 * xo
+            dR[2, 2] += T331 * xo; dR[3, 3] += T441 * xo; dR[3, 2] += T431 * xo + T432 * xpo
+    return R0, dR
+
+
+def _chromaticity_py(ring, nodes=8):
+    """Хроматизм первого порядка ξ = dν/dδ по аналитической оптике — ЭТАЛОН C++ (an::chromaticity).
+
+    Возмущение первого порядка по δ около дисперсионной орбиты в канонических координатах ядра с ТОЧНЫМ
+    гамильтонианом (дрейф √((1+δ)² − p²), сектор CSBEND с множителем 1 + hx):
+      тела — ξ = (1/4π)∮(a·β − 2b·α + c·γ)ds, где a, b, c — коэффициенты квадратичной части H при δ·X²/2, δ·X·P,
+      δ·P²/2: прямое тело — c = −1 (кинематика), a_x = K2·ηx − 2A2·ηy, a_y = −a_x (K2 = k2 + 2B2 полинома);
+      сектор — a_x = fs((2hK1 + K2)ηx − 2A2ηy), b_x = h·η′x, c = h·ηx − 1, a_y = fs(−(K2 + hK1)ηx + 2A2ηy)
+      (K1 = k1 + B1); соленоид — a = −(ks/2)², c = −1; узлы Гаусса–Лежандра (nodes) внутри тел.
+      тонкие куски — по производной линейной части dR (с подачей по дисперсии): N = R0⁻¹·dR у входа куска,
+      dμ = −(ctg μ·tr N + tr(J·N))/2, J = [[α, β], [−γ, −α]]: стыки и дрейфы (позиции ∝ px/(1+δ)), грани изгибов
+      (фриндж ψ/(1+δ), 2-й порядок TRANSPORT), тонкие мультиполи (B2, A2), матричный элемент (T·D), вещество.
+    Плоскости не связаны (блоки 2×2, как Твисс); оптика узлов — в рамке элемента. Подача по замкнутой орбите
+    (кики, FSE) не входит — как у линейных матриц (линеаризация около z = 0). Края квадруполя (3-й порядок) и
+    кик-карты ИД хроматизма первого порядка не дают / в линейной модели не участвуют. Линзы-пучки, 6D встречный и
+    сепаратор — ValueError. Изгибы и тела с проектным креном ψ: Твисс берётся в опорной рамке и переводится в рамку
+    элемента (дисперсия — поворотом, β/α — по преобладающей плоскости): точно для ψ, кратных 90°; при прочих ψ у тел
+    с полем (связь плоскостей) ξ не определён — NaN, tilt_coupled = True (как раздельные Jx/εx у radiation_integrals).
+    Вклад тел, повёрнутых на ~90°, идёт в опорную плоскость (x элемента — y опорной).
+    Сверка с точным отображением ring_map (ДА): ≤1e-12 отн. (Сибирь, FODO с гранями/фринджем/полиномом, неплоские
+    с креном 90°); скью-связь и подача по орбите от киков — эффекты сверх модели (~1e-3 отн. на пробных кольцах).
+    Возврат dict: xi_x, xi_y, nux, nuy, tilt_coupled."""
+    if not mt.SECTOR:
+        raise RuntimeError("аналитические матрицы описаны для секторного режима ядра: нужен SS_SECTOR=1 "
+                           "ДО импорта matrix_tracker")
+    mags = ring.mags
+    pk = _particle_kw(ring)
+    u_n, w_n = np.polynomial.legendre.leggauss(int(nodes))
+    rows, psis = [np.eye(6)], [0.0]                     # строки в рамках элементов и их проектный крен
+    items = []                                          # (тело?, строка, магнит, вид, вес/длина, R0 4×4)
+    accC, accR = np.zeros(6), np.eye(6)
+    prev = ring.plane
+    iprev = 0
+    for m in mags:
+        Cj, Rj = junction_matrix(prev, m)
+        items.append((False, iprev, None, "junc", 0.0, Rj[:4, :4]))
+        accC, accR = compose((accC, accR), (Cj, Rj))
+        psi = float(getattr(m, "row_tilt", 0.0) or 0.0)
+        rows.append(accR); psis.append(psi); iin = len(rows) - 1
+        if getattr(m, "lens", None) is not None or getattr(m, "bb6", None) is not None \
+                or getattr(m, "esep", None) is not None:
+            raise ValueError(f"хроматизм: элемент {m.dev} (линза-пучок/встречный/сепаратор) аналитически не описан")
+        E = element_matrix(m, **pk)
+        L = float(getattr(m, "Leff", 0.0) or 0.0)
+        mat_ = None if getattr(m, "mat", None) is not None or getattr(m, "sol_ks", 0.0) \
+            else matter_momentum(m, pk["particle"], pk["design_mev"])
+        if getattr(m, "mat", None) is not None:
+            items.append((False, iin, m, "mat", 0.0, E[1][:4, :4]))
+        elif getattr(m, "sol_ks", 0.0) or (L > 0 and (getattr(m, "sector", False) or getattr(m, "kick_sector", False))
+                                            and mat_ is None):
+            sub = 2 if getattr(m, "sol_ks", 0.0) else (1 if getattr(m, "sector", False) else 0)
+            pre = accR
+            if sub == 1:
+                e1 = _edges_fs(m)[0] if float(getattr(m, "fse", 0.0) or 0.0) else _edges(m)[0]
+                items.append((False, iin, m, "edge1", 0.0, None))
+                pre = e1 @ accR
+            for uu, ww in zip(u_n, w_n):
+                t = 0.5 * (uu + 1.0) * L
+                rows.append(_chroma_partial(m, sub, t) @ pre); psis.append(psi)
+                items.append((True, len(rows) - 1, m, sub, 0.5 * ww * L, None))
+            if sub == 1:
+                rows.append(_chroma_partial(m, sub, L) @ pre); psis.append(psi)
+                items.append((False, len(rows) - 1, m, "edge2", 0.0, None))
+        elif mat_ is not None:
+            items.append((False, iin, m, "matter", L, E[1][:4, :4]))
+        elif L <= 0:
+            if getattr(m, "mp_on", False):
+                items.append((False, iin, m, "mp", 0.0, E[1][:4, :4]))
+        else:
+            items.append((False, iin, m, "drift", L, drift(L)[:4, :4]))
+        accC, accR = compose((accC, accR), E)
+        rows.append(accR); psis.append(psi); iprev = len(rows) - 1
+        prev = m
+    Cj, Rj = junction_matrix(prev, ring.plane)
+    items.append((False, iprev, None, "junc", 0.0, Rj[:4, :4]))
+    accC, accR = compose((accC, accR), (Cj, Rj))
+    rows.append(accR); psis.append(0.0)
+    # Твисс в рамке элемента: строка → опорная рамка (крен ψ), периодические функции там, обратно — дисперсия
+    # поворотом, β и α — по преобладающей плоскости (точно для ψ, кратных 90°; иначе — оценка, tilt_coupled)
+    stack = np.array([tilt_matrix(p_) @ R_ if p_ else R_ for R_, p_ in zip(rows, psis)])
+    tw = ra.twiss_from_matrices(stack, np.arange(len(rows), dtype=float), ring.circumference)
+    swap = [bool(p_) and abs(math.sin(p_)) > abs(math.cos(p_)) for p_ in psis]
+    for r_, p_ in enumerate(psis):
+        if not p_:
+            continue
+        c_, s_ = math.cos(p_), math.sin(p_)
+        ex_, ey_, exp0, eyp0 = tw["etax"][r_], tw["etay"][r_], tw["etaxp"][r_], tw["etayp"][r_]
+        tw["etax"][r_], tw["etay"][r_] = c_ * ex_ + s_ * ey_, -s_ * ex_ + c_ * ey_
+        tw["etaxp"][r_], tw["etayp"][r_] = c_ * exp0 + s_ * eyp0, -s_ * exp0 + c_ * eyp0
+        if abs(s_) > abs(c_):
+            tw["betax"][r_], tw["betay"][r_] = tw["betay"][r_], tw["betax"][r_]
+            tw["alphax"][r_], tw["alphay"][r_] = tw["alphay"][r_], tw["alphax"][r_]
+    M = rows[-1]
+    cot = []
+    for i in (0, 2):
+        cmu = 0.5 * (M[i, i] + M[i + 1, i + 1])
+        smu = math.copysign(math.sqrt(1 - cmu * cmu), M[i, i + 1])
+        cot.append(cmu / smu)
+    sx = sy = 0.0
+    for body, r, m, sub, w, R0 in items:
+        bx, ax = tw["betax"][r], tw["alphax"][r]; gx = (1.0 + ax * ax) / bx
+        by, ay = tw["betay"][r], tw["alphay"][r]; gy = (1.0 + ay * ay) / by
+        ex, exp_, ey, eyp = tw["etax"][r], tw["etaxp"][r], tw["etay"][r], tw["etayp"][r]
+        if body:
+            B0, B1, A0, A1 = _mp_linear(m)
+            B2, A2 = _mp2(m)
+            bxx = 0.0
+            if sub == 0:
+                K2 = m.k2 + 2.0 * B2
+                axx = K2 * ex - 2.0 * A2 * ey; ayy = -axx; cxx = cyy = -1.0
+            elif sub == 1:
+                fs = 1.0 + float(getattr(m, "fse", 0.0) or 0.0)
+                h = -m.theta0 / m.Leff; K1 = m.k1 + B1; K2 = m.k2 + 2.0 * B2
+                axx = fs * ((2.0 * h * K1 + K2) * ex - 2.0 * A2 * ey); bxx = h * exp_; cxx = cyy = h * ex - 1.0
+                ayy = fs * (-(K2 + h * K1) * ex + 2.0 * A2 * ey)
+            else:
+                k = 0.5 * m.sol_ks; axx = ayy = -k * k; cxx = cyy = -1.0
+            vx, vy = w * (axx * bx - 2.0 * bxx * ax + cxx * gx), w * (ayy * by + cyy * gy)
+            if swap[r]:                                 # плоскости элемента → опорные
+                vx, vy = vy, vx
+            sx += vx; sy += vy
+            continue
+        D = np.array([ex, exp_, ey, eyp, 0.0, 1.0])
+        dR = np.zeros((4, 4))
+        if sub == "junc":
+            for a_, b_ in ((0, 1), (0, 3), (2, 1), (2, 3)):
+                dR[a_, b_] = -R0[a_, b_]
+        elif sub == "drift":
+            dR[0, 1] = dR[2, 3] = -w
+        elif sub in ("edge1", "edge2"):
+            R0, dR = _edge_dR(m, -1 if sub == "edge1" else 1, D)
+        elif sub == "mp":
+            B2, A2 = _mp2(m)
+            dR[1, 0] = -2.0 * B2 * ex + 2.0 * A2 * ey; dR[3, 2] = 2.0 * B2 * ex - 2.0 * A2 * ey
+        elif sub == "mat":
+            T = m.mat[2]
+            if T is not None:
+                T = np.asarray(T, float)
+                dR = np.einsum("abq,q->ab", T[:4, :4, :], D) + np.einsum("aqb,q->ab", T[:4, :, :4], D)
+        else:                                           # вещество
+            mm = matter_momentum(m, pk["particle"], pk["design_mev"])
+            if mm[0] == "dedx":
+                P1, dP = _dedx_P1(*mm[1])
+                dR[1, 1] = dR[3, 3] = dP - P1
+            dR[0, 1] = dR[2, 3] = -w
+        N = np.linalg.solve(R0, dR)
+        sw = 1 if swap[r] else 0                        # x элемента — y опорной: её ctg μ и её ξ
+        vx = -(cot[sw] * (N[0, 0] + N[1, 1]) + ax * (N[0, 0] - N[1, 1]) + bx * N[1, 0] - gx * N[0, 1])
+        vy = -(cot[1 - sw] * (N[2, 2] + N[3, 3]) + ay * (N[2, 2] - N[3, 3]) + by * N[3, 2] - gy * N[2, 3])
+        if sw:
+            vx, vy = vy, vx
+        sx += vx; sy += vy
+    tc = any(float(getattr(m, "row_tilt", 0.0) or 0.0) and (getattr(m, "sector", False) or getattr(m, "kick_sector", False))
+             and abs(math.sin(2.0 * float(m.row_tilt))) > 1e-9 for m in mags)
+    if tc:                                              # связь креном: несвязанная формула не определена
+        sx = sy = float("nan")
+    return dict(xi_x=sx / (4.0 * math.pi), xi_y=sy / (4.0 * math.pi), nux=float(tw["nux"]), nuy=float(tw["nuy"]),
+                tilt_coupled=bool(tc))
+
+
+def chromaticity(ring, nodes=8, engine=None):
+    """Хроматизм первого порядка ξx, ξy кольца по аналитической оптике (без трекинга; предел nsl → ∞): dict xi_x,
+    xi_y, nux, nuy. Метод и допущения — _chromaticity_py (эталон); engine — как у line_matrices ("cpp" у CppRing —
+    тот же расчёт в C++). Открытая линия — ValueError (частот нет)."""
+    if ra.is_line(ring):
+        raise ValueError("chromaticity: открытая линия — периодических частот нет")
+    if _use_cpp(ring, engine):
+        lm = _cpp_linear(ring, chroma=True, nodes=nodes)
+        if lm is not None and lm._chroma is not None:
+            return dict(xi_x=lm._chroma[0], xi_y=lm._chroma[1], nux=float(lm._tw["nux"]), nuy=float(lm._tw["nuy"]),
+                        tilt_coupled=bool(lm._chroma[2]))
+    return _chromaticity_py(ring, nodes)
+
+
+# ============================================================================ C++-ядро (engine="cpp")
+class _LM(dict):
+    """Матрицы линии от C++ (ключи — как у эталона) + Твисс и хроматизм того же вызова ядра (атрибуты)."""
+    _tw = None
+    _ring_id = None
+    _chroma = None
+
+
+def _use_cpp(ring, engine):
+    """Считать ли C++-ядром: engine "py" — нет; "cpp" — да (кольцо обязано уметь); None/"auto" — env SS_ANALYTIC,
+    иначе да, если кольцо умеет (CppRing). Несекторный режим — эталон (он и бросит свою ошибку)."""
+    import os
+    e = str(engine or os.environ.get("SS_ANALYTIC", "") or "auto").strip().lower()
+    if e not in ("auto", "cpp", "py"):
+        raise ValueError(f"engine: 'cpp' | 'py' | None, не {engine!r}")
+    if e == "py":
+        return False
+    ok = hasattr(ring, "analytic_flat")
+    if e == "cpp" and not ok:
+        raise ValueError("engine='cpp': у кольца нет C++-аналитики (нужен ring_cpp.CppRing)")
+    return ok and mt.SECTOR
+
+
+def _ring_particle(ring):
+    from synchrotronsim import particles as _pt
+    p = _pt.of_ring(ring)
+    return float(p.mass_mev), float(p.charge)
+
+
+def _cpp_call(ring, what, pay):
+    try:
+        return np.asarray(ring.analytic_flat(what, pay), float)
+    except (AttributeError, RuntimeError, TypeError):   # модуль/сервер без ANALYTIC — эталон
+        return None
+
+
+def _cpp_linear(ring, chroma=False, nodes=8):
+    """line_matrices + Твисс (+ хроматизм) одним вызовом C++ (an::analyticFlat, what = 1). None — считать эталоном."""
+    n = len(ring.s_out)
+    tilt = np.asarray(getattr(ring, "row_tilt", np.zeros(n)), float)
+    if tilt.shape != (n,):
+        tilt = np.zeros(n)
+    et = float(getattr(ring, "end_tilt", 0.0) or 0.0)
+    line = ra.is_line(ring)
+    mode, t0v, t0d, tw_ok = 0, [0.0] * 8, None, True
+    if line:
+        t0 = getattr(ring, "twiss0", None)
+        if isinstance(t0, dict):
+            try:
+                good = all(k in t0 for k in ra.TWISS0_KEYS[:4]) and float(t0["beta_x"]) > 0 and float(t0["beta_y"]) > 0
+                t0v = [float(t0.get(k, 0.0)) for k in ra.TWISS0_KEYS]
+            except (TypeError, ValueError):
+                good = False
+            mode, t0d, tw_ok = (1, dict(t0), True) if good else (2, None, False)
+        elif t0 is None or (isinstance(t0, str) and t0 == "periodic"):
+            mode = 2
+        else:
+            mode, tw_ok = 2, False
+    mass, charge = _ring_particle(ring)
+    circ = float(ring.circumference)
+    pay = np.concatenate([tilt, [et, mode], t0v,
+                          [1.0 if chroma else 0.0, float(nodes), float(ring.design_mev), mass, charge, circ]])
+    out = _cpp_call(ring, 1, pay)
+    if out is None or out.size < 4 or out[0] != 0:
+        return None
+    st_tw, st_ch, nr = int(out[1]), int(out[2]), int(out[3])
+    c = 4
+    C = out[c:c + nr * 6].reshape(nr, 6).copy(); c += nr * 6
+    R = out[c:c + nr * 36].reshape(nr, 6, 6).copy(); c += nr * 36
+    cols = {}
+    for k in ("betax", "alphax", "psix", "betay", "alphay", "psiy", "etax", "etaxp", "etay", "etayp"):
+        cols[k] = out[c:c + nr].copy(); c += nr
+    nux, nuy, alphac = out[c], out[c + 1], out[c + 2]; c += 3
+    co = out[c:c + 6].copy(); c += 6
+    t0c = out[c:c + 8].copy(); c += 8
+    xi = (float(out[c]), float(out[c + 1]), bool(out[c + 2]) if out.size > c + 2 else False)
+    s = np.append(ring.s_out, ring.circumference)
+    if et:                                              # оборот — до поворота финиша в опорную рамку
+        Qi = tilt_matrix(-et)
+        tC, tR = Qi @ C[-1], Qi @ R[-1]
+    else:
+        tC, tR = C[-1].copy(), R[-1].copy()
+    lm = _LM(C=C, R=R, one_turn_C=tC, one_turn_R=tR, s=s)
+    lm._ring_id = id(ring)
+    if st_tw == 0 and tw_ok:
+        tw = dict(s=s, M=R[-1])
+        for pl in ("x", "y"):
+            for k in ("beta", "alpha", "psi"):
+                tw[k + pl] = cols[k + pl]
+            tw["nu" + pl] = nux if pl == "x" else nuy
+        for k in ("etax", "etaxp", "etay", "etayp"):
+            tw[k] = cols[k]
+        tw["alphac"] = float(alphac)
+        if line:
+            tw["twiss0"] = t0d if mode == 1 else dict(zip(ra.TWISS0_KEYS, (float(v) for v in t0c)))
+            tw["twiss0_source"] = "задан" if mode == 1 else "periodic"
+            tw["closed_orbit"] = ra.line_start(ring)
+        else:
+            tw["closed_orbit"] = co
+        lm._tw = tw
+        if chroma and st_ch == 0:
+            lm._chroma = xi
+    return lm
+
+
+_RAD_KEYS = ("I1", "I2", "I3", "I4", "I5", "I4y", "I5y", "coupled_bends", "U0", "Jx", "Jy", "Jdelta", "taux", "tauy",
+             "taudelta", "ex0", "ey0", "Sdelta0", "alphac", "gamma_t")
+
+
+def _cpp_radiation(ring, nodes=8):
+    """radiation_integrals одним вызовом C++ (an::analyticFlat, what = 2). None — считать эталоном."""
+    n = len(ring.s_out)
+    tilt = np.asarray(getattr(ring, "row_tilt", np.zeros(n)), float)
+    if tilt.shape != (n,):
+        tilt = np.zeros(n)
+    mass, charge = _ring_particle(ring)
+    rf = getattr(ring, "rf", None)
+    rfv = [1.0, float(rf["volt_mv"]), float(rf["harmonic"])] if rf else [0.0, 0.0, 0.0]
+    pay = np.concatenate([tilt, [float(nodes), float(ring.design_mev), mass, charge, float(ring.circumference)], rfv])
+    o = _cpp_call(ring, 2, pay)
+    if o is None or o.size < 26 or o[0] != 0:
+        return None
+    v = dict(zip(_RAD_KEYS, (float(x) for x in o[1:21])))
+    out = {k: v[k] for k in ("I1", "I2", "I3", "I4", "I5")}
+    out.update(I4y=v["I4y"], I5y=v["I5y"], coupled_bends=bool(v["coupled_bends"]))
+    out.update({k: v[k] for k in ("U0", "Jx", "Jy", "Jdelta", "taux", "tauy", "taudelta", "ex0", "ey0", "Sdelta0",
+                                  "alphac")})
+    from synchrotronsim import particles as _pt
+    out.update(particle=_pt.of_ring(ring).name, gamma_t=v["gamma_t"])
+    case = int(o[21]); nan = float("nan")
+    if case == 1:
+        out.update(Qs=nan, phi_s=nan, Sz0=nan, rf_below_U0=True)
+    elif case == 2:
+        out.update(Qs=nan, phi_s=nan, Sz0=nan, eta=float(o[24]))
+    elif case == 3:
+        out.update(Qs=float(o[22]), phi_s=float(o[23]), eta=float(o[24]), Sz0=float(o[25]))
+    return out
 
 
 # ============================================================================ CLI

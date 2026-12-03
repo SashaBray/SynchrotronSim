@@ -36,6 +36,8 @@
 //   PARTICLE m q → OK 0 (частица пучка: масса, МэВ, и заряд в e со знаком; СИ, β часов, удар ВЧ, вещество, сепаратор;
 //     переживает RESET; электрон — 0.51099895069 −1)
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
+//   ANALYTIC what m + m чисел → OK k + k чисел: линейная аналитика по ТЕКУЩЕМУ состоянию (analytic_linear.h,
+//     RingModel::analytic; раскладка — an::analyticFlat): what 1 — матрицы, Твисс, хроматизм; 2 — интегралы СИ
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
 //
@@ -74,6 +76,7 @@
 // 2πh·t/C_RF. Расстройка Δf сдвигает равновесную энергию δ ≈ −Δf/(η·f) — ВЧ-частота становится актуатором.
 #pragma once
 #include "matrix_ring.h"
+#include "analytic_linear.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -1083,6 +1086,11 @@ struct RingModel {
         }
         pieces_stale = true;
     }
+    // ЛИНЕЙНАЯ АНАЛИТИКА (ring_matrix на C++): матрицы элементов и линии, Твисс, хроматизм, интегралы излучения по
+    // текущим узлам — общая функция команды ANALYTIC и модуля (Ring.analytic) ⇒ ext ≡ pipe. См. analytic_linear.h.
+    std::vector<double> analytic(int what, const std::vector<double>& in) const {
+        return an::analyticFlat(mags, plane, fin, what, in, nthreads());
+    }
     void yaw(int j, double alpha) {                  // ring_analysis.yaw_element: поворот рамок вокруг v входа
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("YAW: нет магнита");
         Node& m = mags[j];
@@ -1365,6 +1373,12 @@ inline int serveRing(RingModel& R) {
                 if (np_ > 0) m.phase = waveFromFlat(b.data(), (size_t)np_);
                 if (na > 0) m.amp = waveFromFlat(b.data() + np_, (size_t)na);
                 R.setRfMod(std::move(m)); sendText({});
+            } else if (cmd == "ANALYTIC") {                  // линейная аналитика: what m + m чисел
+                int what; long m; is >> what >> m;
+                if (is.fail() || m < 0) throw std::runtime_error("ANALYTIC: ожидается what m");
+                std::vector<double> b((size_t)m);
+                if (m > 0 && std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
+                sendDoubles(R.analytic(what, b));
             } else if (cmd == "RESET") {
                 R.build(); sendText({});
             } else {

@@ -329,6 +329,14 @@ struct Ring {
         return to_numpy(std::move(out), { n });
     }
 
+    // линейная аналитика — RingModel::analytic (= команда ANALYTIC; раскладка — an::analyticFlat)
+    NpD analytic(int what, const std::vector<double>& in) {
+        std::vector<double> out;
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.analytic(what, in); }
+        size_t n = out.size();
+        return to_numpy(std::move(out), { n });
+    }
+
     // полиномы мультиполей узлов — RingModel::multipolesFlat (= команда MPOLES)
     NpD multipoles_flat() {
         std::vector<double> out;
@@ -556,6 +564,9 @@ NB_MODULE(_engine, m) {
         .def("dmp", &Ring::dmp, "j"_a, "n"_a, "skew"_a, "dk"_a,
              "добавить Δ к мультиполю порядка n (MAD-X Kₙ или скью Jₙ; = команды DMN<n>/DMS<n> сервера)")
         .def("multipoles_flat", &Ring::multipoles_flat)
+        .def("analytic", &Ring::analytic, "what"_a, "payload"_a,
+             "линейная аналитика по текущему состоянию (what 1 — матрицы/Твисс/хроматизм, 2 — интегралы СИ); "
+             "плоский массив, разбор — ring_matrix")
         .def("bscale", &Ring::bscale, "j"_a, "f"_a)
         .def("fse", &Ring::fse, "j"_a, "v"_a, "ошибка поля секторного изгиба ×(1+v), геометрия неподвижна (FSE)")
         .def("misalign", &Ring::misalign, "j"_a, "comp"_a, "v"_a,

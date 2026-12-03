@@ -15242,5 +15242,230 @@ class TestLumiRing(unittest.TestCase):
         self.assertTrue(any("ВЧ" in str(x.message) for x in w))
 
 
+# ─── Линейная аналитика на C++ (src/analytic_linear.h) против Python-эталона ring_matrix ───
+
+
+def _anfodo(E=1000.0, particle=None, extras=True, rf=(1.0, 20)):
+    """FODO конструктора: BPM, корректоры (толстый и тонкий), секступоли, изгибы с гранями/фринджем/градиентом;
+    extras — скью-квадруполь, тонкий мультиполь (нормальный и скью 1–2), соленоид, матричный элемент с T, вещество."""
+    from synchrotronsim import lattice as lt
+    n = 8
+    lat = lt.Lattice("F", energy_mev=E, rf=rf, particle=particle, line=False)
+    for i in range(n):
+        c = [lt.Quad("QF", 0.3, 1.2), lt.Drift(0.3), lt.Sext("SF", 0.1, 3.0), lt.Drift(0.2),
+             lt.Bend("B", 1.0, 2 * math.pi / (2 * n), e1=0.05, e2=0.03, k1=-0.05, lf1=0.04, lf2=0.04), lt.Drift(0.4),
+             lt.Quad("QD", 0.3, -1.2), lt.Drift(0.2), lt.Sext("SD", 0.1, -4.0), lt.Drift(0.2),
+             lt.Bend("B", 1.0, 2 * math.pi / (2 * n)), lt.Drift(0.3), lt.Monitor("BPM"), lt.Kicker("HC", 0.1),
+             lt.Drift(0.2)]
+        if extras and i == 1:
+            c += [lt.Quad("QS", 0.2, 0.0), lt.Multipole("MT", 0.0, knl={1: 0.02, 2: 0.5}, ksl={1: 0.01, 2: 0.2}),
+                  lt.Solenoid("SOL", 0.5, 0.3), lt.Drift(0.1)]
+        if extras and i == 2:
+            T = np.zeros((6, 6, 6)); T[1, 0, 0] = 0.3; T[1, 0, 5] = -0.4; T[3, 2, 5] = 0.2; T[0, 1, 5] = 0.1
+            R = np.eye(6); R[0, 1] = 0.2; R[2, 3] = 0.2
+            c += [lt.Matrix("MX", 0.2, R=R, T=T), lt.Drift(0.1), lt.Kicker("HT", 0.0)]
+        if extras and i == 3 and particle is None:
+            c += [lt.Matter("FOIL", 0.05, "Al", thickness=1e-5, scatter=False), lt.Drift(0.1)]
+        lat.extend(c)
+    return lat
+
+
+class _AnCmp:
+    """Сверка C++ ↔ эталон на одном кольце."""
+
+    def ring(self, lat, lid, **kw):
+        import ring_cpp as rc
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = rc.CppRing(machine=lat.machine(lid), design_mev=float(lat.energy_mev), nsl=8, apertures=None,
+                           backend=kw.pop("backend", "ext"),
+                           rf=dict(volt_mv=lat.rf[0], harmonic=lat.rf[1]) if lat.rf else None, **kw)
+        self.addCleanup(r.close)
+        return r
+
+    def check(self, r, rad=True, chroma=True, tol=1e-12):
+        import ring_matrix as rm
+        lc, lp = rm.line_matrices(r, engine="cpp"), rm.line_matrices(r, engine="py")
+        self.assertEqual(type(lc).__name__, "_LM")                   # считало ядро, не эталон
+        self.assertEqual(set(lc), set(lp))
+        for k in ("C", "R", "one_turn_C", "one_turn_R", "s"):
+            self.assertLess(np.max(np.abs(lc[k] - lp[k])), tol, k)
+        tc, tp = rm.twiss(r, engine="cpp"), rm.twiss(r, lp)
+        self.assertEqual(list(tc), list(tp))
+        for k in ("betax", "betay"):
+            self.assertLess(np.max(np.abs(tc[k] / tp[k] - 1)), tol, k)
+        for k in ("alphax", "alphay", "psix", "psiy", "etax", "etaxp", "etay", "etayp", "closed_orbit"):
+            self.assertLess(np.max(np.abs(np.asarray(tc[k]) - np.asarray(tp[k]))), 10 * tol, k)
+        for k in ("nux", "nuy"):
+            self.assertLess(abs(tc[k] / tp[k] - 1), tol, k)
+        if np.isfinite(tp["alphac"]):
+            self.assertLess(abs(tc["alphac"] / tp["alphac"] - 1), 1e-10)
+        if chroma:
+            cc, cp = rm.chromaticity(r, engine="cpp"), rm.chromaticity(r, engine="py")
+            self.assertEqual(cc["tilt_coupled"], cp["tilt_coupled"])
+            for k in ("xi_x", "xi_y"):
+                if np.isfinite(cp[k]):
+                    self.assertLess(abs(cc[k] - cp[k]), tol * max(1.0, abs(cp[k])), k)
+                else:
+                    self.assertTrue(math.isnan(cc[k]))
+        if rad:
+            rc_, rp = rm.radiation_integrals(r, engine="cpp"), rm.radiation_integrals(r, engine="py")
+            self.assertEqual(list(rc_), list(rp))
+            for k, v in rp.items():
+                if isinstance(v, float) and math.isfinite(v) and v:
+                    self.assertLess(abs(rc_[k] / v - 1), 1e-11, k)
+                elif isinstance(v, float) and math.isnan(v):
+                    self.assertTrue(math.isnan(rc_[k]), k)
+                else:
+                    self.assertEqual(rc_[k], v, k)
+        return lc
+
+
+class TestAnalyticCpp(_AnCmp, unittest.TestCase):
+    """C++-аналитика ≡ Python-эталон (≤1e-12), ext ≡ pipe бит в бит, хроматизм ≡ точному ДА (ring_map)."""
+
+    def test_siberia_cpp_equals_py_and_pipe(self):
+        import ring_cpp as rc
+        out = {}
+        for be in ("ext", "pipe"):
+            r = rc.CppRing(2, backend=be)
+            self.addCleanup(r.close)
+            out[be] = self.check(r)
+        self.assertTrue(np.array_equal(out["ext"]["R"], out["pipe"]["R"]))
+        self.assertTrue(np.array_equal(out["ext"]["C"], out["pipe"]["C"]))
+        for k in ("betax", "psiy", "etax"):
+            self.assertTrue(np.array_equal(out["ext"]._tw[k], out["pipe"]._tw[k]))
+
+    def test_chromaticity_equals_exact_map(self):
+        import ring_cpp as rc, ring_map as rmap, ring_matrix as rm
+        r = rc.CppRing(2)
+        self.addCleanup(r.close)
+        c = rm.chromaticity(r)
+        RM = rmap.RingMap(r, order=3)
+        ch = RM.chromaticity(RM.one_turn())
+        self.assertLess(abs(c["xi_x"] / ch["xi_x"][1] - 1), 1e-10)
+        self.assertLess(abs(c["xi_y"] / ch["xi_y"][1] - 1), 1e-10)
+
+    def test_builder_ring_all_elements(self):
+        self.check(self.ring(_anfodo(), 3001))
+
+    def test_perturbations_fse_edge_order2(self):
+        for eo in (1, 2):
+            r = self.ring(_anfodo(), 3002 + eo, edge_order=eo)
+            names = list(r.names)
+            j = lambda nm, k=0: [i for i, d in enumerate(names) if d == nm][k]
+            r.apply_perturb(kicks=[(j("HC"), 2e-4), (j("QF", 2), 1e-4)], vkicks=[(j("HC", 3), -1e-4), (j("SF", 1), 5e-5)],
+                            dsks=[(j("QS"), 0.05), (j("SD", 4), 0.03)], fses=[(j("B", 5), 1e-3)], dk2s=[(j("SF", 2), 0.5)])
+            r._be.cmd("DMN2", j("QD", 1), 0.7); r._be.cmd("DMS2", j("QF", 4), 0.4); r._be.cmd("DMN1", j("B", 7), 0.01)
+            r._py = None
+            self.check(r)
+
+    def test_fse_reference_matches_tracking(self):
+        """Эталон теперь видит FSE (раньше молча нет): орбита по C ≈ трекинговой замкнутой (nsl = 60)."""
+        import ring_analysis as ra, ring_cpp as rc, ring_matrix as rm
+        lat = _anfodo(extras=False, rf=None)
+        r = rc.CppRing(machine=lat.machine(3005), design_mev=1000.0, nsl=60, apertures=None, backend="ext")
+        self.addCleanup(r.close)
+        jb = [i for i, d in enumerate(r.names) if d == "B"][3]
+        r.apply_perturb(fses=[(jb, 1e-3)]); r._py = None
+        lm = rm.line_matrices(r, engine="py")
+        co = rm.closed_orbit(lm["one_turn_C"], lm["one_turn_R"])
+        orb = ra.closed_orbit(r)
+        self.assertGreater(abs(orb[0]), 1e-4)
+        self.assertLess(abs(co[0] / orb[0] - 1), 1e-3)
+        self.assertLess(abs(rm.closed_orbit(*(lambda l: (l["one_turn_C"], l["one_turn_R"]))(
+            rm.line_matrices(r, engine="cpp")))[0] - co[0]), 1e-15)
+
+    def test_nonplanar(self):
+        import test_synchrotronsim as T, ring_map as rmap, ring_matrix as rm
+        for kind, lid in (("dogleg", 3010), ("vertical", 3011)):
+            r = self.ring(T._ring3d(kind), lid)
+            self.check(r)
+            c = rm.chromaticity(r)
+            RM = rmap.RingMap(r, order=3)
+            ch = RM.chromaticity(RM.one_turn())
+            self.assertLess(abs(c["xi_x"] - ch["xi_x"][1]), 1e-10, kind)
+            self.assertLess(abs(c["xi_y"] - ch["xi_y"][1]), 1e-10, kind)
+        r = self.ring(T._ring3d("tilt45"), 3012)
+        self.check(r)
+        c = rm.chromaticity(r)
+        self.assertTrue(c["tilt_coupled"]); self.assertTrue(math.isnan(c["xi_x"]))
+        self.assertTrue(rm.radiation_integrals(r)["coupled_bends"])
+
+    def test_proton_below_transition(self):
+        import ring_matrix as rm
+        r = self.ring(_anfodo(particle="proton", rf=(0.05, 20)), 3020)
+        self.check(r)
+        ri = rm.radiation_integrals(r)
+        self.assertEqual(ri["particle"], "proton")
+        self.assertLess(ri["eta"], 0.0)                                  # ниже перехода
+        self.assertLess(ri["phi_s"], 90.0)                               # острая синхронная фаза
+        self.assertGreater(ri["Qs"], 0.0)
+
+    def test_open_line(self):
+        import ring_matrix as rm
+        from synchrotronsim import lattice as lt
+        els = [lt.Drift(0.5), lt.Quad("QF", 0.2, 2.5), lt.Drift(1.0), lt.Bend("BV", 1.0, 0.1, tilt=math.pi / 2),
+               lt.Drift(0.5), lt.Quad("QD", 0.2, -2.5), lt.Drift(1.0), lt.Bend("BT", 0.8, 0.12, tilt=0.3),
+               lt.Drift(0.5), lt.Sext("S", 0.1, 2.0), lt.Drift(0.5)]
+        lat = lt.Lattice("ln", els, energy_mev=3000.0, line=True)
+        for t0 in (dict(beta_x=5.0, alpha_x=-0.5, beta_y=3.0, alpha_y=0.4, eta_x=0.01), None):
+            r = self.ring(lat, 3030, twiss0=t0)
+            self.assertNotEqual(r.end_tilt, 0.0)
+            self.check(r, rad=False, chroma=False)
+            tw = rm.twiss(r)
+            self.assertEqual(tw["twiss0_source"], "задан" if t0 else "periodic")
+            self.assertTrue(math.isnan(tw["alphac"]))
+            with self.assertRaises(ValueError):
+                rm.radiation_integrals(r)
+            with self.assertRaises(ValueError):
+                rm.chromaticity(r)
+        r = self.ring(lat, 3031, twiss0=dict(beta_x=-1.0, alpha_x=0.0, beta_y=1.0, alpha_y=0.0))
+        with self.assertRaises(ValueError):                              # ошибка — та же, что у эталона
+            rm.twiss(r)
+
+    def test_unstable_and_unsupported_fall_back(self):
+        """Ошибки и неподдержанные элементы — через эталон: те же исключения и числа."""
+        import ring_cpp as rc, ring_matrix as rm
+        from synchrotronsim import lattice as lt
+        r = rc.CppRing(3)                                                # SP1 в БД: кольцо, неустойчиво по x
+        self.addCleanup(r.close)
+        rm.line_matrices(r)
+        with self.assertRaises(RuntimeError):
+            rm.twiss(r)
+        lat = _anfodo(extras=False)
+        lat.elements.insert(3, lt.GaussLens("GL", 1e-4, 1e-3))
+        r = self.ring(lat, 3040)
+        lc = rm.line_matrices(r)
+        self.assertNotEqual(type(lc).__name__, "_LM")                    # линза — эталон
+        self.assertTrue(np.array_equal(lc["R"], rm.line_matrices(r, engine="py")["R"]))
+
+    def test_engine_switch(self):
+        import ring_cpp as rc, ring_matrix as rm
+        r = rc.CppRing(2)
+        self.addCleanup(r.close)
+        self.assertEqual(type(rm.line_matrices(r)).__name__, "_LM")
+        self.assertEqual(type(rm.line_matrices(r, engine="py")), dict)
+        os.environ["SS_ANALYTIC"] = "py"
+        try:
+            self.assertEqual(type(rm.line_matrices(r)), dict)
+        finally:
+            del os.environ["SS_ANALYTIC"]
+        with self.assertRaises(ValueError):
+            rm.line_matrices(r, engine="fortran")
+
+    def test_sila26_fast(self):
+        """СИЛА-26 (4882 элемента): матрицы + Твисс и интегралы — единицы–десяток мс (эталон ~1–2 с)."""
+        import time, ring_cpp as rc, ring_matrix as rm
+        r = rc.CppRing(26)
+        self.addCleanup(r.close)
+        rm.twiss(r); rm.radiation_integrals(r)
+        t = time.perf_counter(); tw = rm.twiss(r); t_tw = time.perf_counter() - t
+        t = time.perf_counter(); ri = rm.radiation_integrals(r); t_ri = time.perf_counter() - t
+        self.assertAlmostEqual(tw["nux"], 95.230, delta=0.01)
+        self.assertAlmostEqual(ri["ex0"] * 1e12, 38.49, delta=0.05)
+        self.assertLess(t_tw, 0.1); self.assertLess(t_ri, 0.1)          # с запасом на загруженную машину
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

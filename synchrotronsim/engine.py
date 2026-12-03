@@ -415,5 +415,10 @@ class ExtRing:
         self._apply([("BSCALE", j, f) for j, f in pairs])
         return self
 
+    def analytic(self, what, payload):
+        """Линейная аналитика ядра (src/analytic_linear.h; = команда ANALYTIC сервера): плоский массив, разбор —
+        ring_matrix (engine="cpp")."""
+        return self._r.analytic(int(what), [float(v) for v in np.asarray(payload, float).ravel()])
+
     def close(self):                           # совместимость с CppRing (процесса нет)
         self._r = None
