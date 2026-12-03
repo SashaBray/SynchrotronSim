@@ -1255,6 +1255,118 @@ class Lattice:
                 w.writerow(t["header"]); w.writerows(t["rows"])
         return tb
 
+    def to_lte(self, path: str, line: str = "RING") -> str:
+        """Решётка → файл .lte elegant (обратное from_lte: from_lte(to_lte(lat)) даёт ту же решётку). Определения —
+        по одному на различный элемент (одинаковые по параметрам — одно имя; разные с одним именем — имя_2, имя_3…),
+        затем линия line плоским списком. Типы: DRIF, KQUAD, KSEXT, KOCT, MULT, CSBEND (грани, градиенты, фриндж
+        HGAP/FINT1/FINT2), KICKER, MONI, MARK, SOLE, ROTATE. Энергия, частица и ВЧ в .lte elegant не входят — они
+        в комментарии шапки (from_lte(energy_mev=…, particle=…, rf=…)). Непредставимое в elegant (резонаторы,
+        скью-компоненты, k1v, кики на изгибе и прочие виды) — ValueError с именем элемента. Возврат пути."""
+        r = lambda v: repr(float(v))                         # repr — 17 знаков: чтение вернёт то же число
+
+        def body(e: Element) -> str:
+            if e.k1v is not None or e.ksl or e.params or e.kickmap is not None:
+                raise ValueError(f"{e.name}: k1v/скью/матрица/кик-карта в .lte elegant не записываются")
+            com = []
+            if e.tilt:
+                com.append(f"TILT={r(e.tilt)}")
+            if e.n_slices:
+                com.append(f"N_SLICES={int(e.n_slices)}")
+            if e.kind == "drift":
+                return f"DRIF, L={r(e.L)}"
+            if e.kind == "monitor":
+                return f"MONI, L={r(e.L)}" if e.L else "MONI"
+            if e.kind == "marker":
+                return "MARK"
+            if e.kind == "srot":
+                return f"ROTATE, TILT={r(e.tilt)}"
+            if e.kind == "solenoid":
+                return ", ".join([f"SOLE, L={r(e.L)}, KS={r(e.sol_ks)}"] + com[1:])
+            if e.kind == "kicker":
+                return ", ".join([f"KICKER, L={r(e.L)}, HKICK={r(e.hkick)}, VKICK={r(e.vkick)}"] + com)
+            if e.kind == "dipole":
+                if e.hkick or e.vkick or e.knl:
+                    raise ValueError(f"{e.name}: кики/полином на изгибе в CSBEND elegant не записываются")
+                p = [f"CSBEND, L={r(e.L)}, ANGLE={r(e.angle)}"]
+                p += [f"{k}={r(v)}" for k, v in (("E1", e.e1), ("E2", e.e2), ("K1", e.k1), ("K2", e.k2),
+                                                   ("K3", e.k3)) if v]
+                if e.lf1 or e.lf2:                           # L_f = 2·HGAP·FINTi (правила elegant, см. from_lte)
+                    h = 0.5 * max(e.lf1, e.lf2)
+                    p += [f"HGAP={r(h)}", f"FINT1={r(e.lf1 / (2 * h))}", f"FINT2={r(e.lf2 / (2 * h))}"]
+                return ", ".join(p + com)
+            if e.kind in ("quad", "sext", "oct", "multipole"):
+                comp = {n: v for n, v in ((1, e.k1), (2, e.k2), (3, e.k3)) if v}
+                kn = {n: v for n, v in e.knl.items() if v}
+                if e.hkick or e.vkick:
+                    if len(comp) > 1 or kn or (comp and 1 not in comp):
+                        raise ValueError(f"{e.name}: кик в .lte elegant пишется только у квадруполя (KQUAD)")
+                    comp.setdefault(1, 0.0)
+                if kn and not comp and len(kn) == 1:         # MULT: KNL — интеграл (from_lte делит на L)
+                    (n, v), = kn.items()
+                    return ", ".join([f"MULT, L={r(e.L)}, ORDER={int(n)}, KNL={r(v * e.L if e.L > 0 else v)}"] + com)
+                if kn or len(comp) > 1:
+                    raise ValueError(f"{e.name}: несколько компонент поля в одном элементе — в .lte не записать")
+                n = next(iter(comp)) if comp else {"quad": 1, "sext": 2, "oct": 3}.get(e.kind)
+                if n is None:
+                    return f"DRIF, L={r(e.L)}"
+                typ = {1: "KQUAD", 2: "KSEXT", 3: "KOCT"}[n]
+                p = [f"{typ}, L={r(e.L)}, K{n}={r(comp.get(n, 0.0))}"]
+                if e.hkick or e.vkick:
+                    p += [f"HKICK={r(e.hkick)}", f"VKICK={r(e.vkick)}"]
+                return ", ".join(p + com)
+            raise ValueError(f"{e.name}: вид {e.kind!r} в .lte elegant пока не записывается")
+
+        names, defs, seq = {}, [], []                        # имя → [(определение, имя в файле)]
+        for e in self.elements:
+            d = body(e)
+            base = re.sub(r"[^A-Za-z0-9_.$]", "_", e.name).upper() or "E"
+            slot = names.setdefault(base, [])
+            hit = next((nm for dd, nm in slot if dd == d), None)
+            if hit is None:
+                hit = base if not slot else f"{base}_{len(slot) + 1}"
+                while hit in names and hit != base:
+                    hit += "_"
+                slot.append((d, hit))
+                defs.append(f"{hit}: {d}")
+            seq.append(hit)
+        out, row = [], f"{line.upper()}: LINE=("
+        for k, nm in enumerate(seq):
+            tok = nm + (")" if k == len(seq) - 1 else ",")
+            if len(row) + len(tok) > 110:
+                out.append(row + "&")
+                row = "    "
+            row += tok
+        out.append(row if seq else row + ")")
+        import datetime
+        from . import energy as _en
+        try:
+            from importlib.metadata import version as _ver
+            ver = _ver("synchrotronsim")
+        except Exception:
+            ver = "(из исходников, без установки)"
+        P, pc = self.particle, self.energy_mev
+        rf = f"{self.rf[0]} МВ, кратность h = {self.rf[1]}" if self.rf else "нет"
+        try:
+            kind = "открытая линия" if self.is_line() else "кольцо"
+        except Exception:
+            kind = "не определено"
+        ang = sum(e.angle for e in self.elements if e.kind == "dipole")
+        now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        head = [f"! Решётка «{self.name}» — файл .lte elegant, записан SynchrotronSim {ver} (Lattice.to_lte)",
+                f"! дата записи: {now}",
+                f"! частица: {P.name}, масса {P.mass_mev:.9g} МэВ, заряд {P.charge:+g} e",
+                f"! опорный импульс p0c = {pc:.9g} МэВ/c; полная энергия E = {_en.total_energy(pc, P):.9g} МэВ; "
+                f"γ = {_en.gamma(pc, P):.9g}; Bρ = {_en.brho(pc, P):.9g} Тл·м",
+                f"! тип: {kind}; длина C = {self.length:.9f} м; сумма углов изгиба {ang:.12f} рад",
+                f"! элементов в линии {len(seq)}, различных определений {len(defs)}; ВЧ: {rf}",
+                f"! энергия, частица и ВЧ в формат .lte не входят — при чтении задайте их явно:",
+                f"!   synchrotronsim.lattice.from_lte(path, energy_mev={pc:g}, particle=\"{P.name}\""
+                + (f", rf={tuple(self.rf)})" if self.rf else ")")]
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(head + defs + out) + "\n")
+        return path
+
 
 # ---------------------------------------------------------------------------------------------- машина → решётка
 _KIND_OF = {"dipole": "dipole", "dq": "dipole", "quad": "quad", "sext": "sext", "oct": "oct",

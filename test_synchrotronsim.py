@@ -15647,5 +15647,51 @@ class TestRingMapCppSila26(_MapCmp, unittest.TestCase):
             self.assertLess(abs(nc[k] / npy[k] - 1), 1e-9, k)
 
 
+class TestLatticeToLte(unittest.TestCase):
+    """Lattice.to_lte — запись .lte elegant: from_lte(to_lte(lat)) — та же решётка (поля элементов бит в бит),
+    одинаковые элементы — одно определение, разные с одним именем — имя_2; непредставимое — ValueError."""
+
+    def _lat(self):
+        from synchrotronsim import lattice as lt
+        sup = [lt.Drift(1.0), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Kicker("CH", 0.1, hkick=1e-4),
+               lt.Drift(0.4), lt.Bend("B", 1.5, 2 * math.pi / 16, e1=0.01, e2=0.02, k1=-0.1, lf1=0.04, lf2=0.02),
+               lt.Sext("SF", 0.1, 30.0, tilt=0.1), lt.Oct("OC", 0.1, -100.0, n_slices=4),
+               lt.Multipole("MT", 0.2, knl={4: 50.0}), lt.Drift(0.5), lt.Quad("QD", 0.3, -1.2, hkick=2e-5),
+               lt.Drift(0.4), lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5)]
+        return lt.Lattice("fodo", 8 * sup, energy_mev=1000.0)
+
+    def test_roundtrip(self):
+        import tempfile
+        from synchrotronsim import lattice as lt
+        lat = self._lat()
+        with tempfile.TemporaryDirectory() as d:
+            p = lat.to_lte(os.path.join(d, "x", "fodo.lte"))
+            with open(p, encoding="utf-8") as fh:
+                txt = fh.read()
+            back = lt.from_lte(p, energy_mev=1000.0)
+        self.assertEqual(len(back.elements), len(lat.elements))
+        self.assertEqual(txt.count("\nB: CSBEND"), 1)
+        self.assertEqual(txt.count("\nB_2: CSBEND"), 1)           # другой изгиб с тем же именем
+        self.assertEqual(txt.count("\nD: DRIF"), 1)               # дрейфы без имени — D, D_2, D_3
+        self.assertEqual(txt.count(": DRIF"), 3)
+        for a, b in zip(lat.elements, back.elements):
+            for f in ("kind", "L", "angle", "k1", "k2", "k3", "e1", "e2", "lf1", "lf2", "tilt", "hkick", "vkick",
+                      "n_slices", "knl"):
+                av, bv = getattr(a, f), getattr(b, f)
+                if f == "knl":
+                    self.assertEqual(set(av), set(bv))
+                    for n in av:
+                        self.assertAlmostEqual(av[n], bv[n], delta=1e-12 * abs(av[n]))
+                else:
+                    self.assertEqual(av, bv, (a.name, f))
+
+    def test_unsupported(self):
+        import tempfile
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("c", [lt.Drift(1.0), lt.Cavity("RF", 0.0, volt_mv=1.0)], energy_mev=1000.0)
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
+            lat.to_lte(os.path.join(d, "c.lte"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

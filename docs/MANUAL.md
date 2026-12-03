@@ -176,6 +176,7 @@ lat.report           # что не перенесено: выброшенные 
 m = lat.machine(900) # Machine (номер решётки — любой свободный); lat.save("x.ssmachine") — документ
 ring = ring_cpp.CppRing(machine=m, nsl_dev=lat.nsl_dev())   # N_SLICES из .lte — срезами по типам
 lat.write_tables("ws_new")                           # рабочая папка CSV: CppRing(lattice=900, ws="ws_new/")
+lat.to_lte("workspace/lattices/x.lte")               # запись .lte elegant; from_lte(to_lte(lat)) — та же решётка
 
 # набор руками: силы — нормированные (MAD-X/elegant) при проектной энергии
 qf, qd = lt.Quad("QF", 0.3, k1=1.0), lt.Quad("QD", 0.3, k1=-1.0)
@@ -185,6 +186,19 @@ lat = lt.Lattice("FODO", cell * 8, energy_mev=1000, rf=(0.5, 100))
 lat.add(lt.Multipole("M4", 0.0, knl={4: 120.0}, ksl={2: 0.3}))     # мультиполи любого порядка (§3), тонкий/толстый
 lat.add(lt.Kicker("HC", 0.1, hkick=1e-5), lt.Monitor("BPM"), lt.Cavity("RF", volt_mv=0.5))
 ```
+
+**Запись в .lte** — `lat.to_lte(path, line="RING")`.
+- **Что пишется.** Сначала по одному определению на каждый различный элемент: одинаковые по параметрам получают
+  одно имя, разные с одним именем — `имя_2`, `имя_3`. Затем линия плоским списком.
+- **Типы elegant.** DRIF, KQUAD (с HKICK/VKICK), KSEXT, KOCT, MULT, CSBEND (грани, K1–K3, фриндж
+  HGAP/FINT1/FINT2), KICKER, MONI, MARK, SOLE, ROTATE.
+- **Шапка-комментарий.** Название решётки, дата и время записи, SynchrotronSim с версией, частица (масса, заряд),
+  p0c, E, γ, Bρ, тип (кольцо или линия), периметр, сумма углов, число элементов, ВЧ, готовая строка `from_lte(...)`.
+  Энергию, частицу и ВЧ формат .lte не хранит, поэтому при чтении их надо задать явно.
+- **Что не пишется.** Резонаторы, скью-компоненты, `k1v`, матричный элемент, кик-карты, кики на изгибе — для них
+  ValueError с именем элемента.
+- **Проверка.** СИЛА-26, собранная в конструкторе из 116 определений и 38 ячеек: `from_lte(to_lte(lat))` даёт
+  ту же решётку бит в бит, тюны и εx совпадают с исходным файлом.
 
 Элементы: `Drift`, `Bend` (сектор; `k1` — комбинированная функция, вид dq), `Quad`, `Sext`, `Oct`, `Multipole`
 (knl/ksl), `Kicker` (hkick/vkick), `Monitor`, `Marker`, `Cavity` (точка резонатора, доля напряжения ∝ volt_mv);
