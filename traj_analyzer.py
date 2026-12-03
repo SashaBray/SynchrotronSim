@@ -18,7 +18,13 @@ import sys
 import argparse
 import webbrowser
 import numpy as np
-import plotly.graph_objects as go
+try:                                           # графики — только у HTML; импорт модуля работает и без plotly
+    import plotly.graph_objects as go
+except ImportError:                            # pip install plotly (или synchrotronsim[plots])
+    class _NoPlotly:
+        def __getattr__(self, name):
+            raise ImportError("графики HTML рисует plotly: pip install plotly (или pip install synchrotronsim[plots])")
+    go = _NoPlotly()
 import matrix_traj_export as mte
 
 RESULTS = os.path.join("workspace", "results")

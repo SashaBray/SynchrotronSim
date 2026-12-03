@@ -24,7 +24,14 @@ import webbrowser
 
 os.environ.setdefault("SS_SECTOR", "1")       # аналитические матрицы ring_matrix — секторный режим
 import numpy as np
-import plotly.graph_objects as go
+try:                                           # графики — только у HTML-отчёта; числа паспорта считаются и без plotly
+    import plotly.graph_objects as go
+except ImportError:                            # pip install plotly (или synchrotronsim[plots])
+    class _NoPlotly:
+        def __getattr__(self, name):
+            raise ImportError("HTML-отчёт паспорта рисует графики plotly: pip install plotly "
+                              "(или pip install synchrotronsim[plots]); числа — passport() — работают без него")
+    go = _NoPlotly()
 
 for _s in (sys.stdout, sys.stderr):                           # греческие буквы в лог не должны падать на cp1251
     try:
