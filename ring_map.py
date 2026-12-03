@@ -38,7 +38,6 @@ z = (x, px, y, py, t, δ) ядра SynchrotronSim (px, py — каноничес
 """
 import math, argparse, itertools
 import numpy as np
-from scipy.linalg import expm
 
 
 # ============================================================================ алгебра усечённых рядов
@@ -299,6 +298,7 @@ def field_multipole(da, k1, k1v, k2, k3, ks=0.0, cx=0.0, cy=0.0, mp=None):
 
 def flow(da, f, L):
     """Точное решение z′ = f(z) на длине L: коэффициенты рядов z(L) = exp(L·D)·z, D = Σ fᵢ·∂ᵢ."""
+    from scipy.linalg import expm                      # лениво: импорт scipy.linalg ~1 с, нужен только точным телам
     D = sum(da.mulmat(f[v]) @ da.dmat(v) for v in range(da.nv))
     E = expm(L * D)
     return [E @ da.var(v) for v in range(da.nv)]

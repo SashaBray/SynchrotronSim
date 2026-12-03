@@ -22,7 +22,6 @@ r = q²·r_e·m_e/m, γ и β — по её массе (формула Пиви�
 import math
 
 import numpy as np
-from scipy import integrate, special
 
 R_E = 2.8179403262e-15          # классический радиус электрона, м
 C_LIGHT = 299792458.0
@@ -36,6 +35,7 @@ def J_integral(tm, B1, B2, epsrel=1e-7):
     if not (tm > 0):
         return float("nan")
     km = math.atan(math.sqrt(tm))
+    from scipy import integrate, special      # лениво: модуль нужен и без интеграла (rf_acceptance)
 
     def f(k):
         t = math.tan(k) ** 2
