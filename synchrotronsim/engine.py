@@ -420,5 +420,10 @@ class ExtRing:
         ring_matrix (engine="cpp")."""
         return self._r.analytic(int(what), [float(v) for v in np.asarray(payload, float).ravel()])
 
+    def analytic_map(self, payload):
+        """Отображение оборота рядами (src/analytic_map.h; = команда ANMAP сервера): плоский массив, разбор —
+        ring_map (engine="cpp")."""
+        return self._r.analytic_map([float(v) for v in np.asarray(payload, float).ravel()])
+
     def close(self):                           # совместимость с CppRing (процесса нет)
         self._r = None

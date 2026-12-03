@@ -23,7 +23,15 @@ z = (x, px, y, py, t, δ) ядра SynchrotronSim (px, py — каноничес
       у СИЛА-26 при 5 срезах (дефолт ядра) тюн смещён на Δνy ≈ −0,031, а перекрёстный сдвиг частот с
       амплитудой ∂νx/∂Jy — на +9 % против точного (сильные DQ, √|K1|·L ≈ 1,4). Сверять с трекингом — в том
       же варианте (slices="ring") либо с трекингом при nsl ≥ 20–40 (OPTICS_NSL).
-  КРАЯ ИЗГИБА — тонкие линзы px += k·x, py −= k·y, как в ядре.
+  КРАЯ ИЗГИБА — тонкие линзы px += k·x, py −= k·y, как в ядре (фриндж — tg(E − ψ/(1+δ))/ρ рядом по δ); грань
+      2-го порядка (edge_order = 2, TRANSPORT — Element::applyEdge2) — та же формула над рядами; ошибка поля FSE —
+      поле тела и краевые линзы ×(1 + fse) при неподвижной геометрии (как Element::body_sector).
+
+ДВИЖОК. У CppRing отображение оборота по умолчанию считает C++-ядро (src/analytic_map.h, команда ANMAP /
+Ring.analytic_map): тот же алгоритм, ≡ этому эталону до ~1e-12 отн. на коэффициент с учётом масштаба блока (у СИЛА-26
+— до ~1e-10 в блоках с сильным сокращением; хроматизм и ADTS ~1e-11), порядок 4 — ~0,4 с вместо ~27 с.
+RingMap(…, engine="cpp" | "py" | None): None — env SS_ANALYTIC (py | cpp), иначе C++, если кольцо умеет
+(ring_matrix._use_cpp). Неподдержанное ядром (линзы-пучки, 6D встречный, сепаратор) — молча этим эталоном.
 
 Из отображения оборота:
   closed_orbit_series — замкнутая орбита как ряд по δ;
@@ -176,6 +184,17 @@ class DA:
         return a[self.index[tuple(exps)]]
 
 
+_DA_CACHE = {}
+
+
+def _da(nv, order):
+    """Общая алгебра (nv, order): таблицы DA только читаются, а сборка DA(6, 4) — ~35 мс (на C++-обороте заметно)."""
+    d = _DA_CACHE.get((nv, order))
+    if d is None:
+        d = _DA_CACHE[(nv, order)] = DA(nv, order)
+    return d
+
+
 # ============================================================================ составляющие оборота
 def drift(da, st, L):
     """Точный дрейф ядра (δ-корректный): x += L·px/ps, t += L·(1+δ)/ps."""
@@ -221,6 +240,55 @@ def edge(st, k, da=None, e=0.0, psi=0.0, rinv=0.0):
     return [x, px + k * x, y, py - da.mul(kv, y), t, d]
 
 
+def sector_edge(da, st, m, which):
+    """Грань секторного изгиба ядра над рядами (Element::body_sector): which = −1 — вход, +1 — выход.
+    FSE (fs = 1 + fse): kE·fs, ψ·fs, kv·fs; edge_order = 2 — грань TRANSPORT 2-го порядка (Element::applyEdge2,
+    порт matrix_tracker._edge2 над рядами); без FSE и при edge_order = 1 — прежняя линза edge() бит в бит."""
+    i = 1 if which < 0 else 2
+    k = getattr(m, f"kEdge{i}")
+    e, psi, rinv = getattr(m, f"edge{i}", 0.0), getattr(m, f"psi{i}", 0.0), getattr(m, "rinv", 0.0)
+    fse = float(getattr(m, "fse", 0.0) or 0.0)
+    eo = int(getattr(m, "edge_order", 1) or 1)
+    if not fse and eo < 2:
+        return edge(st, k, da, e, psi, rinv)
+    fs = 1.0 + fse
+    x, px, y, py, t, d = st
+    one = da.const(1.0) + d
+    kE, psf = (k * fs, psi * fs) if fse else (k, psi)
+    kv = rinv * da.tan(da.const(e) - psf * da.inv(one)) if psf else da.const(k)
+    if fse:
+        kv = fs * kv
+    if eo < 2:
+        return [x, px + kE * x, y, py - da.mul(kv, y), t, d]
+    h = 1.0 / (-float(m.Leff) / m.theta0)                       # ρ0 = −L/θ0, как у тела
+    sg = -1.0 if h < 0.0 else 1.0
+    ha0 = abs(h); ha = ha0 * fs
+    if ha == 0.0:
+        return st
+    ipz = da.inv(da.sqrt(da.mul(one, one) - da.mul(px, px) - da.mul(py, py)))
+    ione = da.inv(one)
+    x0, xp0, y0, yp0 = sg * x, sg * da.mul(px, ipz), y, da.mul(py, ipz)
+    hh = ha * ione
+    tE = kE / ha; t2 = tE * tE; s2 = 1.0 + t2
+    n = -m.k1 / (ha0 * ha0)
+    w = float(which); h2 = da.mul(hh, hh)
+    R21, R43 = kE * ione, -da.mul(kv, ione)
+    T111, T133 = (w / 2.0 * t2) * hh, (-w / 2.0 * s2) * hh
+    T211 = (-n * tE) * h2 if which == -1 else (-(n + t2 / 2.0) * tE) * h2
+    T221 = (-w * t2) * hh; T331 = T221; T441 = -T331
+    T233 = ((n + 0.5 + t2) * tE) * h2 if which == -1 else ((n - t2 / 2.0) * tE) * h2
+    T243, T432 = (w * t2) * hh, (w * s2) * hh
+    T431 = ((2.0 * n + (s2 if which == 1 else 0.0)) * tE) * h2
+    xx, yy, xy = da.mul(x0, x0), da.mul(y0, y0), da.mul(x0, y0)
+    xn = x0 + da.mul(T111, xx) + da.mul(T133, yy)
+    xpn = (xp0 + da.mul(R21, x0) + da.mul(T211, xx) + da.mul(T221, da.mul(x0, xp0)) + da.mul(T233, yy)
+           + da.mul(T243, da.mul(y0, yp0)))
+    yn = y0 + da.mul(T331, xy)
+    ypn = yp0 + da.mul(R43, y0) + da.mul(T441, da.mul(yp0, x0)) + da.mul(T431, xy) + da.mul(T432, da.mul(xp0, y0))
+    iq = da.inv(da.sqrt(da.const(1.0) + da.mul(xpn, xpn) + da.mul(ypn, ypn)))
+    return [sg * xn, sg * da.mul(one, da.mul(xpn, iq)), yn, da.mul(one, da.mul(ypn, iq)), t, d]
+
+
 def _csbend_fields(da, X, Y, b1, b2, b3, h):
     """Нормированное поле комбинированной функции (Fx, Fy) над рядами — csbend_fields ядра при b4 = 0."""
     h2, h3 = h * h, h ** 3
@@ -260,19 +328,21 @@ def _extra_force(da, X, Y, ks, mp):
     return fx, fy
 
 
-def field_sector(da, h, b1, b2, b3, ks=0.0, mp=None):
+def field_sector(da, h, b1, b2, b3, ks=0.0, mp=None, fs=1.0):
     """Векторное поле секторного тела ядра (порт CSBEND): точный криволинейный дрейф + кик поля.
-    ks, mp — скью-квадруполь и полином мультиполей с множителем кривизны 1 + h·x (как _body_sector_symplectic)."""
+    ks, mp — скью-квадруполь и полином мультиполей с множителем кривизны 1 + h·x (как _body_sector_symplectic);
+    fs = 1 + fse — ошибка поля: сила поля ×fs, кривизна опорной дуги h прежняя (Element::body_sector)."""
     X, QX, Y, QY, T, D = da.identity()
     one = da.const(1.0) + D
     ps = da.sqrt(da.mul(one, one) - da.mul(QX, QX) - da.mul(QY, QY))
     ips = da.inv(ps)
     hx = da.const(1.0) + h * X
     Fx, Fy = _csbend_fields(da, X, Y, b1, b2, b3, h)
-    fpx, fpy = h * ps - h * da.mul(hx, Fy), h * da.mul(hx, Fx)
+    hf = h * fs
+    fpx, fpy = h * ps - hf * da.mul(hx, Fy), hf * da.mul(hx, Fx)
     ex = _extra_force(da, X, Y, ks, mp)
     if ex is not None:
-        fpx, fpy = fpx + da.mul(hx, ex[0]), fpy + da.mul(hx, ex[1])
+        fpx, fpy = fpx + fs * da.mul(hx, ex[0]), fpy + fs * da.mul(hx, ex[1])
     return [da.mul(hx, da.mul(QX, ips)), fpx, da.mul(hx, da.mul(QY, ips)),
             fpy, da.mul(hx, da.mul(one, ips)), da.const(0.0)]
 
@@ -304,10 +374,11 @@ def flow(da, f, L):
     return [E @ da.var(v) for v in range(da.nv)]
 
 
-def sector_slices(da, L, h, b1, b2, b3, nsl, dk, ks=0.0, mp=None):
+def sector_slices(da, L, h, b1, b2, b3, nsl, dk, ks=0.0, mp=None, fs=1.0):
     """Тело секторного изгиба СРЕЗОВЫМ интегратором ядра (body_sector без излучения и краёв: nsl срезов,
     схема Йошиды dk = (доли дрейфа, доли кика)) над рядами — коэффициенты = точные производные отображения
-    интегратора. Опорная частица при конечных срезах с дуги сходит: у ряда есть свободный член."""
+    интегратора. Опорная частица при конечных срезах с дуги сходит: у ряда есть свободный член. fs = 1 + fse — поле
+    (и скью/полином) ×fs, как у ядра."""
     rho0 = 1.0 / h
     dfrac, kfrac = dk
     s = L / nsl
@@ -336,12 +407,12 @@ def sector_slices(da, L, h, b1, b2, b3, nsl, dk, ks=0.0, mp=None):
             ds = s * kfrac[j]                                          # кик поля с множителем (1 + X/ρ)
             Fx, Fy = _csbend_fields(da, X, Y, b1, b2, b3, h)
             hx = da.const(1.0) + h * X
-            QX = QX - (ds * h) * da.mul(hx, Fy)
-            QY = QY + (ds * h) * da.mul(hx, Fx)
+            QX = QX - (ds * h * fs) * da.mul(hx, Fy)
+            QY = QY + (ds * h * fs) * da.mul(hx, Fx)
             ex = _extra_force(da, X, Y, ks, mp)                       # скью ks и полином (× (1 + X/ρ))
             if ex is not None:
-                QX = QX + ds * da.mul(hx, ex[0])
-                QY = QY + ds * da.mul(hx, ex[1])
+                QX = QX + (ds * fs) * da.mul(hx, ex[0])
+                QY = QY + (ds * fs) * da.mul(hx, ex[1])
     return [X, QX, Y, QY, T + dist, DP]
 
 
@@ -393,14 +464,16 @@ def _yoshida_dk(order):
 class RingMap:
     """Отображение оборота кольца до порядка N по описанию магнитов (атрибуты mags/plane кольца)."""
 
-    def __init__(self, ring, order=4, slices=None):
+    def __init__(self, ring, order=4, slices=None, engine=None):
         """slices — тело элемента: None — точное решение (предел срезов → ∞); "ring" — срезы и схема Йошиды
         самого трекера у каждого элемента (m._nsl_sector, m._yoshida_dk — как у C++-ядра); целое n — n срезов
-        у всех тел (схема — элемента, иначе 4-го порядка)."""
+        у всех тел (схема — элемента, иначе 4-го порядка). engine — "cpp" (C++-ядро, src/analytic_map.h; по умолчанию
+        у CppRing), "py" (этот эталон) или None (env SS_ANALYTIC, иначе cpp, если кольцо умеет): см. one_turn."""
         if not (slices is None or slices == "ring"
                 or (isinstance(slices, int) and not isinstance(slices, bool) and slices > 0)):
             raise ValueError("slices: None, \"ring\" или целое > 0")
-        self.ring, self.da, self.slices = ring, DA(6, order), slices
+        self.ring, self.da, self.slices = ring, _da(6, order), slices
+        self.engine = engine
         self._body = {}
 
     def _slicing(self, m):
@@ -421,11 +494,12 @@ class RingMap:
         mp = ((tuple(m.mpB), tuple(m.mpA)) if getattr(m, "mp_on", False) else None)
         if getattr(m, "sector", False):
             rho0 = -L / m.theta0; h = 1.0 / rho0
-            key = ("s", L, h, m.k1, m.k2, m.k3, ks, mp, sl)
+            fs = 1.0 + float(getattr(m, "fse", 0.0) or 0.0)          # FSE: поле ×(1+fse), геометрия та же
+            key = ("s", L, h, m.k1, m.k2, m.k3, ks, mp, sl, fs)
             if key not in self._body:
                 b = (m.k1 * rho0, m.k2 * rho0, m.k3 * rho0)
-                self._body[key] = (flow(self.da, field_sector(self.da, h, *b, ks=ks, mp=mp), L) if sl is None
-                                   else sector_slices(self.da, L, h, *b, *sl, ks=ks, mp=mp))
+                self._body[key] = (flow(self.da, field_sector(self.da, h, *b, ks=ks, mp=mp, fs=fs), L) if sl is None
+                                   else sector_slices(self.da, L, h, *b, *sl, ks=ks, mp=mp, fs=fs))
             return self._body[key]
         # кик-тело: θ0 прямого элемента и кик коррекции hkick/vkick — постоянная сила по длине (как body_kick)
         cx = (float(m.theta0 or 0.0) + float(getattr(m, "hkick", 0.0) or 0.0)) / L
@@ -442,25 +516,13 @@ class RingMap:
         """Корректор («ящик», body_kicker): θ0 (у Python-кольца ring_cpp в нём уже hkick) и vkick — распределённо."""
         L = float(m.Leff)
         cx, cy = float(m.theta0 or 0.0), float(getattr(m, "vkick", 0.0) or 0.0)
-        nsl = int(getattr(m, "nsl", 0) or 40) if self.slices == "ring" else (
+        nsl = int(getattr(m, "_nsl_box", 0) or getattr(m, "nsl", 0) or 40) if self.slices == "ring" else (
             None if self.slices is None else int(self.slices))
         key = ("b", L, cx, cy, nsl)
         if key not in self._body:
             self._body[key] = (flow(self.da, field_multipole(self.da, 0.0, 0.0, 0.0, 0.0, 0.0, cx / L, cy / L), L)
                                if nsl is None else kicker_slices(self.da, L, cx, cy, nsl))
         return self._body[key]
-
-    def _warn_unsupported(self):
-        """Предупреждение один раз на кольцо: грани изгибов 2-го порядка (edge_order = 2) рядами не разложены —
-        линейная часть верна (совпадает с гранью 1-го порядка), нелинейные члены граней — как у edge_order = 1."""
-        r = self.ring
-        eo = int(getattr(r, "edge_order", 1) or 1)
-        if eo < 2:
-            eo = max([int(getattr(m, "edge_order", 1) or 1) for m in r.mags if getattr(m, "sector", False)] or [1])
-        if eo >= 2:
-            import warnings
-            warnings.warn("ring_map: грани изгибов 2-го порядка (edge_order=2) не разложены — нелинейные члены граней "
-                          "взяты как у edge_order=1 (линейная часть верна)", stacklevel=3)
 
     def _kick_out(self, st, m):
         """Кик коррекции hkick/vkick на выходе тела (изгиб и тела со своей физикой — Element::withKick C++);
@@ -507,10 +569,9 @@ class RingMap:
         if getattr(m, "mp_on", False) and float(m.Leff) == 0.0:
             return self._thin(st, m)
         if getattr(m, "sector", False):
-            rinv = getattr(m, "rinv", 0.0)
-            st = edge(st, m.kEdge1, da, getattr(m, "edge1", 0.0), getattr(m, "psi1", 0.0), rinv)
+            st = sector_edge(da, st, m, -1)
             st = da.compose(self._body_map(m), st)
-            st = edge(st, m.kEdge2, da, getattr(m, "edge2", 0.0), getattr(m, "psi2", 0.0), rinv)
+            st = sector_edge(da, st, m, +1)
             return self._kick_out(st, m)                # кик изгиба — на выходе тела, как в ядре
         if getattr(m, "kick_sector", False):
             fr = int(getattr(m, "qfringe", 0) or 0) if m.k1 else 0
@@ -670,11 +731,12 @@ class RingMap:
 
     def one_turn(self, state=None):
         """Ряды отображения оборота: плоскость → стык → магнит → … → стык → плоскость."""
+        if state is None:
+            M = self._cpp_one_turn()
+            if M is not None:
+                return M
         r, da = self.ring, self.da
         st = state or da.identity()
-        if not getattr(self, "_warned", False):
-            self._warned = True
-            self._warn_unsupported()
         prev = r.plane
         for m in r.mags:
             st = junction(da, st, prev.fr_out, m.fr_in, getattr(m, "same_plane_as_prev", False))
@@ -682,6 +744,29 @@ class RingMap:
             prev = m
         import ring_matrix as rm                        # открытая линия — до финиша, кольцо — снова плоскость старта
         return junction(da, st, prev.fr_out, rm._finish(r).fr_in, False)
+
+    def _cpp_one_turn(self):
+        """Оборот C++-ядром (src/analytic_map.h, Ring.analytic_map / ANMAP) по ТЕКУЩЕМУ состоянию ядра — те же ряды
+        (6 векторов коэффициентов в порядке мономов self.da). None — считать эталоном: engine="py", кольцо без
+        C++-аналитики, элемент не поддержан ядром (линзы, сепаратор…) или ряд вне области (эталон бросит своё)."""
+        if self.ring is None:
+            return None
+        import ring_matrix as rm
+        if not rm._use_cpp(self.ring, self.engine) or not hasattr(self.ring, "analytic_map_flat"):
+            if str(self.engine or "").lower() == "cpp" and not hasattr(self.ring, "analytic_map_flat"):
+                raise ValueError("engine='cpp': у кольца нет C++-отображения (нужен ring_cpp.CppRing)")
+            return None
+        sl = 0 if self.slices is None else (-1 if self.slices == "ring" else int(self.slices))
+        mass, charge = rm._ring_particle(self.ring)
+        pay = [float(self.da.N), float(sl), float(getattr(self.ring, "design_mev", 0.0) or 0.0), mass, charge]
+        try:
+            out = np.asarray(self.ring.analytic_map_flat(pay), float)
+        except (AttributeError, RuntimeError, TypeError):  # модуль/сервер без ANMAP — эталон
+            return None
+        if out.size < 4 or out[0] != 0 or int(out[3]) != self.da.n:
+            return None
+        n = self.da.n
+        return [out[4 + i * n: 4 + (i + 1) * n].copy() for i in range(6)]
 
     # ---- производные показатели
     def closed_orbit_series(self, M):
@@ -798,7 +883,7 @@ def _map4(rmap, M=None):
     z0 = [float(c[0]) for c in co[:4]]
     st = [da6.var(i, z0[i]) for i in range(4)] + [da6.const(0.0), da6.const(0.0)]
     Ms = da6.compose(M[:4], st)
-    da = DA(4, da6.N)
+    da = _da(4, da6.N)
     idx = {}                                         # моном 6 переменных без t и δ → моном 4 переменных
     for i, e in enumerate(da6.monos):
         if e[4] == 0 and e[5] == 0:
@@ -846,7 +931,7 @@ def _invert_near_identity(cda, t, order):
     return u
 
 
-def normal_form(ring, order=4, rmap=None, slices=None):
+def normal_form(ring, order=4, rmap=None, slices=None, engine=None):
     """Нормальная форма отображения оборота: сдвиг частот с действием ∂ν/∂J.
 
     Отображение вокруг замкнутой орбиты переводится в комплексный базис, где линейная часть — поворот
@@ -857,8 +942,10 @@ def normal_form(ring, order=4, rmap=None, slices=None):
     slices — как у RingMap: None — точные тела (предел nsl → ∞); "ring" — та машина, которую трекает ядро
     с его срезами (для сверки с трекингом при том же nsl).
 
+    engine — движок отображения оборота (RingMap: "cpp" у CppRing по умолчанию, "py" — эталон).
+
     Возврат dict: nux, nuy (дробные), dnux/dJx, dnux/dJy, dnuy/dJx, dnuy/dJy (1/м)."""
-    r = rmap or RingMap(ring, order, slices=slices)
+    r = rmap or RingMap(ring, order, slices=slices, engine=engine)
     da, M4 = _map4(r)
     return normal_form_of_map(da, M4)
 

@@ -454,6 +454,11 @@ class _PipeBackend:
         pay = np.ascontiguousarray(payload, dtype=float)
         return self._doubles(f"ANALYTIC {int(what)} {pay.size}", pay if pay.size else None)
 
+    def analytic_map(self, payload):
+        """Команда ANMAP: отображение оборота рядами (src/analytic_map.h) — плоский ответ, разбор в ring_map."""
+        pay = np.ascontiguousarray(payload, dtype=float)
+        return self._doubles(f"ANMAP {pay.size}", pay if pay.size else None)
+
     def fresh_copy(self, ring):
         return _PipeBackend(ring)
 
@@ -584,6 +589,9 @@ class _ExtBackend:
 
     def analytic(self, what, payload):
         return self.x.analytic(what, payload)
+
+    def analytic_map(self, payload):
+        return self.x.analytic_map(payload)
 
     def fresh_copy(self, ring):
         """Новое кольцо той же конфигурации без возмущений: клон + откат к свежему (без сборки, ~30 мс)."""
@@ -1251,6 +1259,7 @@ class CppRing:
             m.k1, m.k1v, m.k2, m.k3 = (float(D[k][j]) for k in ("k1", "k1v", "k2", "k3"))
             m.ks, m.hkick, m.vkick = float(D["ks"][j]), float(D["hkick"][j]), float(D["vkick"][j])
             m.fse = float(D["fse"][j])                      # ошибка поля изгиба (FSE): поле ×(1+fse), геометрия та же
+            m._nsl_box = int(D["nsl_box"][j])               # срезов «ящика» ядра (body_kicker) — ring_map slices="ring"
             m.edge_order = self.edge_order                  # грани изгибов 1 | 2 — как у ядра (EDGE)
             m.mpK, m.mpJ = [float(v) for v in MP[j][0]], [float(v) for v in MP[j][1]]
             m._mp_precache()                                # полином мультиполей (несвёрнутая часть) — как ядро
@@ -1506,6 +1515,12 @@ class CppRing:
         плоский массив; раскладку входа и выхода разбирает ring_matrix (engine="cpp"). Модуль, собранный до
         аналитики, — AttributeError/RuntimeError (ring_matrix тогда считает Python-эталоном)."""
         return np.asarray(self._be.analytic(int(what), np.asarray(payload, float)), float)
+
+    def analytic_map_flat(self, payload):
+        """Отображение оборота рядами по ТЕКУЩЕМУ состоянию ядра (src/analytic_map.h, команда ANMAP /
+        Ring.analytic_map): плоский массив; раскладку разбирает ring_map (engine="cpp"). Модуль/сервер, собранный до
+        этой команды, — AttributeError/RuntimeError (ring_map тогда считает Python-эталоном)."""
+        return np.asarray(self._be.analytic_map(np.asarray(payload, float)), float)
 
     def fingerprint(self):
         """Отпечаток ТЕКУЩЕГО состояния ядра: описание всех узлов (геометрия, силы, кики, грани — со всеми

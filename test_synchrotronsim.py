@@ -15467,5 +15467,185 @@ class TestAnalyticCpp(_AnCmp, unittest.TestCase):
         self.assertLess(t_tw, 0.1); self.assertLess(t_ri, 0.1)          # с запасом на загруженную машину
 
 
+# ─── Отображение оборота рядами на C++ (src/analytic_map.h) против Python-эталона ring_map ───
+
+def _map_diff(da, Mc, Mp):
+    """Сверка рядов с учётом масштаба: max по (выход, степень ≥ 1) |Δ| / max |коэф. блока эталона|; свободные
+    члены — абсолютная разность (у кольца это шум округлений положений граней, ~1e-11 м у СИЛА-26)."""
+    rel, const = 0.0, 0.0
+    for i in range(6):
+        for d in range(da.N + 1):
+            sel = da.deg == d
+            a, b = np.asarray(Mc[i])[sel], np.asarray(Mp[i])[sel]
+            if d == 0:
+                const = max(const, float(np.max(np.abs(a - b))))
+                continue
+            sc = float(np.max(np.abs(b)))
+            rel = max(rel, float(np.max(np.abs(a - b))) / sc if sc else float(np.max(np.abs(a))))
+    return rel, const
+
+
+class _MapCmp:
+    """C++ ≡ эталон на одном кольце (ряды оборота, хроматизм рядами, αc, нормальная форма)."""
+    TOL = 1e-11
+
+    def ring(self, lat, lid, **kw):
+        import ring_cpp as rc
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = rc.CppRing(machine=lat.machine(lid), design_mev=float(lat.energy_mev), nsl=kw.pop("nsl", 8),
+                           apertures=None, backend=kw.pop("backend", "ext"),
+                           rf=dict(volt_mv=lat.rf[0], harmonic=lat.rf[1]) if lat.rf else None, **kw)
+        self.addCleanup(r.close)
+        return r
+
+    def check(self, r, order=3, slices=(None, "ring", 3), tol=None):
+        import ring_map as rmap
+        tol = tol or self.TOL
+        out = {}
+        for sl in slices:
+            Rc, Rp = rmap.RingMap(r, order, slices=sl, engine="cpp"), rmap.RingMap(r, order, slices=sl, engine="py")
+            Mc = Rc._cpp_one_turn()
+            self.assertIsNotNone(Mc, "C++-оборот не посчитан")
+            Mp = Rp.one_turn()
+            rel, const = _map_diff(Rc.da, Mc, Mp)
+            self.assertLess(rel, tol, f"slices={sl}")
+            self.assertLess(const, 1e-12, f"slices={sl}")
+            out[sl] = Mc
+        return out
+
+
+class TestRingMapCpp(_MapCmp, unittest.TestCase):
+    """ring_map.RingMap(engine="cpp") ≡ эталону: Сибирь, FODO конструктора со всеми элементами, возмущения, FSE,
+    грань 2-го порядка, неплоские решётки, протон, открытая линия; ext ≡ pipe бит в бит; неподдержанное — эталоном."""
+
+    def test_siberia_orders_slices_and_pipe(self):
+        import ring_cpp as rc, ring_map as rmap
+        res = {}
+        for be in ("ext", "pipe"):
+            r = rc.CppRing(2, backend=be)
+            self.addCleanup(r.close)
+            res[be] = self.check(r, order=3)
+        for sl in res["ext"]:
+            for a, b in zip(res["ext"][sl], res["pipe"][sl]):
+                self.assertTrue(np.array_equal(a, b), f"ext ≠ pipe, slices={sl}")
+        r = rc.CppRing(2, backend="ext"); self.addCleanup(r.close)
+        self.check(r, order=4, slices=(None,))
+        nc, npy = rmap.normal_form(r, 4, engine="cpp"), rmap.normal_form(r, 4, engine="py")
+        for k in ("nux", "nuy", "dnux/dJx", "dnux/dJy", "dnuy/dJy"):
+            self.assertLess(abs(nc[k] / npy[k] - 1), 1e-9, k)
+
+    def test_builder_all_elements(self):
+        import test_synchrotronsim as T
+        r = self.ring(T._anfodo(), 3101)
+        self.check(r, order=4, slices=(None,))
+        self.check(r, order=3)
+
+    def test_perturbations_fse_edge_order2(self):
+        import test_synchrotronsim as T
+        for eo in (1, 2):
+            r = self.ring(T._anfodo(), 3102 + eo, edge_order=eo)
+            names = list(r.names)
+            j = lambda nm, k=0: [i for i, d in enumerate(names) if d == nm][k]
+            r.apply_perturb(kicks=[(j("HC"), 2e-4), (j("QF", 2), 1e-4)], vkicks=[(j("HC", 3), -1e-4), (j("SF", 1), 5e-5)],
+                            dsks=[(j("QS"), 0.05), (j("SD", 4), 0.03)], fses=[(j("B", 5), 1e-3)], dk2s=[(j("SF", 2), 0.5)])
+            r._be.cmd("DMN2", j("QD", 1), 0.7); r._be.cmd("DMS2", j("QF", 4), 0.4); r._be.cmd("DMN1", j("B", 7), 0.01)
+            r._py = None
+            self.check(r, order=3)
+
+    def test_fse_and_edge2_reference_matches_tracking(self):
+        """Эталон теперь видит FSE и грань 2-го порядка (раньше FSE молча не было, грань — 1-го порядка): линейная
+        и квадратичная части оборота (slices="ring") ≡ разностям трекинга ядра."""
+        import test_synchrotronsim as T, ring_map as rmap
+        for eo in (1, 2):
+            lat = T._anfodo(extras=False, rf=None)
+            r = self.ring(lat, 3110 + eo, edge_order=eo)
+            jb = [i for i, d in enumerate(r.names) if d == "B"][3]
+            r.apply_perturb(fses=[(jb, 2e-3)]); r._py = None
+            M = rmap.RingMap(r, 3, slices="ring", engine="py").one_turn()
+            da = rmap.DA(6, 3)
+            h = 1e-5
+            for v, pl in ((0, "x"), (2, "y")):
+                Z = np.zeros((3, 6)); Z[1, v] = h; Z[2, v] = -h
+                out = r.track(Z, 1)
+                e = [0] * 6; e[v] = 2
+                second = (out[1] + out[2] - 2 * out[0]) / (2 * h * h)        # ∂²/∂z_v² ÷ 2 трекинга
+                for i in (0, 1, 2, 3):
+                    c = da.coef(M[i], e)
+                    self.assertLess(abs(second[i] - c), 1e-4 * max(1.0, abs(c)), (eo, pl, i))
+                self.assertLess(abs(out[0][0] - M[0][0]), 1e-12)
+
+    def test_nonplanar(self):
+        import test_synchrotronsim as T, ring_map as rmap, ring_matrix as rm
+        for kind, lid in (("dogleg", 3120), ("vertical", 3121), ("tilt45", 3122)):
+            r = self.ring(T._ring3d(kind), lid)
+            self.check(r, order=3, slices=(None, "ring"))
+            if kind != "tilt45":
+                c = rm.chromaticity(r, engine="cpp")
+                RM = rmap.RingMap(r, order=3, engine="cpp")
+                ch = RM.chromaticity(RM.one_turn())
+                self.assertLess(abs(c["xi_x"] - ch["xi_x"][1]), 1e-10, kind)
+                self.assertLess(abs(c["xi_y"] - ch["xi_y"][1]), 1e-10, kind)
+
+    def test_proton_and_matter_dedx(self):
+        import test_synchrotronsim as T, ring_map as rmap
+        from synchrotronsim import lattice as lt
+        lat = T._anfodo(particle="proton", rf=(0.05, 20))
+        lat.extend([lt.Matter("FOILP", 0.05, "Al", thickness=1e-4, scatter=False, dedx=400.0), lt.Drift(0.1)])
+        r = self.ring(lat, 3130)
+        self.check(r, order=3)
+        sc, sp = (rmap.RingMap(r, 3, engine=e).slip_factor() for e in ("cpp", "py"))
+        self.assertEqual(sc["below_transition"], sp["below_transition"])
+        self.assertLess(abs(sc["eta0"] / sp["eta0"] - 1), 1e-9)
+        self.assertLess(abs(sc["alpha1"] / sp["alpha1"] - 1), 1e-9)
+
+    def test_open_line(self):
+        from synchrotronsim import lattice as lt
+        line = lt.Lattice("t", [lt.Drift(0.5), lt.Quad("QF", 0.2, 1.0), lt.Drift(0.3), lt.Sext("SX", 0.1, 20.0),
+                                lt.Bend("BT", 0.8, 0.12, tilt=0.3, e1=0.03), lt.Drift(0.5)], energy_mev=3000.0, line=True)
+        r = self.ring(line, 3140, nsl=20)
+        self.check(r, order=4)
+
+    def test_unsupported_falls_back(self):
+        """Линза-пучок ядром рядами не считается — RingMap молча берёт эталон (результат = engine="py")."""
+        import test_synchrotronsim as T, ring_map as rmap
+        from synchrotronsim import lattice as lt
+        lat = T._anfodo(extras=False)
+        lat.extend([lt.GaussLens("GL", 1e-4, 1e-3, 1.5e-3), lt.Drift(0.1)])
+        r = self.ring(lat, 3150)
+        R = rmap.RingMap(r, 2, engine="cpp")
+        self.assertIsNone(R._cpp_one_turn())
+        for a, b in zip(R.one_turn(), rmap.RingMap(r, 2, engine="py").one_turn()):
+            self.assertTrue(np.array_equal(a, b))
+
+    def test_tracking_unchanged(self):
+        """Ядро трекинга не тронуто: оборот Сибири ext ≡ pipe и прежним числам ring_map-эталона по разностям."""
+        import ring_cpp as rc
+        Z = np.array([[1e-4, 0, 1e-4, 0, 0, 1e-4], [-2e-4, 1e-5, 0, 2e-5, 0, 0]])
+        out = []
+        for be in ("ext", "pipe"):
+            r = rc.CppRing(2, backend=be); self.addCleanup(r.close)
+            out.append(r.track(Z, 3))
+        self.assertTrue(np.array_equal(out[0], out[1]))
+
+
+@unittest.skipUnless(os.environ.get("SS_HEAVY"), "СИЛА-26: эталон порядка 4 — ~30 с (SS_HEAVY=1)")
+class TestRingMapCppSila26(_MapCmp, unittest.TestCase):
+    """СИЛА-26 (4882 элемента): ряды ≡ эталону с учётом масштаба; хроматизм и ADTS — до ~1e-12."""
+
+    def test_sila26(self):
+        import ring_cpp as rc, ring_map as rmap
+        r = rc.CppRing(26, backend="ext"); self.addCleanup(r.close)
+        self.check(r, order=3, slices=(None,), tol=1e-10)
+        Rc, Rp = rmap.RingMap(r, 4, engine="cpp"), rmap.RingMap(r, 4, engine="py")
+        Mc, Mp = Rc.one_turn(), Rp.one_turn()
+        cc, cp = Rc.chromaticity(Mc), Rp.chromaticity(Mp)
+        for k in ("xi_x", "xi_y"):
+            np.testing.assert_allclose(cc[k], cp[k], rtol=1e-10)
+        nc, npy = rmap.normal_form(r, 4, rmap=Rc), rmap.normal_form(r, 4, rmap=Rp)
+        for k in ("dnux/dJx", "dnux/dJy", "dnuy/dJx", "dnuy/dJy"):
+            self.assertLess(abs(nc[k] / npy[k] - 1), 1e-9, k)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -38,6 +38,8 @@
 //   RFMOD np na + np + na чисел (плоские сигналы фазы, град, и отн. амплитуды; 0 0 — снять) → OK 0 (модуляция ВЧ)
 //   ANALYTIC what m + m чисел → OK k + k чисел: линейная аналитика по ТЕКУЩЕМУ состоянию (analytic_linear.h,
 //     RingModel::analytic; раскладка — an::analyticFlat): what 1 — матрицы, Твисс, хроматизм; 2 — интегралы СИ
+//   ANMAP m + m чисел → OK k + k чисел: отображение оборота рядами (ДА) по ТЕКУЩЕМУ состоянию (analytic_map.h,
+//     RingModel::analyticMap; раскладка — da::oneTurnFlat): вход N slices design_mev mass charge
 // Срезы (PIECES/PIECEMETA) — копии магнитов: возмущения KICK..DK3 помечают их устаревшими, и они лениво
 // пересобираются перед следующим PIECES/PIECEMETA (YAW меняет только рамки магнита — их срезы читают напрямую).
 //
@@ -77,6 +79,7 @@
 #pragma once
 #include "matrix_ring.h"
 #include "analytic_linear.h"
+#include "analytic_map.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -1091,6 +1094,11 @@ struct RingModel {
     std::vector<double> analytic(int what, const std::vector<double>& in) const {
         return an::analyticFlat(mags, plane, fin, what, in, nthreads());
     }
+    // ОТОБРАЖЕНИЕ ОБОРОТА РЯДАМИ (ring_map.RingMap.one_turn на C++) по текущим узлам — общая функция команды ANMAP и
+    // модуля (Ring.analytic_map) ⇒ ext ≡ pipe. См. analytic_map.h.
+    std::vector<double> analyticMap(const std::vector<double>& in) const {
+        return da::oneTurnFlat(mags, plane, fin, in, nthreads());
+    }
     void yaw(int j, double alpha) {                  // ring_analysis.yaw_element: поворот рамок вокруг v входа
         if (j < 0 || j >= (int)mags.size()) throw std::runtime_error("YAW: нет магнита");
         Node& m = mags[j];
@@ -1379,6 +1387,12 @@ inline int serveRing(RingModel& R) {
                 std::vector<double> b((size_t)m);
                 if (m > 0 && std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
                 sendDoubles(R.analytic(what, b));
+            } else if (cmd == "ANMAP") {                     // отображение оборота рядами: m + m чисел
+                long m; is >> m;
+                if (is.fail() || m < 0) throw std::runtime_error("ANMAP: ожидается m");
+                std::vector<double> b((size_t)m);
+                if (m > 0 && std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
+                sendDoubles(R.analyticMap(b));
             } else if (cmd == "RESET") {
                 R.build(); sendText({});
             } else {
