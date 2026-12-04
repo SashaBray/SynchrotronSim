@@ -16450,7 +16450,7 @@ _FAC_TH = 2 * math.pi / 16
 _FAC_CPMU = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
 U30 = lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0,
                                  gap_law=((6.0, 8.0, 10.0, 14.0, 20.0, 30.0), (1.30, 1.12, 0.95, 0.70, 0.45, 0.22)))
-RF500 = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
+_FAC_RF500 = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
 
 
 def _fac_base():
@@ -16467,7 +16467,7 @@ def _fac_und_set(where=("S02", "S04", "S06")):
 
 
 def _fac_cav_set():
-    return lt.CavitySet(RF500, [dict(name="RFA", type="RF500", at="start")])
+    return lt.CavitySet(_FAC_RF500, [dict(name="RFA", type="RF500", at="start")])
 
 
 def _fac_scr_set():
@@ -16513,7 +16513,7 @@ class TestFacilityParts(_FacReset):
 
     def test_cavity_and_screen_sets(self):
         hc = lt.CavityType("HC", 0.2, order=3)
-        c = lt.CavitySet([RF500, hc], [dict(name="RFA", type="RF500", at="start"),
+        c = lt.CavitySet([_FAC_RF500, hc], [dict(name="RFA", type="RF500", at="start"),
                                        dict(name="HC1", type="HC", at="S04", offset=1.0, volt=0.4, phase=10.0)])
         sc = _fac_scr_set()
         with tempfile.TemporaryDirectory() as d:
@@ -16522,7 +16522,7 @@ class TestFacilityParts(_FacReset):
             p = sc.save(os.path.join(d, "screens.csv"))
             sc2 = lt.ScreenSet.load(p)
         self.assertEqual(c2.placements, c.placements)
-        self.assertEqual(repr(c2.types["HC"]), repr(hc)); self.assertEqual(repr(c2.types["RF500"]), repr(RF500))
+        self.assertEqual(repr(c2.types["HC"]), repr(hc)); self.assertEqual(repr(c2.types["RF500"]), repr(_FAC_RF500))
         self.assertEqual([repr(s) for s in sc2], [repr(s) for s in sc])
         with self.assertRaises(ValueError):
             lt.ScreenSet([lt.Screen("A", "U1", 1.0), lt.Screen("A", "U2", 1.0)])
@@ -16549,7 +16549,7 @@ class TestFacilityParts(_FacReset):
 class TestFacilityBuild(_FacReset):
     def test_build_equals_with_devices(self):
         f = fac()
-        old = _fac_base().with_devices(undulators=_fac_und_set().active(), cavities=_fac_cav_set().active(), types=[_FAC_CPMU, U30, RF500])
+        old = _fac_base().with_devices(undulators=_fac_und_set().active(), cavities=_fac_cav_set().active(), types=[_FAC_CPMU, U30, _FAC_RF500])
         old.add_screens(list(_fac_scr_set()))
         self.assertEqual(f.machine().fingerprint, old.machine().fingerprint)
         self.assertEqual(f.build().tables(), old.tables())                  # таблицы бит в бит
@@ -16611,7 +16611,7 @@ class TestFacilityRing(_FacReset):
         with self.assertRaises(ValueError):
             fac(cavities=None).ring(nsl=8, rf=True)                         # ВЧ нет
         with self.assertRaises(ValueError):                                 # напряжения не хватает
-            fac(cavities=lt.CavitySet(RF500, [dict(name="RFA", type="RF500", at="start", volt=0.1)])).rf_settings(8)
+            fac(cavities=lt.CavitySet(_FAC_RF500, [dict(name="RFA", type="RF500", at="start", volt=0.1)])).rf_settings(8)
         self.result = st
 
     def test_gaps_enter_ring_and_u0(self):
