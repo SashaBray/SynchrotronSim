@@ -1,0 +1,390 @@
+# -*- coding: utf-8 -*-
+"""Симулятор (Simulator), состояние пучка (BeamState) и актёры (docs/SIMULATOR_ARCHITECTURE.md, п. 4, 9; этап В).
+
+    sim = lt.Simulator(facility, model, backend="local")     # установка + модель → кольцо ядра (строится один раз)
+    beam, board = sim.run(board, lt.Beam.equilibrium(facility, model, n=100), turns=1000)   # первый кусок
+    beam, board = sim.run(board, beam, turns=1000)           # следующий: beam — lt.BeamState прошлого куска
+    beam, board = sim.step(board, beam, 1000, actors=[program, noise], recorders=[rec])    # шаг целиком
+
+ШАГ (порядок зафиксирован): актёры пишут в доску (update(board)) → симулятор строит расписание параметров по
+оборотам куска (приводы DriveBank + формы возмущений) → ядро считает кусок (CppRing.track_accum: накопление
+средних по строкам, TbT, потери) → доска получает результаты, фактические значения, состояние приводов, время →
+ящики пишут. step делает это одним вызовом; run — без актёров и ящиков.
+
+ПУЧОК. Вход run: lt.Beam (описание — частицы по нему, Beam.particles(установка, модель)), массив (n, 6) состояний
+ядра или lt.BeamState. Выход — ВСЕГДА lt.BeamState: частицы (n, 6) в плоскости старта (потерянные — NaN, число
+частиц не меняется: номер частицы = номер строки), оборот, на котором состояние задано (= board.turn), и
+летопись потерь (оборот, элемент ядра, s). BeamState другого оборота, чем доска, — ValueError (пучок другого времени
+— передайте массивом). Продолжение кусков без изменений параметров ≡ одному длинному куску бит в бит (излучение off
+и mean; квантовое излучение: зерно ядра — от (seed, номер запроса, частица), поэтому разрезка на куски даёт другую,
+статистически равноценную реализацию шума; при том же зерне и той же последовательности кусков у свежего симулятора
+результат повторяется бит в бит).
+
+ЯДРО И ДОСКИ. Симулятор помнит, какое значение каждого параметра сейчас в его ядре (единицы доски), и перед куском
+доводит ядро до доски: каналы по оборотам — расписанием (приращения DK/DK2/DK3 к значению на начало куска, углы
+KICK/VKICK сверх проекта, V/φ ВЧ и резонаторов), ступенькой (положения DX…DROLL и FSE = неточность установки +
+значение доски, зазоры — ручкой undulator.<und_NN>.gap) — транзитными командами до куска. Поэтому одним симулятором
+можно считать разные доски (ветвление board.copy()): ядро следует за той доской, что пришла.
+
+backend: "local" — ядро в процессе (synchrotronsim._engine); удалённый счёт и GPU — позже."""
+from __future__ import annotations
+
+import hashlib
+import math
+from typing import Iterable, Optional, Sequence
+
+import numpy as np
+
+from .board import Board, catalog
+
+BACKENDS = ("local",)
+COORDS = ("x", "px", "y", "py", "t", "delta")
+
+
+# ================================================================================================ состояние пучка
+class BeamState:
+    """Состояние пучка между кусками: particles (n, 6) — состояния ядра в плоскости старта (x, px, y, py, t — путь, м,
+    δ; потерянные — NaN), turn — номер оборота, на котором оно задано, летопись потерь: lost_turn (оборот потери,
+    −1 — жива), lost_elem (элемент ядра, n_mag — плоскость старта; −1), lost_s (s потери, м; −1), source — описание
+    исходного пучка (Beam.to_dict()) или None. copy() — для ветвления; summary() — сводка; save/load — npz."""
+    __slots__ = ("particles", "turn", "lost_turn", "lost_elem", "lost_s", "source")
+
+    def __init__(self, particles, turn: int = 0, lost_turn=None, lost_elem=None, lost_s=None, source=None):
+        Z = np.array(particles, float)
+        if Z.ndim != 2 or Z.shape[1] != 6:
+            Z = Z.reshape(-1, 6)
+        n = len(Z)
+        self.particles = Z
+        self.turn = int(turn)
+        self.lost_turn = np.full(n, -1, np.int64) if lost_turn is None else np.array(lost_turn, np.int64)
+        self.lost_elem = np.full(n, -1, np.int64) if lost_elem is None else np.array(lost_elem, np.int64)
+        self.lost_s = np.full(n, -1.0) if lost_s is None else np.array(lost_s, float)
+        self.source = source
+        if not (len(self.lost_turn) == len(self.lost_elem) == len(self.lost_s) == n):
+            raise ValueError("BeamState: летопись потерь — по числу частиц")
+
+    @property
+    def n(self) -> int:
+        return len(self.particles)
+
+    @property
+    def alive(self) -> np.ndarray:
+        return np.all(np.isfinite(self.particles), axis=1)
+
+    @property
+    def n_alive(self) -> int:
+        return int(self.alive.sum())
+
+    def copy(self) -> "BeamState":
+        return BeamState(self.particles, self.turn, self.lost_turn, self.lost_elem, self.lost_s,
+                         None if self.source is None else dict(self.source))
+
+    def summary(self) -> dict:
+        """{n, n_alive, mean (6), std (6)} по живым частицам (нет живых — NaN)."""
+        return _summary(self.particles)
+
+    def save(self, path: str) -> str:
+        """npz: частицы, оборот, летопись потерь (описание исходного пучка — JSON-строкой). Возврат пути."""
+        import json
+        import os
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        np.savez(path, format=np.array("synchrotronsim.beamstate/1"), particles=self.particles,
+                 turn=np.array(self.turn), lost_turn=self.lost_turn, lost_elem=self.lost_elem, lost_s=self.lost_s,
+                 source=np.array(json.dumps(self.source, ensure_ascii=False)))
+        return path if str(path).endswith(".npz") else str(path) + ".npz"
+
+    @classmethod
+    def load(cls, path: str) -> "BeamState":
+        import json
+        with np.load(path, allow_pickle=False) as z:
+            if str(z["format"]) != "synchrotronsim.beamstate/1":
+                raise ValueError(f"{path}: не состояние пучка SynchrotronSim")
+            return cls(z["particles"], int(z["turn"]), z["lost_turn"], z["lost_elem"], z["lost_s"],
+                       json.loads(str(z["source"])))
+
+    def __repr__(self):
+        return f"BeamState({self.n_alive}/{self.n} живых, оборот {self.turn})"
+
+
+def _summary(Z) -> dict:
+    Z = np.asarray(Z, float)
+    ok = np.all(np.isfinite(Z), axis=1)
+    if ok.any():
+        A = Z[ok]
+        mean, std = A.mean(axis=0), A.std(axis=0)
+    else:
+        mean = std = np.full(6, np.nan)
+    return {"n": int(len(Z)), "n_alive": int(ok.sum()), "mean": mean, "std": std}
+
+
+def facility_fingerprint(fac) -> str:
+    """Отпечаток установки (решётка, устройства, экраны, старт, неточности, приводы, имя) — 16 знаков sha256."""
+    parts = [repr(fac._key()), repr(fac.errors._key()) if fac.errors is not None else "",
+             repr(fac.drives._key()) if fac.drives is not None else "",
+             repr(fac.start._key()) if fac.start is not None else "", str(fac.name)]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+# ================================================================================================ симулятор
+class Simulator:
+    """Движок: установка + модель расчёта → кольцо ядра (Facility.ring(model), строится при первом куске и
+    кэшируется); run/step — кусок доски и пучка (шапка модуля). close() — освободить ядро."""
+
+    def __init__(self, facility, model, backend: str = "local"):
+        from .facility import Facility, Model
+        if not isinstance(facility, Facility):
+            raise TypeError(f"Simulator: установка — lt.Facility, а не {type(facility).__name__}")
+        if not isinstance(model, Model):
+            raise TypeError(f"Simulator: модель — lt.Model, а не {type(model).__name__}")
+        b = str(backend).strip().lower()
+        if b not in BACKENDS:
+            raise ValueError(f"Simulator: backend — {' | '.join(BACKENDS)} (в процессе); удалённый счёт и GPU — позже")
+        self.facility, self.model, self.backend = facility, model, b
+        self._cat = catalog(facility)
+        self._ring = None
+        self._applied = {}            # адрес → значение параметра в ядре сейчас (единицы доски)
+        self._base = {}               # (команда, j) → значение «задающей» команды после сборки (неточности)
+        self._rf0 = {}                # проект ВЧ кольца модели: rf.volt, rf.phase, rf.<резонатор>.volt|phase
+        self._gap_knobs = {}
+
+    @property
+    def ring(self):
+        """Кольцо ядра (CppRing) — строится при первом обращении."""
+        if self._ring is None:
+            r = self.facility.ring(self.model)
+            self._base = dict(r.set_values())
+            if self.model.rf == "sine" and r.rf:
+                self._rf0 = {"rf.volt": float(r.rf["volt_mv"]), "rf.phase": float(r.rf["phase_deg"])}
+                for c in r.cavities():
+                    self._rf0[f"rf.{c['id']}.volt"] = float(c["volt_mv"])
+                    self._rf0[f"rf.{c['id']}.phase"] = float(c["phase_deg"])
+            self._ring = r
+        return self._ring
+
+    def close(self):
+        if self._ring is not None:
+            self._ring.close()
+        self._ring = None
+        self._applied = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+        return False
+
+    def __repr__(self):
+        return f"Simulator({self.facility.name!r}, {self.model!r}, backend={self.backend!r})"
+
+    # ---- шаг
+    def step(self, board: Board, beam, turns: int, actors: Sequence = (), recorders: Sequence = ()):
+        """Шаг целиком: актёры (update(board)) → кусок (run) → ящики (write(board)). Возврат (BeamState, доска)."""
+        for a in actors:
+            a.update(board)
+        out = self.run(board, beam, turns)
+        for r in recorders:
+            r.write(board)
+        return out
+
+    def run(self, board: Board, beam, turns: int):
+        """Кусок turns оборотов: расписание по доске → ядро → результаты, фактические значения, приводы и время — на
+        доску (та же доска меняется и возвращается). beam — lt.Beam | массив (n, 6) | lt.BeamState. Возврат
+        (BeamState, доска)."""
+        if not isinstance(board, Board):
+            raise TypeError(f"Simulator.run: доска — lt.Board, а не {type(board).__name__}")
+        if isinstance(turns, bool) or int(turns) != turns or int(turns) < 1:
+            raise ValueError(f"Simulator.run: turns — целое ≥ 1, а не {turns!r}")
+        turns = int(turns)
+        if board.facility is not self.facility and board.facility._key() != self.facility._key():
+            raise ValueError("Simulator.run: доска другой установки (решётка/устройства не совпадают)")
+        ring = self.ring
+        cat = self._cat
+        if self._rf0:
+            board._bind_rf(self._rf0)
+        prev = self._beam_in(beam, board)
+        plan, drv_new, wave_last = board._plan(turns, extra=self._applied.keys())
+        sched, steps, newapp = self._schedule(plan)
+        need = board.needs
+        mon = cat.monitors
+        all_rows = "averages" in need or "losses" in need
+        rows = "all" if all_rows else (mon if "bpm" in need else [])
+        what = "xy" if "averages" in need else "mean"
+        tbt_rows, tbt_addr = [], []
+        for x in sorted(n for n in need if n.startswith("tbt:")):
+            for a in x[4:].split(","):
+                a = a.strip()
+                if a not in tbt_addr:
+                    tbt_addr.append(a)
+                    tbt_rows.append(cat.row(a))
+        self._apply_steps(steps)                          # ступеньки — до куска (транзит ядра)
+        out = ring.track_accum(prev.particles, turns, rows=rows, what=what, every=board.every, turn0=board.turn,
+                               ref="auto", tbt_rows=tbt_rows or None, schedule=sched or None)
+        self._applied.update(newapp)
+        new = self._beam_out(prev, out, turns)
+        res = self._results(need, out, rows, mon, tbt_addr, prev, new, board.turn, turns, board.every)
+        ctx = {"model": self.model.to_dict(), "backend": self.backend, "facility": facility_fingerprint(self.facility),
+               "beam": prev.source}
+        board._commit(plan, drv_new, wave_last, turns, res, ctx)
+        return new, board
+
+    # ---- пучок
+    def _beam_in(self, beam, board) -> BeamState:
+        from .beam import Beam
+        if isinstance(beam, BeamState):
+            if beam.turn != board.turn:
+                raise ValueError(f"Simulator.run: пучок задан на обороте {beam.turn}, а доска — на {board.turn} (пучок "
+                                 f"другого времени — передайте частицы массивом: beam.particles)")
+            return beam
+        if isinstance(beam, Beam):
+            Z = beam.particles(self.facility, self.model)
+            return BeamState(Z, board.turn, source=beam.to_dict())
+        Z = np.asarray(beam, float)
+        if Z.ndim != 2 or Z.shape[1] != 6:
+            raise ValueError(f"Simulator.run: пучок — lt.Beam, lt.BeamState или массив (n, 6), а не форма {Z.shape}")
+        return BeamState(Z, board.turn, source={"kind": "particles", "n": int(len(Z))})
+
+    def _beam_out(self, prev: BeamState, out, turns: int) -> BeamState:
+        L = out["loss"]
+        new = prev.alive & ~np.asarray(out["alive"], bool)
+        lt_, le, ls = prev.lost_turn.copy(), prev.lost_elem.copy(), prev.lost_s.copy()
+        lt_[new] = np.asarray(L["turn"])[new]
+        le[new] = np.asarray(L["elem"])[new]
+        ls[new] = np.asarray(L["s"])[new]
+        return BeamState(np.asarray(out["final"], float), prev.turn + turns, lt_, le, ls, prev.source)
+
+    # ---- расписание
+    def _design0(self, p) -> float:
+        """Значение параметра в ядре после сборки (единицы доски)."""
+        if p.mode in ("rf", "cav"):
+            v = self._rf0.get(p.addr)
+            if v is None:
+                raise ValueError(f"Simulator: {p.addr} — у кольца модели нет этого ВЧ (Model(rf='sine') и резонаторы "
+                                 f"установки; сейчас rf={self.model.rf!r})")
+            return v
+        return float(p.design)
+
+    def _schedule(self, plan):
+        """План доски → расписание ядра [(канал, цель, значения по оборотам)], ступеньки [(параметр, значение)] и
+        значения в ядре после куска."""
+        cat = self._cat
+        sched, steps, newapp = [], [], {}
+        for a, (v0, arr) in plan.items():
+            p = cat.param(a)
+            app = self._applied.get(a)
+            if app is None:
+                app = self._design0(p)
+            if p.mode in ("step", "gap"):
+                if v0 != app:
+                    steps.append((p, v0))
+                continue
+            if arr is None and v0 == app:
+                continue
+            x = arr if arr is not None else np.array([v0])
+            if p.mode == "add":
+                vals = x - app
+            elif p.mode == "kick":
+                vals = x - p.design
+            else:
+                self._design0(p)                           # проверка: у кольца есть этот ВЧ
+                vals = x
+            sched.append((p.cmd, p.target, np.ascontiguousarray(vals, float)))
+            newapp[a] = float(x[-1])
+        return sched, steps, newapp
+
+    def _apply_steps(self, steps):
+        cmds = []
+        for p, v in steps:
+            if p.mode == "gap":
+                gid = self._cat.und_gid[p.target]
+                k = self._gap_knobs.get(gid)
+                if k is None:
+                    k = self._gap_knobs[gid] = self.ring.knob(f"undulator.{gid}.gap")
+                k.set(float(v))
+            else:
+                cmds.append((p.cmd, int(p.target), float(self._base.get((p.cmd, int(p.target)), 0.0)) + float(v)))
+            self._applied[p.addr] = float(v)
+        if cmds:
+            self.ring.push_perturb(cmds)
+
+    # ---- результаты на доску
+    def _results(self, need, out, rows, mon, tbt_addr, prev, new, turn0, turns, every) -> dict:
+        cat = self._cat
+        ring = self.ring
+        n_s = int(np.sum(((turn0 + np.arange(turns)) % int(every)) == 0))
+        res = {"turn0": int(turn0), "turns": int(turns), "sampled_turns": n_s}
+        s_rows = np.append(np.asarray(ring.s_out, float), float(ring.circumference))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            N = np.asarray(out["n"], float)
+            mean = np.asarray(out["mean"], float)
+            if "bpm" in need:
+                idx = np.asarray(mon, int) if rows == "all" else np.arange(len(mon))
+                res["bpm"] = {"address": [cat.addr_of[j] for j in mon], "x": mean[idx, 0].copy(),
+                              "y": mean[idx, 1].copy(), "sum": N[idx] / max(n_s, 1)}
+            if "averages" in need:
+                std = np.asarray(out["std"], float)
+                res["averages"] = {"address": list(cat.addr_of), "s": s_rows, "x": mean[:, 0].copy(),
+                                   "y": mean[:, 1].copy(), "sx": std[:, 0].copy(), "sy": std[:, 1].copy(),
+                                   "cxy": np.asarray(out["cov_xy"], float).copy()}
+            if "losses" in need:
+                lost_now = prev.alive & ~np.asarray(out["alive"], bool)
+                el = np.asarray(out["loss"]["elem"], int)[lost_now]
+                el = np.where((el < 0) | (el > cat.n_mag), cat.n_mag, el)
+                res["losses"] = {"address": list(cat.addr_of), "s": s_rows, "alive": N / max(n_s, 1),
+                                 "lost": np.bincount(el, minlength=cat.n_mag + 1).astype(np.int64),
+                                 "n_lost": int(lost_now.sum())}
+        if "beam" in need:
+            res["beam_start"] = prev.summary()
+            res["beam_end"] = new.summary()
+        if tbt_addr:
+            T = out["tbt"]
+            res["tbt"] = {"address": list(tbt_addr), "x": np.asarray(T["mean"][..., 0], float),
+                          "y": np.asarray(T["mean"][..., 1], float), "n": np.asarray(T["n"], float)}
+        return res
+
+
+# ================================================================================================ актёры
+class ProgramActor:
+    """Программа уставок по времени (актёр: update(board)): steps — [(момент, адрес, значение)], момент — секунды
+    модельного времени (by="t") или номер оборота (by="turn"). На каждом update по каждому адресу ставится уставка
+    последней записи, чей момент наступил (board.request(адрес, value, source)); до первой записи адрес не трогается.
+    Без своего состояния — годится для ветвления досок. Момент проверяется перед куском: точность — длина куска."""
+
+    def __init__(self, steps: Iterable, by: str = "t", source: str = "program"):
+        if by not in ("t", "turn"):
+            raise ValueError("ProgramActor: by — 't' (секунды) или 'turn' (оборот)")
+        self.by, self.source = by, str(source)
+        self.steps = sorted(((float(m), str(a), float(v)) for m, a, v in steps), key=lambda x: x[0])
+
+    def update(self, board: Board) -> None:
+        now = board.t if self.by == "t" else board.turn
+        cur = {}
+        for m, a, v in self.steps:
+            if m <= now:
+                cur[a] = v
+        for a, v in cur.items():
+            board.request(a, value=v, source=self.source)
+
+    def __repr__(self):
+        return f"ProgramActor({len(self.steps)} записей, by={self.by!r}, source={self.source!r})"
+
+
+class NoiseActor:
+    """Синусоидальное возмущение (образец объекта шума; по умолчанию — сеть 50 Гц): на каждом update пишет в доску
+    форму на следующий кусок disturb_waveform(адрес, f, source), f(t) = amplitude·sin(2π·freq_hz·t + phase) по
+    модельному времени оборотов куска (время берётся с доски — ряд непрерывен от куска к куску при любой их длине)."""
+
+    def __init__(self, addr: str, amplitude: float, freq_hz: float = 50.0, phase_deg: float = 0.0,
+                 source: str = "mains50"):
+        self.addr, self.amplitude, self.freq_hz = str(addr), float(amplitude), float(freq_hz)
+        self.phase_deg, self.source = float(phase_deg), str(source)
+
+    def signal(self, t):
+        return self.amplitude * np.sin(2.0 * math.pi * self.freq_hz * np.asarray(t, float)
+                                       + math.radians(self.phase_deg))
+
+    def update(self, board: Board) -> None:
+        board.disturb_waveform(self.addr, self.signal, source=self.source)
+
+    def __repr__(self):
+        return f"NoiseActor({self.addr!r}, {self.amplitude:g}, {self.freq_hz:g} Гц, source={self.source!r})"

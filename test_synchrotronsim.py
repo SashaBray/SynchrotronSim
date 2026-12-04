@@ -18284,5 +18284,586 @@ class TestStbSchedule(_StbBase):
             off.track_accum(P, 1, schedule=[("RF_VOLT", None, [1.0])])
 
 
+# ─── Этап В: доска, симулятор, чёрный ящик, актёры ───
+import pickle                                               # noqa: E402
+import subprocess                                           # noqa: E402
+import textwrap                                             # noqa: E402
+_STC_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+_STC_TH = 2 * math.pi / 16
+_STC_RF = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
+_STC_CPMU = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+
+
+def _stc_lat(aperture=False):
+    """8 ячеек «SP», 3 ГэВ: датчики, квадруполи, корректор CH, изгибы, секступоль."""
+    els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.2, "D0"),
+           lt.Kicker("CH", 0.1), lt.Drift(0.1, "D1"), lt.Bend("B", 1.5, _STC_TH), lt.Drift(0.5, "D2"),
+           lt.Quad("QD", 0.3, -1.2), lt.Drift(0.2, "D1S"), lt.Sext("SX", 0.2, 3.0), lt.Bend("B", 1.5, _STC_TH),
+           lt.Drift(0.5, "D2"), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+    lat = lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
+    if aperture:
+        lat.set_aperture("QF", "ellipse", 4e-3, 3e-3)
+    return lat
+
+
+def _stc_fac(und=False, cav=True, aperture=False, **kw):
+    d = dict(cavities=lt.CavitySet(_STC_RF, [dict(name="RFA", type="RF500", at="S03")]) if cav else None)
+    if und:
+        d["undulators"] = lt.UndulatorSet([_STC_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
+                                                              offset="center", gap=6.0)])
+        d["screens"] = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0)])
+    d.update(kw)
+    return lt.Facility(_stc_lat(aperture), **d)
+
+
+def _stc_beam(n, seed=1, sx=1e-4, sy=5e-5, sd=0.0):
+    g = np.random.default_rng(seed)
+    S = np.zeros((n, 6))
+    S[:, 0] = g.normal(0, sx, n); S[:, 1] = g.normal(0, sx / 10, n); S[:, 2] = g.normal(0, sy, n)
+    S[:, 5] = g.normal(0, sd, n) if sd else 0.0
+    return S
+
+
+def _stc_bits(a, b):
+    a = np.ascontiguousarray(a, float); b = np.ascontiguousarray(b, float)
+    return a.shape == b.shape and np.array_equal(a.view(np.uint64), b.view(np.uint64))
+
+
+def _stc_row(fac, addr):
+    from synchrotronsim.board import catalog
+    return catalog(fac).row(addr)
+
+
+_STC_OFF = dict(nsl=6, radiation="off", rf="off")
+_STC_MEAN = dict(nsl=6, radiation="mean")
+
+
+class _StcBase(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+    def sim(self, fac, **m):
+        s = lt.Simulator(fac, lt.Model(**(m or _STC_MEAN)))
+        self.addCleanup(s.close)
+        return s
+
+    def ring(self, fac, **m):
+        r = fac.ring(lt.Model(**(m or _STC_MEAN)))
+        self.addCleanup(r.close)
+        return r
+
+
+# ============================================================================================ доска
+class TestStcBoard(_StcBase):
+    def test_addresses_design_and_validation(self):
+        """Адреса параметров по видам, проект из решётки, ВЧ — после первого куска; ошибки адресов и аргументов."""
+        f = _stc_fac(und=True)
+        b = lt.Board(f)
+        P = b.parameters()
+        for a in ("SP03.QF.k1", "SP03.SX.k2", "SP03.CH.hkick", "SP03.CH.vkick", "SP03.B.1.fse", "SP03.BPM.2.dx",
+                  "SP03.QF.droll", "rf.volt", "rf.phase", "rf.RFA.volt", "rf.RFA.phase", "undulator.U1.gap"):
+            self.assertIn(a, P)
+        self.assertNotIn("SP03.QF.k2", P)
+        self.assertEqual(b.parameters("SP05.QF.*"), [f"SP05.QF.{p}" for p in ("k1", "dx", "dy", "dz", "dyaw",
+                                                                             "dpitch", "droll")])
+        self.assertEqual(b.design("SP03.QF.k1"), 1.2)
+        self.assertEqual(b.design("SP03.QD.k1"), -1.2)
+        self.assertEqual(b.design("SP03.SX.k2"), 3.0)
+        self.assertEqual(b.design("SP03.BPM.1.dx"), 0.0)
+        self.assertEqual(b.design("undulator.U1.gap"), 6.0)
+        self.assertIsNone(b.design("rf.phase"))                       # синхронная фаза — от кольца модели
+        from synchrotronsim import energy
+        self.assertAlmostEqual(b.T0, f.build().length / (299792458.0 * float(energy.beta(3000.0, f.build().particle))),
+                               delta=1e-22)
+        for bad in ("SP03.QF.k3", "SP99.QF.k1", "QF.k1", "rf.freq", "rf.RFX.volt", "undulator.U9.gap", "SP03.QF"):
+            with self.assertRaises(ValueError, msg=bad):
+                b.request(bad, 1.0)
+        with self.assertRaises(ValueError):
+            b.request("SP03.QF.k1", 1.0, delta=0.1)
+        with self.assertRaises(ValueError):
+            b.request("SP03.QF.k1", float("nan"))
+        with self.assertRaises(ValueError):
+            b.compute("orbit")
+        with self.assertRaises(ValueError):
+            b.compute("tbt:SP99.BPM.1")
+        b.request("rf.phase", 150.0)                                  # без проекта — один абсолютный источник
+        self.assertEqual(b.setpoint("rf.phase"), 150.0)
+        b.request("rf.phase", delta=1.0, source="loop")
+        self.assertEqual(b.setpoint("rf.phase"), 151.0)
+        b.request("rf.phase", 149.0, source="other")
+        self.assertIsNone(b.setpoint("rf.phase"))                     # два абсолютных — нужен проект
+
+    def test_sources_sum_release_copy(self):
+        """Слоты источников: вклад относительно проекта, сумма; release; copy — независимая."""
+        b = lt.Board(_stc_fac())
+        a = "SP02.QF.k1"
+        b.request(a, 1.21)                                            # operator: вклад 0,01
+        b.request(a, delta=0.002, source="fb")
+        b.request(a, delta=0.001, source="fb")
+        b.disturb(a, 0.0005, "vib")
+        self.assertAlmostEqual(b.setpoint(a), 1.213, delta=1e-15)
+        s = b.sources(a)
+        self.assertAlmostEqual(s["request"]["operator"], 0.01, delta=1e-15)
+        self.assertAlmostEqual(s["request"]["fb"], 0.003, delta=1e-15)
+        self.assertEqual(s["disturb"], {"vib": 0.0005})
+        c = b.copy()
+        c.request(a, 1.5)
+        c.release(a, "fb")
+        self.assertAlmostEqual(c.setpoint(a), 1.5, delta=1e-15)
+        self.assertAlmostEqual(b.setpoint(a), 1.213, delta=1e-15)     # исходная не тронута
+        b.release(a)
+        self.assertEqual(b.setpoint(a), 1.2)
+        self.assertEqual(b.sources(a), {"request": {}, "disturb": {}, "waveform": {}})
+
+
+# ============================================================================================ куски и пучок
+class TestStcChunks(_StcBase):
+    def test_chunks_equal_single_chunk_bitwise(self):
+        """Кусками ≡ одним куском бит в бит (СИ mean + ВЧ; потери в камерах): финал, летопись потерь, время; нужды
+        доски (строки накопления) на трек не влияют; постоянная уставка до первого куска — тоже."""
+        f = _stc_fac(aperture=True)
+        S = _stc_beam(60, sx=1.6e-3, sy=1e-3, sd=1e-3)
+        for pre in (False, True):
+            b1, b2 = lt.Board(f), lt.Board(f)
+            for b in (b1, b2):
+                if pre:
+                    b.request("SP04.QF.k1", 1.23)
+                    b.request("SP02.CH.vkick", 1e-5)
+            b1.compute("bpm", "averages", "losses", "beam", "tbt:SP01.BPM.1")
+            s1, s2 = self.sim(f), self.sim(f)
+            one, b1 = s1.run(b1, S, 60)
+            two = S
+            for k in range(3):
+                two, b2 = s2.run(b2, two, 20)
+            self.assertTrue(_stc_bits(one.particles, two.particles))
+            np.testing.assert_array_equal(one.lost_turn, two.lost_turn)
+            np.testing.assert_array_equal(one.lost_elem, two.lost_elem)
+            self.assertTrue(0 < int((one.lost_turn >= 0).sum()) < len(S))
+            self.assertEqual((one.turn, b1.turn, b2.turn, b2.chunk), (60, 60, 60, 3))
+            self.assertAlmostEqual(b2.t, 60 * b2.T0, delta=0)
+        lost = one.lost_turn[one.lost_turn >= 0]
+        self.assertTrue(np.all((lost >= 0) & (lost < 60)))
+        self.assertEqual(b1.losses["n_lost"], int((one.lost_turn >= 0).sum()))
+        self.assertEqual(int(b1.losses["lost"].sum()), b1.losses["n_lost"])
+
+    def test_beam_inputs_and_state(self):
+        """Вход: lt.Beam, массив, BeamState; выход — BeamState того же числа частиц; BeamState другого оборота — ошибка;
+        сохранение/чтение."""
+        f = _stc_fac(cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("beam")
+        bm = lt.Beam(kind="gaussian", n=12, sigma=[1e-4, 1e-5, 5e-5, 5e-6, 0, 0], center="zero", seed=3)
+        st, b = sim.run(b, bm, 5)
+        self.assertIsInstance(st, lt.BeamState)
+        self.assertEqual((st.n, st.turn), (12, 5))
+        self.assertEqual(st.source["kind"], "gaussian")
+        self.assertEqual(b.context["beam"]["seed"], 3)
+        self.assertEqual(b.beam_start["n_alive"], 12)
+        np.testing.assert_allclose(b.beam_start["mean"], bm.particles().mean(axis=0), rtol=0, atol=1e-18)
+        old = st.copy()
+        st, b = sim.run(b, st, 5)
+        with self.assertRaises(ValueError):
+            sim.run(b, old, 5)                                         # пучок 5-го оборота, доска — 10-го
+        st2, b = sim.run(b, old.particles, 5)                          # массивом — «сейчас»
+        self.assertEqual(st2.turn, 15)
+        with tempfile.TemporaryDirectory() as d:
+            p = st.save(os.path.join(d, "beam.npz"))
+            r = lt.BeamState.load(p)
+            self.assertTrue(_stc_bits(r.particles, st.particles))
+            self.assertEqual((r.turn, r.source), (st.turn, st.source))
+        with self.assertRaises(ValueError):
+            sim.run(b, st2, 0)
+        with self.assertRaises(ValueError):
+            self.sim(_stc_fac(cav=True), **_STC_OFF).run(lt.Board(_stc_fac(und=True)), st2.particles, 1)
+
+    def test_quantum_seed_reproduces(self):
+        """Квантовое излучение: свежий симулятор, то же зерно и те же куски — бит в бит; другое зерно — иначе."""
+        f = _stc_fac()
+        S = _stc_beam(30, sd=5e-4)
+        out = []
+        for seed in (5, 5, 6):
+            sim = self.sim(f, nsl=6, radiation="quantum", seed=seed)
+            b = lt.Board(f).compute("bpm")
+            st = S
+            for k in range(3):
+                st, b = sim.run(b, st, 10)
+            out.append((st.particles, b.bpm["x"]))
+        self.assertTrue(_stc_bits(out[0][0], out[1][0]))
+        self.assertTrue(_stc_bits(out[0][1], out[1][1]))
+        self.assertFalse(np.array_equal(out[0][0], out[2][0]))
+
+
+# ============================================================================================ приводы, источники
+class TestStcDrives(_StcBase):
+    def test_setpoint_through_drive_follows_drivebank(self):
+        """Уставка корректора через привод: фактическое поле по оборотам ≡ DriveBank (кусками ≡ подряд), ядро ≡
+        расписанию KICK бит в бит; переходный процесс орбиты: центр на датчике растёт к замкнутой орбите с углом."""
+        import ring_analysis as ra
+        drv = lt.Drives({"kicker": {"slew": 1.0, "lag_tau": 5e-6}})
+        f = _stc_fac(cav=False, drives=drv)
+        sim = self.sim(f, **_STC_OFF)
+        a, th = "SP02.CH.hkick", 2e-5
+        j, mon = _stc_row(f, "SP02.CH"), _stc_row(f, "SP05.BPM.1")
+        b = lt.Board(f).compute("bpm", "tbt:SP05.BPM.1")
+        b.request(a, th)
+        x0 = np.zeros((1, 6))
+        st, vals, tb, bpm = x0, [], [], []
+        n_ch, L = 5, 80
+        for k in range(n_ch):
+            st, b = sim.run(b, st, L)
+            vals.append(b.value(a))
+            tb.append(b.tbt["x"][:, 0])
+            bpm.append(b.bpm["x"][b.bpm["address"].index("SP05.BPM.1")])
+        bank = lt.DriveBank.of(drv.resolve(f.build()), [a])
+        want, state = bank.advance(bank.rest([0.0]), [th], n_ch * L, b.T0)
+        self.assertEqual(vals, [float(want[L * (k + 1) - 1, 0]) for k in range(n_ch)])
+        self.assertEqual(b.drive(a)["out"], float(state.out[0]))
+        r = self.ring(f, **_STC_OFF)
+        ref = r.track_accum(x0, n_ch * L, rows=[], tbt_rows=[mon], schedule=[("KICK", j, want[:, 0])])
+        self.assertTrue(_stc_bits(ref["final"], st.particles))
+        np.testing.assert_allclose(ref["tbt"]["mean"][:, 0, 0], np.concatenate(tb), rtol=0, atol=1e-18)
+        k_ = self.ring(f, **_STC_OFF)
+        k_.push_perturb([("KICK", j, th)])
+        co = float(k_.track_elements([ra.closed_orbit(k_)])[0][mon, 0])
+        self.assertGreater(abs(co), 1e-6)
+        self.assertLess(abs(bpm[0]), 0.5 * abs(co))                    # в начале привод ещё не дошёл
+        self.assertLess(abs(bpm[-1] - co), 0.05 * abs(co))             # в конце — у замкнутой орбиты угла th
+        self.assertTrue(abs(bpm[1]) > abs(bpm[0]))
+
+    def test_disturbance_bypasses_drive_and_sources_add(self):
+        """Возмущение — мимо медленного привода, с первого оборота; уставки и возмущения источников складываются;
+        ядро ≡ расписанию с суммой бит в бит."""
+        drv = lt.Drives({"kicker": {"slew": 1e-3, "lag_tau": 1e-2}})
+        f = _stc_fac(cav=False, drives=drv)
+        sim = self.sim(f, **_STC_OFF)
+        S = _stc_beam(8)
+        a, q = "SP02.CH.hkick", "SP03.QF.k1"
+        b = lt.Board(f)
+        b.request(a, 1e-4)                                              # медленный привод: за кусок почти 0
+        b.disturb(a, 1e-5, "vib1")
+        b.disturb(a, -2.5e-6, "vib2")
+        b.request(q, 1.21)
+        b.request(q, delta=0.002, source="fb")
+        b.disturb(q, 0.001, "vib")
+        st, b = sim.run(b, S, 30)
+        bank = lt.DriveBank.of(drv.resolve(f.build()), [a])
+        want = bank.advance(bank.rest([0.0]), [1e-4], 30, b.T0)[0][:, 0] + (1e-5 + -2.5e-6)
+        self.assertEqual(b.value(a), float(want[-1]))
+        self.assertLess(abs(b.value(a) - 7.5e-6), 1e-8)                 # почти одно возмущение
+        kq = (1.21 + 0.002) + 0.001                                     # уставки источников, затем + возмущение
+        self.assertEqual(b.value(q), kq)
+        r = self.ring(f, **_STC_OFF)
+        ref = r.track_accum(S, 30, rows=[], schedule=[("KICK", _stc_row(f, "SP02.CH"), want),
+                                                     ("DK", _stc_row(f, "SP03.QF"), [kq - 1.2])])
+        self.assertTrue(_stc_bits(ref["final"], st.particles))
+
+    def test_waveforms_noise_and_program_actors(self):
+        """Форма на кусок (массив — короче держится последнее, длиннее — ошибка; функция по модельному времени);
+        NoiseActor ≡ расписанию синусоиды бит в бит и снимается после куска; ProgramActor — уставки по обороту."""
+        f = _stc_fac(cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        S = _stc_beam(6)
+        a = "SP02.CH.vkick"
+        j = _stc_row(f, "SP02.CH")
+        b = lt.Board(f)
+        noise = lt.NoiseActor(a, 3e-6, freq_hz=1.0 / (4.5 * b.T0), phase_deg=30.0)
+        st = S
+        for k in range(2):
+            st, b = sim.step(b, st, 25, actors=[noise])
+        self.assertEqual(b._wave, {})                                   # форма снята
+        t = np.arange(50) * b.T0
+        w = 3e-6 * np.sin(2 * math.pi * noise.freq_hz * t + math.radians(30.0))
+        self.assertAlmostEqual(b.value(a), float(w[-1]), delta=0)
+        self.assertEqual(b.sources(a)["waveform"]["mains50"], float(w[-1]))
+        r = self.ring(f, **_STC_OFF)
+        ref = r.track_accum(S, 50, rows=[], schedule=[("VKICK", j, w)])
+        self.assertTrue(_stc_bits(ref["final"], st.particles))
+        st, b = sim.run(b, st, 5)                                       # без формы — снова 0
+        self.assertEqual(b.value(a), 0.0)
+        b.disturb_waveform(a, [1e-6, 2e-6])
+        st, b = sim.run(b, st, 5)
+        self.assertEqual(b.value(a), 2e-6)
+        b.disturb_waveform(a, np.ones(9) * 1e-6)
+        with self.assertRaises(ValueError):
+            sim.run(b, st, 5)
+        b.disturb_waveform(a, lambda tt: np.zeros(3))
+        with self.assertRaises(ValueError):
+            sim.run(b, st, 5)
+        b.release(a)
+        prog = lt.ProgramActor([(0, "SP01.QF.k1", 1.21), (20, "SP01.QF.k1", 1.22), (30, "SP02.QF.k1", 1.19)],
+                               by="turn")
+        b2 = lt.Board(f)
+        seen = []
+        st = S
+        for k in range(4):
+            st, b2 = sim.step(b2, st, 10, actors=[prog])
+            seen.append((b2.value("SP01.QF.k1"), b2.value("SP02.QF.k1")))
+        self.assertEqual(seen, [(1.21, 1.2), (1.21, 1.2), (1.22, 1.2), (1.22, 1.19)])
+
+    def test_step_params_dx_gap_rf(self):
+        """Ступенькой на кусок: dx доски поверх неточности ≡ неточности-сумме бит в бит; зазор ≡ set_undulator_gaps;
+        ВЧ: rf.volt и свой резонатор ≡ расписанию ядра."""
+        e0 = lt.Errors({"SP03.QF": {"dx": 2.0 ** -17, "exact": True}})
+        e1 = lt.Errors({"SP03.QF": {"dx": 2.0 ** -16, "exact": True}})
+        S = _stc_beam(10)
+        f0, f1 = _stc_fac(cav=False, errors=e0), _stc_fac(cav=False, errors=e1)
+        b = lt.Board(f0).compute("bpm")
+        b.disturb("SP03.QF.dx", 2.0 ** -17, "survey")
+        st, b = self.sim(f0, **_STC_OFF).run(b, S, 12)
+        ref = self.ring(f1, **_STC_OFF).track(S, 12)
+        self.assertTrue(_stc_bits(ref, st.particles))
+        fu = _stc_fac(und=True, cav=False)
+        bu = lt.Board(fu)
+        bu.request("undulator.U1.gap", 9.0)
+        st, bu = self.sim(fu, **_STC_OFF).run(bu, S, 6)
+        self.assertEqual(bu.value("undulator.U1.gap"), 9.0)
+        ru = self.ring(fu, **_STC_OFF)
+        fu.build().set_undulator_gaps(ru, {"U1": 9.0})
+        self.assertTrue(_stc_bits(ru.track(S, 6), st.particles))
+        f = _stc_fac()
+        sim = self.sim(f)
+        br = lt.Board(f)
+        br.request("rf.volt", 4.4)
+        br.request("rf.RFA.phase", 150.0)
+        st, br = sim.run(br, S, 8)
+        self.assertEqual(br.value("rf.volt"), 4.4)
+        self.assertEqual(sim.ring.rf["volt_mv"], 4.4)
+        rr = self.ring(f)
+        ref = rr.track_accum(S, 8, rows=[], schedule=[("CAV_PHASE", "RFA", [150.0]), ("RF_VOLT", None, [4.4])])
+        self.assertTrue(_stc_bits(ref["final"], st.particles))
+        with self.assertRaises(ValueError):                            # ВЧ на модели без ВЧ
+            bb = lt.Board(f)
+            bb.request("rf.volt", 4.2)
+            self.sim(f, **_STC_OFF).run(bb, S, 2)
+
+    def test_one_simulator_two_boards(self):
+        """Один симулятор, две доски (ветвление): ядро следует за пришедшей доской — то же, что свой симулятор."""
+        f = _stc_fac(cav=False)
+        S = _stc_beam(8)
+        b = lt.Board(f)
+        b.request("SP02.QF.k1", 1.25)
+        b.disturb("SP04.QD.dy", 3e-6)
+        sim = self.sim(f, **_STC_OFF)
+        st, b = sim.run(b, S, 10)
+        c = lt.Board(f)                                                 # нетронутая доска — проектная машина
+        c.turn = b.turn
+        st_c, c = sim.run(c, st.particles, 10)
+        ref = self.ring(f, **_STC_OFF).track(st.particles, 10)
+        np.testing.assert_allclose(st_c.particles, ref, rtol=0, atol=1e-15)   # ядро вернулось к проекту
+        st_b, b = sim.run(b, st, 10)                                    # и обратно — к доске b
+        sim2 = self.sim(f, **_STC_OFF)
+        b2 = lt.Board(f)
+        b2.request("SP02.QF.k1", 1.25)
+        b2.disturb("SP04.QD.dy", 3e-6)
+        s2 = S
+        for k in range(2):
+            s2, b2 = sim2.run(b2, s2, 10)
+        np.testing.assert_allclose(st_b.particles, s2.particles, rtol=0, atol=1e-15)
+
+
+# ============================================================================================ датчики, память, экраны
+class TestStcResults(_StcBase):
+    def test_shifted_monitor_reading(self):
+        """Показание сдвинутого датчика — центр в его рамке (строка ядра): на оси = −сдвиг; ≡ bpm_reading."""
+        pose = [5e-5, -2e-5, 0.0, 0.0, 0.0, 3e-3]
+        e = lt.Errors({"SP03.BPM.2": dict(zip(("dx", "dy", "dz", "dyaw", "dpitch", "droll"), pose), exact=True)})
+        f0, f1 = _stc_fac(cav=False), _stc_fac(cav=False, errors=e)
+        S = _stc_beam(20, sx=2e-4, sy=1e-4)
+        rd = []
+        for f in (f0, f1):
+            b = lt.Board(f).compute("bpm")
+            st, b = self.sim(f, **_STC_OFF).run(b, S, 7)
+            rd.append(b.bpm)
+        i = rd[0]["address"].index("SP03.BPM.2")
+        c0 = np.zeros(6)
+        c0[0], c0[2] = rd[0]["x"][i], rd[0]["y"][i]
+        got = lt.bpm_reading(c0, pose)
+        self.assertLess(abs(rd[1]["x"][i] - got[0]), 1e-9)              # среднее ≡ показанию по среднему (2-й порядок)
+        self.assertLess(abs(rd[1]["y"][i] - got[2]), 1e-9)
+        z = []                                                         # одна частица, кусок в 1 оборот: точно
+        for f in (f0, f1):
+            b = lt.Board(f).compute("bpm")
+            st, b = self.sim(f, **_STC_OFF).run(b, np.zeros((1, 6)), 1)
+            z.append(b.bpm)
+        c0 = np.array([z[0]["x"][i], 0.0, z[0]["y"][i], 0.0, 0.0, 0.0])
+        np.testing.assert_allclose([z[1]["x"][i], z[1]["y"][i]], lt.bpm_reading(c0, pose)[[0, 2]], rtol=0,
+                                   atol=1e-15)
+        self.assertGreater(abs(z[1]["x"][i] - z[0]["x"][i]), 4e-5)
+        others = [k for k in range(len(z[0]["x"])) if k != i]           # прочие датчики — те же
+        np.testing.assert_allclose(z[1]["x"][others], z[0]["x"][others], rtol=0, atol=1e-13)
+        np.testing.assert_array_equal(rd[1]["sum"], np.full(len(rd[1]["sum"]), 20.0))
+
+    def test_board_memory_bounded(self):
+        """Память доски не растёт за 100 кусков (уставки, формы, все результаты, TbT)."""
+        f = _stc_fac(cav=False, drives=lt.Drives({"quad": {"slew": 0.5, "lag_tau": 1e-6}}))
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("bpm", "averages", "losses", "beam", "tbt:SP01.BPM.1")
+        noise = lt.NoiseActor("SP02.CH.hkick", 1e-6, freq_hz=1e5)
+        st = _stc_beam(4)
+
+        def size():
+            return len(pickle.dumps({k: v for k, v in vars(b).items() if k not in ("_fac", "_cat")}))
+        sizes = []
+        for k in range(110):
+            b.request("SP01.QF.k1", delta=1e-5, source="fb")
+            b.disturb("SP03.QD.dx", 1e-7 * k, "vib")
+            st, b = sim.step(b, st, 2, actors=[noise])
+            if k in (9, 109):
+                sizes.append(size())
+        self.assertLessEqual(abs(sizes[1] - sizes[0]), 16, sizes)
+        self.assertEqual(b.chunk, 110)
+
+    def test_screen_on_request(self):
+        """Экран по запросу — по зазору на доске; ящик пишет карту."""
+        f = _stc_fac(und=True, cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f)
+        st, b = sim.run(b, _stc_beam(2), 2)
+        m6 = b.screen_map("SC1", mesh=21)
+        self.assertEqual(np.asarray(m6["heatmap"]).shape, (21, 21))
+        b.request("undulator.U1.gap", 9.0)
+        with tempfile.TemporaryDirectory() as d:
+            rec = lt.Recorder(["screen:SC1", "field:undulator.U1.gap"], path=os.path.join(d, "r"),
+                              screen=dict(mesh=21))
+            rec.attach(b)
+            st, b = sim.run(b, st, 2)
+            rec.write(b)
+            m9 = b.screen_map("SC1", mesh=21)
+            self.assertLess(float(m9["peak"]), float(m6["peak"]))      # зазор больше — мощность меньше
+            R = rec.close()
+            c = R.channel("screen:SC1")
+            self.assertEqual(c["value"].shape, (1, 21, 21))
+            np.testing.assert_allclose(c["value"][0], np.asarray(m9["heatmap"], float), rtol=1e-12)
+            self.assertEqual(R.channel("field:undulator.U1.gap")["value"].tolist(), [9.0])
+        with self.assertRaises(ValueError):
+            b.screen_map("NOPE")
+
+
+# ============================================================================================ чёрный ящик
+_STC_CHILD = r'''
+import os, sys
+sys.path.insert(0, {root!r})
+import numpy as np
+from synchrotronsim import lattice as lt
+els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4, "D1"),
+       lt.Bend("B", 1.5, {th!r}), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4, "D1"),
+       lt.Bend("B", 1.5, {th!r}), lt.Drift(0.5, "D2"), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+fac = lt.Facility(lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0))
+sim = lt.Simulator(fac, lt.Model(nsl=4, rf="off"))
+board = lt.Board(fac)
+rec = lt.Recorder(["bpm", "time"], path={path!r}, chunk=2)
+rec.attach(board)
+st = np.zeros((2, 6))
+for k in range(5):
+    st, board = sim.run(board, st, 2)
+    rec.write(board)
+if {mode!r} == "kill":
+    os._exit(3)
+raise KeyboardInterrupt
+'''
+
+
+class TestStcRecorder(_StcBase):
+    def _run_chunks(self, rec, n, f=None, turns=3):
+        f = f or _stc_fac(cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f)
+        rec.attach(b)
+        st = _stc_beam(4)
+        vals = []
+        for k in range(n):
+            b.request("SP02.QF.k1", (1.2, 1.201, 1.202)[k // 3])
+            st, b = sim.run(b, st, turns)
+            rec.write(b)
+            vals.append((b.chunk, b.turn, b.bpm["x"].copy() if b.bpm else None, b.value("SP02.QF.k1")))
+        return b, vals
+
+    def test_stream_every_keep_on_change_read(self):
+        """Поток на диск кусками (чтение до закрытия видит записанные куски), every, keep (память), on_change,
+        чтение рядов и паспорт."""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run")
+            rec = lt.Recorder(["bpm", "time", "field:SP02.QF.k1", "beam", "averages", "losses", "param:SP02.QF.k1",
+                               "source:SP02.QF.k1"], path=p, every=2, keep=3, chunk=2, flush_s=1e9)
+            b, vals = self._run_chunks(rec, 9)
+            R0 = lt.Recorder.read(p)                                   # прогон ещё пишется: куски уже на диске
+            self.assertEqual(R0.manifest["status"], "in_progress")
+            self.assertEqual(R0.channel("time.turn")["value"].tolist(), [3.0, 9.0, 15.0, 21.0])
+            self.assertEqual(rec.buffer("time.turn")["step"].tolist(), [5, 7, 9])   # keep=3: последние три
+            R = rec.close()
+            self.assertEqual(R.manifest["status"], "done")
+            R = lt.Recorder.read(p)
+            c = R.channel("bpm.x")
+            self.assertEqual(c["step"].tolist(), [1, 3, 5, 7, 9])
+            for row, (ch, tu, x, _) in zip(c["value"], [v for v in vals if v[0] % 2 == 1]):
+                np.testing.assert_array_equal(row, x)
+            self.assertEqual(R.channels()["bpm.x"]["labels"][:2], ["SP01.BPM.1", "SP01.BPM.2"])
+            self.assertEqual(R.series("field:SP02.QF.k1")[2].tolist(), [v[3] for v in vals if v[0] % 2 == 1])
+            self.assertEqual(R.channel("averages.sx")["value"].shape[1], len(R.load_artifact("rows")["s"]))
+            src = [n for n in R.channels() if n.startswith("source:SP02.QF.k1:request:")]
+            self.assertEqual(src, ["source:SP02.QF.k1:request:operator"])
+            cfg = R.manifest["config"]
+            self.assertEqual(cfg["format"], "synchrotronsim.blackbox/1")
+            self.assertEqual(cfg["model"]["nsl"], 6)
+            self.assertEqual(len(cfg["facility"]["fingerprint"]), 16)
+            self.assertIn("git", R.manifest["provenance"])
+            self.assertTrue(R.manifest.get("stream"))
+            with open(os.path.join(p, "tables", "signals.csv"), encoding="utf-8-sig") as fh:
+                txt = fh.read()
+            self.assertIn("time.turn;time.turn;;9;", txt)              # человеку — с десятичной запятой
+            with self.assertRaises(FileExistsError):
+                lt.Recorder(["time"], path=p)
+            lt.Recorder(["time"], path=p, overwrite=True).close()
+            os.makedirs(os.path.join(d, "foreign"))
+            open(os.path.join(d, "foreign", "x.txt"), "w").close()
+            with self.assertRaises(FileExistsError):
+                lt.Recorder(["time"], path=os.path.join(d, "foreign"), overwrite=True)
+        mem = lt.Recorder(["field:SP02.QF.k1", "time"], on_change=True)  # память; только при изменении
+        self._run_chunks(mem, 9)
+        self.assertEqual(mem.series("field:SP02.QF.k1")["value"].tolist(), [1.2, 1.201, 1.202])
+        self.assertEqual(len(mem.series("time.t")["value"]), 9)
+        with self.assertRaises(ValueError):
+            lt.Recorder(["orbit"])
+        with self.assertRaises(ValueError):
+            lt.Recorder(["time"], every=0)
+
+    def test_trigger_history_and_two_recorders(self):
+        """Триггер: на диск — с момента срабатывания, вместе с предысторией keep; два ящика — независимо."""
+        with tempfile.TemporaryDirectory() as d:
+            r1 = lt.Recorder(["time", "bpm"], path=os.path.join(d, "a"), keep=2, trigger=lambda b: b.chunk >= 4)
+            r2 = lt.Recorder(["time"], path=os.path.join(d, "b"), every=3)
+            f = _stc_fac(cav=False)
+            sim = self.sim(f, **_STC_OFF)
+            b = lt.Board(f)
+            r1.attach(b); r2.attach(b)
+            st = _stc_beam(3)
+            for k in range(6):
+                st, b = sim.run(b, st, 2)
+                r1.write(b); r2.write(b)
+            A, B = r1.close(), r2.close()
+            self.assertEqual(A.channel("time.turn")["step"].tolist(), [3, 4, 5, 6])
+            self.assertEqual(A.channel("bpm.x")["step"].tolist(), [3, 4, 5, 6])
+            self.assertEqual(B.channel("time.turn")["step"].tolist(), [1, 4])
+
+    def test_interruption_keeps_written(self):
+        """Прерывание: исключение (Ctrl+C) — всё записанное на диске, статус stopped; жёсткое убийство — целые куски
+        на диске, прогон читается."""
+        for mode, want, status in (("interrupt", [1, 2, 3, 4, 5], "stopped"), ("kill", [1, 2, 3, 4], "in_progress")):
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "run")
+                code = _STC_CHILD.format(root=_STC_ROOT, th=_STC_TH, path=p, mode=mode)
+                sp = os.path.join(d, "child.py")
+                with open(sp, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(code))
+                env = dict(os.environ, PYTHONIOENCODING="utf-8")
+                pr = subprocess.run([sys.executable, sp], cwd=d, env=env, capture_output=True, timeout=600)
+                self.assertNotEqual(pr.returncode, 0)
+                R = lt.Recorder.read(p)
+                self.assertEqual(R.manifest["status"], status, pr.stderr.decode("utf-8", "replace")[-2000:])
+                self.assertEqual(R.channel("time.turn")["step"].tolist(), want)
+                self.assertEqual(R.channel("bpm.x")["value"].shape, (len(want), 16))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

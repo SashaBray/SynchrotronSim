@@ -641,6 +641,74 @@ beam.save_particles("workspace/beam.h5", fac, model); b2 = lt.Beam.load_particle
   пишет строку сдвинутого датчика уже в ЕГО рамке (≡ `bpm_reading` до 1e-12) — второй раз не применять.
 - Паспорт: `fac.save(папка, models=…, beams=…)` — `"start"` в оглавлении, `drives.json`, `beams/<имя>.json`.
 - Тесты — `tests_stA.py`: `TestStaStartPlane`, `TestStaPassport`, `TestStaBeam`, `TestStaDrives`, `TestStaMonitors`.
+**Доска, симулятор, чёрный ящик (этап В, `docs/SIMULATOR_ARCHITECTURE.md`).** Симуляция кусками: актёры пишут в
+доску → симулятор считает кусок (поля меняются оборот за оборотом) → результаты на доске → ящик пишет историю.
+
+```python
+board = lt.Board(fac)                                   # состояние СЕЙЧАС: время, уставки, приводы, результаты
+rec = lt.Recorder(["bpm", "averages", "beam", "time", "field:SP05.QF1A.k1"], path="workspace/runs/run_001")
+rec.attach(board)                                       # нужды ящика → доска (что считать в кусках)
+sim = lt.Simulator(fac, model, backend="local")         # кольцо ядра строится при первом куске
+beam = lt.Beam.equilibrium(fac, model, n=100)
+for i in range(10):
+    beam, board = sim.run(board, beam, turns=1000)      # первый кусок — частицы из описания; дальше BeamState
+    rec.write(board)
+board.request("SP05.QF1A.k1", 2.40, source="operator")  # уставка → привод ведёт поле по оборотам
+noise = lt.NoiseActor("SP05.SH1A.hkick", 1e-6, freq_hz=50.0)   # форма сети 50 Гц мимо привода
+for i in range(10):
+    beam, board = sim.step(board, beam, 1000, actors=[noise], recorders=[rec])
+board.screen_map("SCR_U05", quantity="power", mesh=61)  # экран — по запросу
+rec.close(); run = lt.Recorder.read("workspace/runs/run_001"); run.series("field:SP05.QF1A.k1")
+```
+
+- **`lt.Board(fac)`** — изменяемая, `copy()` — ветвление. Время `turn`, `t = turn·T0`, `T0 = C/(β0·c)`, `chunk` —
+  кусков. Параметры по адресам (`board.parameters("SP05.*")`): элемент — `<адрес>.<параметр>`: quad/dq `k1`,
+  sext `k2`, oct `k3`, kicker `hkick`, `vkick` (угол сверх проекта), dipole/dq `fse` (ΔB/B), у всех — положение `dx`,
+  `dy`, `dz`, `dyaw`, `dpitch`, `droll` от номинала (неточности установки — сверху, в ядре); ВЧ — `rf.volt`,
+  `rf.phase`, `rf.<резонатор>.volt|phase` (первая уставка делает резонатор-долю «своим»); `undulator.<имя>.gap`.
+  `design` — из решётки/манифеста; у ВЧ — от кольца модели при первом куске (до него None).
+- **Источники.** `request(адрес, value | delta, source)` — слот источника = его вклад относительно проекта
+  (`value=V` — «один этот источник дал бы V»; `delta` — прибавить), уставка = проект + Σ вкладов → привод
+  установки (`Facility(drives=…)`, `DriveBank`; состояние приводов — на доске; без привода — мгновенно с первого
+  оборота куска). `disturb(адрес, value, source)` — постоянная добавка мимо привода; `disturb_waveform(адрес,
+  массив | f(t), source)` — форма на следующий кусок (массив по оборотам — короче держится последнее, длиннее —
+  ошибка; `f(t)` — по модельному времени оборотов куска), после куска снимается. Фактическое = привод(уставка) +
+  Σ возмущений + Σ форм. `release(адрес, source)`, `setpoint`, `value` (на последнем обороте куска), `sources`,
+  `drive`.
+- **По оборотам** (расписание ядра `track_accum`): k1/k2/k3 (приращения DK…), hkick/vkick (KICK/VKICK), V/φ ВЧ.
+  **Ступенькой на кусок** (значение первого оборота — на весь кусок; короткие куски точнее): положения, `fse`,
+  зазоры — у ядра для них расписания нет (вторая очередь).
+- **Результаты — только последнего куска** (`board.compute("bpm", "averages", "losses", "beam", "tbt:<адреса>",
+  every=k)` ∪ нужды ящиков): `board.bpm` — `{address, x, y, sum}`: центр за кусок в СОБСТВЕННОЙ рамке датчика
+  (строка ядра сдвинутого датчика уже в его рамке), `sum` — частиц за оборот; `board.averages` — x, y, σx, σy,
+  cov_xy на выходе каждого элемента и в плоскости (`address`, `s`); `board.losses` — `alive` по строкам, `lost` —
+  потери куска по элементам; `board.beam_start/beam_end` — сводка; `board.tbt` — центры по оборотам. Истории нет:
+  память доски не растёт.
+- **`lt.Simulator(fac, model)`**: `run(board, beam, turns)` → `(BeamState, board)` (та же доска); `beam` — `lt.Beam`,
+  массив (n, 6) или `lt.BeamState`. `step(…, actors=[…], recorders=[…])` — шаг целиком. Симулятор помнит, что
+  сейчас в его ядре, и доводит ядро до пришедшей доски — один симулятор годится для нескольких досок.
+- **`lt.BeamState`** — частицы (n, 6) в плоскости старта (потерянные — NaN, номер частицы постоянен), `turn`,
+  летопись потерь `lost_turn/lost_elem/lost_s`, `source`; `copy`, `summary`, `save/load` (npz). Пучок не того
+  оборота, что доска, — ValueError (пучок другого времени — массивом).
+- **Бит в бит:** куски без изменений ≡ одному длинному (излучение off/mean). Квантовое: шум ядра — от (зерно,
+  номер запроса, частица), поэтому другая разрезка — другая (равноценная) реализация; та же последовательность
+  кусков у свежего симулятора — бит в бит.
+- **Актёры** — объекты с `update(board)`: `lt.ProgramActor([(момент, адрес, значение)], by="t"|"turn")` — уставки
+  по времени; `lt.NoiseActor(адрес, амплитуда, freq_hz=50)` — синусоида формой на кусок (время — с доски).
+- **`lt.Recorder(watch, path=None, every=1, keep=None, on_change=False, trigger=None, chunk=64, flush_s=10,
+  screen=None, overwrite=False)`** — `watch`: `bpm` (bpm.x/y/sum), `averages`, `losses`, `beam`, `time`,
+  `field:<адрес>`, `param:<адрес>`, `source:<адрес>` (каналы `…:request:<источник>` и т. п.), `screen:<имя>`,
+  `tbt:<адреса>`. Диск — папка прогона `Run` в потоковом режиме: каждый канал кусками
+  `channels/<имя>/part_NNNNNN.npz` (chunk отсчётов, не реже flush_s с), manifest пишется атомарно; Ctrl+C,
+  исключение, выход без `close` — остаток сбрасывается (atexit, статус stopped/done), жёсткое убийство теряет не
+  больше несброшенного куска. `every` — прореживание, `on_change` — только при изменении, `keep` — кольцевой буфер
+  в памяти (`rec.buffer`), `trigger(board)` — на диск с момента срабатывания вместе с предысторией keep. Паспорт:
+  установка (отпечаток, неточности, приводы, старт), модель, пучок, бэкенд, зёрна, T0 + provenance (git, ядро).
+  `lt.Recorder.read(путь)` — `Run` на чтение (`series`, `channel`, `load_artifact("rows")` — адреса и s строк).
+  Прежний самописец `synchrotronsim.recorder.Recorder` остаётся для `Simulation`/`Experiment`.
+- **`Run.create(…, stream=True)`** — потоковый прогон: скаляры и векторы тоже кусками (не в памяти до finish);
+  `tables/signals.csv` — при завершении.
+- Тесты — `tests_stC.py`: `TestStcBoard`, `TestStcChunks`, `TestStcDrives`, `TestStcResults`, `TestStcRecorder`.
 - **Устаревшие** `with_undulators`, `with_devices`, `Lattice.screen` работают, но для новых сценариев — `Facility`.
 - **Тесты** — `TestFacilityParts`, `TestFacilityBuild`, `TestFacilityRing`, `TestFacilityErrors`,
   `TestFacilityPassport`.

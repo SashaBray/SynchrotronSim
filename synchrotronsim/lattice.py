@@ -3456,3 +3456,7 @@ from .facility import (CavitySet, Errors, Facility, Model, ScreenSet, StartPlane
                        bpm_reading)
 from .drives import DriveBank, Drives, DriveState  # noqa: E402,F401
 from .beam import Beam  # noqa: E402,F401
+# доска, симулятор, чёрный ящик, актёры (docs/SIMULATOR_ARCHITECTURE.md, этап В)
+from .board import Board  # noqa: E402,F401
+from .simulator import BeamState, NoiseActor, ProgramActor, Simulator  # noqa: E402,F401
+from .blackbox import Recorder  # noqa: E402,F401

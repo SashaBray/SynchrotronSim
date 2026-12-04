@@ -210,13 +210,17 @@ class Run(_read_mixin()):
     def create(cls, kind: str, config: Any = None, machine=None, seed=None, source: str = "", note: str = "",
                root: Optional[str] = None, run_id: Optional[str] = None, machine_ref: Optional[str] = None,
                machine_edits: Optional[list] = None, code: Optional[dict] = None, path: Optional[str] = None,
-               index: Optional[bool] = None) -> "Run":
+               index: Optional[bool] = None, stream: bool = False) -> "Run":
         """Новый прогон: папка, manifest (статус in_progress — прерванный прогон так и останется) и строка индекса.
         machine — synchrotronsim.model.Machine (берутся номер решётки, подпись, отпечаток) или None.
         path — своя папка (пустая или новая; индекс runs.csv не трогается, если index не True); иначе
-        <рабочая папка root>/runs/<run_id> с индексом."""
+        <рабочая папка root>/runs/<run_id> с индексом. stream=True — ПОТОКОВЫЙ прогон (чёрный ящик lt.Recorder):
+        лёгкие каналы (scalar, vector) тоже пишутся кусками channels/<имя>/part_NNNNNN.npz, а не держатся в памяти
+        до finish — память не растёт, прерывание не теряет записанных кусков (признак "stream" в manifest)."""
         root = os.path.abspath(root or PROJECT_ROOT)
         man = new_manifest(kind, config, machine, seed, source, note, run_id, code, machine_ref, machine_edits, root)
+        if stream:
+            man["stream"] = True
         run_id = man["run_id"]
         if path is not None:
             path = os.path.abspath(path)
@@ -309,7 +313,7 @@ class Run(_read_mixin()):
         k = ch["kind"] if ch else (infer_kind(value) if kind == "auto" else kind)
         if ch is None:
             self.declare(name, k, unit, labels, axes, keep=keep)
-        if k in LIGHT:
+        if k in LIGHT and not self.manifest.get("stream"):           # потоковый прогон — все типы кусками
             v = normalize(k, value)["value"]
             self.record(name, step, float(v) if k == "scalar" else v, t, turn)
             return
@@ -470,7 +474,7 @@ class Run(_read_mixin()):
             info, name = self.channels().get(key), key
         if info is None:
             raise KeyError(f"нет канала {name}")
-        if info["kind"] in LIGHT:
+        if info["kind"] in LIGHT and not self.manifest.get("stream"):  # потоковый — куски, как тяжёлые
             if self.writable:
                 s = self._series[name]
                 return {"step": np.asarray(s["step"]), "t": np.asarray(s["t"]), "turn": np.asarray(s["turn"]),
@@ -561,6 +565,14 @@ class Run(_read_mixin()):
         with open(os.path.join(self.path, "tables", "signals.csv"), "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f, delimiter=";")
             w.writerow(["адрес", "величина", "единицы", "шаг", "время_с", "значение"])
+            if self.manifest.get("stream") and self.manifest.get("status") != "in_progress":
+                # потоковый — при завершении: скалярные каналы из кусков на диске (промежуточный flush не перечитывает)
+                for nm, info in sorted((self.manifest.get("channels") or {}).items()):
+                    if info.get("kind") != "scalar" or not info.get("parts"):
+                        continue
+                    c = self.channel(nm)
+                    for st, t, v in zip(c["step"], c["t"], c["value"]):
+                        w.writerow([nm, nm, info.get("unit", ""), int(st), "" if t != t else _human(t), _human(v)])
             for nm in names:
                 s = self._series[nm]
                 if s["value"] and not np.isscalar(s["value"][0]):
