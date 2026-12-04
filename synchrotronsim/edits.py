@@ -233,6 +233,7 @@ def apply_machine(m, edit: Edit):
                    cavities=m.cavities, kickers=m.kickers, bpms=m.bpms, screens=m.screens, meta=m.meta,
                    apertures=m.apertures, multipoles=m.multipoles, tilts=m.tilts, params=m.params,
                    kickmaps=m.kickmaps,             # структура (строки) не меняется — привязки по instance_id в силе
+                   undulator_types=m.undulator_types,
                    source=f"{m.source}+правки" if "+правки" not in str(m.source) else m.source)
 
 

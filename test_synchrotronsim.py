@@ -15965,5 +15965,221 @@ class TestLatticeCells(unittest.TestCase):
         lt.undulator_model(reset=True)
 
 
+# ─── Типы ондуляторов: параметры из явной решётки, закон зазора у типа, несколько типов в машине ───
+import tempfile                             # noqa: E402
+from synchrotronsim import lattice as lt   # noqa: E402 — для помощников ниже
+
+_UND_TABLE = ((6.0, 8.0, 10.0, 14.0, 20.0, 30.0), (1.30, 1.12, 0.95, 0.70, 0.45, 0.22))   # U30: B0(g), Т
+
+
+def _und_base():
+    sup = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4),
+           lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4),
+           lt.Bend("B", 1.5, 2 * math.pi / 16), lt.Drift(0.5), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+    return lt.Lattice("ring", 8 * sup, energy_mev=3000.0)
+
+
+def _und_explicit(E=6000.0):
+    """Явная решётка CPMU18 (свои имена) из модели «жёсткий край» при энергии E."""
+    gen = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+    return [lt.Drift(e.L, "G") if e.kind == "drift" else
+            lt.Bend(f"P{k}", e.L, e.angle, e1=e.e1, e2=e.e2, n_slices=1)
+            for k, e in enumerate(gen.elements(E, set_model=False))]
+
+
+def _und_two_types():
+    t1 = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+    t2 = lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0, gap_law=_UND_TABLE)
+    pl = [dict(name="UA", type="CPMU18", straight="S03", offset="center", gap=5.0),
+          dict(name="UB", type="U30", straight="S05", offset="center", gap=10.0)]
+    lat = _und_base().with_undulators(pl, [t1, t2])
+    return lat, t1, t2
+
+
+class _UndReset(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+
+class TestTypeFromLattice(_UndReset):
+    def test_params_from_poles(self):
+        t = lt.UndulatorType("CPMU18", gap_ref=5.0, poles=_und_explicit(), energy_mev=6000.0)
+        self.assertAlmostEqual(t.period / 0.018, 1.0, delta=1e-12)
+        self.assertEqual(t.n_periods, 30)
+        self.assertAlmostEqual(t.B0_ref / 1.1, 1.0, delta=1e-12)
+        t3 = lt.UndulatorType("CPMU18", gap_ref=5.0, poles=_und_explicit(3000.0), energy_mev=3000.0)   # другая энергия
+        self.assertAlmostEqual(t3.B0_ref / 1.1, 1.0, delta=1e-12)
+        # прежние вызовы
+        old = lt.UndulatorType("CPMU18", period=0.018, n_periods=30, B0_ref=1.1, gap_ref=5.0, poles=_und_explicit(),
+                               energy_mev=6000)
+        self.assertEqual((old.period, old.n_periods, old.B0_ref), (0.018, 30, 1.1))   # явные — как есть
+        he = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        self.assertEqual((he.period, he.n_periods, he.B0_ref, he.gap_ref), (0.018, 30, 1.1, 5.0))
+
+    def test_mismatch(self):
+        for kw in (dict(period=0.0181), dict(n_periods=29), dict(B0_ref=1.1 * (1 + 1e-6))):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                lt.UndulatorType("X", gap_ref=5.0, poles=_und_explicit(), energy_mev=6000.0, **kw)
+        odd = _und_explicit()[:-2]                                         # нечётное число полюсов
+        with self.assertRaises(ValueError):
+            lt.UndulatorType("X", gap_ref=5.0, poles=odd, energy_mev=6000.0)
+
+    def test_uneven_pitch_warns(self):
+        p = _und_explicit()
+        k = next(i for i, e in enumerate(p) if e.kind == "drift" and i > 3)
+        p[k] = lt.Drift(p[k].L * 1.01, "G")
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            t = lt.UndulatorType("X", gap_ref=5.0, poles=p, energy_mev=6000.0)
+        self.assertTrue(any("шаг полюсов неравный" in str(x.message) for x in w))
+        self.assertGreater(t.period, 0.018)                           # средний шаг
+
+    def test_hard_edge(self):
+        t = lt.UndulatorType.hard_edge("H", 0.018, 30, K=1.85, gap_ref=5.0)
+        self.assertAlmostEqual(t.K_ref, 1.85, places=12)
+        t2 = lt.UndulatorType.hard_edge("H", 0.018, 30, B0=1.1)
+        ref = lt.UndulatorType("H", 0.018, 30, 1.1, 5.0)
+        F = lambda e: (e.kind, e.L, e.angle, e.e1, e.e2)
+        self.assertEqual([F(e) for e in t2.elements(3000.0, set_model=False)],
+                         [F(e) for e in ref.elements(3000.0, set_model=False)])
+        with self.assertRaises(ValueError):
+            lt.UndulatorType.hard_edge("H", 0.018, 30, B0=1.1, K=1.85)
+        with self.assertRaises(ValueError):
+            lt.UndulatorType.hard_edge("H", 0.018, 30)                # ни поля, ни закона
+
+
+class TestGapLaw(_UndReset):
+    def test_exponential_default(self):
+        import undulator_sr as sr
+        t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        for g in (5.0, 7.3, 12.0):
+            self.assertEqual(t.B0_of_gap(g), sr.B0_of_gap(g))         # ≡ undulator_sr бит в бит (CPMU18 СИЛА)
+        self.assertEqual(t.scale(5.0), 1.0)
+        self.assertAlmostEqual(t.gap_of_scale(t.scale(9.0)), 9.0, delta=1e-9)
+
+    def test_table_law(self):
+        t = lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0, gap_law=_UND_TABLE)
+        self.assertEqual(t.B0_ref, 0.95)
+        for g, b in zip(*_UND_TABLE):
+            self.assertAlmostEqual(t.B0_of_gap(g), b, places=14)
+        b = [t.B0_of_gap(6.0 + 0.1 * k) for k in range(240)]
+        self.assertTrue(all(y < x for x, y in zip(b, b[1:])))         # монотонно
+        self.assertAlmostEqual(t.scale(14.0), 0.70 / 0.95, places=14)
+        self.assertAlmostEqual(t.gap_of_scale(t.scale(17.0)), 17.0, delta=1e-9)
+        with self.assertRaises(ValueError):
+            t.B0_of_gap(40.0)                                          # вне таблицы — без экстраполяции
+        with self.assertRaises(ValueError):                           # закон не проходит через опорную точку
+            lt.UndulatorType.hard_edge("U30", 0.030, 15, B0=1.0, gap_ref=10.0, gap_law=_UND_TABLE)
+        with self.assertRaises(ValueError):                           # немонотонная таблица
+            lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0, gap_law=((6, 8, 10), (1.0, 1.1, 0.9)))
+
+    def test_table_file_roundtrip(self):
+        t = lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0, gap_law=_UND_TABLE)
+        with tempfile.TemporaryDirectory() as d:
+            p = t.to_lte(os.path.join(d, "u30.lte"), energy_mev=3000.0)
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn("! UNDULATOR_GAP_LAW gap_mm=6.0,8.0", fh.read())
+            t2 = lt.UndulatorType.from_lte(p)
+        self.assertEqual(t2.gap_law, _UND_TABLE)
+        self.assertEqual((t2.period, t2.n_periods, t2.B0_ref, t2.gap_ref), (0.030, 15, 0.95, 10.0))
+        self.assertEqual(t2.scale(14.0), t.scale(14.0))
+
+    def test_function_law(self):
+        f = lambda g: 1.1 * math.exp(-math.pi * (g - 5.0) / 18.0)
+        t = lt.UndulatorType.hard_edge("F", 0.018, 30, gap_ref=5.0, gap_law=f)
+        self.assertAlmostEqual(t.B0_ref, 1.1, places=15)
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
+            t.to_lte(os.path.join(d, "f.lte"))
+        tab = t.tabulated([4.0, 6.0, 8.0, 12.0, 20.0])
+        self.assertEqual(tab.gap_law[0], (4.0, 5.0, 6.0, 8.0, 12.0, 20.0))     # + опорный зазор
+        self.assertEqual(tab.B0_of_gap(8.0), f(8.0))
+        with self.assertRaises(ValueError):                           # в машину функция не пишется
+            _und_base().with_undulators([dict(name="U", type="F", straight="S02", offset="center", gap=5.0)], t)
+
+
+class TestTwoTypesMachine(_UndReset):
+    def test_machine_knows_types(self):
+        lat, t1, t2 = _und_two_types()
+        m = lat.machine()
+        self.assertEqual([(t.type_id, t.group_ids) for t in m.undulator_types],
+                         [("CPMU18", ("und_01",)), ("U30", ("und_02",))])
+        self.assertEqual(m.undulator_type("und_02").table, _UND_TABLE)
+        self.assertEqual(m.undulator_params("und_02").lam_u, 0.030)
+        self.assertEqual(m.undulator_params("und_01").lam_u, 0.018)
+        self.assertIsNone(_und_base().machine().undulator_type("und_01"))
+        self.assertNotIn("undulator_types", _und_base().tables())         # без ондуляторов — таблица прежняя
+
+    def test_shared_model_untouched(self):
+        import undulator_sr as sr
+        lt.undulator_model(period=0.05, n_periods=10, B0=0.5, gap_mm=20.0)
+        _und_two_types()                                                    # два типа: общая модель не выбирается
+        self.assertEqual((sr.P.lam_u, sr.P.N, sr.P.B0_ref, sr.P.gap_ref), (0.05, 10, 0.5, 20.0))
+        lt.undulator_model(reset=True)
+        _und_base().with_undulators([dict(name="UB", type="U30", straight="S05", offset="center", gap=10.0)],
+                               lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0, gap_law=_UND_TABLE))
+        self.assertEqual((sr.P.lam_u, sr.P.gap_ref), (0.030, 10.0))  # один тип — как прежде, с его законом
+        self.assertAlmostEqual(sr.B0_of_gap(14.0), 0.70, places=14)
+        lt.undulator_model(reset=True)
+        self.assertFalse(hasattr(sr.P, "gap_law"))
+
+    def test_gap_knobs_per_type(self):
+        from synchrotronsim.passport import ring_of
+        from synchrotronsim.knobs import knob
+        from synchrotronsim.response import Index, expand_knobs
+        lat, t1, t2 = _und_two_types()
+        ring = ring_of(lat.machine())
+        und = dict(Index(ring).undulators())
+        bs = lambda gid: ring.set_values().get(("BSCALE", und[gid][0]), 1.0)
+        knob(ring, "undulator.und_01.gap").set(8.0)
+        knob(ring, "undulator.und_02.gap").set(12.0)
+        self.assertAlmostEqual(bs("und_01"), t1.scale(8.0), delta=1e-15)
+        self.assertAlmostEqual(bs("und_02"), t2.scale(12.0), delta=1e-15)
+        self.assertNotAlmostEqual(t1.scale(12.0), t2.scale(12.0), places=3)
+        got = lat.set_undulator_gaps(ring, {"UA": 7.0, "UB": 14.0})   # по именам манифеста
+        self.assertEqual(got, {"und_01": 7.0, "und_02": 14.0})
+        self.assertAlmostEqual(bs("und_02"), 0.70 / 0.95, delta=1e-14)
+        # обратный пересчёт масштаб → зазор (чтение ручки) — по закону своего типа
+        self.assertAlmostEqual(float(knob(ring, "undulator.und_01.gap").get()[0]), 7.0, delta=1e-9)
+        self.assertAlmostEqual(float(knob(ring, "undulator.und_02.gap").get()[0]), 14.0, delta=1e-9)
+        k2 = expand_knobs(ring, ["undulator.und_02.gap"])[0]          # ручка отклика: около текущего зазора
+        k2.apply(ring, 2.0)
+        self.assertAlmostEqual(bs("und_02"), t2.scale(16.0), delta=1e-14)
+
+    def test_document_and_from_machine(self):
+        from synchrotronsim.documents import save_machine, load_machine
+        lat, t1, t2 = _und_two_types()
+        m = lat.machine()
+        with tempfile.TemporaryDirectory() as d:
+            m2 = load_machine(save_machine(m, os.path.join(d, "two.ssmachine")))
+        self.assertEqual(m2.fingerprint, m.fingerprint)
+        self.assertEqual(m2.undulator_types, m.undulator_types)
+        lat3 = lt.from_machine(m2)
+        self.assertEqual(lat3.machine().undulator_types, m.undulator_types)   # типы и закон — сохраняются
+        self.assertEqual(lat3.undulator_types["U30"].gap_law, _UND_TABLE)
+
+    def test_screen_uses_source_type(self):
+        """Экран за ондулятором второго типа: спектр/E₁ и карта мощности — по его λ_u, N, закону зазора."""
+        import undulator_sr as sr
+        import screen_analysis as sa
+        from control.recorders import ScreenRecorder
+        lat, t1, t2 = _und_two_types()
+        lat.screen("SCR_B", "UB", dist_m=20.0)
+        m = lat.machine()
+        rec = ScreenRecorder(params="SCR_B", machine=m)
+        p = rec._und_p()
+        self.assertEqual((p.lam_u, p.N, p.gap_ref, p.E), (0.030, 15, 10.0, 3.0))
+        K = sr.K_of_B0(t2.B0_of_gap(14.0), p)
+        self.assertAlmostEqual(K, 0.0934 * 0.70 * 30.0, places=12)
+        e1 = float(sr.harmonic_energy_keV(1, K, 0.0, p))
+        e1_shared = float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(14.0)), 0.0))
+        self.assertGreater(abs(e1 / e1_shared - 1.0), 0.1)            # общая модель дала бы другое
+        sp = rec.point_spectrum(14.0)
+        self.assertAlmostEqual(sp["E1_keV"], e1, places=9)
+        Bp, Kp, Ptot, _, _ = sa.power_params(14.0, sa.und_params(m, "und_02"))
+        self.assertAlmostEqual(Ptot, 0.633 * 3.0 ** 2 * 0.70 ** 2 * (0.030 * 15) * p.I * 1e3, places=6)
+        fp = sa.live_power_map(m, "SCR_B", {"und_02": 14.0, "und_01": 5.0}, mesh=21, bends=False)
+        self.assertGreater(fp["und_W"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

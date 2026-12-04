@@ -38,10 +38,13 @@ ID_POLE_DEVS = ("und_UPP", "und_UPM", "und_UE0", "und_UE1")
 
 
 def id_devices(mags):
-    """[(group_id, [индексы полюсов])] — ондуляторы кольца по s-порядку (прогоны полюсов ID_POLE_DEVS)."""
+    """[(group_id, [индексы полюсов])] — ондуляторы кольца по s-порядку (прогоны полюсов ID_POLE_DEVS; полюса
+    второго и далее типа ондулятора конструктора — und_UPP_2… — по семейству machines.family, как response.Index)."""
+    from synchrotronsim.machines import family
     runs, cur = [], []
     for i, m in enumerate(mags):
-        if str(getattr(m, "dev", "") or "") in ID_POLE_DEVS:
+        d = str(getattr(m, "dev", "") or "")
+        if d in ID_POLE_DEVS or family(d) in ID_POLE_DEVS:
             cur.append(i)
         elif cur:
             runs.append(cur); cur = []

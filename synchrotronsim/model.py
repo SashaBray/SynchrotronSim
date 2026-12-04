@@ -23,6 +23,7 @@ x, y, z (как C++), и если число обмоток магнитов н�
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 from dataclasses import dataclass, field, fields
 from typing import Any, List, Dict, Iterable, Optional, Tuple
@@ -544,6 +545,96 @@ class KickMapSpec:
         return KickMap(self.x, self.y, r(self.kx), r(self.ky), self.length, r(self.kx1), r(self.ky1))
 
 
+def undulator_sr_module():
+    """Модуль undulator_sr (корень репозитория) — модель излучения ондулятора."""
+    try:
+        import undulator_sr
+    except ImportError:
+        import os
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import undulator_sr
+    return undulator_sr
+
+
+def gap_law_B0(gap_mm,period, B0_ref, gap_ref, table=None) -> float:
+    """Пиковое поле ондулятора B0 (Т) при зазоре gap_mm (мм) по закону типа: table — ((g, мм…), (B0, Т…)),
+    монотонная кубическая интерполяция (PCHIP; вне таблицы — ValueError, без экстраполяции); без таблицы —
+    экспонента B0_ref·exp(−π(g − gap_ref)/λ_u) в той же записи, что undulator_sr.B0_of_gap (бит в бит)."""
+    g = float(gap_mm)
+    if table:
+        gs, bs = table
+        if not (gs[0] <= g <= gs[-1]):
+            raise ValueError(f"зазор {g:g} мм вне таблицы закона зазора [{gs[0]:g}, {gs[-1]:g}] мм")
+        from scipy.interpolate import PchipInterpolator
+        return float(PchipInterpolator(np.asarray(gs, float), np.asarray(bs, float), extrapolate=False)(g))
+    lam_mm = float(period) * 1e3
+    C = float(B0_ref) / math.exp(-math.pi * float(gap_ref) / lam_mm)
+    return C * math.exp(-math.pi * g / lam_mm)
+
+
+def check_gap_table(table, where: str = "") -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Таблица закона зазора → ((g…), (B0…)) кортежами float; зазоры строго возрастают, поле строго монотонно и > 0
+    (иначе масштаб поля не обращается в зазор) — иначе ValueError."""
+    try:
+        gs, bs = table
+        gs, bs = tuple(float(v) for v in gs), tuple(float(v) for v in bs)
+    except (TypeError, ValueError):
+        raise ValueError(f"{where}закон зазора таблицей — ((g, мм…), (B0, Т…))") from None
+    if len(gs) != len(bs) or len(gs) < 2:
+        raise ValueError(f"{where}таблица закона зазора: нужно ≥ 2 точек, зазоров и полей поровну")
+    if any(b <= a for a, b in zip(gs, gs[1:])):
+        raise ValueError(f"{where}таблица закона зазора: зазоры должны строго возрастать")
+    d = [b - a for a, b in zip(bs, bs[1:])]
+    if not (all(x < 0 for x in d) or all(x > 0 for x in d)) or min(bs) <= 0:
+        raise ValueError(f"{where}таблица закона зазора: поле B0(g) должно быть > 0 и строго монотонно")
+    return gs, bs
+
+
+@dataclass(frozen=True)
+class UndulatorTypeSpec:
+    """Тип ондулятора в машине (необязательная таблица `undulator_types`; конструктор — Lattice.with_undulators):
+    период λ_u, м; число периодов; поле B0_ref, Т, при опорном зазоре gap_ref, мм (при нём собраны полюса,
+    BSCALE 1); энергия решётки устройства, МэВ/c (None — модель «жёсткий край»); закон зазора — таблица
+    (gap_mm, gap_B0) или (пусто) экспонента; group_ids — ондуляторы этого типа (группы und_NN машины)."""
+    type_id: str
+    period: float
+    n_periods: int
+    B0_ref: float
+    gap_ref: float
+    energy_mev: Optional[float] = None
+    gap_mm: Tuple[float, ...] = ()
+    gap_B0: Tuple[float, ...] = ()
+    group_ids: Tuple[str, ...] = ()
+
+    @property
+    def table(self):
+        return (self.gap_mm, self.gap_B0) if self.gap_mm else None
+
+    def B0_of_gap(self, gap_mm) -> float:
+        return gap_law_B0(gap_mm, self.period, self.B0_ref, self.gap_ref, self.table)
+
+    def params(self, energy_mev: Optional[float] = None):
+        """Параметры модели излучения этого типа — объект как undulator_sr.P (прочие поля — текущие общие P:
+        ток, эмиттанс, β…): lam_u, N, L = λ_u·N, B0_ref, gap_ref, E (ГэВ — энергия машины energy_mev; None —
+        общая P.E); табличный закон — gap_law (g → B0) и gap_domain для undulator_sr.B0_of_gap."""
+        import types
+        usr = undulator_sr_module()
+        p = types.SimpleNamespace(**{k: getattr(usr.P, k) for k in vars(usr.P)
+                                     if not k.startswith("_") and k not in ("gap_law", "gap_domain")})
+        p.lam_u, p.N = float(self.period), int(self.n_periods)
+        p.L = float(p.lam_u) * int(p.N)
+        p.B0_ref, p.gap_ref = float(self.B0_ref), float(self.gap_ref)
+        if energy_mev is not None:
+            p.E = float(energy_mev) / 1000.0
+        p.type_id = self.type_id
+        if self.table:
+            tab = self.table
+            p.gap_law = lambda g, tab=tab: gap_law_B0(g, self.period, self.B0_ref, self.gap_ref, tab)
+            p.gap_domain = (float(tab[0][0]), float(tab[0][-1]))
+        return p
+
+
 @dataclass(frozen=True, eq=False)
 class Machine:
     """Установка: решётка + типы устройств + устройства на кольце. Неизменяема; см. `fingerprint`."""
@@ -566,6 +657,9 @@ class Machine:
     tilts: Optional[np.ndarray] = None
     params: Optional[ParamTable] = None              # параметры элементов (соленоид, матрица, края…); None — нет
     kickmaps: Tuple[KickMapSpec, ...] = ()           # кик-карты ИД на элементах (kick_maps); () — нет
+    # типы ондуляторов (undulator_types; конструктор with_undulators): параметры и закон зазора у каждого
+    # ондулятора-группы; () — нет (машины БД: ручки и излучение — по общей модели undulator_sr.P)
+    undulator_types: Tuple[UndulatorTypeSpec, ...] = ()
     source: str = field(default="", metadata={"fingerprint": False})   # откуда загружено (папка таблиц)
     fingerprint: str = field(default="", metadata={"fingerprint": False})
 
@@ -592,10 +686,27 @@ class Machine:
             parts.append(("params", self.params))
         if self.kickmaps:                           # то же правило: без кик-карт — прежний
             parts.append(("kickmaps", self.kickmaps))
-        mc = np.asarray(self.elements.member_count).tolist()
+        if self.undulator_types:                    # то же правило: без типов ондуляторов — прежний
+            parts.append(("undulator_types", self.undulator_types))
+        mc =np.asarray(self.elements.member_count).tolist()
         if mc != float_members(self.instances):     # склейка обмоток не следует из чисел строк (текст x, y, z разный)
             parts.append(("members", np.asarray(mc, np.int64)))
         return fingerprint_of("Machine/1", *parts)
+
+    def undulator_type(self, group_id: str) -> Optional[UndulatorTypeSpec]:
+        """Тип ондулятора-группы group_id (und_NN) или None — машина типов не несёт (общая модель undulator_sr.P)."""
+        for t in self.undulator_types:
+            if str(group_id) in t.group_ids:
+                return t
+        return None
+
+    def undulator_params(self, group_id: str):
+        """Параметры модели излучения/закона зазора ондулятора group_id (объект как undulator_sr.P, энергия —
+        паспорта машины) или None — типа нет, потребитель берёт общую модель undulator_sr.P."""
+        t = self.undulator_type(group_id)
+        if t is None:
+            return None
+        return t.params(self.meta.design_energy_mev if self.meta is not None else None)
 
     def element_param_dicts(self) -> List[Dict[str, float]]:
         """Параметры по магнитам: [{ключ: значение}] — все обмотки магнита по порядку (позже — сильнее)."""

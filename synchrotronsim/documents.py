@@ -27,7 +27,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from .model import (Machine, InstanceTable, ElementTable, DeviceType, FieldMapRef, ElementGroup, Cavity, ApertureRule,
-                    PulsedKicker, BpmSpec, Screen, MachineMeta, MultipoleTable, ParamTable, KickMapSpec)
+                    PulsedKicker, BpmSpec, Screen, MachineMeta, MultipoleTable, ParamTable, KickMapSpec,
+                    UndulatorTypeSpec)
 
 MACHINE_FORMAT = "synchrotronsim.machine/1"
 _FORMAT_MAJOR = {"synchrotronsim.machine": 1}
@@ -185,7 +186,9 @@ def machine_document(m: Machine, machine_id: Optional[str] = None, parent: Optio
         content["apertures"] = _enc(m.apertures)
     if m.kickmaps:                                    # кик-карты ИД (с 2026-12-02); нет — ключа нет
         content["kickmaps"] = _enc(m.kickmaps)
-    env = {"format": MACHINE_FORMAT, "kind": "machine", "id": str(machine_id or m.lattice_id),
+    if m.undulator_types:                             # типы ондуляторов (с 2026-12-04); нет — ключа нет
+        content["undulator_types"] = _enc(m.undulator_types)
+    env ={"format": MACHINE_FORMAT, "kind": "machine", "id": str(machine_id or m.lattice_id),
            "rev": m.fingerprint, "parent": parent, "fingerprint": m.fingerprint, "created": now_iso(),
            "author": author, "note": note, "source": m.source, "content": content}
     return env, arrays
@@ -214,6 +217,7 @@ def machine_from_document(env: Dict[str, Any], arrays: Dict[str, np.ndarray], so
         tilts=np.asarray(arrays["tilts"], float) if "tilts" in arrays else None,
         params=_table_from(ParamTable, "params", arrays, dt) if "params.instance_id" in arrays else None,
         kickmaps=tuple(from_json_dc(KickMapSpec, g) for g in c.get("kickmaps") or ()),
+        undulator_types=tuple(from_json_dc(UndulatorTypeSpec, g) for g in c.get("undulator_types") or ()),
         source=source or f"document:{env.get('id')}@{str(env.get('rev', ''))[:12]}")
     want = env.get("fingerprint")
     if verify and want and m.fingerprint != want:

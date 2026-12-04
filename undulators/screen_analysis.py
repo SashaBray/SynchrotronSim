@@ -189,20 +189,33 @@ def emitter_frame(insts, ci, byid):
     return np.mean(cs, axis=0), axis, u, np.cross(axis, u)
 
 
-def power_params(gap):
-    B0 = sr.B0_of_gap(gap); K = sr.K_of_B0(B0)
-    P_tot = sr.total_power_kW(B0) * 1e3                       # Вт
-    Pd0 = sr.power_density_onaxis(B0, K) * 1e9               # кВт/мрад² → Вт/рад²
+def und_params(lattice, gid):
+    """Параметры модели излучения ондулятора gid: тип ЭТОГО ондулятора, если документ машины несёт типы
+    (конструктор, with_undulators), иначе общая модель undulator_sr.P (решётки БД — как прежде)."""
+    if is_machine(lattice) and getattr(lattice, "undulator_types", ()):
+        p = lattice.undulator_params(gid)
+        if p is not None:
+            return p
+    return sr.P
+
+
+def power_params(gap, p=None):
+    p = sr.P if p is None else p
+    B0 = sr.B0_of_gap(gap, p); K = sr.K_of_B0(B0, p)
+    P_tot = sr.total_power_kW(B0, p) * 1e3                    # Вт
+    Pd0 = sr.power_density_onaxis(B0, K, p) * 1e9            # кВт/мрад² → Вт/рад²
     sig = math.sqrt(P_tot / (2 * math.pi * Pd0))             # рад, эффективный конус (только модель gauss)
     return B0, K, P_tot, Pd0, sig
 
 
-def make_emitters(groups, ci, byid, gap, model="lienard", et=None):
+def make_emitters(groups, ci, byid, gap, model="lienard", et=None, p=None):
     """{gid: эмиттер} по фактической геометрии. Эмиттер — dict(P, axis, u, v, tab|Pd0+sig).
     et (electron_source.electron_track) — точка и ось берутся по ОРБИТЕ электрона, плоскость колебаний u —
-    по рамке железа (поле задаёт плоскость, в которой качается электрон); без et — по рамке железа."""
-    B0, K, P_tot, Pd0, sig = power_params(gap)
-    tab = sr.angular_power_cached(K) if model == "lienard" else None
+    по рамке железа (поле задаёт плоскость, в которой качается электрон); без et — по рамке железа.
+    p — параметры ондулятора (und_params; None — общая модель undulator_sr.P)."""
+    p = sr.P if p is None else p
+    B0, K, P_tot, Pd0, sig = power_params(gap, p)
+    tab = sr.angular_power_cached(K, p) if model == "lienard" else None
     out = {}
     for gid, insts in groups.items():
         P, axis, u, v = emitter_frame(insts, ci, byid)
@@ -431,7 +444,7 @@ def live_power_map(lattice, screen_id, gaps, mesh=121, default_gap=5.0, bends=Tr
     scr = c["scr"]; ems, ill = [], []
     for gid, insts in c["groups"].items():
         gap = float(gaps.get(gid, default_gap))
-        em = make_emitters({gid: insts}, c["ci"], c["byid"], gap)
+        em = make_emitters({gid: insts}, c["ci"], c["byid"], gap, p=und_params(lattice, gid))
         if gid in em and find_illuminators(scr, em):
             ems.append(em[gid]); ill.append((gid, gap))
     fp = footprint(scr, ems, int(mesh), c["fans"])

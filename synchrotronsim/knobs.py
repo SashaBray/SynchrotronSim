@@ -338,8 +338,9 @@ class RfKnob(_Base):
 
 
 class UndulatorKnob(_Base):
-    """Ондулятор (прогон полюсов): gap — зазор, мм (поле полюсов ∝ K(зазор)/K(5 мм), модель undulator_sr);
-    field — масштаб поля полюсов (BSCALE; 1 — как собрано)."""
+    """Ондулятор (прогон полюсов): gap — зазор, мм (поле полюсов ∝ K(зазор)/K(опорный зазор) — по закону ТИПА этого
+    ондулятора, если машина несёт типы (конструктор), иначе общая модель undulator_sr); field — масштаб поля
+    полюсов (BSCALE; 1 — как собрано)."""
 
     def __init__(self, ring, gid: str, poles: Sequence[int], attr: str, relative=False):
         if attr not in ("gap", "field"):
@@ -349,8 +350,9 @@ class UndulatorKnob(_Base):
         self.name, self.unit, self.relative = f"undulator.{gid}.{attr}", UNITS[attr], bool(relative)
         self.names = [self.name]
         if attr == "gap":
-            from .response import _gap_scale_fn
-            self._fn = _gap_scale_fn()
+            from .response import _gap_scale_fn, und_params
+            self._p = und_params(ring, gid)
+            self._fn = _gap_scale_fn(self._p)
         self._base = self._abs()
 
     def _scale(self) -> float:
@@ -360,8 +362,8 @@ class UndulatorKnob(_Base):
         f = self._scale()
         if self.attr == "field":
             return np.array([f])
-        from .response import _gap_from_scale
-        return np.array([_gap_from_scale(f, self._fn)])
+        from .response import _gap_from_scale, _gap_domain, _gap_ref
+        return np.array([_gap_from_scale(f, self._fn, *_gap_domain(self._p), ref=_gap_ref(self._p))])
 
     def _put(self, target: np.ndarray) -> None:
         v = float(np.ravel(target)[0])

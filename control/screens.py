@@ -119,9 +119,10 @@ def compute_power(sid: str, mesh: int, pt, st, machine=None, lattice: int = 26) 
             return {"error": f"карта мощности: экран {sid} не построить (источник — не ондулятор решётки {lattice})"}
         rec = ScreenRecorder(params=sid, mesh=mesh, point=pt, machine=machine)
         gap = float(rec._live_gap(st))
-        out = {"heatmap": np.asarray(fp["S"], float).tolist(), "extent": [float(e) for e in fp["extent"]],
+        up = rec._und_p()                                  # тип ондулятора-источника (или общая модель)
+        out ={"heatmap": np.asarray(fp["S"], float).tolist(), "extent": [float(e) for e in fp["extent"]],
                "mesh": mesh, "quantity": "power", "gap": gap,
-               "e1": float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(gap)), 0.0)),
+               "e1": float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(gap, up), up), 0.0, up)),
                "peak": fp["peak"], "total": fp["total"], "und_W": fp["und_W"], "bend_W": fp["bend_W"],
                "n_bend": fp["n_bend"], "centroid": [fp["cu"], fp["cv"]], "D": fp.get("D")}
         sp = rec.point_spectrum(gap)

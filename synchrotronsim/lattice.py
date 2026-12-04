@@ -489,7 +489,8 @@ def Undulator(period, n_periods, B0=None, K=None, energy_mev=6000.0, name="", n_
 
     Полюса — типы und_UE0/und_UPM/und_UPP/und_UE1 (как в БД): ондулятор опознают все инструменты SynchrotronSim
     (ручки undulator.und_NN.gap/field, состояние зазора, экраны и рекордеры спектров/карт, шум group:und_NN);
-    группа (element_groups) — und_NN по порядку вдоль решётки. В одной машине — один тип ондулятора (период).
+    группа (element_groups) — und_NN по порядку вдоль решётки. Ондулятор без типа — по общей модели (ниже);
+    разные типы в одной машине — UndulatorType + Lattice.with_undulators.
     set_model=True — параметры излучения и закона зазора (undulator_sr.P: λ_u, N, длина, B0 при зазоре gap_mm или
     прежнем опорном) ставятся по этому ондулятору — ОБЩИЕ на процесс (см. undulator_model)."""
     period, n_periods = float(period), int(n_periods)
@@ -510,17 +511,39 @@ def Undulator(period, n_periods, B0=None, K=None, energy_mev=6000.0, name="", n_
     return els
 
 
-def undulator_model(period=None, n_periods=None, B0=None, gap_mm=None, energy_mev=None, reset=False, **extra):
+_NO_LAW = object()
+
+
+def _usr():
+    from .model import undulator_sr_module
+    return undulator_sr_module()
+
+
+def undulator_model(period=None, n_periods=None, B0=None, gap_mm=None, energy_mev=None, reset=False,
+                    gap_law=_NO_LAW, **extra):
     """Параметры модели излучения и закона зазора ондуляторов (undulator_sr.P — ОБЩИЕ на процесс: экраны, спектры,
-    тепловые карты, ручка зазора, состояние зазора опыта). B0 — поле при зазоре gap_mm (опорном; None — прежний
-    опорный зазор). extra — прочие поля P (I, emit_x, kappa, sig_E, beta_x, beta_y, gap_min, gap_max).
-    reset=True — вернуть параметры CPMU18 СИЛА. Возврат словаря текущих параметров."""
-    import undulator_sr as usr
+    тепловые карты, ручка зазора, состояние зазора опыта — для машин без типов ондуляторов; машина конструктора
+    несёт тип КАЖДОГО ондулятора, и типизированные потребители берут его). B0 — поле при зазоре gap_mm (опорном;
+    None — прежний опорный зазор). gap_law — (функция g → B0, (g_min, g_max) | None) или None — экспонента; не задан,
+    но заданы параметры устройства — экспонента (прежний закон снимается). extra — прочие поля P (I, emit_x, kappa,
+    sig_E, beta_x, beta_y, gap_min, gap_max). reset=True — вернуть параметры CPMU18 СИЛА. Возврат словаря
+    текущих параметров."""
+    usr = _usr()
     if not hasattr(usr, "_P_DEFAULTS"):
         usr._P_DEFAULTS = {k: v for k, v in vars(usr.P).items() if not k.startswith("_")}
     if reset:
         for k, v in usr._P_DEFAULTS.items():
             setattr(usr.P, k, v)
+    dev = any(v is not None for v in (period, n_periods, B0, gap_mm))
+    if reset or gap_law is not _NO_LAW or dev:
+        for k in ("gap_law", "gap_domain"):
+            if k in vars(usr.P):
+                delattr(usr.P, k)
+    if gap_law is not _NO_LAW and gap_law is not None:
+        fn, dom = gap_law
+        usr.P.gap_law = staticmethod(fn)
+        if dom is not None:
+            usr.P.gap_domain = (float(dom[0]), float(dom[1]))
     if period is not None:
         usr.P.lam_u = float(period)
     if n_periods is not None:
@@ -541,28 +564,82 @@ def undulator_model(period=None, n_periods=None, B0=None, gap_mm=None, energy_me
 
 
 _UTYPE_TAG = "! UNDULATOR_TYPE"
+_ULAW_TAG = "! UNDULATOR_GAP_LAW"
+_UTYPE_RTOL = 1e-9          # согласие явно переданных λ_u/N/B0 с решёткой устройства (относительное)
+
+
+def undulator_lattice_params(poles: Sequence[Element], energy_mev: float, name: str = "") -> Tuple[float, int, float]:
+    """(λ_u, N, B0) из явной решётки ондулятора: N = число полюсов-изгибов / 2; λ_u = 2 × средний шаг между центрами
+    соседних полюсов (по пути); B0 = θ·π·Bρ/λ_u, θ — средний |угол| средних полюсов (без концевых), Bρ = p/(c·e) при
+    energy_mev (МэВ/c, как undulator_poles). Неравный шаг или неравные углы средних полюсов (разброс > 1e-9 отн.) —
+    предупреждение: параметры модели излучения — средние."""
+    import warnings
+    s, cen, ang = 0.0, [], []
+    for e in poles:
+        if e.kind == "dipole":
+            cen.append(s + 0.5 * float(e.L))
+            ang.append(float(e.angle))
+        s += float(e.L)
+    M = len(cen)
+    if M % 2:
+        raise ValueError(f"{name}: в решётке ондулятора нечётное число полюсов ({M}) — N = полюсов/2 не целое")
+    if M < 4:
+        raise ValueError(f"{name}: нужно хотя бы 2 периода (4 полюса): средние полюса задают поле")
+    step = (cen[-1] - cen[0]) / (M - 1)
+    if not step > 0:
+        raise ValueError(f"{name}: центры полюсов не идут по пути")
+    spread = max(abs((b - a) - step) for a, b in zip(cen, cen[1:])) / step
+    if spread > _UTYPE_RTOL:
+        warnings.warn(f"{name}: шаг полюсов неравный (разброс {spread:.3g} отн.) — λ_u = 2 × средний шаг "
+                      f"{2 * step * 1e3:.6g} мм", stacklevel=3)
+    inner = [abs(a) for a in ang[1:-1]]
+    th = sum(inner) / len(inner)
+    if not th > 0:
+        raise ValueError(f"{name}: средние полюса без угла — поле ондулятора нулевое")
+    th_spread = max(abs(a - th) for a in inner) / th
+    if th_spread > _UTYPE_RTOL:
+        warnings.warn(f"{name}: углы средних полюсов неравные (разброс {th_spread:.3g} отн.) — B0 по среднему",
+                      stacklevel=3)
+    period = 2.0 * step
+    brho = float(energy_mev) / 299.792458
+    return period, M // 2, th * math.pi * brho / period
 
 
 @dataclasses.dataclass
 class UndulatorType:
     """Тип ондулятора — устройство, которое хранится ОТДЕЛЬНО от решётки и вставляется в её пустые промежутки
-    (Lattice.with_undulators). Полюса строятся при опорном поле B0_ref (зазор gap_ref) и энергии решётки, в которую
-    вставляются; зазор конкретного ондулятора — множитель поля его полюсов K(зазор)/K(gap_ref) (модель
-    undulator_sr: B0 ∝ exp(−π·g/λ_u)), ставится ручкой undulator.<id>.gap (set_undulator_gaps).
-    period — м, B0_ref — Т, gap_ref — мм.
-    poles — решётка устройства, заданная ЯВНО (список элементов: изгибы-полюса и дрейфы, углы — при опорном поле и
-    энергии energy_mev, МэВ/c); вставляется как есть. Не задана — полюса строятся моделью «жёсткий край» (Undulator).
-    Роли полюсов для инструментов (und_UE0 / und_UPP / und_UPM / und_UE1) ставятся по порядку и знаку угла, имена
-    элементов — любые. При вставке в решётку другой энергии углы и грани полюсов × energy_mev/E (поле то же)."""
+    (Lattice.with_undulators; в одной машине — любые типы). period — м, B0_ref — Т, gap_ref — мм.
+
+    Модель «жёсткий край» (poles=None): period, n_periods и B0_ref задаются (UndulatorType.hard_edge — ещё и через K);
+    полюса строятся при B0_ref и энергии решётки, в которую вставляются.
+    Явная решётка (poles — изгибы-полюса и дрейфы, углы — при опорном поле и энергии energy_mev, МэВ/c): λ_u, N, B0
+    ВЫЧИСЛЯЮТСЯ из неё (undulator_lattice_params) — задаётся только gap_ref (зазор, при котором записана решётка) и,
+    при желании, закон зазора. Явно переданные period / n_periods / B0_ref принимаются (совместимость), но
+    расхождение с решёткой > 1e-9 отн. — ValueError. Роли полюсов (und_UE0 / und_UPP / und_UPM / und_UE1) — по порядку
+    и знаку угла, имена элементов — любые; при вставке в решётку другой энергии углы и грани × energy_mev/E.
+
+    gap_law — закон зазора B0(g): None — экспонента B0_ref·exp(−π(g − gap_ref)/λ_u) (≡ undulator_sr); таблица
+    ((g, мм…), (B0, Т…)) — монотонная интерполяция PCHIP (вне таблицы — ValueError); функция g → B0 (в файл и в
+    машину не пишется — ValueError; tabulated(…) даёт табличный тип). B0(gap_ref) закона = B0_ref (1e-9 отн.;
+    B0_ref не задан — берётся из закона). Зазор ондулятора — множитель поля его полюсов f(g) = B0(g)/B0_ref
+    (= K(g)/K(gap_ref)), ручка undulator.<id>.gap (set_undulator_gaps) — по закону ЭТОГО типа."""
     name: str
-    period: float
-    n_periods: int
-    B0_ref: float
+    period: Optional[float] = None
+    n_periods: Optional[int] = None
+    B0_ref: Optional[float] = None
     gap_ref: float = 5.0
     poles: Optional[List[Element]] = None
     energy_mev: Optional[float] = None
+    gap_law: object = None
 
     def __post_init__(self):
+        from .model import check_gap_table
+        self.gap_ref = float(self.gap_ref)
+        if self.gap_law is not None and not callable(self.gap_law):
+            self.gap_law = check_gap_table(self.gap_law, f"{self.name}: ")
+            gs = self.gap_law[0]
+            if not gs[0] <= self.gap_ref <= gs[-1]:
+                raise ValueError(f"{self.name}: опорный зазор {self.gap_ref:g} мм вне таблицы закона зазора")
         if self.poles is not None:
             self.poles = list(self.poles)
             if self.energy_mev is None:
@@ -572,6 +649,93 @@ class UndulatorType:
                 raise ValueError(f"{self.name}: в решётке ондулятора только изгибы и дрейфы, а есть {', '.join(bad)}")
             if sum(e.kind == "dipole" for e in self.poles) < 2:
                 raise ValueError(f"{self.name}: в решётке ондулятора меньше двух полюсов")
+            lam, N, B0 = undulator_lattice_params(self.poles, self.energy_mev, self.name)
+            for attr, v in (("period", lam), ("B0_ref", B0)):
+                given = getattr(self, attr)
+                if given is None:
+                    setattr(self, attr, v)
+                elif abs(float(given) - v) > _UTYPE_RTOL * abs(v):
+                    raise ValueError(f"{self.name}: {attr} = {float(given)!r} расходится с решёткой устройства "
+                                     f"({v!r}; отн. {abs(float(given) - v) / abs(v):.3g}) — уберите его или "
+                                     f"поправьте решётку")
+            if self.n_periods is None:
+                self.n_periods = N
+            elif int(self.n_periods) != N:
+                raise ValueError(f"{self.name}: n_periods = {self.n_periods}, а в решётке {2 * N} полюсов (N = {N})")
+        else:
+            if self.period is None or self.n_periods is None:
+                raise ValueError(f"{self.name}: модель «жёсткий край» — задайте period и n_periods (или poles=)")
+            if self.B0_ref is None:
+                if self.gap_law is None:
+                    raise ValueError(f"{self.name}: задайте B0_ref (или K в hard_edge, или закон зазора gap_law)")
+                self.B0_ref = self._law_B0(self.gap_ref)
+        self.period, self.n_periods, self.B0_ref = float(self.period), int(self.n_periods), float(self.B0_ref)
+        if self.gap_law is not None:
+            b = self._law_B0(self.gap_ref)
+            if abs(b - self.B0_ref) > _UTYPE_RTOL * abs(self.B0_ref):
+                raise ValueError(f"{self.name}: закон зазора даёт B0({self.gap_ref:g} мм) = {b!r} Т, а опорное поле "
+                                 f"{self.B0_ref!r} Т — закон должен проходить через опорную точку")
+
+    @classmethod
+    def hard_edge(cls, name: str, period: float, n_periods: int, B0: Optional[float] = None,
+                  K: Optional[float] = None, gap_ref: float = 5.0, gap_law=None) -> "UndulatorType":
+        """Тип «жёсткий край»: поле — B0 (Т) или K (K = 0,0934·B0·λ_u[мм]) при зазоре gap_ref; ни того ни другого —
+        B0 из закона зазора gap_law при gap_ref."""
+        if B0 is not None and K is not None:
+            raise ValueError(f"{name}: задайте B0 или K, не оба")
+        if K is not None:
+            B0 = float(K) / (0.0934 * float(period) * 1e3)
+        return cls(name, float(period), int(n_periods), None if B0 is None else float(B0), float(gap_ref),
+                   gap_law=gap_law)
+
+    def _law_B0(self, gap_mm) -> float:
+        from .model import gap_law_B0
+        if callable(self.gap_law):
+            return float(self.gap_law(float(gap_mm)))
+        return gap_law_B0(gap_mm, self.period, self.B0_ref, self.gap_ref, self.gap_law)
+
+    def B0_of_gap(self, gap_mm) -> float:
+        """Пиковое поле, Т, при зазоре gap_mm, мм, по закону типа."""
+        return self._law_B0(gap_mm)
+
+    def scale(self, gap_mm) -> float:
+        """Множитель поля полюсов при зазоре gap_mm: K(g)/K(gap_ref) (BSCALE ручки undulator.<id>.gap)."""
+        K = lambda b: 0.0934 * b * (self.period * 1e3)
+        return K(self.B0_of_gap(gap_mm)) / K(self.B0_of_gap(self.gap_ref))
+
+    def gap_of_scale(self, f: float) -> float:
+        """Зазор, мм, с множителем поля f (обратное scale; бисекция по области закона)."""
+        from .response import _gap_from_scale
+        lo, hi = (self.gap_law[0][0], self.gap_law[0][-1]) if self.table else (1.0, 200.0)
+        return _gap_from_scale(float(f), self.scale, lo, hi, ref=self.gap_ref)
+
+    @property
+    def table(self):
+        """Табличный закон зазора ((g…), (B0…)) или None (экспонента / функция)."""
+        return self.gap_law if (self.gap_law is not None and not callable(self.gap_law)) else None
+
+    def tabulated(self, gaps_mm: Sequence[float]) -> "UndulatorType":
+        """Копия типа с табличным законом: функция gap_law (или экспонента), снятая в зазорах gaps_mm (мм) и в
+        опорном зазоре gap_ref (таблица проходит через опорную точку)."""
+        gs = tuple(sorted({float(g) for g in gaps_mm} | {self.gap_ref}))
+        return dataclasses.replace(self, gap_law=(gs, tuple(self.B0_of_gap(g) for g in gs)))
+
+    def spec(self, group_ids: Sequence[str] = ()):
+        """Тип для машины (model.UndulatorTypeSpec): параметры, энергия решётки устройства, табличный закон."""
+        from .model import UndulatorTypeSpec
+        if callable(self.gap_law):
+            raise ValueError(f"{self.name}: закон зазора-функция не сохраняется в машину/файл — задайте таблицей "
+                             f"(UndulatorType.tabulated(зазоры))")
+        tab = self.table or ((), ())
+        return UndulatorTypeSpec(self.name, self.period, self.n_periods, self.B0_ref, self.gap_ref,
+                                 None if self.energy_mev is None else float(self.energy_mev),
+                                 tuple(tab[0]), tuple(tab[1]), tuple(str(g) for g in group_ids))
+
+    @classmethod
+    def from_spec(cls, spec) -> "UndulatorType":
+        """Тип из машины (UndulatorTypeSpec) — модель «жёсткий край» с теми же параметрами и законом."""
+        return cls(spec.type_id, spec.period, spec.n_periods, spec.B0_ref, spec.gap_ref, energy_mev=spec.energy_mev,
+                   gap_law=spec.table)
 
     @property
     def length(self) -> float:
@@ -584,14 +748,33 @@ class UndulatorType:
     def K_ref(self) -> float:
         return 0.0934 * float(self.B0_ref) * float(self.period) * 1e3
 
-    def elements(self, energy_mev: float, group: str = "") -> List[Element]:
-        """Полюса и промежутки устройства при опорном поле и энергии решётки energy_mev — новые объекты (свои у
-        каждого вставленного ондулятора); group — имя ондулятора. Ставит модель зазора (undulator_model) по типу."""
-        if self.poles is None:
-            return Undulator(self.period, self.n_periods, B0=self.B0_ref, energy_mev=energy_mev,
-                             name=group or self.name, gap_mm=self.gap_ref)
+    def set_model(self, energy_mev: float) -> None:
+        """Общая модель undulator_sr.P по этому типу (прежний путь «один тип на процесс»)."""
         undulator_model(period=self.period, n_periods=self.n_periods, B0=float(self.B0_ref), gap_mm=self.gap_ref,
-                        energy_mev=energy_mev)
+                        energy_mev=energy_mev, gap_law=self._model_law())
+
+    def _model_law(self):
+        if self.gap_law is None:
+            return None
+        return (lambda g: self._law_B0(g)), (self.table[0][0], self.table[0][-1]) if self.table else None
+
+    def elements(self, energy_mev: float, group: str = "", set_model: bool = True,
+                 dev_suffix: str = "") -> List[Element]:
+        """Полюса и промежутки устройства при опорном поле и энергии решётки energy_mev — новые объекты (свои у
+        каждого вставленного ондулятора); group — имя ондулятора. set_model — поставить ОБЩУЮ модель
+        undulator_sr.P по типу (прежний путь; with_undulators с несколькими типами её не трогает). dev_suffix —
+        хвост типа устройства полюсов (und_UPP_2…: второй тип ондулятора в машине — свои длины полюсов; семейство
+        machines.family то же, und_UPP, — инструменты опознают полюса)."""
+        if self.poles is None:
+            els = Undulator(self.period, self.n_periods, B0=self.B0_ref, energy_mev=energy_mev,
+                            name=group or self.name, gap_mm=self.gap_ref, set_model=False)
+            if set_model:
+                self.set_model(energy_mev)
+            if dev_suffix:
+                els = [dataclasses.replace(e, device=e.dev + dev_suffix) if e.kind == "dipole" else e for e in els]
+            return els
+        if set_model:
+            self.set_model(energy_mev)
         f = float(self.energy_mev) / float(energy_mev)
         dip = [k for k, e in enumerate(self.poles) if e.kind == "dipole"]
         out = []
@@ -602,37 +785,48 @@ class UndulatorType:
             a = e.angle * f
             role = ("und_UE0" if k == dip[0] else "und_UE1" if k == dip[-1]
                     else "und_UPP" if a > 0 else "und_UPM")
-            out.append(dataclasses.replace(e, angle=a, e1=e.e1 * f, e2=e.e2 * f, device=role,
+            out.append(dataclasses.replace(e, angle=a, e1=e.e1 * f, e2=e.e2 * f, device=role + dev_suffix,
                                            group=group or self.name))
         return out
 
     def to_lte(self, path: str, energy_mev: Optional[float] = None) -> str:
         """Файл устройства .lte: линия полюсов при опорном поле и энергии energy_mev (по умолчанию — энергия явной
-        решётки, иначе 6000 МэВ/c; годна для elegant) и строка параметров типа в шапке (from_lte)."""
+        решётки, иначе 6000 МэВ/c; годна для elegant), строка параметров типа в шапке и, у табличного закона
+        зазора, строка «! UNDULATOR_GAP_LAW gap_mm=… B0_T=…» (from_lte). Закон-функция — ValueError."""
+        if callable(self.gap_law):
+            raise ValueError(f"{self.name}: закон зазора-функция в файл не записывается — задайте таблицей "
+                             f"(UndulatorType.tabulated(зазоры))")
         E = float(energy_mev if energy_mev is not None else (self.energy_mev or 6000.0))
         tag = (f"{_UTYPE_TAG} name={self.name} period={float(self.period)!r} n_periods={int(self.n_periods)} "
                f"B0_ref={float(self.B0_ref)!r} gap_ref={float(self.gap_ref)!r} energy_mev={E!r}")
         info = (f"! ондулятор {self.name}: λ_u = {self.period * 1e3:g} мм, N = {self.n_periods}, L = {self.length:g} м, "
                 f"B0 = {self.B0_ref:g} Т при зазоре {self.gap_ref:g} мм (K = {self.K_ref:.4g}); зазор — множитель "
-                f"поля полюсов K(g)/K({self.gap_ref:g} мм), в файл не входит")
-        lat = Lattice(self.name, self.elements(E), energy_mev=E, line=True)
-        return lat.to_lte(path, line=re.sub(r"[^A-Za-z0-9_]", "_", self.name).upper(), header=[tag, info])
+                f"поля полюсов K(g)/K({self.gap_ref:g} мм), в линию не входит")
+        head = [tag]
+        if self.table:
+            j = lambda v: ",".join(repr(float(x)) for x in v)
+            head.append(f"{_ULAW_TAG} gap_mm={j(self.table[0])} B0_T={j(self.table[1])}")
+        lat = Lattice(self.name, self.elements(E, set_model=False), energy_mev=E, line=True)
+        return lat.to_lte(path, line=re.sub(r"[^A-Za-z0-9_]", "_", self.name).upper(), header=head + [info])
 
     @classmethod
     def from_lte(cls, path: str) -> "UndulatorType":
         """Тип ондулятора из файла устройства, записанного to_lte: параметры — из строки UNDULATOR_TYPE шапки,
-        решётка устройства (полюса и дрейфы) — из линии файла, как есть."""
+        закон зазора — из строки UNDULATOR_GAP_LAW (нет — экспонента), решётка устройства — из линии файла."""
+        kv, law = None, None
         with io.open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
-                if ln.startswith(_UTYPE_TAG):
+                if ln.startswith(_UTYPE_TAG) and kv is None:
                     kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_UTYPE_TAG):]))
-                    break
-            else:
-                raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
+                elif ln.startswith(_ULAW_TAG):
+                    d = dict(re.findall(r"(\w+)=(\S+)", ln[len(_ULAW_TAG):]))
+                    law = tuple(tuple(float(x) for x in d[c].split(",")) for c in ("gap_mm", "B0_T"))
+        if kv is None:
+            raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
         E = float(kv.get("energy_mev", 6000.0))
         dev = from_lte(path, energy_mev=E)
         return cls(kv["name"], float(kv["period"]), int(kv["n_periods"]), float(kv["B0_ref"]),
-                   float(kv.get("gap_ref", 5.0)), poles=list(dev.elements), energy_mev=E)
+                   float(kv.get("gap_ref", 5.0)), poles=list(dev.elements), energy_mev=E, gap_law=law)
 
 
 def read_placements(path: str) -> List[dict]:
@@ -941,6 +1135,9 @@ class Lattice:
         self.elements: List[Element] = []
         # вхождения ячеек (lt.Cell): [шаблон, явное имя | None, индекс первого, индекс последнего элемента]
         self._cells: List[list] = []
+        # типы ондуляторов (with_undulators, from_machine): {имя типа: UndulatorType}, {группа ондулятора: тип}
+        self.undulator_types: Dict[str, "UndulatorType"] = {}
+        self._und_type_of: Dict[str, str] = {}
         self.energy_mev = float(energy_mev)
         self.rf = rf
         self.superperiods = int(superperiods)
@@ -1425,6 +1622,22 @@ class Lattice:
         if km_rows:
             out["kick_maps"] = {"header": ["lattice_id", "instance_id", "length_m", "nslice", "x_m", "y_m", "kx_T2m2",
                                            "ky_T2m2", "kx1_Tm", "ky1_Tm"], "rows": km_rows}
+        ut = {}                                            # типы ондуляторов: тип → группы und_NN
+        for g in groups:
+            tn = self._und_type_of.get(g["name"])
+            if tn is not None:
+                ut.setdefault(tn, []).append(g["gid"])
+        if ut:
+            rows_t = []
+            for tn, gids in ut.items():
+                sp = self.undulator_types[tn].spec(gids)
+                j = lambda v: " ".join(repr(float(x)) for x in v)
+                rows_t.append([lid, sp.type_id, f(sp.period), str(int(sp.n_periods)), f(sp.B0_ref), f(sp.gap_ref),
+                               "" if sp.energy_mev is None else f(sp.energy_mev), j(sp.gap_mm), j(sp.gap_B0),
+                               "|".join(sp.group_ids)])
+            out["undulator_types"] = {"header": ["lattice_id", "type_id", "period_m", "n_periods", "B0_ref_T",
+                                                 "gap_ref_mm", "energy_mev", "gap_mm", "gap_B0_T", "group_ids"],
+                                      "rows": rows_t}
         if self.screens:
             out["screens"] = {"header": ["lattice_id", "screen_id", "source_ref", "source_kind", "cx", "cy", "cz", "nx",
                                          "ny", "nz", "ux", "uy", "uz", "vx", "vy", "vz", "width_mm", "height_mm", "mode",
@@ -1774,7 +1987,10 @@ class Lattice:
         Промежуток через начало кольца — только если устройство целиком по одну сторону от s = 0.
         Результат: .undulators — [{name, id (und_NN — номер вдоль кольца), type, straight, offset, gap}],
         .undulator_gaps — {имя: зазор}; зазоры ставятся в ядро — lat.set_undulator_gaps(ring) (по манифесту) или
-        lat.set_undulator_gaps(ring, {"U05": 8.0, …}). В машине — один тип ондулятора (модель зазора общая)."""
+        lat.set_undulator_gaps(ring, {"U05": 8.0, …}). Типов в машине — сколько угодно: машина (machine(),
+        .ssmachine) несёт тип каждого ондулятора (таблица undulator_types), ручка зазора и излучение — по типу
+        ЭТОГО ондулятора. Общая модель undulator_sr.P (потребители без типов) ставится по типу, только если он
+        один; при нескольких типах она не меняется."""
         if isinstance(placements, (str, os.PathLike)):
             placements = read_placements(str(placements))
         if isinstance(types, UndulatorType):
@@ -1794,11 +2010,18 @@ class Lattice:
                 raise ValueError(f"{p['name']}: промежуток {p['straight']} уже занят ({used[p['straight']]})")
             used[p["straight"]] = p["name"]
         kinds = {p["type"] for p in rows}
-        if len(kinds) > 1:
-            raise ValueError(f"в машине один тип ондулятора (модель зазора общая), а заданы: {', '.join(sorted(kinds))}")
+        one_type = len(kinds) == 1                         # общая модель undulator_sr.P — только при одном типе
+        for tn in kinds:
+            if callable(types[tn].gap_law):
+                raise ValueError(f"{tn}: закон зазора-функция в машину не пишется — задайте таблицей "
+                                 f"(UndulatorType.tabulated(зазоры))")
         names = [p["name"] for p in rows]
         if len(set(names)) != len(names):
             raise ValueError("имена ондуляторов в манифесте повторяются")
+        # типы устройств полюсов: первый тип — und_UE0/und_UPP/und_UPM/und_UE1 (как прежде), k-й — с хвостом _k
+        # (свои длины полюсов; семейство machines.family — то же, инструменты опознают полюса)
+        order_t = list(dict.fromkeys(list(self._und_type_of.values()) + [p["type"] for p in rows]))
+        suffix = {tn: ("" if k == 0 else f"_{k + 1}") for k, tn in enumerate(order_t)}
         # замены: индекс первого дрейфа куска → (индекс последнего, новые элементы)
         repl = {}
         for p in rows:
@@ -1811,7 +2034,7 @@ class Lattice:
                 raise ValueError(f"{p['name']}: устройство {Ld:g} м с центром {c:g} м от входа не помещается в "
                                  f"промежуток {p['straight']} длиной {Ls:g} м (центр — от {Ld / 2:g} до {Ls - Ld / 2:g} м)")
             a, b = max(a, 0.0), max(b, 0.0)
-            dev = t.elements(self.energy_mev, group=p["name"])
+            dev = t.elements(self.energy_mev, group=p["name"], set_model=one_type, dev_suffix=suffix[p["type"]])
             if d["wrap"]:
                 (a1, b1), (a2, b2) = d["pieces"]
                 L1 = sum(self.elements[k].L for k in range(a1, b1 + 1))
@@ -1856,6 +2079,11 @@ class Lattice:
                                                              else types[by[nm]["type"]].gap_ref))
                           for i, nm in enumerate(order, 1)]
         out.undulator_gaps = {u["name"]: u["gap"] for u in out.undulators}
+        out.undulator_types = dict(self.undulator_types)
+        out._und_type_of = dict(self._und_type_of)
+        for p in rows:
+            out.undulator_types[p["type"]] = types[p["type"]]
+            out._und_type_of[p["name"]] = p["type"]
         return out
 
     @staticmethod
@@ -2226,6 +2454,10 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             else:
                 lat.report[f"группа {g.group_id} вида {gk} — не переносится"] = 1
         lat._cells.sort(key=lambda c: c[2])
+        for t in getattr(machine, "undulator_types", ()) or ():   # типы ондуляторов — по группам und_NN
+            lat.undulator_types[t.type_id] = UndulatorType.from_spec(t)
+            for gid in t.group_ids:
+                lat._und_type_of[str(gid)] = t.type_id
         iid_new, cnt = {}, 0                               # индекс в out → instance_id, который даст tables()
         for k, e in enumerate(out):
             if e.kind not in NOT_MAGNETS:

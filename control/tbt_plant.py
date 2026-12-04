@@ -84,7 +84,10 @@ class TbtPlant:
         # id_pole_nsl — короткий путь «полюса ИД на N срезах»; оба — поверх nsl
         nsl_dev = dict(nsl_dev or {})
         if id_pole_nsl:
-            nsl_dev.update({d: int(id_pole_nsl) for d in ID_POLE_DEVS})
+            from synchrotronsim.machines import family
+            poles = set(ID_POLE_DEVS) | {str(d) for d in machine.elements.device_type
+                                         if family(str(d)) in ID_POLE_DEVS}   # und_UPP_2… — второй тип ИД
+            nsl_dev.update({d: int(id_pole_nsl) for d in sorted(poles)})
         nsl_dev = nsl_dev or None
         self.stride = stride
         self.gap_mm = float(gap_mm)                           # стартовый зазор ондуляторов (мм); живёт в state.undulators
@@ -172,6 +175,14 @@ class TbtPlant:
             self._und_sr = _sr; self._und_Kref = float(_sr.K_of_B0(_sr.B0_of_gap(_sr.P.gap_ref)))
         except Exception:
             self._und_sr = None; self._und_Kref = None
+        # машина конструктора несёт тип КАЖДОГО ондулятора: масштаб полюсов — по закону зазора его типа
+        self._und_fn = {}
+        if getattr(machine, "undulator_types", ()):
+            from synchrotronsim.response import _gap_scale_fn
+            for gid in self._und_poles:
+                p = machine.undulator_params(gid)
+                if p is not None:
+                    self._und_fn[gid] = _gap_scale_fn(p)
 
         # --- многоканальное возмущение из disturbance_spec (режим 4): plant владеет Disturbance,
         #     вливаем её в kick_lists каждый шаг. При spec=None — прежний скалярный путь PATX/PATY.
@@ -567,7 +578,8 @@ class TbtPlant:
         """Масштаб изгиба полюсов ИД от живых зазоров: [(индекс полюса, f)], f = K/K_ref квантованный UND_F_QUANT.
         Поле полюсов ∝ K ⇒ угол и грани θ/2 ∝ f (рамки заново на сервере): вертикальная фокусировка граней ∝ f²,
         горизонталь — дрейф. На опорном зазоре (сборки, 5 мм) — пусто ⇒ прогоны без смены зазора как раньше."""
-        if not self._und_Kref or not getattr(state, "undulators", None):
+        und_fn = getattr(self, "_und_fn", {})            # нет — объект собран без конструктора (только общая модель)
+        if not (self._und_Kref or und_fn) or not getattr(state, "undulators", None):
             return []
         out = []
         q = self.UND_F_QUANT
@@ -575,7 +587,12 @@ class TbtPlant:
             u = state.undulators.get(gid)
             if u is None:
                 continue
-            f = self._und_sr.K_of_B0(self._und_sr.B0_of_gap(float(u.gap_mm))) / self._und_Kref
+            if gid in und_fn:                             # тип этого ондулятора (машина конструктора)
+                f = und_fn[gid](float(u.gap_mm))
+            elif self._und_Kref:
+                f = self._und_sr.K_of_B0(self._und_sr.B0_of_gap(float(u.gap_mm))) / self._und_Kref
+            else:
+                continue
             f = round(f / q) * q
             if abs(f - 1.0) > 0.5 * q:
                 out.extend((j, f) for j in poles)

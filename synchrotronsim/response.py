@@ -400,22 +400,39 @@ def _undulator_sr():
     return undulator_sr
 
 
-def _gap_ref():
-    """Зазор, при котором полюса собраны (BSCALE 1): опорный зазор модели ондулятора (undulator_sr.P.gap_ref;
-    у ондуляторов СИЛА — GAP_REF_MM = 5 мм; ондулятор конструктора ставит свой — lattice.undulator_model)."""
-    return float(getattr(_undulator_sr().P, "gap_ref", GAP_REF_MM))
+def und_params(ring, gid):
+    """Параметры модели ондулятора gid (und_NN) по ТИПУ, который несёт машина кольца (Machine.undulator_params:
+    объект как undulator_sr.P), или None — машина без типов (БД): потребитель берёт общую модель undulator_sr.P."""
+    m = getattr(ring, "machine", None) if not hasattr(ring, "undulator_params") else ring
+    if m is None or not getattr(m, "undulator_types", ()):
+        return None
+    return m.undulator_params(str(gid))
 
 
-def _gap_scale_fn():
+def _gap_ref(p=None):
+    """Зазор, при котором полюса собраны (BSCALE 1): опорный зазор типа ондулятора p (und_params), без типа —
+    общей модели (undulator_sr.P.gap_ref; у ондуляторов СИЛА — GAP_REF_MM = 5 мм)."""
+    return float(getattr(_undulator_sr().P if p is None else p, "gap_ref", GAP_REF_MM))
+
+
+def _gap_scale_fn(p=None):
+    """Множитель поля полюсов f(g) = K(g)/K(gap_ref) по закону зазора типа p (None — общая модель P)."""
     sr = _undulator_sr()
-    k_ref = float(sr.K_of_B0(sr.B0_of_gap(_gap_ref())))
-    return lambda g: float(sr.K_of_B0(sr.B0_of_gap(float(g)))) / k_ref
+    q = sr.P if p is None else p
+    k_ref = float(sr.K_of_B0(sr.B0_of_gap(_gap_ref(p), q), q))
+    return lambda g: float(sr.K_of_B0(sr.B0_of_gap(float(g), q), q)) / k_ref
 
 
-def _gap_from_scale(f, fn, lo=1.0, hi=200.0):
-    """Зазор с масштабом поля f (поле падает с зазором) — бисекция."""
+def _gap_domain(p=None):
+    """Область закона зазора, мм: таблица — её края, экспонента — [1, 200] (как прежде)."""
+    d = getattr(_undulator_sr().P if p is None else p, "gap_domain", None)
+    return (float(d[0]), float(d[1])) if d else (1.0, 200.0)
+
+
+def _gap_from_scale(f, fn, lo=1.0, hi=200.0, ref=None):
+    """Зазор с масштабом поля f (поле падает с зазором) — бисекция на [lo, hi]; ref — опорный зазор (f = 1)."""
     if abs(f - 1.0) < 1e-12:
-        return _gap_ref()
+        return _gap_ref() if ref is None else float(ref)
     flo, fhi = fn(lo), fn(hi)
     if not (min(flo, fhi) <= f <= max(flo, fhi)):
         raise ValueError(f"масштаб поля полюсов {f} вне модели зазора [{lo}, {hi}] мм")
@@ -626,8 +643,9 @@ def _knob_from_addr(s, ring, idx, mags, sv, step, out):
                 if attr == "field":
                     ap = (lambda r, v, poles=poles, f0=f0: r.push_perturb([("BSCALE", j, f0 + v) for j in poles]))
                 else:
-                    fn = _gap_scale_fn()
-                    g0 = _gap_from_scale(f0, fn)
+                    up = und_params(ring, gid)                 # тип ЭТОГО ондулятора (машина конструктора)
+                    fn = _gap_scale_fn(up)
+                    g0 = _gap_from_scale(f0, fn, *_gap_domain(up), ref=_gap_ref(up))
                     ap = (lambda r, v, poles=poles, g0=g0, fn=fn:
                           r.push_perturb([("BSCALE", j, fn(g0 + v)) for j in poles]))
                 out.append(Knob(nm, ap, h, UND_ATTRS[attr][1]))

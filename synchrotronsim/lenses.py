@@ -150,6 +150,8 @@ def with_space_charge_slots(lat, max_ds: Optional[float] = None):
                      line=lat.line, report=dict(lat.report))
     out.screens = list(lat.screens)
     out.aperture_rules = dict(lat.aperture_rules)
+    out.undulator_types = dict(getattr(lat, "undulator_types", {}))      # типы ондуляторов — по группам, как были
+    out._und_type_of = dict(getattr(lat, "_und_type_of", {}))
     out.girders = [(name, [new_of[k] for k in ks]) for name, ks in lat.girders]   # опоры — с новыми индексами
     return out
 

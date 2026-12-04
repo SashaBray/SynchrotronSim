@@ -176,15 +176,28 @@ class ScreenRecorder(Recorder):
         self._gapser = []                                    # (widx, gap_mm) по окнам — как зазор менялся
         self._srcname = None                                 # кэш имени ондулятора-источника экрана
 
-    def spectrum_at(self, tr, scale, beam, D, K, n=600):
+    def _und_p(self):
+        """Параметры модели излучения ондулятора-источника: тип ЭТОГО ондулятора, если машина (документ) несёт
+        типы (конструктор, with_undulators), иначе общая модель undulator_sr.P (машины БД — как прежде)."""
+        import undulator_sr as sr
+        m = self.machine
+        if m is not None and getattr(m, "undulator_types", ()):
+            p = m.undulator_params(self._screen_source(self.params))
+            if p is not None:
+                return p
+        return sr.P
+
+    def spectrum_at(self, tr, scale, beam, D, K, n=600, p=None):
         """Спектр излучения (поток vs энергия фотона) в ТОЧКЕ экрана `self._point` (мм). Точка → угол
-        (thx,thy)=(u/D,v/D); (0,0)=на оси. Через `center_spectrum` (одноэлектрон + смаз пучком)."""
+        (thx,thy)=(u/D,v/D); (0,0)=на оси. Через `center_spectrum` (одноэлектрон + смаз пучком). p — параметры
+        ондулятора (None — общая модель undulator_sr.P)."""
         import undulator_sr as sr
         from screen_spectrum import center_spectrum
+        p = sr.P if p is None else p
         u, v = self._point
         thx, thy = (u * 1e-3) / D, (v * 1e-3) / D            # мм→м→угол
-        E1 = float(sr.harmonic_energy_keV(1, K, 0.0))
-        Emax = float(sr.harmonic_energy_keV(9, K, 0.0)) * 1.05
+        E1 = float(sr.harmonic_energy_keV(1, K, 0.0, p))
+        Emax = float(sr.harmonic_energy_keV(9, K, 0.0, p)) * 1.05
         Es = np.linspace(0.3 * E1, max(Emax, 1.5 * E1), n)
         Ise, Ibeam = center_spectrum(tr, scale, thx, thy, Es, beam)
         flux = Ibeam if Ibeam is not None else Ise
@@ -199,10 +212,11 @@ class ScreenRecorder(Recorder):
         from undulator_field import trajectory, calibrate
         from screen_spectrum import beam_params
         D = self._screen_dist(self.params) if D is None else D
-        K = sr.K_of_B0(sr.B0_of_gap(gap_mm))
+        p = self._und_p()
+        K = sr.K_of_B0(sr.B0_of_gap(gap_mm, p), p)
         try:
-            tr = trajectory(K, sr.P.lam_u, sr.P.N, sr.gamma(), 64); scale, _ = calibrate(tr)
-            return self.spectrum_at(tr, scale, beam_params(sr.P, BETA_X, BETA_Y, sr.P.kappa, sr.P.sig_E), D, K)
+            tr = trajectory(K, p.lam_u, p.N, sr.gamma(p), 64); scale, _ = calibrate(tr)
+            return self.spectrum_at(tr, scale, beam_params(p, BETA_X, BETA_Y, p.kappa, p.sig_E), D, K, p=p)
         except Exception:
             return None
 
@@ -260,7 +274,8 @@ class ScreenRecorder(Recorder):
         from undulator_field import trajectory, calibrate
         from screen_spectrum import beam_params, screen_map
 
-        D = self._screen_dist(self.params); g = sr.gamma()
+        p = self._und_p()                                    # тип ондулятора-источника (или общая модель)
+        D = self._screen_dist(self.params); g = sr.gamma(p)
         gap_start = self._gapser[0][1] if self._gapser else self._live_gap(state)
         gap_end = self._gapser[-1][1] if self._gapser else gap_start
 
@@ -268,15 +283,15 @@ class ScreenRecorder(Recorder):
         jx = float(np.std(spot[:, 0])) / D; jy = float(np.std(spot[:, 1])) / D   # смаз угла из блуждания пятна
         axis = np.array([0.0, 0.0, 1.0]); uhat = np.array([1.0, 0.0, 0.0]); vhat = np.array([0.0, 1.0, 0.0])
         P = np.zeros(3)
-        beam0 = beam_params(sr.P, BETA_X, BETA_Y, sr.P.kappa, sr.P.sig_E)
+        beam0 = beam_params(p, BETA_X, BETA_Y, p.kappa, p.sig_E)
 
         def e1_of(gap_mm):
-            return float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(gap_mm)), 0.0))
+            return float(sr.harmonic_energy_keV(1, sr.K_of_B0(sr.B0_of_gap(gap_mm, p), p), 0.0, p))
 
         def pattern_at(gap_mm, ax_, ay_):
-            K = sr.K_of_B0(sr.B0_of_gap(gap_mm))
-            tr = trajectory(K, sr.P.lam_u, sr.P.N, g, 64); scale, _ = calibrate(tr)
-            E0 = float(sr.harmonic_energy_keV(1, K, 0.0)); srp = float(sr.sigma_photon(E0)[1])
+            K = sr.K_of_B0(sr.B0_of_gap(gap_mm, p), p)
+            tr = trajectory(K, p.lam_u, p.N, g, 64); scale, _ = calibrate(tr)
+            E0 = float(sr.harmonic_energy_keV(1, K, 0.0, p)); srp = float(sr.sigma_photon(E0, p)[1])
             window = max(8.0 * srp, 4.0 * math.hypot(ax_, ay_) + 1e-12)
             b = dict(beam0); b["sxp"] = math.hypot(beam0["sxp"], ax_); b["syp"] = math.hypot(beam0["syp"], ay_)
             mp = screen_map(tr, scale, P, (axis, uhat, vhat), axis, D, np.array([E0]), self.mesh, window, b)

@@ -208,7 +208,7 @@ class Repository:
     # ------------------------------------------------------------------------------------------ установка
     _MACHINE_TABLES = ("lattice_configs", "element_connectivity", "hardware_library", "element_transforms",
                        "field_maps", "element_groups", "rf_cavities", "pulsed_kickers", "bpm_config", "screens",
-                       "apertures", "multipoles", "machines", "element_params", "kick_maps")
+                       "apertures", "multipoles", "machines", "element_params", "kick_maps", "undulator_types")
     _machines: Dict[tuple, tuple] = {}                 # (папки, решётка) → (подпись таблиц, Machine) — на процесс
     _ov_machines: "OrderedDict[tuple, tuple]" = OrderedDict()   # то же для overlay — ограниченно (см. _ov_cache)
     OV_MACHINES_MAX = 2
@@ -276,7 +276,28 @@ class Repository:
             bpms=self._bpms(lat), screens=self._screens(lat), meta=self._meta(int(lat)),
             apertures=self._apertures(lat), multipoles=self._multipoles(lc, rows, lat),
             tilts=self._tilts(lc, rows), params=self._params(lat, rows, lc), kickmaps=self._kickmaps(lat, conf),
+            undulator_types=self._undulator_types(lat),
             source=self.overlay_dir or self.tables_dir)
+
+    def _undulator_types(self, lat: str):
+        """Типы ондуляторов (необязательная таблица `undulator_types`: lattice_id;type_id;period_m;n_periods;B0_ref_T;
+        gap_ref_mm;energy_mev;gap_mm;gap_B0_T;group_ids — закон зазора таблицей: числа через пробел, пусто —
+        экспонента; group_ids — группы und_NN через «|»). Нет таблицы/строк ⇒ () (общая модель undulator_sr.P)."""
+        from .model import UndulatorTypeSpec, check_gap_table
+        t = self.table("undulator_types", required=False)
+        out = []
+        for r in t.where("lattice_id", lat):
+            tid = t.cell(r, "type_id").strip()
+            arr = lambda c: tuple(float(v) for v in (t.cell(r, c) or "").split())
+            gs, bs = arr("gap_mm"), arr("gap_B0_T")
+            if gs or bs:
+                gs, bs = check_gap_table((gs, bs), f"{t.path}: тип {tid}: ")
+            e = (t.cell(r, "energy_mev") or "").strip()
+            out.append(UndulatorTypeSpec(tid, float(t.cell(r, "period_m")), int(float(t.cell(r, "n_periods"))),
+                                         float(t.cell(r, "B0_ref_T")), float(t.cell(r, "gap_ref_mm")),
+                                         float(e) if e else None, gs, bs,
+                                         tuple(s for s in (t.cell(r, "group_ids") or "").split("|") if s)))
+        return tuple(out)
 
     def _kickmaps(self, lat: str, conf):
         """Кик-карты ИД (необязательная таблица `kick_maps`: lattice_id;instance_id;length_m;nslice;x_m;y_m;kx_T2m2;

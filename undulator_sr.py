@@ -40,8 +40,12 @@ class P:
 
 
 def B0_of_gap(gap_mm, p=P):
-    """Пиковое поле vs зазор: ролл-офф первой гармоники ~exp(-π·g/λ_u), якорь B0_ref при gap_ref."""
-    C = p.B0_ref / math.exp(-math.pi * p.gap_ref / (p.lam_u * 1e3))
+    """Пиковое поле vs зазор: ролл-офф первой гармоники ~exp(-π·g/λ_u), якорь B0_ref при gap_ref. Свой закон типа
+    ондулятора (таблица, synchrotronsim.lattice.UndulatorType.gap_law) — p.gap_law(g), если он задан."""
+    law = getattr(p, "gap_law", None)
+    if law is not None:
+        return float(law(gap_mm))
+    C =p.B0_ref / math.exp(-math.pi * p.gap_ref / (p.lam_u * 1e3))
     return C * math.exp(-math.pi * gap_mm / (p.lam_u * 1e3))
 
 
