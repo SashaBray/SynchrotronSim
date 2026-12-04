@@ -16,6 +16,11 @@
 //   LOSS n turns limit [turn0] + n·6 → OK m + n·11 (финал 6 — NaN у потерянных; оборот, магнит, где, x, y потери)
 //   BPMTBT n turns k [turn0] + k номеров строк (возрастают; как строки ELEM) + n·6 → OK m + n·turns·k·6
 //     (пооборотные состояния в строках: оборот — как TRACK, с ВЧ и часами; NaN после потери)
+//   ACCUM n turns k nt what every limit turn0 refmode nrot nsch — кусок с накоплением сумм по строкам (см. ниже
+//     «НАКОПЛЕНИЕ»): затем nsch текстовых строк расписания «имя j id len» (id «-» — нет), затем двоично: k строк
+//     накопления, nt строк TbT (возрастают), nrot чисел поворота (0 или (n_mag+1)·2: cos, sin на строку), опорная
+//     точка ((n_mag+1)·2: x, y; только refmode 2), значения расписания (Σlen), n·6 состояний →
+//     OK m + n·11 (как LOSS) + k·W сумм (W = 3/5/6 при what 1/2/3) + (n_mag+1)·2 опорной точки + turns·nt·3 TbT
 //   PIECES n             + n·6           → OK m + n·(n_pieces+1)·6 (старт + после каждого куска)
 //   JUNCTION n           + 24 + n·6      → OK m + n·6 (стык плоскостей A→B: p, axis, u, v каждой)
 //   PIECEMETA / INFO                     → OK k + k текстовых строк
@@ -76,6 +81,23 @@
 // ЧАСТОТА ВЧ. freq_hz ≤ 0 ⇒ f_RF = h·c/C (резонатор настроен на геометрический периметр — как было всегда).
 // freq_hz > 0 ⇒ «длина ВЧ-оборота» C_RF = h·c/f_RF: за оборот опорные часы уходят на C_RF (не на C), фаза
 // 2πh·t/C_RF. Расстройка Δf сдвигает равновесную энергию δ ≈ −Δf/(η·f) — ВЧ-частота становится актуатором.
+//
+// НАКОПЛЕНИЕ (ACCUM / Ring.track_accum; docs/SIMULATOR_ARCHITECTURE.md п. 4–5). Кусок turns оборотов как LOSS (потери,
+// камеры, порог limit у плоскости, ВЧ, излучение, кикеры, часы turn0) и по ходу — суммы на выбранных строках (строка
+// j — выход магнита j, n_mag — плоскость, как ELEM/BPMTBT) по ЖИВЫМ частицам и оборотам куска, у которых
+// (turn0 + k) mod every = 0: N (живых·оборотов), Σdx, Σdy; what ≥ 2 — + Σdx², Σdy²; what 3 — + Σdx·dy;
+// dx = x − x_ref строки (опорная точка: refmode 0 — ноль, 1 — центр пучка на входе, проведённый первым оборотом
+// куска без ISR, 2 — заданная клиентом). Поворот (cos, sin) строки — координаты в опорной рамке (проектный крен:
+// x' = c·x − s·y, y' = s·x + c·y) до вычитания. TbT — на каждом обороте у строк nt: N, Σdx, Σdy. Свёртка: частицы
+// разбиты на блоки по номеру (число блоков — от n и числа строк, не от потоков), у блока свои суммы, частицы блока
+// — по порядку, блоки сводятся по порядку ⇒ бит в бит при любом числе потоков. Обороты — внешний цикл, частицы
+// — параллельно (у каждой своё состояние, генератор ISR и часы — как LOSS: финал ≡ LOSS бит в бит).
+// РАСПИСАНИЕ (строки «имя j id len» + значения): на обороте k куска строка даёт значение min(k, len−1) (короче
+// куска — последнее держится). DK/DKV/DSK/DK2/DK3 j — ПРИРАЩЕНИЯ к значению на начало куска (как команды),
+// KICK/VKICK j — угол (задать), RF_VOLT/RF_PHASE — общие V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои V/φ
+// резонатора (задать, как CAV). Ставится в начале оборота, одинаково для всех частиц (между параллельными
+// участками); цель с неизменным значением не трогается. После куска кольцо — в состоянии последнего оборота (свои
+// V/φ резонаторов — в описании, как после CAV). Ступенька в таблице ≡ команде между двумя кусками бит в бит.
 #pragma once
 #include "matrix_ring.h"
 #include "analytic_linear.h"
@@ -122,6 +144,46 @@ constexpr const char* DESCRIBE_COLS =
     "center:3 axis:3 uhat:3 vhat:3 entry:3 exit:3 fr_in:12 fr_out:12 Leff theta0 k1 k1v k2 k3 ks hkick vkick "
     "edge1 edge2 kEdge1 kEdge2 psi1 psi2 rinv rad_coef isr_coef lf1 lf2 theta0_0 edge1_0 edge2_0 "
     "sector kick same_plane_as_prev nsl nsl_box fse";
+
+// РАСПИСАНИЕ ПАРАМЕТРОВ ПО ОБОРОТАМ КУСКА (см. шапку «РАСПИСАНИЕ»): строка — канал (код, элемент j или резонатор id)
+// и значения по оборотам v[off … off+len). Только чтение во время оборота.
+enum SchedCode { SC_DK, SC_DKV, SC_DSK, SC_DK2, SC_DK3, SC_KICK, SC_VKICK, SC_RF_VOLT, SC_RF_PHASE, SC_CAV_VOLT,
+                 SC_CAV_PHASE, SC_COUNT };
+constexpr const char* SCHED_NAMES[SC_COUNT] = { "DK", "DKV", "DSK", "DK2", "DK3", "KICK", "VKICK", "RF_VOLT",
+                                                "RF_PHASE", "CAV_VOLT", "CAV_PHASE" };
+struct SchedRow { int code = 0; long j = -1; std::string id; size_t off = 0, len = 0; };
+struct Schedule {
+    std::vector<SchedRow> rows;
+    std::vector<double> v;                                   // значения строк подряд
+    bool empty() const { return rows.empty(); }
+    size_t col(const SchedRow& r, long k) const { return r.off + (size_t)std::min<long>(k, (long)r.len - 1); }
+};
+// Расписание из плоских массивов — одна функция модуля и сервера: имена каналов, элементы j (−1 — нет), id
+// резонаторов ("" или "-" — нет), длины строк, значения подряд.
+inline Schedule makeSchedule(const std::vector<std::string>& names, const std::vector<long>& js,
+                             const std::vector<std::string>& ids, const std::vector<long>& lens,
+                             const double* v, size_t nv) {
+    Schedule S;
+    if (js.size() != names.size() || ids.size() != names.size() || lens.size() != names.size())
+        throw std::runtime_error("расписание: имена, элементы, id и длины — одной длины");
+    size_t off = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        SchedRow r;
+        r.code = -1;
+        for (int c = 0; c < SC_COUNT; ++c) if (names[i] == SCHED_NAMES[c]) r.code = c;
+        if (r.code < 0) throw std::runtime_error("расписание: канал " + names[i] + " неизвестен (DK DKV DSK DK2 DK3 KICK "
+                                                 "VKICK RF_VOLT RF_PHASE CAV_VOLT CAV_PHASE)");
+        if (lens[i] < 1) throw std::runtime_error("расписание: у строки " + names[i] + " нет значений");
+        r.j = js[i]; r.id = (ids[i] == "-") ? std::string() : ids[i];
+        r.off = off; r.len = (size_t)lens[i]; off += r.len;
+        S.rows.push_back(r);
+    }
+    if (off != nv) throw std::runtime_error("расписание: число значений ≠ сумме длин строк");
+    S.v.assign(v, v + nv);
+    for (double x : S.v)
+        if (!std::isfinite(x)) throw std::runtime_error("расписание: значение — не конечное число");
+    return S;
+}
 
 struct RingModel {
     RingConfig cfg;
@@ -554,6 +616,12 @@ struct RingModel {
     // L ≠ nullptr — записать место потери (магнит, вход/выход/численно, координаты).
     // rec ≠ nullptr — записать состояния в строках rec->rows (BPMTBT).
     bool turn(State& st, IsrRng* rng, double* T = nullptr, Loss* L = nullptr, Rec* rec = nullptr) const {
+        return turnR(st, rng, T, L, rec);
+    }
+    // Тот же оборот с любым регистратором строк R (метод at(j, s) после выхода магнита j и у плоскости — как Rec):
+    // накопление ACCUM (AccRec), опорная частица (RefRec). Регистратор только читает состояние.
+    template <class R>
+    bool turnR(State& st, IsrRng* rng, double* T, Loss* L, R* rec) const {
         double t0 = st.t;
         KickClock kc; KickClock* kp = nullptr;
         if (T && clockOn()) { kc.design = cfg.design_mev; kc.mass = cfg.mass_mev; kc.start(st, *T); kp = &kc; }
@@ -871,6 +939,249 @@ struct RingModel {
             else { for (int a = 1; a < (int)W; ++a) o[a] = NaN; }
         }
         return out;
+    }
+
+    // ---- расписание параметров по оборотам куска (ACCUM; см. шапку «РАСПИСАНИЕ») --------------------------
+    // Исполнитель на кусок. Конструктор проверяет строки и запоминает исходное состояние целей (до первой правки —
+    // при ошибке кольцо не тронуто); apply(k) — в начале оборота k (последовательная часть, между параллельными):
+    // цель, у которой значение какой-либо её строки сменилось, возвращается к исходному состоянию и получает
+    // команды строк по порядку — ровно как команды между кусками (dk/dkv/dsk/dk2/dk3 прибавляют, нулевое
+    // приращение — без команды; kick/vkick задают). finish() — свои V/φ резонаторов в описание (setCavity).
+    struct SchedRun {
+        struct ElT { long j; bool add; Element base; std::vector<size_t> rows; };
+        struct CavT { std::string id; Node* nd; std::vector<size_t> rows; };
+        RingModel& R; const Schedule& S;
+        std::vector<ElT> el; std::vector<CavT> cav; std::vector<size_t> rf;
+        bool applied = false;
+        SchedRun(RingModel& R_, const Schedule& S_) : R(R_), S(S_) {
+            const long nm = (long)R.mags.size();
+            for (size_t i = 0; i < S.rows.size(); ++i) {
+                const SchedRow& r = S.rows[i];
+                if (r.len < 1 || r.off + r.len > S.v.size()) throw std::runtime_error("расписание: длина строки");
+                if (r.code <= SC_VKICK) {                          // элементы
+                    if (r.j < 0 || r.j >= nm) throw std::runtime_error(std::string("расписание: ") + SCHED_NAMES[r.code]
+                                                                       + " — нет магнита " + std::to_string(r.j));
+                    ElT* t = nullptr;
+                    for (auto& e : el) if (e.j == r.j) t = &e;
+                    if (!t) { el.push_back({ r.j, false, Element(), {} }); t = &el.back(); }
+                    t->rows.push_back(i);
+                    if (r.code <= SC_DK3) t->add = true;
+                } else if (r.code <= SC_RF_PHASE) {                // общий ВЧ
+                    if (!R.cfg.rf) throw std::runtime_error("расписание ВЧ: кольцо без ВЧ");
+                    rf.push_back(i);
+                } else {                                            // резонатор id: узел пути
+                    if (!R.cfg.rf) throw std::runtime_error("расписание резонатора: кольцо без ВЧ");
+                    CavT* t = nullptr;
+                    for (auto& c : cav) if (c.id == r.id) t = &c;
+                    if (!t) {
+                        Node* nd = nullptr;
+                        const std::string dev = "RF_CAVITY_" + r.id;
+                        for (auto& es : R.ev_before) for (auto& e : es) if (e.cavity && e.dev == dev) nd = &e;
+                        for (auto& e : R.ev_tail) if (e.cavity && e.dev == dev) nd = &e;
+                        if (!nd) throw std::runtime_error("расписание: нет резонатора " + r.id + " на пути (в плоскости "
+                                                          "наблюдения свои V/φ не поддержаны)");
+                        cav.push_back({ r.id, nd, {} }); t = &cav.back();
+                    }
+                    t->rows.push_back(i);
+                }
+            }
+            for (auto& t : el) if (t.add) t.base = R.mags[t.j].phys;   // исходное состояние аддитивных целей
+        }
+        static bool same(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; }
+        bool changed(const std::vector<size_t>& rows, long k) const {
+            if (k == 0) return true;
+            for (size_t i : rows) {
+                const SchedRow& r = S.rows[i];
+                if (!same(S.v[S.col(r, k)], S.v[S.col(r, k - 1)])) return true;
+            }
+            return false;
+        }
+        void apply(long k) {
+            applied = true;
+            for (auto& t : el) {
+                if (!changed(t.rows, k)) continue;
+                if (t.add) R.mags[t.j].phys = t.base;
+                for (size_t i : t.rows) {
+                    const SchedRow& r = S.rows[i];
+                    const double v = S.v[S.col(r, k)];
+                    switch (r.code) {
+                        case SC_DK:  if (v != 0.0) R.dk(r.j, v); break;
+                        case SC_DKV: if (v != 0.0) R.dkv(r.j, v); break;
+                        case SC_DSK: if (v != 0.0) R.dsk(r.j, v); break;
+                        case SC_DK2: if (v != 0.0) R.dk2(r.j, v); break;
+                        case SC_DK3: if (v != 0.0) R.dk3(r.j, v); break;
+                        case SC_KICK: R.kick(r.j, v); break;
+                        default:      R.vkick(r.j, v); break;
+                    }
+                }
+            }
+            if (!rf.empty() && changed(rf, k))
+                for (size_t i : rf) {
+                    const SchedRow& r = S.rows[i];
+                    (r.code == SC_RF_VOLT ? R.cfg.volt_mv : R.cfg.phase_deg) = S.v[S.col(r, k)];
+                }
+            for (auto& t : cav) {
+                if (!changed(t.rows, k)) continue;
+                for (size_t i : t.rows) {
+                    const SchedRow& r = S.rows[i];
+                    (r.code == SC_CAV_VOLT ? t.nd->cav_v : t.nd->cav_ph) = S.v[S.col(r, k)];
+                }
+            }
+        }
+        void finish() {                                     // узлы пути пересобираются — указатели больше не нужны
+            if (!applied) return;
+            std::vector<std::array<double, 3>> vals;
+            for (auto& t : cav) vals.push_back({ t.nd->cav_v, t.nd->cav_ph, t.nd->cav_h });
+            for (size_t i = 0; i < cav.size(); ++i) R.setCavity(cav[i].id, vals[i][0], vals[i][1], vals[i][2]);
+            cav.clear();
+        }
+    };
+
+    // Регистратор строк куска ACCUM: строка j → номер строки накопления ai[j] / TbT ti[j] (−1 — нет); у блока частиц
+    // свои суммы acc (W на строку) и TbT-суммы tb (3 на строку). Нечисловое состояние (частица теряется) не пишется.
+    struct AccRec {
+        const int* ai; const int* ti; const double* ref; const double* rot;
+        double* acc; double* tb; size_t W; bool on;
+        void at(long j, const State& s) {
+            const int a = on ? ai[j] : -1, b = ti[j];
+            if ((a < 0 && b < 0) || !finite(s)) return;
+            double x = s.x, y = s.y;
+            if (rot) { const double c = rot[2 * j], sn = rot[2 * j + 1]; const double xr = c * x - sn * y; y = sn * x + c * y; x = xr; }
+            const double dx = x - ref[2 * j], dy = y - ref[2 * j + 1];
+            if (a >= 0) {
+                double* o = acc + (size_t)a * W;
+                o[0] += 1.0; o[1] += dx; o[2] += dy;
+                if (W > 3) { o[3] += dx * dx; o[4] += dy * dy; if (W > 5) o[5] += dx * dy; }
+            }
+            if (b >= 0) { double* o = tb + (size_t)b * 3; o[0] += 1.0; o[1] += dx; o[2] += dy; }
+        }
+    };
+    // Опорная частица: x, y (в опорной рамке при rot) на каждой строке кольца; не дошла — 0.
+    struct RefRec {
+        double* ref; const double* rot;
+        void at(long j, const State& s) {
+            if (!finite(s)) return;
+            double x = s.x, y = s.y;
+            if (rot) { const double c = rot[2 * j], sn = rot[2 * j + 1]; const double xr = c * x - sn * y; y = sn * x + c * y; x = xr; }
+            ref[2 * j] = x; ref[2 * j + 1] = y;
+        }
+    };
+
+    // Итог куска ACCUM: потери (n·11, как trackLoss), суммы строк (|rows|·W), опорная точка строк кольца
+    // ((n_mag+1)·2), TbT (turns·|tbt|·3: N, Σdx, Σdy). flat() — ответ команды ACCUM (в этом порядке).
+    struct AccumOut {
+        std::vector<double> loss, sums, ref, tbt; size_t W = 3;
+        std::vector<double> flat() const {
+            std::vector<double> o;
+            o.reserve(loss.size() + sums.size() + ref.size() + tbt.size());
+            o.insert(o.end(), loss.begin(), loss.end()); o.insert(o.end(), sums.begin(), sums.end());
+            o.insert(o.end(), ref.begin(), ref.end()); o.insert(o.end(), tbt.begin(), tbt.end());
+            return o;
+        }
+    };
+
+    // Кусок с накоплением (шапка «НАКОПЛЕНИЕ»). rows/tbt_rows возрастают (0…n_mag); what 1/2/3; every ≥ 1; ref_mode 0
+    // (ноль) | 1 (центр пучка первым оборотом) | 2 (ref_in, (n_mag+1)·2); rot — пусто или (n_mag+1)·2 (cos, sin).
+    AccumOut trackAccum(const std::vector<State>& in, int turns, const std::vector<long>& rows,
+                        const std::vector<long>& tbt_rows, int what, long every, double limit, long turn0,
+                        int ref_mode, const std::vector<double>& ref_in, const std::vector<double>& rot,
+                        const Schedule& S) {
+        const size_t n = in.size(), NR = mags.size() + 1, nr = rows.size(), nt = tbt_rows.size();
+        if (turns < 0) throw std::runtime_error("ACCUM: turns < 0");
+        if (what < 1 || what > 3) throw std::runtime_error("ACCUM: what 1 (среднее), 2 (+ σ) или 3 (+ xy)");
+        if (every < 1) throw std::runtime_error("ACCUM: every ≥ 1");
+        if (ref_mode < 0 || ref_mode > 2) throw std::runtime_error("ACCUM: опорная точка 0 (ноль), 1 (центр пучка), 2 (своя)");
+        std::vector<int> ai(NR, -1), ti(NR, -1);
+        auto index = [&](const std::vector<long>& rs, std::vector<int>& idx, const char* what_) {
+            for (size_t i = 0; i < rs.size(); ++i) {
+                if (rs[i] < 0 || rs[i] >= (long)NR) throw std::runtime_error(std::string("ACCUM: ") + what_ + " вне кольца");
+                if (i && rs[i] <= rs[i - 1]) throw std::runtime_error(std::string("ACCUM: ") + what_ + " должны возрастать");
+                idx[(size_t)rs[i]] = (int)i;
+            }
+        };
+        index(rows, ai, "строки"); index(tbt_rows, ti, "строки TbT");
+        if (ref_mode == 2 && ref_in.size() != NR * 2) throw std::runtime_error("ACCUM: опорная точка — (n_mag+1)·2 чисел");
+        if (!rot.empty() && rot.size() != NR * 2) throw std::runtime_error("ACCUM: поворот строк — (n_mag+1)·2 чисел");
+        for (double v : ref_in) if (!std::isfinite(v)) throw std::runtime_error("ACCUM: опорная точка — не число");
+        for (double v : rot) if (!std::isfinite(v)) throw std::runtime_error("ACCUM: поворот строк — не число");
+        SchedRun run(*this, S);                                  // проверка расписания — до первой правки кольца
+        ++requests;
+        const double NaN = std::numeric_limits<double>::quiet_NaN();
+        const size_t W = what == 1 ? 3 : what == 2 ? 5 : 6;
+        AccumOut o; o.W = W;
+        o.loss.assign(n * 11, NaN); o.sums.assign(nr * W, 0.0); o.tbt.assign((size_t)turns * nt * 3, 0.0);
+        o.ref = (ref_mode == 2) ? ref_in : std::vector<double>(NR * 2, 0.0);
+        const double* rp = rot.empty() ? nullptr : rot.data();
+        // блоки частиц: число — от n и строк (не от потоков); у блока свои суммы (строка кэша — своя)
+        const size_t per = nr * 6 + nt * 3 + 1;
+        size_t NB = std::min<size_t>(n, std::min<size_t>(256, std::max<size_t>(16, ((size_t)1 << 22) / per)));
+        if (NB == 0) NB = 1;
+        const size_t BW = (nr * W + 7) / 8 * 8, TW = (nt * 3 + 7) / 8 * 8;
+        std::vector<size_t> lo(NB + 1);
+        for (size_t b = 0; b <= NB; ++b) lo[b] = b * n / NB;
+        std::vector<double> acc(NB * BW, 0.0), tb(NB * TW, 0.0);
+        std::vector<State> st(in);
+        std::vector<IsrRng> rng; rng.reserve(n);
+        for (size_t p = 0; p < n; ++p) rng.emplace_back(particleSeed((long)p));
+        std::vector<double> T(n);
+        for (size_t p = 0; p < n; ++p) T[p] = (double)turn0 * clockLen() + st[p].t;
+        std::vector<char> alive(n, 1);
+        std::vector<Loss> L(n);
+        std::vector<long> lost_at(n, -1);
+        if (turns > 0 && !S.empty()) run.apply(0);
+        if (ref_mode == 1) {                                     // центр пучка (по порядку частиц) — один оборот без ISR
+            State c = { 0, 0, 0, 0, 0, 0 }; double m = 0.0;
+            for (const State& s : in)
+                if (finite(s)) { m += 1.0; c.x += s.x; c.px += s.px; c.y += s.y; c.py += s.py; c.t += s.t; c.delta += s.delta; }
+            if (m > 0.0) {
+                c.x /= m; c.px /= m; c.y /= m; c.py /= m; c.t /= m; c.delta /= m;
+                double Tc = (double)turn0 * clockLen() + c.t;
+                RefRec rr{ o.ref.data(), rp };
+                turnR(c, nullptr, clockOn() ? &Tc : nullptr, nullptr, &rr);
+            }
+        }
+        for (int k = 0; k < turns; ++k) {
+            if (k > 0 && !S.empty()) run.apply(k);
+            long ph = (turn0 + k) % every; if (ph < 0) ph += every;
+            const bool on = (ph == 0) && nr > 0;
+            #pragma omp parallel for schedule(dynamic) num_threads(nthreads())
+            for (long b = 0; b < (long)NB; ++b) {
+                AccRec rec{ ai.data(), ti.data(), o.ref.data(), rp, &acc[(size_t)b * BW], &tb[(size_t)b * TW], W, on };
+                for (size_t p = lo[b]; p < lo[b + 1]; ++p) {
+                    if (!alive[p]) continue;
+                    IsrRng* r = cfg.isr ? &rng[p] : nullptr;
+                    double* Tp = clockOn() ? &T[p] : nullptr;
+                    State& s = st[p];
+                    if (!turnR(s, r, Tp, &L[p], &rec)) { alive[p] = 0; lost_at[p] = k; continue; }
+                    if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) {
+                        L[p].elem = (long)mags.size(); L[p].where = 4; L[p].x = s.x; L[p].y = s.y;
+                        alive[p] = 0; lost_at[p] = k;
+                    }
+                }
+            }
+            if (nt > 0) {                                        // TbT оборота: блоки по порядку
+                double* to = &o.tbt[(size_t)k * nt * 3];
+                #pragma omp parallel for schedule(static) num_threads(nthreads())
+                for (long i = 0; i < (long)(nt * 3); ++i)
+                    for (size_t b = 0; b < NB; ++b) { double& q = tb[b * TW + (size_t)i]; to[i] += q; q = 0.0; }
+            }
+        }
+        run.finish();
+        #pragma omp parallel for schedule(static) num_threads(nthreads())
+        for (long i = 0; i < (long)(nr * W); ++i)                // суммы строк: блоки по порядку
+            for (size_t b = 0; b < NB; ++b) o.sums[(size_t)i] += acc[b * BW + (size_t)i];
+        for (size_t p = 0; p < n; ++p) {
+            double* q = &o.loss[p * 11];
+            if (alive[p]) {
+                const State& s = st[p];
+                q[0] = s.x; q[1] = s.px; q[2] = s.y; q[3] = s.py; q[4] = s.t; q[5] = s.delta;
+                q[6] = -1.0; q[7] = -1.0; q[8] = 0.0;
+            } else {
+                q[6] = (double)(turn0 + lost_at[p]); q[7] = (double)L[p].elem; q[8] = (double)L[p].where;
+                q[9] = L[p].x; q[10] = L[p].y;
+            }
+        }
+        return o;
     }
 
     std::vector<double> elements(const std::vector<State>& in, long turn0 = 0) {
@@ -1196,6 +1507,35 @@ inline int serveRing(RingModel& R) {
                 for (long i = 0; i < k; ++i) rows[i] = (long)rb[i];
                 if (!readStates(st, n)) break;
                 sendDoubles(R.bpmMoments(st, turns, rows, turn0));
+            } else if (cmd == "ACCUM") {                      // кусок с накоплением сумм по строкам + расписание
+                long n, k, nt, every, turn0, nrot, nsch; int turns, what, refmode; double limit;
+                is >> n >> turns >> k >> nt >> what >> every >> limit >> turn0 >> refmode >> nrot >> nsch;
+                if (is.fail() || n < 0 || k < 0 || nt < 0 || nrot < 0 || nsch < 0)
+                    throw std::runtime_error("ACCUM: ожидается n turns k nt what every limit turn0 refmode nrot nsch");
+                std::vector<std::string> names, ids; std::vector<long> js, lens;
+                std::string err; bool ok = true; char sl[512];
+                for (long i = 0; i < nsch; ++i) {              // строки расписания «имя j id len»; ошибка — после
+                    if (!std::fgets(sl, sizeof(sl), stdin)) { ok = false; break; }   // дочитывания запроса
+                    std::istringstream ss(sl); std::string nm, id; long j = -1, len = 0;
+                    ss >> nm >> j >> id >> len;
+                    if (ss.fail() || len < 0) { len = 0; if (err.empty()) err = "ACCUM: строка расписания — имя j id len"; }
+                    names.push_back(nm); js.push_back(j); ids.push_back(id); lens.push_back(len);
+                }
+                if (!ok) break;
+                size_t nv = 0; for (long v : lens) nv += (size_t)v;
+                const size_t nref = refmode == 2 ? (R.mags.size() + 1) * 2 : 0;
+                std::vector<double> b((size_t)k + (size_t)nt + (size_t)nrot + nref + nv);
+                if (!b.empty() && std::fread(b.data(), sizeof(double), b.size(), stdin) != b.size()) break;
+                if (!readStates(st, n)) break;
+                if (!err.empty()) throw std::runtime_error(err);
+                const double* q = b.data();
+                std::vector<long> rows((size_t)k), tbt((size_t)nt);
+                for (long i = 0; i < k; ++i) rows[i] = (long)*q++;
+                for (long i = 0; i < nt; ++i) tbt[i] = (long)*q++;
+                std::vector<double> rot(q, q + nrot); q += nrot;
+                std::vector<double> ref(q, q + nref); q += nref;
+                mc::Schedule S = makeSchedule(names, js, ids, lens, q, nv);
+                sendDoubles(R.trackAccum(st, turns, rows, tbt, what, every, limit, turn0, refmode, ref, rot, S).flat());
             } else if (cmd == "PULSES") {                     // импульсные кикеры: n строк, см. шапку
                 long n; is >> n;
                 if (is.fail() || n < 0) throw std::runtime_error("PULSES: ожидается число кикеров n ≥ 0");

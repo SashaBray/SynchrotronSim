@@ -293,6 +293,23 @@ struct Ring {
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.bpmMoments(st, turns, rows, turn0); }
         return to_numpy(std::move(out), { (size_t)turns, rows.size(), 28 });
     }
+    // Кусок с накоплением по строкам и расписанием (RingModel::trackAccum = команда ACCUM): (потери (n, 11), суммы
+    // (|rows|, W), опорная точка (n_mag+1, 2), TbT (turns, |tbt|, 3)). Расписание — плоско: имена, j, id, длины, значения.
+    nb::tuple track_accum(const StatesIn& a, int turns, const std::vector<long>& rows, const std::vector<long>& tbt,
+                          int what, long every, double limit, long turn0, int ref_mode, const Col& ref, const Col& rot,
+                          const std::vector<std::string>& sch_names, const std::vector<long>& sch_j,
+                          const std::vector<std::string>& sch_id, const std::vector<long>& sch_len, const Col& sch_v) {
+        auto st = to_states(a);
+        std::vector<double> rf(ref.data(), ref.data() + ref.shape(0)), rt(rot.data(), rot.data() + rot.shape(0));
+        mc::Schedule S = mc::makeSchedule(sch_names, sch_j, sch_id, sch_len, sch_v.data(), sch_v.shape(0));
+        mc::RingModel::AccumOut o; size_t nm = 0;
+        { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu);
+          o = R.trackAccum(st, turns, rows, tbt, what, every, limit, turn0, ref_mode, rf, rt, S); nm = R.mags.size(); }
+        const size_t n = st.size(), W = o.W;
+        return nb::make_tuple(to_numpy(std::move(o.loss), { n, 11 }), to_numpy(std::move(o.sums), { rows.size(), W }),
+                              to_numpy(std::move(o.ref), { nm + 1, 2 }),
+                              to_numpy(std::move(o.tbt), { (size_t)(turns > 0 ? turns : 0), tbt.size(), 3 }));
+    }
     NpD elements(const StatesIn& a, long turn0) {
         auto st = to_states(a); std::vector<double> out; size_t n = 0;
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.elements(st, turn0); n = R.mags.size(); }
@@ -552,6 +569,11 @@ NB_MODULE(_engine, m) {
         .def("track_bpm_moments", &Ring::bpm_moments, "states"_a, "turns"_a, "rows"_a, "turn0"_a = 0,
              "пооборотные моменты пучка в строках rows (возрастают): (turns, |rows|, 28) — число живых, среднее (6), "
              "центральные вторые моменты (21, верхний треугольник 6×6); свёртка в ядре, не зависит от числа потоков")
+        .def("track_accum", &Ring::track_accum, "states"_a, "turns"_a, "rows"_a, "tbt_rows"_a, "what"_a, "every"_a,
+             "limit"_a, "turn0"_a, "ref_mode"_a, "ref"_a, "rot"_a, "sch_names"_a, "sch_j"_a, "sch_id"_a, "sch_len"_a,
+             "sch_v"_a,
+             "кусок с накоплением сумм по строкам (живые·обороты) и расписанием параметров по оборотам (= команда ACCUM): "
+             "(потери (n, 11), суммы (|rows|, W), опорная точка (n_mag+1, 2), TbT (turns, |tbt|, 3))")
         .def("track_bpm", &Ring::bpm_tbt, "states"_a, "turns"_a, "rows"_a, "turn0"_a = 0,
              "Пооборотные состояния в строках rows (возрастают; как строки track_elements): (n, turns, |rows|, 6), NaN после потери")
         .def("track_loss", &Ring::track_loss, "states"_a, "turns"_a, "limit"_a, "turn0"_a = 0,

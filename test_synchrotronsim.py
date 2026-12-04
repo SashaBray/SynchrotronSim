@@ -17925,5 +17925,364 @@ class TestStaMonitors(_StaReset):
             np.testing.assert_allclose(got[:, 4], b[:, 4], rtol=0, atol=1e-9)
 
 
+# ─── Этап Б: накопление по строкам и оборотам, расписание параметров в ядре ───
+
+_STB_TH = 2 * math.pi / 16
+_STB_RF = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
+_STB_RF26 = {"volt_mv": 8.0, "harmonic": 1296.0, "phase_deg": 165.0}      # ВЧ СИЛА-26 (как TestEngineExtension)
+
+
+def _stb_lat():
+    """8 ячеек «SP», 3 ГэВ, 57 элементов ядра: монитор, квадруполи, изгибы, секступоль."""
+    els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, _STB_TH), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.2, "D1S"),
+           lt.Sext("SX", 0.2, 3.0), lt.Bend("B", 1.5, _STB_TH), lt.Drift(0.5, "D2"), lt.Monitor("BPM"),
+           lt.Drift(1.5, "DS")]
+    return lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
+
+
+def _stb_fac(cav=True):
+    """Малое кольцо установки; резонаторы — в промежутках S03 и S06 (не в плоскости наблюдения: свои V/φ)."""
+    c = lt.CavitySet(_STB_RF, [dict(name="RFA", type="RF500", at="S03"), dict(name="RFB", type="RF500", at="S06")])
+    return lt.Facility(_stb_lat(), cavities=c if cav else None)
+
+
+def _stb_beam(n, seed=1, sx=3e-4, sy=2e-4, sd=1e-3):
+    g = np.random.default_rng(seed)
+    S = np.zeros((n, 6))
+    S[:, 0] = g.normal(0, sx, n); S[:, 1] = g.normal(0, sx / 10, n); S[:, 2] = g.normal(0, sy, n)
+    S[:, 5] = g.normal(0, sd, n)
+    return S
+
+
+def _stb_bits(a, b):
+    a = np.ascontiguousarray(a, float); b = np.ascontiguousarray(b, float)
+    return a.shape == b.shape and np.array_equal(a.view(np.uint64), b.view(np.uint64))
+
+
+def _stb_idx(r, kind):
+    return [j for j, k in enumerate(r.kinds) if k == kind]
+
+
+def _stb_sums_from_bpm(full, turns_mask, ref):
+    """Суммы N, Σdx, Σdy, Σdx², Σdy², Σdx·dy по живым (конечным) состояниям track_bpm (n, turns, rows, 6)."""
+    ok = np.all(np.isfinite(full), axis=-1) & turns_mask[None, :, None]
+    dx = np.where(ok, full[..., 0] - ref[None, None, :, 0], 0.0)
+    dy = np.where(ok, full[..., 2] - ref[None, None, :, 1], 0.0)
+    s = lambda a: a.sum(axis=(0, 1))
+    return np.column_stack([ok.sum(axis=(0, 1)), s(dx), s(dy), s(dx * dx), s(dy * dy), s(dx * dy)])
+
+
+class _StbBase(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+    def ring(self, fac=None, **kw):
+        m = dict(nsl=6, radiation="mean")
+        m.update(kw)
+        r = (fac or _stb_fac()).ring(lt.Model(**m))
+        self.addCleanup(r.close)
+        return r
+
+
+# ============================================================================================ накопление по строкам
+class TestStbAccumSums(_StbBase):
+    def test_sums_equal_elementwise_with_losses(self):
+        """Суммы по строкам ≡ свёртке track_bpm (те же частицы и обороты; с камерами и порогом — только живые, в обороте
+        потери — строки до места потери); финал и потери ≡ track_loss бит в бит; опорная точка 0 / центр / своя."""
+        f = _stb_fac()
+        S = _stb_beam(120, sx=2.5e-3, sy=1.2e-3)                       # крупный пучок — часть теряется
+        rings = [self.ring(f) for _ in range(4)]
+        ap = np.zeros((rings[0].n_mag, 5))
+        q = _stb_idx(rings[0], "quad")
+        ap[q, 0] = 1; ap[q, 1] = 6e-3; ap[q, 2] = 3e-3                 # эллиптические камеры в квадруполях
+        for r in rings:
+            r.set_apertures(ap)
+        a, b, c, d = rings
+        n_t = 7
+        full = a.track_bpm(S, n_t, np.arange(a.n_mag + 1))
+        L = b.track_loss(S, n_t, limit=4e-3)
+        acc = c.track_accum(S, n_t, rows="all", what="xy", ref=None, limit=4e-3)
+        self.assertTrue(_stb_bits(L["final"], acc["final"]))
+        for k in ("alive", "turn", "elem", "where", "x", "y", "s"):
+            np.testing.assert_array_equal(np.asarray(L[k]), np.asarray(acc["loss"][k]))
+        n_lost = int((~acc["alive"]).sum())
+        self.assertTrue(0 < n_lost < len(S), n_lost)
+        self.assertIn(1, set(acc["loss"]["where"].tolist()))           # потери в камерах (вход элемента)
+        # track_bpm без порога: порог limit бьёт у плоскости в конце оборота — частица, вышедшая за него, на этом
+        # обороте строки уже прошла, дальше её нет; маска «живых» строится по track_loss
+        lost_turn = np.where(acc["alive"], n_t, acc["loss"]["turn"])
+        where4 = acc["loss"]["where"] == 4
+        mask = np.ones_like(full[..., 0], bool)
+        for p in np.where(where4)[0]:
+            mask[p, lost_turn[p] + 1:, :] = False
+        full = np.where(mask[..., None], full, np.nan)
+        ref0 = np.zeros((a.n_mag + 1, 2))
+        want = _stb_sums_from_bpm(full, np.ones(n_t, bool), ref0)
+        np.testing.assert_array_equal(acc["n"], want[:, 0])
+        self.assertLess(int(acc["n"].min()), n_t * len(S))
+        np.testing.assert_allclose(acc["sums"][:, 1:], want[:, 1:], rtol=1e-11, atol=1e-18)
+        # опорная точка: центр пучка (auto) и своя (track_elements замкнутой орбиты) — те же средние и σ
+        co = d.track_elements(np.zeros((1, 6)))[0]
+        for ref in ("auto", co):
+            dd = self.ring(f); dd.set_apertures(ap)
+            m = dd.track_accum(S, n_t, rows="all", what="xy", ref=ref, limit=4e-3)
+            np.testing.assert_array_equal(m["n"], acc["n"])
+            np.testing.assert_allclose(m["mean"], acc["mean"], rtol=0, atol=1e-15)
+            np.testing.assert_allclose(m["std"], acc["std"], rtol=1e-9, atol=1e-15)
+            np.testing.assert_allclose(m["cov_xy"], acc["cov_xy"], rtol=1e-8, atol=1e-21)
+            self.assertTrue(np.any(m["ref_all"] != 0.0))
+
+    def test_moments_rows_every_tbt(self):
+        """Среднее и σ по строкам-мониторам и спискам (повтор, обратный порядок) ≡ numpy; every с turn0 — выборка
+        оборотов (turn0 + k) mod every = 0; TbT центров ≡ средним track_bpm по оборотам."""
+        f = _stb_fac()
+        a, c = self.ring(f), self.ring(f)
+        S = _stb_beam(80)
+        mon = _stb_idx(a, "monitor")
+        n_t, every, turn0 = 9, 3, 1
+        full = a.track_bpm(S, n_t, mon)
+        acc = c.track_accum(S, n_t, rows="monitors", what="sigma", every=every, turn0=turn0, tbt_rows=mon[::-1])
+        tmask = ((turn0 + np.arange(n_t)) % every) == 0
+        self.assertEqual(int(tmask.sum()), 3)
+        X = full[:, tmask][..., [0, 2]]                                 # (n, turns, rows, 2)
+        np.testing.assert_array_equal(acc["n"], np.full(len(mon), 3 * len(S)))
+        np.testing.assert_allclose(acc["mean"], X.mean(axis=(0, 1)), rtol=0, atol=1e-16)
+        np.testing.assert_allclose(acc["std"], X.std(axis=(0, 1)), rtol=1e-10)
+        self.assertNotIn("cov_xy", acc)
+        np.testing.assert_array_equal(acc["tbt"]["rows"], np.array(mon[::-1]))
+        np.testing.assert_allclose(acc["tbt"]["mean"], full[..., [0, 2]].mean(axis=0)[:, ::-1], rtol=0, atol=1e-16)
+        np.testing.assert_array_equal(acc["tbt"]["n"], np.full((n_t, len(mon)), len(S)))
+        # список строк с повтором и не по порядку — ответ в порядке запроса
+        r2 = self.ring(f)
+        rows = [mon[3], 5, mon[3], 0, a.n_mag]
+        b = r2.track_accum(S, n_t, rows=rows, what="mean", every=every, turn0=turn0)
+        np.testing.assert_array_equal(b["rows"], rows)
+        ia = {j: i for i, j in enumerate(mon)}
+        np.testing.assert_array_equal(b["mean"][0], acc["mean"][ia[mon[3]]])
+        np.testing.assert_array_equal(b["mean"][0], b["mean"][2])
+        self.assertEqual(b["sums"].shape, (5, 3))
+
+    def test_tilted_rows_in_reference_frame(self):
+        """Строки элементов с проектным креном (TILT) — в опорной рамке, как track_bpm: средние, σ и xy ≡ numpy."""
+        els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2, tilt=0.3), lt.Drift(0.4, "D1"),
+               lt.Bend("B", 1.5, _STB_TH), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.2, "D1S"),
+               lt.Sext("SX", 0.2, 3.0, tilt=-0.2), lt.Bend("B", 1.5, _STB_TH), lt.Drift(0.5, "D2"),
+               lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+        f = lt.Facility(lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0))
+        a, c = self.ring(f, radiation="off"), self.ring(f, radiation="off")
+        self.assertTrue(np.any(a.row_tilt))
+        S = _stb_beam(60)
+        full = a.track_bpm(S, 4, np.arange(a.n_mag + 1))
+        acc = c.track_accum(S, 4, rows="all", what="xy")
+        X = full[..., [0, 2]]
+        np.testing.assert_allclose(acc["mean"], X.mean(axis=(0, 1)), rtol=0, atol=1e-16)
+        np.testing.assert_allclose(acc["std"], X.std(axis=(0, 1)), rtol=1e-10)
+        cxy = (X[..., 0] * X[..., 1]).mean(axis=(0, 1)) - X[..., 0].mean(axis=(0, 1)) * X[..., 1].mean(axis=(0, 1))
+        np.testing.assert_allclose(acc["cov_xy"], cxy, rtol=1e-8, atol=1e-20)
+
+    def test_no_live_particles_and_zero_turns(self):
+        """Нет живых на строке — N = 0, среднее NaN; кусок 0 оборотов — финал = вход, сумм нет."""
+        r = self.ring(_stb_fac(cav=False), radiation="off")
+        S = _stb_beam(4)
+        z = r.track_accum(S, 0, rows="all")
+        np.testing.assert_array_equal(z["final"], S)
+        self.assertTrue(np.all(z["n"] == 0) and np.all(np.isnan(z["mean"])))
+        far = S.copy(); far[:, 0] = 1.0                                # всех теряет порог в конце первого оборота
+        w = r.track_accum(far, 3, rows="all", limit=0.05, tbt_rows=[0])
+        self.assertFalse(np.any(w["alive"]))
+        np.testing.assert_array_equal(w["tbt"]["n"][:, 0], [4, 0, 0])
+
+
+# ============================================================================================ детерминизм и бэкенды
+class TestStbAccumBitwise(_StbBase):
+    def test_threads_bitwise_quantum_with_schedule(self):
+        """1 поток ≡ все потоки бит в бит (квантовое излучение, ВЧ, расписание, TbT, потери)."""
+        f = _stb_fac()
+        S = _stb_beam(300, sx=1.5e-3)
+        outs = []
+        for th in (1, 0):
+            r = self.ring(f, radiation="quantum", seed=5)
+            r.set_threads(th)
+            q = _stb_idx(r, "quad")
+            sch = [("DK", q[0], np.linspace(0, 2e-2, 6)), ("KICK", q[1], [1e-5, 2e-5]),
+                   ("RF_VOLT", None, np.linspace(4.0, 4.4, 6)), ("CAV_PHASE", "RFA", [150.0, 151.0, 152.0])]
+            outs.append(r.track_accum(S, 6, rows="all", what="xy", limit=3e-3, tbt_rows="monitors", schedule=sch))
+        a, b = outs
+        for k in ("final", "sums", "ref_all"):
+            self.assertTrue(_stb_bits(a[k], b[k]), k)
+        self.assertTrue(_stb_bits(a["tbt"]["mean"], b["tbt"]["mean"]))
+        self.assertTrue(0 < int((~a["alive"]).sum()))
+
+    def test_ext_equals_pipe(self):
+        """ext ≡ pipe бит в бит на СИЛА-26 (СИ + ISR + ВЧ): суммы, опорная точка, TbT, финал; расписание (DK, KICK,
+        RF_PHASE) оставляет кольца в одном состоянии (дальнейший трек бит в бит)."""
+        import ring_cpp as rc
+        base = dict(lattice=26, design_mev=6000.0, nsl=5, seed=4242, sr=True, isr=True, rf=dict(_STB_RF26))
+        s, e = rc.CppRing(backend="pipe", **base), rc.CppRing(backend="ext", **base)
+        self.addCleanup(s.close); self.addCleanup(e.close)
+        q = _stb_idx(e, "quad")
+        S = _stb_beam(12, sx=1e-4, sy=3e-5)
+        sch = [("DK", q[2], np.linspace(0, 1e-3, 4)), ("KICK", q[0], [0.0, 3e-6]), ("RF_PHASE", None, [165.0, 164.0])]
+        out = [r.track_accum(S, 4, rows="monitors", what="xy", tbt_rows=_stb_idx(e, "monitor")[:20], schedule=sch)
+               for r in (s, e)]
+        for k in ("final", "sums", "ref_all", "n"):
+            self.assertTrue(_stb_bits(out[0][k], out[1][k]), k)
+        self.assertTrue(_stb_bits(out[0]["tbt"]["mean"], out[1]["tbt"]["mean"]))
+        self.assertEqual(s._transient, e._transient)
+        self.assertEqual(s.rf, e.rf)
+        self.assertEqual(e.rf["phase_deg"], 164.0)
+        self.assertTrue(_stb_bits(s.track_tbt(S[:3], 2), e.track_tbt(S[:3], 2)))
+        # аналитика видит то же кольцо (описание ядра после куска)
+        self.assertTrue(_stb_bits(s.describe()["k1"], e.describe()["k1"]))
+
+
+# ============================================================================================ расписание
+class TestStbSchedule(_StbBase):
+    def test_no_schedule_equals_previous_track(self):
+        """Без расписания (None и []) — финал ≡ track_loss бит в бит (квантовое излучение: та же история запросов)."""
+        f = _stb_fac()
+        S = _stb_beam(50)
+        ref = self.ring(f, radiation="quantum", seed=9).track_loss(S, 5)["final"]
+        for sch in (None, []):
+            r = self.ring(f, radiation="quantum", seed=9)
+            self.assertTrue(_stb_bits(r.track_accum(S, 5, schedule=sch)["final"], ref))
+            self.assertEqual(r._transient, [])
+
+    def test_schedule_equals_per_turn_commands(self):
+        """Расписание ≡ командам перед каждым оборотом (куски по 1 обороту): приращения DK/DK2 к значению на начало
+        куска, угол KICK/VKICK, V ВЧ, свои V/φ резонатора — бит в бит, и состояние кольца после куска то же."""
+        f = _stb_fac()
+        S = _stb_beam(20)
+        n_t = 6
+        a, b = self.ring(f), self.ring(f)
+        q, sx = _stb_idx(a, "quad"), _stb_idx(a, "sext")
+        dk = np.linspace(0.0, 3e-2, n_t); dk2 = [0.0, 0.0, 5.0, -5.0]; th = [2e-5, 2e-5, -1e-5]
+        vk = np.linspace(0, 1e-5, n_t); vv = np.linspace(4.0, 4.6, n_t); cv = [1.5, 2.5]; cp = [140.0, 145.0, 150.0]
+        sch = [("DK", q[1], dk), ("DK2", sx[0], dk2), ("DK", sx[0], [1e-3]), ("KICK", q[1], th), ("VKICK", q[5], vk),
+               ("RF_VOLT", None, vv), ("CAV_VOLT", "RFA", cv), ("CAV_PHASE", "RFA", cp)]
+        got = a.track_accum(S, n_t, rows="all", what="mean", ref=None, tbt_rows=[0, 40], schedule=sch)
+        at = lambda v, k: float(v[min(k, len(v) - 1)])
+        st = b.save_state()
+        cur = S
+        tb = []
+        for k in range(n_t):
+            b.restore_state(st)                                        # исходное состояние на начало куска
+            b.push_perturb([("DK", q[1], at(dk, k))] if at(dk, k) else [])
+            b.push_perturb([(c, j, at(v, k)) for c, j, v in (("DK2", sx[0], dk2), ("DK", sx[0], [1e-3])) if at(v, k)])
+            b.push_perturb([("KICK", q[1], at(th, k)), ("VKICK", q[5], at(vk, k))])
+            b.set_rf(volt_mv=at(vv, k))
+            b.set_cavity("RFA", volt_mv=at(cv, k), phase_deg=at(cp, k))
+            o = b.track_accum(cur, 1, rows="all", ref=None, tbt_rows=[0, 40])
+            tb.append(o["tbt"]["mean"][0]); cur = o["final"]
+        self.assertTrue(_stb_bits(got["final"], cur))
+        self.assertTrue(_stb_bits(got["tbt"]["mean"], np.array(tb)))
+        for k, v in (("volt_mv", vv[-1]),):
+            self.assertEqual(a.rf[k], v)
+        ca = {c["id"]: c for c in a.cavities()}["RFA"]
+        self.assertEqual((ca["volt_mv"], ca["phase_deg"], ca["own"]), (2.5, 150.0, True))
+        P = _stb_beam(5, seed=7)
+        self.assertTrue(_stb_bits(a.track(P, 2), b.track(P, 2)))      # кольца после куска — одинаковы
+        # описание CppRing (транзитные, ВЧ, резонаторы) верно: откат к своему снимку — то же кольцо
+        before = a.track(P, 2)
+        a.restore_state(a.save_state())
+        self.assertTrue(_stb_bits(a.track(P, 2), before))
+
+    def test_step_equals_command_between_chunks(self):
+        """Ступенька в таблице ≡ команде между двумя кусками бит в бит (финал, TbT; суммы — до округления), кольцо
+        после — то же."""
+        f = _stb_fac()
+        S = _stb_beam(40)
+        n1, n2 = 4, 5
+        q = None
+        one, two = self.ring(f), self.ring(f)
+        q = _stb_idx(one, "quad")
+        step = lambda a, b_: np.r_[np.full(n1, a), np.full(n2, b_)]
+        ph0 = float(one.rf["phase_deg"])                                 # синхронная фаза кольца — до ступеньки
+        sch = [("DK", q[3], step(0.0, 2e-2)), ("KICK", q[0], step(0.0, 4e-5)), ("RF_PHASE", None, step(ph0, ph0 - 3)),
+               ("CAV_VOLT", "RFB", step(2.0, 2.4))]
+        A = one.track_accum(S, n1 + n2, rows="all", what="sigma", ref=None, tbt_rows="monitors", schedule=sch)
+        B1 = two.track_accum(S, n1, rows="all", what="sigma", ref=None, tbt_rows="monitors",
+                             schedule=[("CAV_VOLT", "RFB", [2.0])])
+        two.push_perturb([("DK", q[3], 2e-2), ("KICK", q[0], 4e-5)])
+        two.set_rf(phase_deg=ph0 - 3)
+        two.set_cavity("RFB", volt_mv=2.4)
+        B2 = two.track_accum(B1["final"], n2, rows="all", what="sigma", ref=None, tbt_rows="monitors", turn0=n1)
+        self.assertTrue(_stb_bits(A["final"], B2["final"]))
+        self.assertTrue(_stb_bits(A["tbt"]["mean"], np.concatenate([B1["tbt"]["mean"], B2["tbt"]["mean"]])))
+        np.testing.assert_allclose(A["sums"], B1["sums"] + B2["sums"], rtol=1e-12, atol=1e-20)
+        P = _stb_beam(4, seed=3)
+        self.assertTrue(_stb_bits(one.track(P, 2), two.track(P, 2)))
+        self.assertEqual(one.rf, two.rf)
+
+    def test_kick_ramp_follows_closed_orbit(self):
+        """Линейная рампа угла корректора за 300 оборотов (затем 200 — полка): центр пучка на мониторах идёт за
+        замкнутой орбитой θ(k) — на полке среднее по оборотам ≡ замкнутой орбите кольца с углом θ_max (≤ 2 %)."""
+        import ring_analysis as ra
+        f = _stb_fac(cav=False)
+        r = self.ring(f, radiation="off")
+        q = _stb_idx(r, "quad")
+        mon = _stb_idx(r, "monitor")
+        th = 5e-5
+        ramp = np.r_[np.linspace(0.0, th, 300), np.full(200, th)]
+        out = r.track_accum(np.zeros((1, 6)), 500, rows="monitors", tbt_rows="monitors",
+                            schedule=[("KICK", q[2], ramp)])
+        k_ = self.ring(f, radiation="off")
+        k_.push_perturb([("KICK", q[2], th)])
+        co = k_.track_elements([ra.closed_orbit(k_)])[0][mon, 0]
+        self.assertGreater(float(np.max(np.abs(co))), 1e-5)
+        flat = out["tbt"]["mean"][300:, :, 0].mean(axis=0)
+        self.assertLess(float(np.max(np.abs(flat - co)) / np.max(np.abs(co))), 0.02)
+        mid = out["tbt"]["mean"][140:160, :, 0].mean(axis=0)            # на середине рампы — половина орбиты
+        self.assertLess(float(np.max(np.abs(mid - co * (150 / 299))) / np.max(np.abs(co))), 0.05)
+        self.assertEqual(r._transient[-1], ("KICK", q[2], th))           # кольцо — в состоянии последнего оборота
+
+    def test_quad_ramp_shifts_tune(self):
+        """Линейная рампа приращения k1 квадруполя (DK): частота бетатронных колебаний по оборотам ≡ тюну кольца с
+        тем же k1 (по окнам до и после рампы)."""
+        import ring_matrix as rm
+        f = _stb_fac(cav=False)
+        r = self.ring(f, radiation="off")
+        q = _stb_idx(r, "quad")
+        mon = _stb_idx(r, "monitor")[0]
+        dk = 0.15
+        ramp = np.r_[np.zeros(256), np.linspace(0, dk, 64), np.full(256, dk)]
+        x0 = np.array([[1e-5, 0, 0, 0, 0, 0]])
+        o = r.track_accum(x0, len(ramp), rows=[mon], tbt_rows=[mon], schedule=[("DK", q[0], ramp)])
+        x = o["tbt"]["mean"][:, 0, 0]
+
+        def frac(sig):
+            sig = sig - sig.mean()
+            F = np.abs(np.fft.rfft(sig * np.hanning(len(sig)), 1 << 16))
+            return np.argmax(F) / float(1 << 16)
+        nu0 = rm.twiss(self.ring(f, radiation="off"))["nux"] % 1.0
+        k_ = self.ring(f, radiation="off"); k_.push_perturb([("DK", q[0], dk)])
+        nu1 = rm.twiss(k_)["nux"] % 1.0
+        self.assertGreater(abs(nu1 - nu0), 5e-3)
+        for sig, nu in ((x[:256], nu0), (x[-256:], nu1)):
+            f_ = frac(sig)
+            self.assertLess(min(abs(f_ - nu), abs(1 - f_ - nu)), 2e-3, (f_, nu))
+
+    def test_validation_leaves_ring_untouched(self):
+        """Ошибки расписания и аргументов — до первой правки: кольцо прежнее."""
+        f = _stb_fac()
+        r = self.ring(f)
+        P = _stb_beam(3)
+        before = r.track(P, 2)
+        bad = [[("DQ", 0, [1.0])], [("DK", 10 ** 6, [1.0])], [("DK", 2, [])], [("DK", 2, [np.nan])],
+               [("RF_VOLT", 3, [1.0])], [("CAV_VOLT", "NOPE", [1.0])], [("CAV_VOLT", "R F", [1.0])]]
+        for sch in bad:
+            with self.assertRaises((ValueError, RuntimeError), msg=str(sch)):
+                r.track_accum(P, 2, schedule=[("DK", 2, [5e-2])] + sch)
+        for kw in (dict(what="cov"), dict(every=0), dict(rows="bpm"), dict(ref=np.zeros((3, 2)))):
+            with self.assertRaises((ValueError, RuntimeError), msg=str(kw)):
+                r.track_accum(P, 2, **kw)
+        self.assertTrue(_stb_bits(r.track(P, 2), before))
+        self.assertEqual(r._transient, [])
+        off = self.ring(_stb_fac(cav=False), rf="off")
+        with self.assertRaises(ValueError):
+            off.track_accum(P, 1, schedule=[("RF_VOLT", None, [1.0])])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

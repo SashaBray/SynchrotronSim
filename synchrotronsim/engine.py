@@ -20,6 +20,8 @@
     track_tbt(states, n_turns, limit, turn0) → (n, n_turns+1, 6)
     track_elements(states, turn0)     → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
     track_bpm(states, n_turns, rows, turn0) → (n, n_turns, |rows|, 6): пооборотные состояния в строках (BPM)
+    track_accum(states, n_turns, rows, what, every, limit, turn0, ref, tbt_rows, schedule) → dict: кусок с накоплением
+                                      средних (± σ, xy) по строкам и оборотам в ядре + расписание параметров по оборотам
     set_kickers(kickers)              — импульсные кикеры опыта (по абсолютному времени; turn0 — номер оборота)
     track_loss(states, n_turns, limit, turn0) → dict: финал, живые, оборот/элемент/место/координаты потери
     set_apertures(a)                  — камеры элементов (n, 5); apertures="db" — из apertures.csv
@@ -332,6 +334,33 @@ class ExtRing:
         u, inv = bpm_rows(rows, self.n_mag)
         out = self._r.track_bpm(self._states(states), int(n_turns), u.tolist(), int(turn0))
         return out[:, :, inv, :] if len(u) != len(inv) or np.any(inv != np.arange(len(inv))) else out
+
+    def track_accum(self, states, n_turns, rows="all", what="mean", every=1, limit=None, turn0=0, ref="auto",
+                    tbt_rows=None, schedule=None):
+        """Кусок с накоплением средних по строкам и оборотам в ядре и расписанием параметров по оборотам — как
+        ring_cpp.CppRing.track_accum (тот же разбор, ring_cpp.accum_result), строки в рамке элементов (без поворота
+        в опорную). После куска с расписанием ВЧ кольца (rf) — значения последнего оборота."""
+        from ring_cpp import (ACCUM_WHAT, SCHED_RF, SCHED_CAV, accum_rows, accum_ref, schedule_flat, schedule_last,
+                              accum_result)
+        if what not in ACCUM_WHAT:
+            raise ValueError(f"track_accum: what — {', '.join(ACCUM_WHAT)}, не {what!r}")
+        u, inv = accum_rows(rows, self.n_mag, self.kinds)
+        tu, tinv = accum_rows(tbt_rows, self.n_mag, self.kinds) if tbt_rows is not None else (np.zeros(0, int),) * 2
+        mode, ref_arr = accum_ref(ref, self.n_mag)
+        names, js, ids, lens, vals = sch = schedule_flat(schedule, self.n_mag)
+        if any(nm in SCHED_RF + SCHED_CAV for nm in names) and not self.rf:
+            raise ValueError("track_accum: расписание ВЧ — кольцо построено без ВЧ (rf=None)")
+        f = lambda v: np.ascontiguousarray(np.asarray(v, float).ravel())
+        loss, sums, ref_all, tbt = self._r.track_accum(
+            self._states(states), int(n_turns), [int(v) for v in u], [int(v) for v in tu], ACCUM_WHAT[what],
+            int(every), float(limit) if limit else 0.0, int(turn0), mode, f(ref_arr), np.zeros(0), list(names),
+            [int(v) for v in js], list(ids), [int(v) for v in lens], f(vals))
+        if names and int(n_turns) > 0:
+            kw = {("volt_mv" if nm == "RF_VOLT" else "phase_deg"): v
+                  for nm, _, _, v in schedule_last(sch, int(n_turns)) if nm in SCHED_RF}
+            if kw:
+                self.rf = {**self.rf, **kw}
+        return accum_result(loss, sums, ref_all, tbt, u, inv, tu, tinv, self.s_in, self.s_out, self.circumference)
 
     def track_pieces(self, states):
         return self._r.track_pieces(self._states(states))

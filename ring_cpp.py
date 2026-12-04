@@ -21,6 +21,9 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
     apply_perturb(kicks, …, dk3s)     → транзитные возмущения на том же сервере (RESET + набор)
     set_rf(volt_mv=…, freq_hz=…)      → параметры ВЧ на лету (частота ВЧ — актуатор энергии), переживает RESET
     set_rf_mod(phase, amp)            → модуляция фазы (град) и амплитуды ВЧ по абсолютному времени (waveforms.Wave)
+    track_accum(states, n_turns, rows, what, every, limit, turn0, ref, tbt_rows, schedule)
+                                      → кусок с накоплением средних (± σ, xy) по строкам и оборотам в ядре и
+                                        расписанием параметров по оборотам (см. ниже «НАКОПЛЕНИЕ»)
     junction(states, A, B)            → стык двух произвольных плоскостей (проверка матриц стыков)
 
 rf = dict(volt_mv, harmonic, phase_deg[, freq_hz][, harm_n, harm_volt_mv, harm_phase_deg][, ideal_delta]) — ideal_delta —
@@ -45,6 +48,16 @@ radiation = off | mean | quantum — режим излучения вместо 
 
 Возмущения двух сортов: «базовые» (with_*/perturbed — часть кольца, переживают RESET, копии их наследуют) и
 транзитные (apply_perturb — заменяются его следующим вызовом). Описание магнитов mags/plane всегда по обоим.
+
+НАКОПЛЕНИЕ (track_accum; docs/SIMULATOR_ARCHITECTURE.md п. 4–5): кусок n_turns оборотов как track_loss (потери, камеры,
+ВЧ, излучение, кикеры) — ядро копит на строках rows ("all" — все строки track_elements, "monitors" — датчики, список)
+по живым частицам и оборотам суммы N, Σx, Σy (± Σx², Σy², Σxy — what="sigma"/"xy") относительно опорной точки строки
+(ref="auto" — центр пучка, проведённый первым оборотом; массив (n_mag+1, 2|6) — свой, например track_elements
+замкнутой орбиты; None — ноль), каждый every-й оборот ((turn0 + k) mod every = 0). tbt_rows — центры по оборотам.
+schedule=[(канал, цель, значения по оборотам)] — расписание на кусок: DK/DKV/DSK/DK2/DK3 j — приращения к значению
+на начало куска, KICK/VKICK j — угол, RF_VOLT/RF_PHASE (цель None) — V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои
+V/φ резонатора; на обороте k — значение min(k, len−1). После куска кольцо — в состоянии последнего оборота (транзитные
+команды/ВЧ/резонаторы записаны, как если бы их поставили командами). Бит в бит при любом числе потоков, ext ≡ pipe.
 
 Протокол сервера — в шапке src/matrix_ring_serve.h.
 
@@ -217,6 +230,119 @@ def parse_describe(flat, n):
     if flat.size == n * width + 48:                     # конец оборота (у кольца = плоскость, у линии — финиш)
         out["finish_fr_in"] = flat[n * width + 24:n * width + 36].reshape(4, 3)
         out["finish_fr_out"] = flat[n * width + 36:].reshape(4, 3)
+    return out
+
+
+# ---- накопление по строкам и расписание параметров по оборотам (track_accum, команда ядра ACCUM) ----------------
+ACCUM_WHAT = {"mean": 1, "sigma": 2, "xy": 3}                  # что копить: N, Σx, Σy | + Σx², Σy² | + Σxy
+ACCUM_WIDTH = {1: 3, 2: 5, 3: 6}
+SCHED_ADDITIVE = ("DK", "DKV", "DSK", "DK2", "DK3")             # приращения к значению на начало куска
+SCHED_SET = ("KICK", "VKICK")                                   # угол корректора — задать
+SCHED_RF = ("RF_VOLT", "RF_PHASE")                              # общие V (МВ), φ (°) ВЧ — задать
+SCHED_CAV = ("CAV_VOLT", "CAV_PHASE")                           # свои V, φ резонатора id — задать
+SCHED_CHANNELS = SCHED_ADDITIVE + SCHED_SET + SCHED_RF + SCHED_CAV
+
+
+def accum_rows(rows, n_mag, kinds):
+    """Строки накопления → (уникальные возрастающие, обратный индекс): "all" — все строки track_elements (выходы
+    элементов и плоскость n_mag), "monitors" — датчики (kind monitor), список — свои (повторы и порядок — как у
+    track_bpm)."""
+    from synchrotronsim.modes import bpm_rows
+    if isinstance(rows, str):
+        if rows == "all":
+            rows = np.arange(int(n_mag) + 1)
+        elif rows == "monitors":
+            rows = np.array([j for j, k in enumerate(kinds) if k == "monitor"], int)
+        else:
+            raise ValueError(f"track_accum: строки — 'all', 'monitors' или список, не {rows!r}")
+    return bpm_rows(rows, n_mag)
+
+
+def accum_ref(ref, n_mag):
+    """Опорная точка строк → (режим ядра, массив (n_mag+1)·2): "auto" — центр пучка первым оборотом (1), None — ноль
+    (0), массив (n_mag+1, 2) или (n_mag+1, 6) (x, y — столбцы 0, 2: выход track_elements) — свой (2)."""
+    if isinstance(ref, str):
+        if ref != "auto":
+            raise ValueError(f"track_accum: ref — 'auto', None или массив, не {ref!r}")
+        return 1, np.zeros(0)
+    if ref is None:
+        return 0, np.zeros(0)
+    a = np.asarray(ref, float)
+    if a.ndim != 2 or a.shape[0] != int(n_mag) + 1 or a.shape[1] not in (2, 6):
+        raise ValueError(f"track_accum: ref — ({int(n_mag) + 1}, 2) или ({int(n_mag) + 1}, 6), а не {a.shape}")
+    a = a[:, [0, 2]] if a.shape[1] == 6 else a
+    if not np.all(np.isfinite(a)):
+        raise ValueError("track_accum: опорная точка — не конечные числа")
+    return 2, np.ascontiguousarray(a, float).ravel()
+
+
+def schedule_flat(schedule, n_mag):
+    """Расписание [(канал, цель, значения по оборотам)] → (имена, j, id, длины, значения подряд) для ядра. Цель: номер
+    элемента у DK…VKICK, None у RF_*, id резонатора у CAV_*. Значения — 1D, ≥ 1, конечные; на обороте k куска —
+    значение min(k, len−1)."""
+    names, js, ids, lens, vals = [], [], [], [], []
+    for row in schedule or ():
+        if len(row) != 3:
+            raise ValueError("schedule: строка — (канал, цель, значения по оборотам)")
+        ch, tgt, v = row
+        ch = str(ch).upper()
+        if ch not in SCHED_CHANNELS:
+            raise ValueError(f"schedule: канал {ch} неизвестен (допустимы {', '.join(SCHED_CHANNELS)})")
+        v = np.ascontiguousarray(np.asarray(v, float).ravel())
+        if v.size < 1 or not np.all(np.isfinite(v)):
+            raise ValueError(f"schedule: {ch} {tgt} — значения по оборотам (≥ 1 конечное число)")
+        j, cid = -1, "-"
+        if ch in SCHED_RF:
+            if tgt is not None:
+                raise ValueError(f"schedule: {ch} — цель None (общий ВЧ)")
+        elif ch in SCHED_CAV:
+            cid = str(tgt)
+            if not cid or any(c.isspace() for c in cid):
+                raise ValueError(f"schedule: {ch} — id резонатора без пробелов, а не {tgt!r}")
+        else:
+            j = int(tgt)
+            if not 0 <= j < int(n_mag):
+                raise ValueError(f"schedule: {ch} — нет элемента #{j} (элементов {int(n_mag)})")
+        names.append(ch); js.append(j); ids.append(cid); lens.append(int(v.size)); vals.append(v)
+    return names, js, ids, lens, (np.concatenate(vals) if vals else np.zeros(0))
+
+
+def schedule_last(sch, n_turns):
+    """Значения расписания на последнем обороте куска: [(канал, j, id, значение)] в порядке строк."""
+    names, js, ids, lens, vals = sch
+    out, off = [], 0
+    for nm, j, cid, L in zip(names, js, ids, lens):
+        out.append((nm, j, cid, float(vals[off + min(int(n_turns) - 1, L - 1)])))
+        off += L
+    return out
+
+
+def accum_result(loss, sums, ref_all, tbt, u, inv, tu, tinv, s_in, s_out, circumference):
+    """Ответ ядра ACCUM → dict: final (n, 6), alive, loss (как track_loss), rows (строки в порядке запроса), n —
+    живых·оборотов на строке, sums (|rows|, W) — N, Σdx, Σdy[, Σdx², Σdy²[, Σdx·dy]] (dx = x − ref), ref (|rows|, 2),
+    mean (|rows|, 2) — средние x, y; при what ≥ sigma — var, std (|rows|, 2); при xy — cov_xy (|rows|,);
+    ref_all (n_mag+1, 2); tbt — dict(rows, n (оборот, строка), mean (оборот, строка, 2)) или None. Нет живых — NaN."""
+    from synchrotronsim.apertures import losses
+    L = losses(loss, s_in, s_out, circumference)
+    ref_all = np.asarray(ref_all, float)
+    S = np.asarray(sums, float)[inv]
+    rows = np.asarray(u, int)[inv]
+    ref = ref_all[rows]
+    N = S[:, 0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = S[:, 1:3] / N[:, None]
+        out = dict(final=L["final"], alive=L["alive"], loss=L, rows=rows, n=N, sums=S, ref=ref, mean=ref + m,
+                   ref_all=ref_all, tbt=None)
+        if S.shape[1] >= 5:
+            var = S[:, 3:5] / N[:, None] - m * m
+            out["var"] = var
+            out["std"] = np.sqrt(np.clip(var, 0.0, None))                # отрицательное — только округление
+        if S.shape[1] >= 6:
+            out["cov_xy"] = S[:, 5] / N - m[:, 0] * m[:, 1]
+        if len(tu):
+            T = np.asarray(tbt, float)[:, tinv, :]
+            tr = np.asarray(tu, int)[tinv]
+            out["tbt"] = dict(rows=tr, n=T[..., 0], mean=ref_all[tr][None, :, :] + T[..., 1:] / T[..., :1])
     return out
 
 
@@ -413,6 +539,27 @@ class _PipeBackend:
         pay = np.concatenate([np.asarray(rows, float), np.ascontiguousarray(a, float).ravel()])
         return self._doubles(f"BPMMOM {len(a)} {_i32(n_turns, 'n_turns')} {k} {_i32(turn0, 'turn0')}", pay).reshape(int(n_turns), k, 28)
 
+    def track_accum(self, a, n_turns, rows, tbt_rows, what, every, lim, turn0, ref_mode, ref, rot, sch):
+        """Команда ACCUM (шапка src/matrix_ring_serve.h): строки расписания текстом, остальное двоично; ответ —
+        (потери (n, 11), суммы (|rows|, W), опорная точка (n_mag+1, 2), TbT (turns, |tbt|, 3))."""
+        names, js, ids, lens, vals = sch
+        n, k, nt, nr = len(a), len(rows), len(tbt_rows), self.n_mag + 1
+        T = max(int(n_turns), 0)
+        line = (f"ACCUM {n} {_i32(n_turns, 'n_turns')} {k} {nt} {int(what)} {_i32(every, 'every')} {float(lim)!r} "
+                f"{_i32(turn0, 'turn0')} {int(ref_mode)} {len(rot)} {len(names)}")
+        if names:
+            line += "\n" + "\n".join(f"{nm} {int(j)} {cid} {int(L)}" for nm, j, cid, L in zip(names, js, ids, lens))
+        pay = np.concatenate([np.asarray(rows, float), np.asarray(tbt_rows, float), np.asarray(rot, float),
+                              np.asarray(ref, float) if int(ref_mode) == 2 else np.zeros(0),
+                              np.asarray(vals, float), np.ascontiguousarray(a, float).ravel()])
+        flat = self._doubles(line, pay if pay.size else None)
+        W = ACCUM_WIDTH[int(what)]
+        c = np.cumsum([0, n * 11, k * W, nr * 2, T * nt * 3])
+        if flat.size != c[-1]:
+            raise RuntimeError("ACCUM: раскладка ответа ядра и Python разошлась")
+        return (flat[c[0]:c[1]].reshape(n, 11), flat[c[1]:c[2]].reshape(k, W), flat[c[2]:c[3]].reshape(nr, 2),
+                flat[c[3]:c[4]].reshape(T, nt, 3))
+
     def apertures(self, arr):
         a = np.ascontiguousarray(arr, dtype="<f8").reshape(-1, 5)
         self._text_payload(f"APERTURES {len(a)}", a)
@@ -578,6 +725,13 @@ class _ExtBackend:
 
     def track_bpm_moments(self, a, n_turns, rows, turn0=0):
         return self.x._r.track_bpm_moments(a, int(n_turns), [int(v) for v in rows], int(turn0))
+
+    def track_accum(self, a, n_turns, rows, tbt_rows, what, every, lim, turn0, ref_mode, ref, rot, sch):
+        names, js, ids, lens, vals = sch
+        f = lambda v: np.ascontiguousarray(np.asarray(v, float).ravel())
+        return self.x._r.track_accum(a, int(n_turns), [int(v) for v in rows], [int(v) for v in tbt_rows], int(what),
+                                     int(every), float(lim), int(turn0), int(ref_mode), f(ref), f(rot), list(names),
+                                     [int(v) for v in js], list(ids), [int(v) for v in lens], f(vals))
 
     def track_pieces(self, a):
         return self.x.track_pieces(a)
@@ -1212,6 +1366,78 @@ class CppRing:
                     cov[:, r_i] = Q @ cov[:, r_i] @ Q.T
         return {"n": out[..., 0], "mean": mean, "cov": cov}
 
+    def track_accum(self, states, n_turns, rows="all", what="mean", every=1, limit=None, turn0=0, ref="auto",
+                    tbt_rows=None, schedule=None):
+        """Кусок n_turns оборотов с накоплением в ядре (docs/SIMULATOR_ARCHITECTURE.md п. 4–5; шапка модуля
+        «НАКОПЛЕНИЕ»). Трек — как track_loss (камеры, порог limit у плоскости, ВЧ, излучение, кикеры, turn0 — номер
+        оборота часов); финал ≡ track_loss бит в бит при той же истории запросов. По ходу на строках rows ("all" —
+        все строки track_elements: выход элемента j и плоскость n_mag; "monitors"; список) копятся по ЖИВЫМ частицам
+        и оборотам с (turn0 + k) mod every = 0 суммы N, Σdx, Σdy (what="mean"), + Σdx², Σdy² ("sigma"), + Σdx·dy
+        ("xy"); dx = x − x_ref строки, ref — "auto" (центр пучка, проведённый первым оборотом куска без ISR), None
+        (ноль) или массив (n_mag+1, 2|6) (например track_elements замкнутой орбиты). Строки — в опорной рамке (как
+        track_elements). tbt_rows — центры на этих строках по оборотам (каждый оборот). schedule — расписание на
+        кусок [(канал, цель, значения по оборотам)]: DK/DKV/DSK/DK2/DK3 j — приращения к значению на начало куска,
+        KICK/VKICK j — угол, RF_VOLT/RF_PHASE None — V (МВ)/φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои V/φ резонатора;
+        на обороте k куска — значение min(k, len−1). После куска кольцо — в состоянии последнего оборота: значения
+        записаны транзитными командами / ВЧ / резонаторами (RESET-повтор, копии и описание это видят).
+        Возврат — dict (ring_cpp.accum_result): final, alive, loss, rows, n, sums, ref, mean[, var, std][, cov_xy],
+        ref_all, tbt. Память — O(строк); бит в бит при любом числе потоков; ext ≡ pipe."""
+        if what not in ACCUM_WHAT:
+            raise ValueError(f"track_accum: what — {', '.join(ACCUM_WHAT)}, не {what!r}")
+        if int(every) < 1:
+            raise ValueError("track_accum: every ≥ 1")
+        u, inv = accum_rows(rows, self.n_mag, self.kinds)
+        tu, tinv = accum_rows(tbt_rows, self.n_mag, self.kinds) if tbt_rows is not None else (np.zeros(0, int),) * 2
+        mode, ref_arr = accum_ref(ref, self.n_mag)
+        sch = schedule_flat(schedule, self.n_mag)
+        if any(nm in SCHED_RF + SCHED_CAV for nm in sch[0]) and not self.rf:
+            raise ValueError("track_accum: расписание ВЧ — кольцо построено без ВЧ (rf=None)")
+        rot = np.zeros(0)
+        if np.any(self.row_tilt) or self.end_tilt:              # строки — в опорной рамке (проектный крен снят)
+            psi = np.append(np.asarray(self.row_tilt, float), float(self.end_tilt))
+            rot = np.column_stack([np.cos(psi), np.sin(psi)]).ravel()
+        loss, sums, ref_all, tbt = self._be.track_accum(self._states(states), int(n_turns), u, tu, ACCUM_WHAT[what],
+                                                        int(every), float(limit) if limit else 0.0, int(turn0), mode,
+                                                        ref_arr, rot, sch)
+        if sch[0] and int(n_turns) > 0:
+            self._schedule_done(sch, int(n_turns))
+        e = self.end_tilt
+        if e:                                               # финал на финише линии — в опорной рамке, как track
+            loss = np.array(loss, float, copy=True)
+            loss[:, :6] = self._rot_xy(loss[:, :6], math.cos(e), math.sin(e))
+        return accum_result(loss, sums, ref_all, tbt, u, inv, tu, tinv, self.s_in, self.s_out, self.circumference)
+
+    def _schedule_done(self, sch, n_turns):
+        """Ядро после куска с расписанием — в состоянии последнего оборота: то же — в описание кольца, как если бы
+        значения поставили командами (приращения DK… ≠ 0 и углы KICK/VKICK — транзитными, ВЧ — в rf, резонаторы —
+        в свои параметры)."""
+        new, rf_kw, cav = [], {}, {}
+        for nm, j, cid, v in schedule_last(sch, n_turns):
+            if nm in SCHED_ADDITIVE:
+                if v != 0.0:
+                    new.append((nm, int(j), v))
+            elif nm in SCHED_SET:
+                new.append((nm, int(j), v))
+            elif nm == "RF_VOLT":
+                rf_kw["volt_mv"] = v
+            elif nm == "RF_PHASE":
+                rf_kw["phase_deg"] = v
+            else:
+                cav.setdefault(cid, {})[0 if nm == "CAV_VOLT" else 1] = v
+        if new:
+            self._record_transient(new)
+        if rf_kw:
+            self.rf = {**self.rf, **rf_kw}
+        if cav:
+            over = dict(getattr(self, "_cav_over", {}))
+            mc_ = {c.cavity_id: c for c in self.machine.cavities}
+            for cid, d in cav.items():
+                m = mc_.get(cid)
+                old = over.get(cid, (m.volt_mv, m.phase_deg, m.harmonic) if m is not None else (None, None, None))
+                over[cid] = (d.get(0, old[0]), d.get(1, old[1]), old[2])
+            self._cav_over = over
+        self._py = None
+
     def track_pieces(self, states):
         return self._be.track_pieces(self._states(states))
 
@@ -1462,6 +1688,12 @@ class CppRing:
             return
         self._py = None
         self._replay(new)
+        self._record_transient(new)
+
+    def _record_transient(self, new):
+        """Дописать в транзитные команды, которые ядро уже исполнило (команды, расписание track_accum); длинный хвост
+        сворачивается: аддитивные — суммой на (команда, j), «задающие» — последним."""
+        self._py = None
         tr = list(self._transient) + list(new)
         if len(tr) > 4096:
             add, last = {}, {}
