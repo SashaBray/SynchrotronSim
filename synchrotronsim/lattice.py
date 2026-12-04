@@ -125,6 +125,66 @@ class Element:
 
 
 # ---------------------------------------------------------------------------------------------- фабрики
+class Cell:
+    """Шаблон супериода (ячейки): имя + элементы. В решётке каждое вхождение шаблона — именованный супериод, и
+    элементы получают адреса «<супериод>.<тип>» (повтор типа внутри — «.<k>», с 1): SP05.QF1A, SP05.BPM.3.
+    Имена вхождений — при сборке решётки, по порядку вдоль кольца: шаблон, встреченный несколько раз, — имя+номер
+    (SP01…SP38, сквозь все суммы), встреченный один раз — имя без номера (INJ1); cell.named("SP_KICK") — явное
+    имя одного вхождения. Запись как у списков: 19 * sp + sp_inj + [DR_01] + 19 * sp. Элементы внутри — общие объекты
+    (как у списка): QF1A.k1 меняет все вхождения; отдельный экземпляр — ручкой по адресу в кольце."""
+
+    def __init__(self, name: str, elements: Iterable[Element]):
+        self.name = str(name).strip()
+        if not self.name or not re.fullmatch(r"[A-Za-z_][\w\-]*", self.name):
+            raise ValueError(f"имя ячейки {name!r}: буквы, цифры, _ и -, с буквы")
+        self.elements = list(elements)
+        for e in self.elements:
+            if not isinstance(e, Element):
+                raise TypeError(f"ячейка {self.name}: элементы — Element, не {type(e).__name__} (вложенные ячейки "
+                                f"пока не поддержаны)")
+        self.fixed: Optional[str] = None
+
+    def named(self, name: str) -> "Cell":
+        """Это же вхождение с явным именем (те же элементы)."""
+        c = Cell(self.name, self.elements)
+        c.fixed = Cell(name, []).name
+        return c
+
+    def __iter__(self):
+        return iter(self.elements)
+
+    def __len__(self):
+        return len(self.elements)
+
+    def __mul__(self, n):
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            return NotImplemented
+        return [self] * n
+
+    __rmul__ = __mul__
+
+    def __add__(self, other):
+        if isinstance(other, (list, tuple)):
+            return [self] + list(other)
+        if isinstance(other, (Cell, Element)):
+            return [self, other]
+        return NotImplemented
+
+    def __radd__(self, other):
+        if isinstance(other, (list, tuple)):
+            return list(other) + [self]
+        if isinstance(other, Element):
+            return [other, self]
+        return NotImplemented
+
+    @property
+    def length(self) -> float:
+        return float(sum(e.L for e in self.elements))
+
+    def __repr__(self):
+        return f"Cell({self.name!r}, {len(self.elements)} элементов, L = {self.length:.6f} м)"
+
+
 def Drift(L: float, name: str = "D") -> Element:
     return Element(name, "drift", L)
 
@@ -859,18 +919,106 @@ class Lattice:
             self.set_aperture("*", *aperture)
         self.line = line                     # None — по геометрии; True — открытая линия (порталы); False — кольцо
         self.elements: List[Element] = []
+        # вхождения ячеек (lt.Cell): [шаблон, явное имя | None, индекс первого, индекс последнего элемента]
+        self._cells: List[list] = []
         self.energy_mev = float(energy_mev)
         self.rf = rf
         self.superperiods = int(superperiods)
         self.report = dict(report or {})
         self.extend(elements)
 
-    def add(self, *elements: Element) -> "Lattice":
+    def add(self, *elements) -> "Lattice":
+        """Элементы и ячейки (lt.Cell — именованный супериод) в конец решётки."""
         for e in elements:
+            if isinstance(e, Cell):
+                if e.elements:
+                    a = len(self.elements)
+                    self.elements.extend(e.elements)
+                    self._cells.append([e.name, e.fixed, a, len(self.elements) - 1])
+                continue
             if not isinstance(e, Element):
-                raise TypeError(f"элемент решётки — Element, не {type(e).__name__}")
+                raise TypeError(f"элемент решётки — Element или Cell, не {type(e).__name__}")
             self.elements.append(e)
         return self
+
+    # ---- ячейки и адреса элементов
+    def cells(self) -> List[dict]:
+        """Супериоды решётки (вхождения lt.Cell) по порядку: {name, template, i_first, i_last}. Имена: шаблон,
+        встреченный несколько раз, — имя+номер (SP01…), один раз — имя; явные — cell.named(…)."""
+        from collections import Counter
+        cnt = Counter(t for t, fx, a, b in self._cells if fx is None)
+        seen = Counter()
+        out = []
+        for t, fx, a, b in self._cells:
+            if fx is not None:
+                nm = fx
+            elif cnt[t] == 1:
+                nm = t
+            else:
+                seen[t] += 1
+                nm = f"{t}{seen[t]:0{max(2, len(str(cnt[t])))}d}"
+            out.append(dict(name=nm, template=t, i_first=a, i_last=b))
+        names = [c["name"] for c in out]
+        dup = sorted({n for n in names if names.count(n) > 1})
+        if dup:
+            raise ValueError(f"ячейки с одинаковыми именами: {', '.join(dup)} (явное имя named() совпало с "
+                             f"автоматическим?)")
+        return out
+
+    def addresses(self) -> List[str]:
+        """Адрес каждого элемента: «<ячейка>.<тип>» (повтор типа в ячейке — «.<k>»); вне ячеек — «<тип>», а при
+        повторах в решётке — «<тип>[k]» (k-е вхождение вдоль кольца, с 1). Тип — e.dev (имя, если тип не задан)."""
+        from collections import Counter, defaultdict
+        n = len(self.elements)
+        cell_of = [None] * n
+        for c in self.cells():
+            for k in range(c["i_first"], c["i_last"] + 1):
+                cell_of[k] = c["name"]
+        per_cell = Counter((cell_of[k], self.elements[k].dev) for k in range(n) if cell_of[k] is not None)
+        total = Counter(e.dev for e in self.elements)
+        seen_cell, seen_all = defaultdict(int), defaultdict(int)
+        out = []
+        for k, e in enumerate(self.elements):
+            d = e.dev
+            seen_all[d] += 1
+            c = cell_of[k]
+            if c is not None:
+                seen_cell[(c, d)] += 1
+                out.append(f"{c}.{d}" if per_cell[(c, d)] == 1 else f"{c}.{d}.{seen_cell[(c, d)]}")
+            else:
+                out.append(d if total[d] == 1 else f"{d}[{seen_all[d]}]")
+        return out
+
+    def address(self, k: int) -> str:
+        """Адрес элемента номер k (индекс в self.elements)."""
+        return self.addresses()[int(k)]
+
+    def find(self, addr: str) -> List[int]:
+        """Индексы элементов по адресу: «SP05.QF1A», «SP05.BPM.3» — точный адрес; «SP05» — вся ячейка; «QF1A» —
+        все элементы типа; «QF1A[12]» — 12-й элемент типа вдоль кольца; шаблоны fnmatch по адресам и типам
+        («SP*.QF1A», «QF*»). Нет ни одного — ValueError."""
+        import fnmatch
+        s = str(addr).strip()
+        A = self.addresses()
+        if s in A:
+            return [A.index(s)]
+        cells = {c["name"]: c for c in self.cells()}
+        if s in cells:
+            return list(range(cells[s]["i_first"], cells[s]["i_last"] + 1))
+        m = re.fullmatch(r"(.+?)\[(\d+)\]", s)
+        if m:
+            ks = [k for k, e in enumerate(self.elements) if e.dev == m.group(1) or e.name == m.group(1)]
+            j = int(m.group(2))
+            if not 1 <= j <= len(ks):
+                raise ValueError(f"адрес {s!r}: {m.group(1)} встречается {len(ks)} раз")
+            return [ks[j - 1]]
+        ks = [k for k, e in enumerate(self.elements) if e.dev == s or e.name == s]
+        if not ks and any(ch in s for ch in "*?"):
+            ks = [k for k, a in enumerate(A) if fnmatch.fnmatchcase(a, s)
+                  or fnmatch.fnmatchcase(self.elements[k].dev, s)]
+        if not ks:
+            raise ValueError(f"адрес {s!r}: элементов нет (SP05.QF1A, SP05.BPM.3, SP05, QF1A, QF1A[12], SP*.QF1A)")
+        return ks
 
     @property
     def particle(self):
@@ -883,7 +1031,10 @@ class Lattice:
         from .model import particle_canon
         self._particle = particle_canon(p)
 
-    def extend(self, elements: Iterable[Element]) -> "Lattice":
+    def extend(self, elements) -> "Lattice":
+        """Последовательность элементов и ячеек; одна ячейка (lt.Cell) — как одно вхождение."""
+        if isinstance(elements, Cell):
+            return self.add(elements)
         return self.add(*list(elements))
 
     def undulator(self, period, n_periods, B0=None, K=None, name="", **kw) -> "Lattice":
@@ -1206,6 +1357,9 @@ class Lattice:
             out["element_params"] = {"header": ["lattice_id", "instance_id", "key", "value"], "rows": prm_rows}
         groups = self._groups(iid_of, geo, lid)
         grows = [g["row"] for g in groups] + self._girder_rows(iid_of, geo, lid)
+        if self._cells:                                    # супериоды (lt.Cell) — группы вида cell: адреса SP05.QF1A
+            grows += self._girder_rows(iid_of, geo, lid, kind="cell", chains=[
+                (c["name"], list(range(c["i_first"], c["i_last"] + 1))) for c in self.cells()])
         if grows:
             out["element_groups"] = {"header": ["group_id", "lattice_id", "kind", "pivot_x", "pivot_y", "pivot_z", "yaw",
                                                 "pitch", "roll", "instance_ids"],
@@ -1290,12 +1444,13 @@ class Lattice:
             out.append(dict(gid=gid, name=gname, row=row, pivot=piv, axis=ax, uhat=uh, vhat=vh))
         return out
 
-    def _girder_rows(self, iid_of, geo, lid):
-        """Строки element_groups опор (вид girder): опорная точка — середина от входа первого до выхода последнего
-        элемента, рамка — по хорде (как у групп ондуляторов); члены — строки решётки (все обмотки)."""
+    def _girder_rows(self, iid_of, geo, lid, chains=None, kind="girder"):
+        """Строки element_groups опор (вид girder; chains/kind — те же строки для ячеек, вид cell): опорная точка —
+        середина от входа первого до выхода последнего элемента, рамка — по хорде (как у групп ондуляторов); члены —
+        строки решётки (все обмотки)."""
         import numpy as np
         rows = []
-        for gname, ks in self.girders:
+        for gname, ks in (self.girders if chains is None else chains):
             ks = [k for k in ks if k in iid_of]
             if not ks:
                 continue
@@ -1318,7 +1473,7 @@ class Lattice:
                 ax, uh, _ = _orthonormal(d, np.asarray(g0.uhat, float))
             yaw_g, pitch_g, roll_g = pose_angles(ax, uh)
             ids = list(dict.fromkeys(str(iid_of[k]) for k in ks))     # склеенные элементы — одна строка
-            rows.append([gname, lid, "girder", *(repr(float(c)) for c in piv), repr(yaw_g), repr(pitch_g),
+            rows.append([gname, lid, kind, *(repr(float(c)) for c in piv), repr(yaw_g), repr(pitch_g),
                          repr(roll_g), "|".join(ids)])
         return rows
 
@@ -1349,8 +1504,16 @@ class Lattice:
             src_s = str(sc.source).strip()
             m_k = re.fullmatch(r"(.+?)\[(\d+)\]", src_s)
             nm, kth = (m_k.group(1).strip(), int(m_k.group(2))) if m_k else (src_s, 1)
-            ks = [k for k, e in enumerate(self.elements) if k in iid_of and e.kind == "dipole" and e.angle
-                  and (e.name == nm or (not m_k and str(iid_of[k]) == nm))]
+            if "." in src_s and not m_k:                   # адрес в ячейке: SP05.SBM
+                try:
+                    hit = set(self.find(src_s))
+                except ValueError:
+                    hit = set()
+                ks = [k for k in sorted(hit) if k in iid_of and self.elements[k].kind == "dipole"
+                      and self.elements[k].angle]
+            else:
+                ks = [k for k, e in enumerate(self.elements) if k in iid_of and e.kind == "dipole" and e.angle
+                      and (e.name == nm or (not m_k and str(iid_of[k]) == nm))]
             if not ks:
                 raise ValueError(f"экран {sc.name}: нет изгиба {sc.source!r} (ИМЯ, ИМЯ[k] или instance_id)")
             if not 1 <= kth <= len(ks):
@@ -1637,6 +1800,11 @@ class Lattice:
         out.screens = list(self.screens)
         out.aperture_rules = dict(self.aperture_rules)
         out.girders = [(g, [old_to_new[i] for i in ks if i in old_to_new]) for g, ks in self.girders]
+        out._cells = []                                    # ячейки: границы по уцелевшим элементам (дрейфы
+        for (t, fx, a, b), c in zip(self._cells, self.cells() if self._cells else []):   # промежутка под
+            kept = [old_to_new[i] for i in range(a, b + 1) if i in old_to_new]            # устройством уходят из
+            if kept:                                                                     # ячейки); имя — прежнее
+                out._cells.append([t, c["name"], kept[0], kept[-1]])
         # номер вдоль кольца: порядок вставленных устройств по положению
         pos = {}
         for kk, e in enumerate(new):
@@ -2014,8 +2182,11 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             elif gk == "undulator" and ks:                 # ондулятор — group у его полюсов (und_NN, как прежде)
                 for k in ks:
                     out[k].group = str(g.group_id)
+            elif gk == "cell" and ks:                      # супериод (lt.Cell): от первого до последнего магнита
+                lat._cells.append([str(g.group_id), str(g.group_id), ks[0], ks[-1]])
             else:
                 lat.report[f"группа {g.group_id} вида {gk} — не переносится"] = 1
+        lat._cells.sort(key=lambda c: c[2])
         iid_new, cnt = {}, 0                               # индекс в out → instance_id, который даст tables()
         for k, e in enumerate(out):
             if e.kind not in NOT_MAGNETS:

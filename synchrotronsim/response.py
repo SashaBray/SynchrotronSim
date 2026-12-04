@@ -220,9 +220,42 @@ class Index:
         self._by_name = None
         self._inst = None
 
+    def _cell_names(self):
+        """Имена по супериодам машины (element_groups вида cell — lt.Cell конструктора): «<ячейка>.<тип>», повтор
+        типа в ячейке — «.<k>»; вне ячеек — «<тип>» или «<тип>[k]» (k-й вдоль кольца) — как Lattice.addresses.
+        None — ячеек нет."""
+        from collections import Counter, defaultdict
+        M = getattr(self.ring, "machine", None)
+        cells = [g for g in (getattr(M, "groups", ()) or ()) if str(getattr(g, "kind", "")) == "cell"]
+        if not cells:
+            return None
+        cell_of = {}
+        for g in cells:
+            for j in self.group(g.group_id):
+                cell_of[j] = str(g.group_id)
+        per_cell = Counter((cell_of[i], self.devs[i]) for i in range(self.n) if i in cell_of)
+        total = Counter(self.devs)
+        seen_c, seen_a = defaultdict(int), defaultdict(int)
+        out = []
+        for i in range(self.n):
+            d = self.devs[i]
+            seen_a[d] += 1
+            if i in cell_of:
+                c = cell_of[i]
+                seen_c[(c, d)] += 1
+                out.append(f"{c}.{d}" if per_cell[(c, d)] == 1 else f"{c}.{d}.{seen_c[(c, d)]}")
+            else:
+                out.append(d if total[d] == 1 else f"{d}[{seen_a[d]}]")
+        return out
+
     @property
     def names(self):
         if self._names is None:
+            cn = self._cell_names()
+            if cn is not None:
+                self._names = cn
+                self._by_name = {nm: i for i, nm in enumerate(cn)}
+                return self._names
             from collections import defaultdict
             per_s = float(self.ring.circumference) / max(1, self.n_sp)
             s_out = self.ring.s_out
@@ -314,6 +347,8 @@ class Index:
             idx = [self._by_name[s]]
         elif any(ch in s for ch in "*?["):
             idx = [j for j, d in enumerate(self.devs) if fnmatch.fnmatchcase(d, s)]
+            if not idx and "." in s:                       # шаблон по именам: SP*.QF1A
+                idx = [j for j, nm in enumerate(self.names) if fnmatch.fnmatchcase(nm, s)]
         else:
             idx = [j for j, d in enumerate(self.devs) if d == s]
         bad = [j for j in idx if not (0 <= j <= (self.n if rows else self.n - 1))]

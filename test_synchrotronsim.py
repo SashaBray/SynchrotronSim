@@ -15889,5 +15889,75 @@ class TestScreenManifest(unittest.TestCase):
             lat.add_screens([lt.Screen("D", "UA", dist_m=2.0)])               # повтор имени
 
 
+class TestLatticeCells(unittest.TestCase):
+    """lt.Cell — именованные супериоды: имена вхождений (SP01…, единственный — без номера, named()), адреса
+    SP05.QF1A / SP05.BPM.3 / QF1A[k], find; группы вида cell в машине → имена селекторов и ручек ядра; сохранение
+    при вставке ондуляторов, from_machine и документе .ssmachine."""
+
+    @staticmethod
+    def _cells():
+        from synchrotronsim import lattice as lt
+        b = lt.Bend("B", 1.5, 2 * math.pi / 16)
+        body = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4), b, lt.Drift(0.5),
+                lt.Monitor("BPM"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4), b, lt.Drift(0.5), lt.Drift(1.5, "DS")]
+        return lt.Cell("SP", body), lt.Cell("ARC", body)
+
+    def test_names_and_addresses(self):
+        from synchrotronsim import lattice as lt
+        sp, arc = self._cells()
+        lat = lt.Lattice("r", 3 * sp + arc + [sp.named("SPX")] + 3 * sp, energy_mev=3000.0)
+        self.assertEqual([c["name"] for c in lat.cells()],
+                         ["SP01", "SP02", "SP03", "ARC", "SPX", "SP04", "SP05", "SP06"])
+        self.assertEqual(len(lat.elements), 8 * 12)
+        A = lat.addresses()
+        self.assertEqual(A[2], "SP01.QF"); self.assertEqual(A[1], "SP01.BPM.1"); self.assertEqual(A[6], "SP01.BPM.2")
+        self.assertEqual(lat.find("SP05.QF"), [lat.cells()[6]["i_first"] + 2])
+        self.assertEqual(len(lat.find("SP*.QF")), 7); self.assertEqual(len(lat.find("SP0?.QF")), 6)
+        self.assertEqual(len(lat.find("QF")), 8)
+        self.assertEqual(len(lat.find("ARC")), 12)
+        plain = lt.Lattice("p", 2 * list(sp), energy_mev=3000.0)                  # без ячеек — QF[k]
+        self.assertEqual(plain.addresses()[2], "QF[1]"); self.assertEqual(plain.find("QF[2]"), [14])
+        with self.assertRaises(ValueError):
+            lt.Lattice("d", 2 * sp + [sp.named("SP01")], energy_mev=3000.0).cells()   # имя совпало
+        with self.assertRaises(ValueError):
+            lat.find("SP99.QF")
+
+    def test_kernel_names_and_roundtrips(self):
+        import tempfile
+        from synchrotronsim import lattice as lt
+        from synchrotronsim.passport import ring_of
+        from synchrotronsim.response import Index
+        from synchrotronsim.documents import load_machine
+        import ring_matrix as rm
+        sp, _ = self._cells()
+        lat = lt.Lattice("r", 8 * sp, energy_mev=3000.0)
+        ring = ring_of(lat.machine())
+        idx = Index(ring)
+        j = idx.select("SP05.QF")[0]
+        self.assertEqual(len(j), 1); self.assertEqual(idx.names[j[0]], "SP05.QF")
+        self.assertEqual(len(idx.select("SP*.QF")[0]), 8)
+        nu0 = rm.twiss(ring)["nux"]
+        ring.knob("element.SP05.QF.k1").add(0.02)                            # одна линза — тюн сдвинулся
+        self.assertNotAlmostEqual(rm.twiss(ring)["nux"], nu0, places=6)
+        t = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        li = lat.with_undulators([dict(name="UA", type="CPMU18", straight="S02", offset="center", gap=5.0)], t)
+        self.assertEqual([c["name"] for c in li.cells()], [c["name"] for c in lat.cells()])
+        self.assertEqual(li.address(li.find("SP05.QF")[0]), "SP05.QF")
+        li.add_screens([lt.Screen("A", "SP03.B.2", dist_m=10.0, mode="bend"),
+                        lt.Screen("B", "B[6]", dist_m=10.0, mode="bend")])
+        rows = li.tables(900)["screens"]["rows"]
+        self.assertEqual(rows[0][2:], rows[1][2:])                          # адрес ≡ сквозной номер
+        back = lt.from_machine(li.machine())
+        self.assertEqual([c["name"] for c in back.cells()], [c["name"] for c in lat.cells()])
+        with tempfile.TemporaryDirectory() as d:
+            M2 = load_machine(li.save(os.path.join(d, "x.ssmachine")))
+        i2 = Index(ring_of(M2))
+        self.assertEqual(i2.names[i2.select("SP05.QF")[0][0]], "SP05.QF")
+
+    def tearDown(self):
+        from synchrotronsim import lattice as lt
+        lt.undulator_model(reset=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
