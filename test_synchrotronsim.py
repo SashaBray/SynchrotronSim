@@ -16809,5 +16809,305 @@ class TestFacilityPassport(_FacReset):
         self._check(f, g, exact=False)                                     # длины дрейфов через таблицы — 1e-13
 
 
+# ─── Неточности в системе зала и таблица геодезии ───
+import io                                                   # noqa: E402
+from synchrotronsim.facility import _global_to_local       # noqa: E402
+
+def _err_R(w):
+    """Матрица поворота на вектор w (ось w/|w|, угол |w|, правый винт) — Родригес, независимо от errors._rotate."""
+    w = np.asarray(w, float)
+    t = float(np.linalg.norm(w))
+    if t == 0.0:
+        return np.eye(3)
+    k = w / t
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + math.sin(t) * K + (1 - math.cos(t)) * K @ K
+
+
+def _err_desc(f, **kw):
+    """(кольцо, описание ядра) установки f без ВЧ."""
+    r = f.ring(nsl=8, rf=False, **kw)
+    return r, r.describe()
+
+
+def _err_mag_j(lat, M):
+    """{адрес: элемент ядра j} (первая обмотка) собранной решётки lat и её машины M."""
+    amap = lat.instance_addresses()
+    E = M.elements
+    out = {}
+    for j in range(len(E)):
+        out.setdefault(amap[str(M.instances.instance_id[E.members(j)][0])], j)
+    return out
+
+
+class TestErrorsGlobalFrame(_FacReset):
+    def test_validation_and_file(self):
+        with self.assertRaises(ValueError):                                 # смешивать в одной записи нельзя
+            lt.Errors({"quad": {"frame": "global", "dX": 1e-5, "dx": 1e-5}}, seed=1)
+        with self.assertRaises(ValueError):                                 # глобальные ключи без frame global
+            lt.Errors({"quad": {"dX": 1e-5}}, seed=1)
+        with self.assertRaises(ValueError):
+            lt.Errors({"quad": {"frame": "global", "dyaw": 1e-5}}, seed=1)
+        with self.assertRaises(ValueError):
+            lt.Errors({"quad": {"frame": "zal", "dX": 1e-5}}, seed=1)
+        with self.assertRaises(ValueError):
+            lt.Errors({"girder": {"frame": "global", "dx": 1e-5}}, seed=1)
+        with self.assertRaises(ValueError):                                 # СКО global — тоже нужно зерно
+            lt.Errors({"quad": {"frame": "global", "dX": 1e-5}})
+        lt.Errors({"SP01.QF": {"frame": "global", "dX": 1e-5, "exact": True}})   # точные — без зерна
+        # разные записи — можно; local по умолчанию и явный local — одно и то же (без ключа frame)
+        e = lt.Errors({"quad": {"frame": "global", "dX": 1e-5, "rZ": 1e-4, "field": 1e-3},
+                       "dipole": {"frame": "local", "dx": 1e-5}}, seed=3)
+        self.assertEqual(e.tolerances["dipole"], {"dx": 1e-5})
+        self.assertEqual(e.tolerances["quad"]["frame"], "global")
+        self.assertEqual(e._key(), lt.Errors({"quad": dict(e.tolerances["quad"]), "dipole": {"dx": 1e-5}}, seed=3)._key())
+        with tempfile.TemporaryDirectory() as d:
+            p = e.save(os.path.join(d, "e.json"), lattice=fac().build())
+            e2 = lt.Errors.load(p)
+        self.assertEqual(e2._key(), e._key())
+        self.assertEqual(e2.realize(fac().build()).pose.tolist(), e.realize(fac().build()).pose.tolist())
+
+    def test_conversion_formulas_small_angles(self):
+        """Перевод в рамку элемента: сдвиг — проекции; поворот — dyaw = ω·v, dpitch = ω·u, droll = ω·a (точно для
+        поворота вокруг одной оси рамки, в первом порядке — для любого)."""
+        import matrix_tracker as mt
+        rng = np.random.default_rng(5)
+        for _ in range(20):
+            yaw, pitch, roll = rng.uniform(-math.pi, math.pi), rng.uniform(-1.2, 1.2), rng.uniform(-math.pi, math.pi)
+            a, u, v = (np.asarray(x) for x in mt.frame(yaw, pitch, roll))
+            D, w = rng.normal(size=3) * 1e-4, rng.normal(size=3) * 1e-6
+            p = _global_to_local(list(D) + list(w), a, u, v)
+            np.testing.assert_allclose(p[:3], [D @ u, D @ v, D @ a], rtol=0, atol=1e-19)
+            np.testing.assert_allclose(p[3:], [w @ v, w @ u, w @ a], rtol=0, atol=1e-11)   # 2-й порядок ~|ω|²
+            for ax, k in ((v, 3), (u, 4), (a, 5)):                          # вокруг одной оси рамки — точно
+                q = _global_to_local([0, 0, 0] + list(0.3 * ax), a, u, v)
+                self.assertAlmostEqual(q[k], 0.3, places=13)
+                self.assertAlmostEqual(sum(abs(x) for i, x in enumerate(q) if i != k), 0.0, places=13)
+
+    def test_shift_and_rotation_planar_kernel_geometry(self):
+        """Плоское кольцо: каждому магниту свой глобальный сдвиг и поворот (точно) — ядро ставит центр ровно в
+        c0 + D, рамку — R(ω)·рамка0. rZ у элемента с осью под углом ψ ≡ dyaw; rX у элемента вдоль X ≡ droll."""
+        f0 = fac(undulators=None, cavities=None, screens=None)
+        lat = f0.build()
+        M = f0.machine()
+        J = _err_mag_j(lat, M)
+        rng = np.random.default_rng(11)
+        spec, want = {}, {}
+        for a in J:
+            if ".BPM" in a:
+                continue
+            D, w = rng.normal(size=3) * 3e-5, rng.normal(size=3) * 2e-4
+            spec[a] = {"frame": "global", "dX": D[0], "dY": D[1], "dZ": D[2], "rX": w[0], "rY": w[1], "rZ": w[2],
+                       "exact": True}
+            want[J[a]] = (D, w)
+        r0, d0 = _err_desc(f0)
+        r1, d1 = _err_desc(f0.replace(errors=lt.Errors(spec)))
+        self.addCleanup(r0.close); self.addCleanup(r1.close)
+        self.assertEqual(len(want), 32)                                   # 8 ячеек × (2 квадруполя + 2 изгиба)
+        for j, (D, w) in want.items():
+            np.testing.assert_allclose(d1["center"][j] - d0["center"][j], D, rtol=0, atol=2e-14)
+            R = _err_R(w)
+            for c in ("axis", "uhat", "vhat"):
+                np.testing.assert_allclose(d1[c][j], R @ d0[c][j], rtol=0, atol=1e-14)
+        # rZ у элемента с осью под углом ψ ≡ dyaw ядра; rX/rY у элемента вдоль X ≡ droll/dpitch
+        qf3 = J["SP03.QF"]
+        psi = math.atan2(d0["axis"][qf3][1], d0["axis"][qf3][0])
+        self.assertGreater(abs(psi), 0.5)
+        v = lt.Errors({"SP03.QF": {"frame": "global", "rZ": 1e-4, "exact": True},
+                       "SP01.QF": {"frame": "global", "rX": 2e-4, "exact": True},
+                       "SP01.BPM.1": {"frame": "global", "rY": 3e-4, "exact": True}}).realize(lat)
+        P = {a: p for a, p in zip(v.addresses, v.pose)}
+        self.assertTrue(np.allclose(d0["axis"][J["SP01.QF"]], [1, 0, 0], atol=1e-15))   # SP01 — вдоль X
+        np.testing.assert_allclose(P["SP03.QF"], [0, 0, 0, 1e-4, 0, 0], rtol=0, atol=1e-18)
+        np.testing.assert_allclose(P["SP01.QF"], [0, 0, 0, 0, 0, 2e-4], rtol=0, atol=1e-18)
+        np.testing.assert_allclose(P["SP01.BPM.1"], [0, 0, 0, 0, 3e-4, 0], rtol=0, atol=1e-18)
+        # глобальный (dX, 0, 0) у SP03.QF: dx = cos(ψ − 90°)…, т. е. проекции на U и A
+        v2 = lt.Errors({"SP03.QF": {"frame": "global", "dX": 1e-4, "exact": True}}).realize(lat)
+        u = d0["uhat"][qf3]; ax = d0["axis"][qf3]
+        np.testing.assert_allclose(v2.pose[0], [1e-4 * u[0], 0.0, 1e-4 * ax[0], 0, 0, 0], rtol=0, atol=1e-19)
+
+    def test_nonplanar_rigid_hall_motion(self):
+        """Неплоские кольца (дог-леги; плоскость изгибов под 45°): один и тот же глобальный сдвиг (dX, 0, 0) и поворот
+        всем магнитам — в ядре каждый центр сдвинут ровно на (dX, 0, 0), каждая рамка повёрнута на R(ω), хотя
+        рамки элементов наклонены (pitch, roll ≠ 0). Для сравнения тот же сдвиг в local даёт другое."""
+        for kind in ("dogleg", "tilt45"):
+            lat = _ring3d(kind)
+            f0 = lt.Facility(lat)
+            M = f0.machine()
+            self.assertGreater(np.max(np.abs(M.elements.pitch)) + np.max(np.abs(M.elements.roll)), 0.03)
+            w = np.array([1e-4, -2e-4, 3e-4])
+            e = lt.Errors({"*": {"frame": "global", "dX": 4e-5, "rX": w[0], "rY": w[1], "rZ": w[2], "exact": True}})
+            r0, d0 = _err_desc(f0)
+            r1, d1 = _err_desc(f0.replace(errors=e))
+            self.addCleanup(r0.close); self.addCleanup(r1.close)
+            js = [j for j in range(len(M.elements)) if str(M.elements.kind[j]) not in ("monitor", "marker")]
+            self.assertGreater(len(js), 30)
+            R = _err_R(w)
+            for j in js:
+                np.testing.assert_allclose(d1["center"][j] - d0["center"][j], [4e-5, 0, 0], rtol=0, atol=2e-14)
+                for c in ("axis", "uhat", "vhat"):
+                    np.testing.assert_allclose(d1[c][j], R @ d0[c][j], rtol=0, atol=1e-14)
+            r2, d2 = _err_desc(f0.replace(errors=lt.Errors({"*": {"dx": 4e-5, "exact": True}})))
+            self.addCleanup(r2.close)
+            dc = d2["center"][js] - d0["center"][js]
+            self.assertGreater(np.max(np.abs(dc - [4e-5, 0, 0])), 1e-5)      # local dx — вдоль U, не вдоль X
+
+    def test_orbit_kick_points_to_shifted_quad(self):
+        """Орбита: фокусирующий по x квадруполь, сдвинутый в зале на (dX, 0, 0), отклоняет частицу на оси К СВОЕМУ
+        новому центру: кик в зале = √k·sin(√k·L)·(поперечная горизонтальная часть D); дефокусирующий по x (QD),
+        поднятый на dZ, — вверх. Направления осей ядра (+x, +y) — его же uhat/vhat; uhat смотрит наружу кольца."""
+        f0 = fac(undulators=None, cavities=None, screens=None)
+        lat = f0.build()
+        J = _err_mag_j(lat, f0.machine())
+        jf, jd = J["SP03.QF"], J["SP03.QD"]
+        d = 1e-4
+        e = lt.Errors({"SP03.QF": {"frame": "global", "dX": d, "exact": True},
+                       "SP03.QD": {"frame": "global", "dZ": d, "exact": True}})
+        r, D = _err_desc(f0.replace(errors=e))
+        self.addCleanup(r.close)
+        r0, D0 = _err_desc(f0)
+        self.addCleanup(r0.close)
+        Z = r.track_elements(np.zeros((1, 6)))[0] - r0.track_elements(np.zeros((1, 6)))[0]   # вклад ошибок (линейно;
+        #                                       строка j — выход элемента j; частица на оси при nsl=8 — не на орбите)
+        # наружу кольца: от центра масс центров магнитов
+        cm = D0["center"].mean(0)
+        u = D0["uhat"][jf]
+        self.assertGreater(float(u @ (D0["center"][jf] - cm)), 0.0)        # +x ядра = наружу
+        k, L = float(D0["k1"][jf]), float(D0["Leff"][jf])
+        self.assertGreater(k, 0.0)
+        Dg = np.array([d, 0.0, 0.0])
+        Dperp = Dg - (Dg @ D0["axis"][jf]) * D0["axis"][jf]
+        kick_hall = Z[jf, 1] * D0["uhat"][jf] + Z[jf, 3] * D0["vhat"][jf]  # кик в зале по осям ядра
+        expect = math.sqrt(k) * math.sin(math.sqrt(k) * L) * Dperp
+        self.assertGreater(float(kick_hall @ Dperp), 0.0)                   # к новому центру
+        np.testing.assert_allclose(kick_hall, expect, rtol=0, atol=1e-6 * np.abs(expect).max())
+        # QD (k1 < 0 — фокусирует по y), поднятый на dZ: частица перед ним уже отклонена QF — сравниваем с кольцом
+        # только с QF (разность — вклад QD), кик вверх
+        rq, _ = _err_desc(f0.replace(errors=lt.Errors({"SP03.QF": {"frame": "global", "dX": d, "exact": True}})))
+        self.addCleanup(rq.close)
+        Zq = rq.track_elements(np.zeros((1, 6)))[0]
+        kd, Ld = float(D0["k1"][jd]), float(D0["Leff"][jd])
+        self.assertLess(kd, 0.0)
+        self.assertTrue(np.allclose(D0["vhat"][jd], [0, 0, 1], atol=1e-15))
+        dyp = Z[jd, 3] - Zq[jd, 3]
+        self.assertGreater(dyp, 0.0)
+        self.assertAlmostEqual(dyp, math.sqrt(-kd) * math.sin(math.sqrt(-kd) * Ld) * d, delta=1e-6 * abs(dyp))
+
+    def test_sigma_drawn_in_hall_then_converted(self):
+        """СКО global: разыгрываются в зале тем же генератором (адрес, зерно), затем переводятся — в ядре сдвиг центра
+        каждого квадруполя равен разыгранному вектору зала."""
+        f0 = fac(undulators=None, cavities=None, screens=None)
+        lat = f0.build()
+        J = _err_mag_j(lat, f0.machine())
+        e = lt.Errors({"quad": {"frame": "global", "dX": 1e-5, "dY": 2e-5, "dZ": 3e-5, "rZ": 1e-4}}, seed=9)
+        r0, d0 = _err_desc(f0)
+        r1, d1 = _err_desc(f0.replace(errors=e))
+        self.addCleanup(r0.close); self.addCleanup(r1.close)
+        qs = [a for a in J if a.split(".")[-1] in ("QF", "QD")]
+        self.assertEqual(len(qs), 16)
+        sp = e.tolerances["quad"]
+        drawn = np.array([e._value(sp, a)[:6] for a in qs])
+        self.assertTrue(np.all(np.abs(drawn[:, :3]) <= 2.5 * np.array([1e-5, 2e-5, 3e-5])))
+        for a, g in zip(qs, drawn):
+            j = J[a]
+            np.testing.assert_allclose(d1["center"][j] - d0["center"][j], g[:3], rtol=0, atol=2e-14)
+            np.testing.assert_allclose(d1["axis"][j], _err_R(g[3:]) @ d0["axis"][j], rtol=0, atol=1e-14)
+        # тот же розыгрыш, что у local с теми же σ (поток генератора один — меняется только система)
+        el = lt.Errors({"quad": {"dx": 1e-5, "dy": 2e-5, "dz": 3e-5, "droll": 1e-4}}, seed=9)
+        np.testing.assert_array_equal([el._value(el.tolerances["quad"], a)[:6] for a in qs], drawn)
+
+    def test_undulator_as_device_in_hall(self):
+        """Ондулятор как целое: глобальный сдвиг и поворот вокруг его центра. ≡ той же позе устройства в его рамке;
+        в ядре полюса — жёсткое тело: центр устройства (середина входа первого и выхода последнего) сдвинут на D,
+        все рамки повёрнуты на R(ω)."""
+        f = fac()
+        lat = f.build()
+        M = f.machine()
+        D, w = np.array([2e-5, -1e-5, 3e-5]), np.array([0.0, 0.0, 2e-5])
+        eg = lt.Errors({"U2": {"frame": "global", "dX": D[0], "dY": D[1], "dZ": D[2], "rZ": w[2], "exact": True}})
+        vg = eg.realize(lat)
+        tb = eg.table(lat)["U2"]
+        self.assertAlmostEqual(tb["dy"], D[2], delta=1e-18)                 # V устройства = Z зала
+        self.assertAlmostEqual(tb["dyaw"], w[2], delta=1e-15)
+        el = lt.Errors({"U2": dict(tb, exact=True)})                        # та же поза в рамке устройства
+        np.testing.assert_allclose(el.realize(lat).pose, vg.pose, rtol=0, atol=1e-18)
+        r0, d0 = _err_desc(f)
+        r1, d1 = _err_desc(f.replace(errors=eg))
+        self.addCleanup(r0.close); self.addCleanup(r1.close)
+        amap = lat.instance_addresses()
+        ks = [k for k, x in enumerate(lat.elements) if x.kind not in lt.NOT_MAGNETS]
+        grp = {amap[str(i)]: lat.elements[k].group for i, k in enumerate(ks, 1)}
+        js = sorted(j for a, j in _err_mag_j(lat, M).items() if grp.get(a) == "U2")
+        self.assertEqual(len(js), 60)
+        R = _err_R(w)
+        h = lambda d, j, s: d["center"][j] + s * 0.5 * float(d["Leff"][j]) * d["axis"][j]
+        C0 = 0.5 * (h(d0, js[0], -1) + h(d0, js[-1], +1))
+        C1 = 0.5 * (h(d1, js[0], -1) + h(d1, js[-1], +1))
+        np.testing.assert_allclose(C1 - C0, D, rtol=0, atol=2e-14)
+        for j in js:
+            np.testing.assert_allclose(d1["center"][j], C0 + D + R @ (d0["center"][j] - C0), rtol=0, atol=2e-14)
+            np.testing.assert_allclose(d1["axis"][j], R @ d0["axis"][j], rtol=0, atol=1e-14)
+
+
+class TestErrorsSurveyTable(_FacReset):
+    def test_survey_with_sigma_roundtrip(self):
+        f0 = fac(undulators=None, cavities=None, screens=None)
+        lat = f0.build()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "geo.csv")
+            with io.open(p, "w", encoding="utf-8") as fh:              # руками, как от геодезистов: запятая, пустые
+                fh.write("# измерения 2026-12\naddress;dX;dY;dZ;rX;rY;rZ;field\n"
+                         "SP05.QF;5,0e-5;-1.2e-5;;0;0;1,5e-4;\nSP02.B.1;0;0;2e-5;1e-4;;;1e-3\n")
+            e = lt.Errors.load_survey(p, tolerances={"quad": {"dx": 1e-5}}, seed=7)
+            self.assertEqual(e.tolerances["SP05.QF"], {"dX": 5e-5, "dY": -1.2e-5, "rZ": 1.5e-4, "exact": True,
+                                                       "frame": "global"})
+            self.assertEqual(e.tolerances["SP02.B.1"], {"dZ": 2e-5, "rX": 1e-4, "field": 1e-3, "exact": True,
+                                                        "frame": "global"})
+            self.assertEqual(e.tolerances["quad"], {"dx": 1e-5})
+            T = e.table(lat)
+            self.assertAlmostEqual(T["SP02.B.1"]["dy"], 2e-5, delta=1e-20)   # dZ → dy (V = вверх)
+            self.assertNotEqual(T["SP01.QF"].get("dx", 0.0), 0.0)            # остальные квадруполи — СКО
+            # туда-обратно: точные записи → таблица → те же точные записи
+            q = e.save_survey(os.path.join(d, "geo2.csv"))
+            with io.open(q, encoding="utf-8") as fh:
+                txt = fh.read()
+            self.assertIn("address;dX;dY;dZ;rX;rY;rZ;field", txt); self.assertIn("5e-05", txt)
+            self.assertNotIn("quad", txt)                                   # СКО в таблицу не входят
+            e2 = lt.Errors.load_survey(q, tolerances={"quad": {"dx": 1e-5}}, seed=7, frame="global")
+            self.assertEqual(e2._key(), e._key())
+            self.assertEqual(e2.realize(lat).pose.tolist(), e.realize(lat).pose.tolist())
+            # local-таблица
+            el = lt.Errors({"SP01.QD": {"dx": 1e-5, "droll": -2e-4, "exact": True}})
+            pl = el.save_survey(os.path.join(d, "loc.csv"))
+            self.assertEqual(lt.Errors.load_survey(pl)._key(), el._key())
+            with self.assertRaises(ValueError):
+                lt.Errors.load_survey(pl, frame="global")                   # заголовок — другой системы
+            with self.assertRaises(ValueError):                             # адрес и в таблице, и в допусках
+                lt.Errors.load_survey(p, tolerances={"SP05.QF": {"dx": 1e-6, "exact": True}})
+            with self.assertRaises(ValueError):                             # две системы — нужна явная
+                lt.Errors({"SP01.QD": {"dx": 1e-5, "exact": True},
+                           "SP01.QF": {"frame": "global", "dX": 1e-5, "exact": True}}).save_survey(os.path.join(d, "x"))
+            bad = os.path.join(d, "bad.csv")
+            for body in ("address;dX;dY;dZ;rX;rY\nA;0;0;0;0;0\n", "address;dX;dY;dZ;rX;rY;rZ;dx\nA;0;0;0;0;0;0;0\n",
+                         "address;dX;dY;dZ;rX;rY;rZ\nSP01.QF;1;0;0;0;0;0\nSP01.QF;2;0;0;0;0;0\n"):
+                with io.open(bad, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                with self.assertRaises(ValueError):
+                    lt.Errors.load_survey(bad)
+            with io.open(bad, "w", encoding="utf-8") as fh:
+                fh.write("address;dX;dY;dZ;rX;rY;rZ\nSP09.QF;1e-5;0;0;0;0;0\n")
+            with self.assertRaises(ValueError):                             # адрес-опечатка — при розыгрыше
+                lt.Errors.load_survey(bad).realize(lat)
+
+    def test_facility_passport_keeps_global(self):
+        e = lt.Errors({"quad": {"frame": "global", "dX": 1e-5, "dY": 1e-5}, "SP05.QF": {"frame": "global",
+                       "rZ": 1e-4, "exact": True}}, seed=4)
+        f = fac(errors=e)
+        with tempfile.TemporaryDirectory() as d:
+            g = lt.Facility.load(f.save(d))
+        self.assertEqual(g.errors._key(), e._key())
+        np.testing.assert_array_equal(g.variant().pose, f.variant().pose)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

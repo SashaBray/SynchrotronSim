@@ -25,6 +25,17 @@
 генератор [seed, crc32(адрес)]), поэтому ошибки магнитов те же при любой расстановке устройств. Полюса ондуляторов
 своих ошибок не получают: ондулятор — одно жёсткое устройство (сдвиг и поворот вокруг его центра, field — δ поля всех
 полюсов). Опоры: ключ "girder" (как MachineVariant.random). Наложение на кольцо — MachineVariant (живые команды ядра).
+
+СИСТЕМА КООРДИНАТ записи ("frame"): "local" (по умолчанию) — dx, dy, dz, dyaw, dpitch, droll в НОМИНАЛЬНОЙ рамке
+элемента (ось A — вдоль пучка, U — поперечная горизонтальная, наружу кольца = +x ядра, V — поперечная вертикальная,
++y ядра; рыскание вокруг V, тангаж вокруг U — положительный опускает ось, крен вокруг A; порядок MachineVariant);
+"global" — dX, dY, dZ (м) и rX, rY, rZ (рад) в системе зала (оси x, y, z решётки и Lattice.survey; Z — вверх):
+сдвиг центра на вектор (dX, dY, dZ) и поворот вокруг центра на вектор поворота ω = (rX, rY, rZ) (ось ω/|ω|, угол |ω|,
+правый винт). Перевод в рамку элемента по его номинальной позе (_global_to_local): dx = D·U, dy = D·V, dz = D·A;
+новая тройка R(ω)·(A, U, V) раскладывается в (dyaw, dpitch, droll) — в первом порядке dyaw = ω·V, dpitch = ω·U,
+droll = ω·A. СКО global разыгрываются в системе зала (тем же генератором) и затем переводятся; ондулятор — как целое
+(рамка устройства от входа первого полюса до выхода последнего). Смешивать ключи двух систем в одной записи нельзя.
+Таблица измерений (геодезия) — Errors.load_survey / save_survey: точные значения по адресам (CSV «;»).
 """
 from __future__ import annotations
 
@@ -46,6 +57,8 @@ from .lattice import (_CAV_KEYS, _UND_KEYS, CavityType, Lattice, Screen, Undulat
 FORMAT = "synchrotronsim.facility/1"
 ERR_FORMAT = "synchrotronsim.errors/1"
 _ERR_KEYS = ("dx", "dy", "dz", "dyaw", "dpitch", "droll", "field")
+_GLOB_KEYS = ("dX", "dY", "dZ", "rX", "rY", "rZ", "field")       # та же позиция, что _ERR_KEYS (порядок розыгрыша)
+_FRAME_KEYS = {"local": _ERR_KEYS, "global": _GLOB_KEYS}
 
 
 def _safe(name: str) -> str:
@@ -247,22 +260,37 @@ class ScreenSet:
 # ================================================================================================ неточности
 class Errors:
     """Неточности установки: допуски {селектор: {dx, dy, dz (м), dyaw, dpitch, droll (рад), field (отн.)
-    [, "exact": True]}} + зерно seed + обрезка cutoff (в σ). Селекторы и порядок — в шапке модуля; "girder":
-    {"dx": σ, "dy": σ} — опоры. Разыгрываются на собранной решётке установки (realize) при Facility.ring."""
+    [, "exact": True]}} + зерно seed + обрезка cutoff (в σ). Запись с "frame": "global" — dX, dY, dZ (м), rX, rY, rZ
+    (рад) в системе зала (шапка модуля). Селекторы и порядок — в шапке модуля; "girder": {"dx": σ, "dy": σ} — опоры.
+    Разыгрываются на собранной решётке установки (realize) при Facility.ring. Геодезия — load_survey/save_survey."""
 
     def __init__(self, tolerances: dict, seed: Optional[int] = None, cutoff: float = 2.5, note: str = ""):
         tol = {}
         for sel, spec in dict(tolerances).items():
             sel = str(sel).strip()
             spec = dict(spec or {})
-            allowed = ("dx", "dy") if sel == "girder" else _ERR_KEYS + ("exact",)
+            fr = str(spec.pop("frame", "local")).strip().lower()
+            if fr not in _FRAME_KEYS:
+                raise ValueError(f"неточности {sel}: frame {fr!r} — local (рамка элемента) или global (система зала)")
+            if sel == "girder" and fr != "local":
+                raise ValueError("неточности girder: только в рамке опоры (frame local)")
+            other = _FRAME_KEYS["global" if fr == "local" else "local"]
+            mixed = sorted(k for k in spec if k in other and k != "field")
+            if mixed and sel != "girder":
+                raise ValueError(f"неточности {sel}: ключи {mixed} — другой системы координат; запись frame={fr} "
+                                 f"принимает {list(_FRAME_KEYS[fr])} (смешивать local и global в одной записи нельзя; "
+                                 f"разные записи — можно)")
+            allowed = ("dx", "dy") if sel == "girder" else _FRAME_KEYS[fr] + ("exact",)
             bad = sorted(set(spec) - set(allowed))
             if bad:
                 raise ValueError(f"неточности {sel}: неизвестные ключи {bad}; есть {list(allowed)}")
             if sel == "girder" and spec.get("exact"):
                 raise ValueError("неточности girder: только СКО (exact не поддержан)")
             tol[sel] = {k: (bool(v) if k == "exact" else float(v)) for k, v in spec.items()}
-        drawn = any(any(v for k, v in s.items() if k != "exact") and not s.get("exact") for s in tol.values())
+            if fr == "global":                                      # local — без ключа (прежние файлы и _key)
+                tol[sel]["frame"] = "global"
+        drawn = any(any(v for k, v in s.items() if k not in ("exact", "frame")) and not s.get("exact")
+                    for s in tol.values())
         if drawn and seed is None:
             raise ValueError("неточности: заданы СКО — нужно зерно seed (повторяемость розыгрыша)")
         if not cutoff > 0:
@@ -307,14 +335,88 @@ class Errors:
         with io.open(path, encoding="utf-8") as f:
             return cls.from_dict(json.load(f))
 
+    # ---- таблица измерений (геодезия)
+    @classmethod
+    def load_survey(cls, path: str, tolerances: Optional[dict] = None, seed: Optional[int] = None,
+                    cutoff: float = 2.5, frame: Optional[str] = None, note: str = "") -> "Errors":
+        """Неточности из таблицы измерений: точные значения по адресам ("exact": True) + допуски tolerances (СКО и
+        прочие записи для остальных элементов; seed — их зерно). CSV «;», десятичная запятая или точка, строки с
+        «#» — комментарии; м и рад. Система — по заголовку:
+          address;dX;dY;dZ;rX;rY;rZ[;field]           — global (система зала, шапка модуля);
+          address;dx;dy;dz;dyaw;dpitch;droll[;field]  — local (номинальная рамка элемента).
+        frame — необязательная проверка заголовка. Пустая ячейка — 0. Адрес, заданный и таблицей, и tolerances, —
+        ValueError (что главнее — решает пользователь, а не порядок)."""
+        import csv
+        with io.open(path, encoding="utf-8-sig") as fh:
+            rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
+        if not rows:
+            raise ValueError(f"{path}: пустая таблица измерений (нужен заголовок address;dX;…)")
+        head = [h.strip() for h in rows[0]]
+        found = [f for f, ks in _FRAME_KEYS.items() if all(k in head for k in ks[:6])]
+        if head[0].lower() != "address" or len(found) != 1:
+            raise ValueError(f"{path}: заголовок address;dX;dY;dZ;rX;rY;rZ[;field] (global) или "
+                             f"address;dx;dy;dz;dyaw;dpitch;droll[;field] (local), а не {';'.join(head)}")
+        fr = found[0]
+        if frame is not None and str(frame).strip().lower() != fr:
+            raise ValueError(f"{path}: таблица в системе {fr}, а ожидалась {frame}")
+        keys = _FRAME_KEYS[fr]
+        bad = [h for h in head[1:] if h and h not in keys]
+        if bad:
+            raise ValueError(f"{path}: лишние колонки {bad}; есть address;{';'.join(keys)}")
+        meas = {}
+        for r in rows[1:]:
+            d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
+            a = d["address"]
+            if a in meas:
+                raise ValueError(f"{path}: адрес {a} дважды")
+            spec = {k: float(d[k].replace(",", ".")) for k in keys if d.get(k)}
+            spec = {k: x for k, x in spec.items() if x}
+            spec["exact"] = True
+            if fr == "global":
+                spec["frame"] = "global"
+            meas[a] = spec
+        tol = dict(tolerances or {})
+        both = sorted(set(meas) & set(tol))
+        if both:
+            raise ValueError(f"{path}: адреса {both} заданы и таблицей измерений, и допусками")
+        tol.update(meas)
+        return cls(tol, seed, cutoff, note)
+
+    def save_survey(self, path: str, frame: Optional[str] = None) -> str:
+        """Таблица измерений (обратное load_survey): точные записи ("exact") системы frame — по строке на селектор
+        (address), колонки системы (+ field, если есть), «;», десятичная запятая, м и рад. frame=None — система
+        единственная среди точных записей (обе — ValueError). Записи СКО в таблицу не входят (они — в save)."""
+        ex = {s: sp for s, sp in self.tolerances.items() if sp.get("exact")}
+        frs = sorted({sp.get("frame", "local") for sp in ex.values()})
+        if frame is None:
+            if len(frs) > 1:
+                raise ValueError("save_survey: точные записи в двух системах — укажите frame='local' или 'global'")
+            frame = frs[0] if frs else "global"
+        fr = str(frame).strip().lower()
+        if fr not in _FRAME_KEYS:
+            raise ValueError(f"save_survey: frame {frame!r} — local или global")
+        ex = {s: sp for s, sp in ex.items() if sp.get("frame", "local") == fr}
+        keys = list(_FRAME_KEYS[fr][:6]) + (["field"] if any(sp.get("field") for sp in ex.values()) else [])
+        num = lambda v: repr(float(v)).replace(".", ",") if v else "0"
+        unit = ("система зала: сдвиг dX dY dZ, м; поворот rX rY rZ (вектор поворота вокруг центра), рад"
+                if fr == "global" else "рамка элемента: dx dy dz, м; dyaw dpitch droll, рад")
+        lines = [f"# неточности установки — измерения ({unit}; field — отн.)", "address;" + ";".join(keys)]
+        lines += [";".join([s] + [num(sp.get(k, 0.0)) for k in keys]) for s, sp in ex.items()]
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+        return path
+
     # ---- розыгрыш
     def _value(self, spec, rng_key) -> List[float]:
-        """Поза (6) и поле: точные значения или гаусс с обрезкой — свой генератор на элемент [seed, crc32(адрес)]."""
+        """Поза (6) и поле: точные значения или гаусс с обрезкой — свой генератор на элемент [seed, crc32(адрес)].
+        Значения — в системе записи (frame global — dX…rZ зала; перевод в рамку элемента — у вызывающего)."""
+        keys = _FRAME_KEYS[spec.get("frame", "local")]
         if spec.get("exact"):
-            return [float(spec.get(k, 0.0)) for k in _ERR_KEYS]
+            return [float(spec.get(k, 0.0)) for k in keys]
         rng = np.random.default_rng([int(self.seed or 0), zlib.crc32(rng_key.encode("utf-8"))])
         out = []
-        for k in _ERR_KEYS:
+        for k in keys:
             s = float(spec.get(k, 0.0))
             v = 0.0
             if s:
@@ -347,7 +449,12 @@ class Errors:
 
     def realize(self, lattice: Lattice, lattice_id: int = 900, machine=None):
         """Розыгрыш на собранной решётке установки → MachineVariant (instance_id машины lattice.machine(), адреса —
-        для чтения); его apply(ring) кладёт ошибки в ядро. Селектор-адрес, которого нет, — ValueError."""
+        для чтения; поза — в номинальной рамке элемента, записи global уже переведены); его apply(ring) кладёт
+        ошибки в ядро. Селектор-адрес, которого нет, — ValueError."""
+        return self._realize(lattice, lattice_id, machine)[0]
+
+    def _realize(self, lattice: Lattice, lattice_id: int = 900, machine=None):
+        """(MachineVariant, {ондулятор: поза устройства в его рамке (6) + field}) — realize и table."""
         import errors as _er
         import matrix_tracker as mt
         from .machines import girders_of
@@ -386,12 +493,15 @@ class Errors:
             a = amap[iid0]
             sel, spec = self._resolve(a, str(E.device_type[j]), str(E.kind[j]))
             v = self._value(spec, a) if spec else [0.0] * 7
+            if spec and spec.get("frame") == "global" and any(v[:6]):    # зал → номинальная рамка элемента
+                v[:6] = _global_to_local(v[:6], *mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j])))
             if sel:
                 used.add(sel)
             p, f = v[:6], v[6]
             if j in gmove:
                 p = MachineVariant._compose(E, j, gmove[j], p)
             put(j, p, f, a)
+        dev = {}
         for name, js in poles.items():                              # ондулятор — жёсткое устройство
             u = unds[name]
             sel, spec = self._resolve(name, u["type"], "undulator")
@@ -401,6 +511,9 @@ class Errors:
             v = self._value(spec, name)
             if not any(v):
                 continue
+            if spec.get("frame") == "global" and any(v[:6]):        # зал → рамка устройства (вокруг его центра)
+                v[:6] = _global_to_local(v[:6], *_device_frame(E, js, mt)[1:])
+            dev[name] = v
             for j, p in zip(js, _rigid_poses(E, js, v[:6], mt, _er)):
                 put(j, p, v[6], name)
         for sel in self.tolerances:
@@ -410,12 +523,12 @@ class Errors:
                               stacklevel=2)
         meta = {"tolerances": self.tolerances, "cutoff": self.cutoff, "source": "facility.Errors"}
         return MachineVariant(int(M.lattice_id), self.seed, ids, np.asarray(pose, float).reshape(-1, 6),
-                              np.asarray(fld, float), note=self.note, meta=meta, addresses=adr)
+                              np.asarray(fld, float), note=self.note, meta=meta, addresses=adr), dev
 
     def table(self, lattice: Lattice, lattice_id: int = 900) -> Dict[str, dict]:
         """Разыгранные значения по адресам (первая обмотка магнита; ондулятор — по имени, поза центра, field):
-        {адрес: {dx…field}} только ненулевые."""
-        v = self.realize(lattice, lattice_id)
+        {адрес: {dx…field}} только ненулевые, в рамке элемента (записи global — переведённые)."""
+        v, dev = self._realize(lattice, lattice_id)
         unds = getattr(lattice, "undulators", []) or []
         names = {u["name"] for u in unds}
         amap = lattice.instance_addresses()
@@ -429,26 +542,51 @@ class Errors:
             if d:
                 out[a] = d
         for u in unds:                                              # ондулятор: значения устройства (не полюсов)
-            sel, spec = self._resolve(u["name"], u["type"], "undulator")
-            if spec:
-                d = {k: float(x) for k, x in zip(_ERR_KEYS, self._value(spec, u["name"])) if x}
-                if d:
-                    out[u["name"]] = d
+            d = {k: float(x) for k, x in zip(_ERR_KEYS, dev.get(u["name"], ())) if x}
+            if d:
+                out[u["name"]] = d
         return out
 
 
-def _rigid_poses(E, js, p, mt, er):
-    """Позы полюсов (в их номинальных рамках) при жёстком смещении ондулятора: сдвиг (dx, dy, dz) в рамке
-    устройства и поворот вокруг его центра (рыскание вокруг v, тангаж вокруг u, крен вокруг оси — порядок
-    MachineVariant). Центр и ось устройства — от входа первого полюса до выхода последнего."""
-    dx, dy, dz, dyaw, dpitch, droll = p
+def _global_to_local(g, a, u, v) -> List[float]:
+    """Поза в системе зала (dX, dY, dZ, rX, rY, rZ) → поза в номинальной рамке (a — вдоль пучка, u, v — поперечные;
+    соглашение mt.frame) (dx, dy, dz, dyaw, dpitch, droll) — та, что ложится командами ядра DX…DROLL.
+    Сдвиг — проекции: dx = D·u, dy = D·v, dz = D·a. Поворот — вектор ω = (rX, rY, rZ) вокруг центра (ось ω/|ω|,
+    угол |ω|): новая тройка R(ω)·(a, u) раскладывается в рыскание вокруг v, тангаж вокруг u, крен вокруг оси (порядок
+    MachineVariant) точно; в первом порядке dyaw = ω·v, dpitch = ω·u, droll = ω·a."""
+    import errors as er
+    a, u, v = (np.asarray(x, float) for x in (a, u, v))
+    D = np.asarray(g[:3], float)
+    w = np.asarray(g[3:6], float)
+    out = [float(D @ u), float(D @ v), float(D @ a)]
+    ang = float(np.linalg.norm(w))
+    if ang == 0.0:
+        return out + [0.0, 0.0, 0.0]
+    n = w / ang
+    B = np.vstack([a, u, v])                                        # координаты в номинальной тройке (ось, u, v)
+    return out + [float(x) for x in er._angles_from_frame(B @ er._rotate(a, n, ang), B @ er._rotate(u, n, ang))]
+
+
+def _device_frame(E, js, mt):
+    """Центр и тройка (A, U, V) ондулятора как целого: от входа первого полюса js[0] до выхода последнего; U — по
+    поперечной первого полюса."""
     fr = lambda j: [np.asarray(x, float) for x in mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j]))]
     cen = lambda j: np.array([float(E.x[j]), float(E.y[j]), float(E.z[j])])
     a_f, u_f, _ = fr(js[0]); a_l = fr(js[-1])[0]
     p_in = cen(js[0]) - 0.5 * float(E.eff_length[js[0]]) * a_f
     p_out = cen(js[-1]) + 0.5 * float(E.eff_length[js[-1]]) * a_l
-    C = 0.5 * (p_in + p_out)
     A, U, V = _orthonormal(p_out - p_in, u_f)
+    return 0.5 * (p_in + p_out), A, U, V
+
+
+def _rigid_poses(E, js, p, mt, er):
+    """Позы полюсов (в их номинальных рамках) при жёстком смещении ондулятора: сдвиг (dx, dy, dz) в рамке
+    устройства и поворот вокруг его центра (рыскание вокруг v, тангаж вокруг u, крен вокруг оси — порядок
+    MachineVariant). Центр и ось устройства — _device_frame."""
+    dx, dy, dz, dyaw, dpitch, droll = p
+    fr = lambda j: [np.asarray(x, float) for x in mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j]))]
+    cen = lambda j: np.array([float(E.x[j]), float(E.y[j]), float(E.z[j])])
+    C, A, U, V = _device_frame(E, js, mt)
     A1, U1, V1 = A, U, V
     if dyaw:
         A1, U1 = er._rotate(A1, V1, dyaw), er._rotate(U1, V1, dyaw)
