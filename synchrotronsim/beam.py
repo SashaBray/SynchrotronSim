@@ -11,7 +11,11 @@
       плоскости (без связи): инжектируемый пучок из бустера/канала, не согласованный с кольцом.
   from_sdds(path) — частицы из файла elegant (x xp y yp t p) → канонические состояния ядра (нужен elegant).
 
-Состояние ядра — (x, px, y, py, t, δ): px, py — канонические (поперечный импульс / p0), t — путь c·t, м."""
+Состояние ядра — (x, px, y, py, t, δ): px, py — канонические (поперечный импульс / p0), t — путь c·t, м.
+
+Beam — неизменяемое ОПИСАНИЕ пучка установки (вид, размеры, центр, зерно) → частицы по запросу; Beam.equilibrium —
+равновесный пучок в плоскости старта установки (docs/SIMULATOR_ARCHITECTURE.md, этап А). Розыгрыш — from_spec."""
+import math
 import os
 
 import numpy as np
@@ -179,6 +183,323 @@ def from_spec(spec: dict, ring=None, orbit=None, seed: int = 0):
             warnings.warn(f"пучок {s['path']}: частица файла {pf.name} (m = {pf.mass_mev} МэВ, q = {pf.charge:g}), а "
                           f"кольца — {pr.name}; состояния взяты как есть", stacklevel=2)
     return np.asarray(Z, float) + (c if s.get("relative") else 0.0)
+
+
+# ================================================================================================ описание пучка
+BEAM_FORMAT = "synchrotronsim.beam/1"
+_BEAM_FIELDS = ("kind", "n", "emit_x", "emit_y", "sigma_delta", "sigma_z", "twiss", "sigma", "states", "path",
+                "center", "offset", "seed", "note")
+_TWISS_KEYS = ("betax", "alphax", "betay", "alphay", "etax", "etapx", "etay", "etapy")
+
+
+def _six(v, who):
+    a = np.asarray(v, float).reshape(-1)
+    if a.shape != (6,) or not np.all(np.isfinite(a)):
+        raise ValueError(f"Beam: {who} — 6 конечных чисел (x, px, y, py, t, δ), а не {v!r}")
+    return [float(x) for x in a]
+
+
+class Beam:
+    """Описание пучка (неизменяемое; «что за пучок», частицы — по запросу). Виды kind:
+      "twiss"     — гаусс по функциям Твисса в плоскости старта (плоскости не связаны; дисперсия — η·δ к x):
+                    n, emit_x, emit_y (геометрические, м·рад), sigma_delta, sigma_z (м — путь c·t), twiss (dict
+                    betax, alphax, betay, alphay[, etax, etapx, etay, etapy]; None — Твисс кольца у старта);
+      "matched"   — согласованный с матрицей оборота по собственным модам (связь учтена): n, emit_x, emit_y моды;
+                    sigma_delta и sigma_z — продольная мода с εz = σδ·σz (оба 0 — 4D: δ и t как у центра);
+      "gaussian"  — независимые гауссы: n, sigma (6 СКО: σx, σpx, σy, σpy, σt, σδ);
+      "particles" — явные частицы states ((m, 6) — смещения от центра);
+      "file"      — частицы openPMD path (абсолютные состояния, Beam.load_particles).
+    center — центр: "orbit" (по умолчанию: замкнутая орбита кольца модели в плоскости старта), "zero" или 6 чисел;
+    offset — сдвиг центра (инжекция), 6 чисел; seed — зерно розыгрыша; note — пояснение.
+    Beam.equilibrium(установка, модель, n) — равновесный пучок у старта; .particles(установка, модель) — (n, 6)
+    состояния ядра (кэш); save/load — JSON описания; save_particles/load_particles — частицы openPMD. Розыгрыш —
+    низкоуровневый beam.from_spec (один способ)."""
+    __slots__ = _BEAM_FIELDS + ("_cache",)
+
+    def __init__(self, kind: str = "twiss", n=None, emit_x: float = 0.0, emit_y: float = 0.0,
+                 sigma_delta: float = 0.0, sigma_z: float = 0.0, twiss=None, sigma=None, states=None, path=None,
+                 center="orbit", offset=None, seed: int = 0, note: str = ""):
+        kind = str(kind).strip().lower()
+        if kind not in BEAM_KINDS:
+            raise ValueError(f"Beam: kind {kind!r}; допустимы {BEAM_KINDS}")
+        put = lambda k, v: object.__setattr__(self, k, v)
+        nn = None
+        if kind in ("twiss", "matched", "gaussian"):
+            if n is None or isinstance(n, bool) or int(n) != n or int(n) < 1:
+                raise ValueError(f"Beam {kind}: n — целое ≥ 1, а не {n!r}")
+            nn = int(n)
+        for k, v in (("emit_x", emit_x), ("emit_y", emit_y), ("sigma_delta", sigma_delta), ("sigma_z", sigma_z)):
+            if isinstance(v, bool) or not (math.isfinite(float(v)) and float(v) >= 0.0):
+                raise ValueError(f"Beam: {k} — конечное ≥ 0, а не {v!r}")
+        if kind == "matched" and (float(sigma_delta) > 0) != (float(sigma_z) > 0):
+            raise ValueError("Beam matched: продольная мода — и sigma_delta, и sigma_z (εz = σδ·σz), или ни одного (4D)")
+        tw = None
+        if twiss is not None:
+            if kind != "twiss":
+                raise ValueError("Beam: twiss — только у kind='twiss'")
+            bad = sorted(set(twiss) - set(_TWISS_KEYS))
+            if bad:
+                raise ValueError(f"Beam: в twiss лишние ключи {bad}; есть {list(_TWISS_KEYS)}")
+            tw = {k: float(twiss[k]) for k in _TWISS_KEYS if k in twiss}
+            if not (tw.get("betax", 0) > 0 and tw.get("betay", 0) > 0):
+                raise ValueError("Beam: twiss — betax > 0 и betay > 0")
+        sg = None
+        if kind == "gaussian":
+            sg = _six([0.0] * 6 if sigma is None else sigma, "sigma")
+            if any(x < 0 for x in sg):
+                raise ValueError("Beam gaussian: sigma ≥ 0")
+        elif sigma is not None:
+            raise ValueError("Beam: sigma — только у kind='gaussian'")
+        stt = None
+        if kind == "particles":
+            if states is None:
+                raise ValueError("Beam particles: нужны states (m, 6)")
+            Z = np.asarray(states, float).reshape(-1, 6)
+            stt = [[float(x) for x in row] for row in Z]
+            nn = len(stt)
+        elif states is not None:
+            raise ValueError("Beam: states — только у kind='particles'")
+        pth = None
+        if kind == "file":
+            if not path:
+                raise ValueError("Beam file: нужен path (openPMD)")
+            pth = os.fspath(path)
+        elif path is not None:
+            raise ValueError("Beam: path — только у kind='file'")
+        if isinstance(center, str):
+            c = center.strip().lower()
+            if c not in ("orbit", "zero"):
+                raise ValueError(f"Beam: center — 'orbit' | 'zero' | 6 чисел, а не {center!r}")
+            cen = c
+        else:
+            cen = _six(center, "center")
+        put("kind", kind)
+        put("n", nn)
+        put("emit_x", float(emit_x)); put("emit_y", float(emit_y))
+        put("sigma_delta", float(sigma_delta)); put("sigma_z", float(sigma_z))
+        put("twiss", tw); put("sigma", sg); put("states", stt); put("path", pth)
+        put("center", cen)
+        put("offset", None if offset is None else _six(offset, "offset"))
+        put("seed", int(seed))
+        put("note", str(note))
+        put("_cache", {})
+
+    def __setattr__(self, k, v):
+        raise AttributeError("Beam неизменяем — Beam.replace(**поля)")
+
+    def __getattribute__(self, k):
+        v = object.__getattribute__(self, k)
+        if k in ("twiss",) and v is not None:
+            return dict(v)
+        if k in ("center", "offset", "sigma", "states") and isinstance(v, list):
+            return [list(x) if isinstance(x, list) else x for x in v]
+        return v
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in _BEAM_FIELDS}
+
+    def replace(self, **fields) -> "Beam":
+        """Новое описание с заменёнными полями."""
+        bad = sorted(set(fields) - set(_BEAM_FIELDS))
+        if bad:
+            raise TypeError(f"Beam.replace: нет полей {bad}; есть {list(_BEAM_FIELDS)}")
+        d = self.to_dict()
+        d.update(fields)
+        return Beam(**d)
+
+    def __eq__(self, other):
+        return isinstance(other, Beam) and self.to_dict() == other.to_dict()
+
+    def __hash__(self):
+        return hash(repr(self.to_dict()))
+
+    def __reduce__(self):
+        return (_beam_from_dict, (self.to_dict(),))
+
+    def __repr__(self):
+        bits = [f"{self.kind!r}"]
+        if self.n is not None:
+            bits.append(f"n={self.n}")
+        if self.kind in ("twiss", "matched"):
+            bits.append(f"εx={self.emit_x:.4g}, εy={self.emit_y:.4g}, σδ={self.sigma_delta:.4g}, σz={self.sigma_z:.4g}")
+        if self.kind == "file":
+            bits.append(f"path={self.path!r}")
+        bits.append(f"center={'орбита' if self.center == 'orbit' else self.center}")
+        if self.offset is not None:
+            bits.append(f"offset={self.offset}")
+        bits.append(f"seed={self.seed}")
+        return "Beam(" + ", ".join(bits) + ")"
+
+    # ---- файл описания
+    def save(self, path: str) -> str:
+        """JSON описания (format synchrotronsim.beam/1). Возврат пути."""
+        import io
+        import json
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8") as f:
+            json.dump({"format": BEAM_FORMAT, **self.to_dict()}, f, ensure_ascii=False, indent=1)
+        return path
+
+    @classmethod
+    def load(cls, path: str) -> "Beam":
+        import io
+        import json
+        with io.open(os.fspath(path), encoding="utf-8") as f:
+            d = json.load(f)
+        if not str(d.pop("format", "")).startswith("synchrotronsim.beam/"):
+            raise ValueError(f"{path}: не описание пучка SynchrotronSim (format synchrotronsim.beam/…)")
+        bad = sorted(set(d) - set(_BEAM_FIELDS))
+        if bad:
+            raise ValueError(f"{path}: неизвестные поля пучка {bad}")
+        return cls(**d)
+
+    # ---- частицы
+    def _needs_ring(self) -> bool:
+        return (self.kind != "file" and self.center == "orbit") or self.kind == "matched" or \
+            (self.kind == "twiss" and self.twiss is None)
+
+    @staticmethod
+    def _optics_model(model):
+        """Модель для орбиты, Твисса и матрицы: квантовый шум выключен (radiation quantum → mean)."""
+        return model.replace(radiation="mean") if model.radiation == "quantum" else model
+
+    def particles(self, facility=None, model=None) -> np.ndarray:
+        """Частицы (n, 6) — состояния ядра в плоскости старта установки. Кольцо нужно, если центр — орбита, вид
+        matched или Твисс не задан: facility.ring(model) с излучением без квантового шума (mean вместо quantum);
+        орбита — 6D при ВЧ "sine", иначе 4D (при rf_delta идеального ВЧ). Кэш по (установка с неточностями, модель);
+        возвращается копия."""
+        from .facility import Facility, Model
+        need = self._needs_ring()
+        key = None
+        if need:
+            if not isinstance(facility, Facility) or not isinstance(model, Model):
+                raise ValueError(f"Beam {self.kind}: нужны установка и модель (particles(facility, model)) — центр "
+                                 f"по орбите, Твисс кольца или матрица оборота")
+            key = (repr(facility._key()), repr(facility.errors._key()) if facility.errors is not None else None,
+                   model)
+        elif self.kind == "file" and isinstance(facility, Facility):
+            key = ("file", facility.lattice.energy_mev)
+        else:
+            key = ("free",)
+        if key in self._cache:
+            return self._cache[key].copy()
+        spec = dict(kind=self.kind, n=self.n, seed=self.seed)
+        if self.kind == "twiss":
+            spec.update(emit_x=self.emit_x, emit_y=self.emit_y, sigma_delta=self.sigma_delta, sigma_t=self.sigma_z,
+                        twiss=self.twiss)
+        elif self.kind == "matched":
+            em = [self.emit_x, self.emit_y] + ([self.sigma_delta * self.sigma_z] if self.sigma_delta > 0 else [])
+            spec.update(emittances=em)
+        elif self.kind == "gaussian":
+            spec.update(sigma=self.sigma)
+        elif self.kind == "particles":
+            spec.update(states=self.states)
+        else:
+            spec.update(path=self.path)
+            if isinstance(facility, Facility):
+                spec["energy_mev"] = facility.lattice.energy_mev
+        if self.offset is not None and self.kind != "file":
+            spec["offset"] = self.offset
+        ring = None
+        try:
+            orbit = None
+            if need:
+                import ring_analysis as ra
+                m = self._optics_model(model)
+                ring = facility.ring(m)
+                if self.center == "orbit":
+                    six = m.rf == "sine" and bool(ring.rf)
+                    d0 = m.rf_delta if m.rf == "ideal" else 0.0
+                    orbit = np.asarray(ra.closed_orbit(ring, delta=d0, dims=6 if six else 4), float).reshape(6)
+            if self.kind != "file":
+                if self.center == "zero":
+                    orbit = np.zeros(6)
+                elif self.center != "orbit":
+                    orbit = np.asarray(self.center, float)
+            Z = np.asarray(from_spec(spec, ring=ring, orbit=orbit, seed=self.seed), float)
+        finally:
+            if ring is not None:
+                ring.close()
+        if self.kind == "file" and self.offset is not None:
+            Z = Z + np.asarray(self.offset, float)
+        self._cache[key] = Z
+        return Z.copy()
+
+    def save_particles(self, path: str, facility, model=None, charge_c=None) -> str:
+        """Частицы (particles(facility, model)) в openPMD (exchange.write_openpmd): опорный импульс и частица — у
+        установки. Возврат пути."""
+        from .exchange import write_openpmd
+        Z = self.particles(facility, model)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        return write_openpmd(path, Z, energy_mev=facility.lattice.energy_mev, charge_c=charge_c,
+                             particle=facility.lattice._particle)
+
+    @classmethod
+    def load_particles(cls, path: str, offset=None, note: str = "") -> "Beam":
+        """Описание пучка из файла частиц openPMD (kind="file"; частицы читаются при particles())."""
+        return cls(kind="file", path=os.path.abspath(os.fspath(path)), offset=offset, note=note)
+
+    # ---- равновесный пучок
+    @classmethod
+    def equilibrium(cls, facility, model, n: int, coupling: float = 0.1, seed=None, kind: str = "twiss",
+                    offset=None) -> "Beam":
+        """Равновесный пучок в плоскости старта установки (то, что раньше собирали вручную):
+          - кольцо facility.ring(модель с radiation="mean") — ВЧ модели "sine" (резонаторы установки, синхронная
+            фаза по U0), неточности установки; центр — замкнутая 6D-орбита у старта, Твисс — там же (на орбите);
+          - εx, σδ — интегралы излучения (rf_settings: ex0, Sdelta0 — проектное кольцо модели с зазорами); связь
+            coupling = κ = εy/εx при сохранении суммы: εx = ε0/(1 + κ), εy = κ·ε0/(1 + κ);
+          - σz — по продольной собственной моде матрицы оборота на орбите: σz/σδ = |v_t|/|v_δ| (≈ C·|η|/(2π·Qs·β0)
+            при малом Qs — прежняя формула C·αc·σδ/(2π·Qs) у электронов).
+        kind — "twiss" (гаусс по Твиссу) или "matched" (по модам матрицы оборота, связь учтена). Возврат —
+        неизменяемое описание с готовыми числами (Твисс, центр): частицы — particles() без пересчёта кольца. seed —
+        зерно розыгрыша (None — зерно модели, нет его — 0). Без ВЧ "sine" равновесной длины нет — ValueError."""
+        import ring_analysis as ra
+        from .facility import Facility, Model
+        from . import energy as en
+        if not isinstance(facility, Facility) or not isinstance(model, Model):
+            raise TypeError("Beam.equilibrium(facility, model, n): установка lt.Facility и модель lt.Model")
+        if model.rf != "sine":
+            raise ValueError(f"Beam.equilibrium: ВЧ модели {model.rf!r} — равновесной длины сгустка нет "
+                             f"(синхротронных колебаний нет); задайте Beam(kind='twiss', sigma_z=…) или Model(rf='sine')")
+        k = float(coupling)
+        if not (math.isfinite(k) and k >= 0.0):
+            raise ValueError(f"Beam.equilibrium: coupling — εy/εx ≥ 0, а не {coupling!r}")
+        if kind not in ("twiss", "matched"):
+            raise ValueError(f"Beam.equilibrium: kind — 'twiss' | 'matched', а не {kind!r}")
+        mm = model.replace(radiation="mean")
+        st = facility.rf_settings(mm)
+        rad = st["rad"]
+        ring = facility.ring(mm)
+        try:
+            co = np.asarray(ra.closed_orbit(ring, dims=6), float).reshape(6)
+            M = np.asarray(ra.one_turn_matrix(ring, orbit=co)[1], float)
+            tw = ra.twiss(ring, orbit=co)
+            C = float(ring.circumference)
+        finally:
+            ring.close()
+        lam_z, v_z = eigenmodes(M)[2]
+        Qs = abs(float(np.angle(lam_z))) / (2.0 * math.pi)
+        e0, sd = float(rad["ex0"]), float(rad["Sdelta0"])
+        sz = sd * abs(complex(v_z[4])) / abs(complex(v_z[5]))
+        lat = facility.build()
+        beta0 = float(en.beta(lat.energy_mev, lat.particle))
+        sz_formula = C * abs(float(st["eta"])) * sd / (2.0 * math.pi * Qs * beta0)
+        twd = None
+        if kind == "twiss":
+            twd = {"betax": tw["betax"][-1], "alphax": tw["alphax"][-1], "betay": tw["betay"][-1],
+                   "alphay": tw["alphay"][-1], "etax": tw["etax"][-1], "etapx": tw["etaxp"][-1],
+                   "etay": tw["etay"][-1], "etapy": tw["etayp"][-1]}
+        if seed is None:
+            seed = model.seed if model.seed is not None else 0
+        note = (f"равновесный у старта: ε0 = {e0:.6g} м·рад, κ = {k:g}, σδ = {sd:.6g}, Qs = {Qs:.6g}, "
+                f"σz = {sz:.6g} м (C·|η|·σδ/(2π·Qs·β0) = {sz_formula:.6g} м), ВЧ {st['volt_mv']:g} МВ, "
+                f"h = {st['harmonic']:g}, φs = {st['phase_deg']:.4f}°")
+        return cls(kind=kind, n=n, emit_x=e0 / (1.0 + k), emit_y=k * e0 / (1.0 + k), sigma_delta=sd, sigma_z=sz,
+                   twiss=twd, center=[float(x) for x in co], offset=offset, seed=int(seed), note=note)
+
+
+def _beam_from_dict(d):
+    return Beam(**d)
 
 
 def from_sdds(path, p_central_mev=None, particle=None):

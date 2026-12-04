@@ -17407,5 +17407,523 @@ class TestModelRing(_MdlBase):
             f.ring({"nsl": 4})
 
 
+# ─── Этап А: плоскость старта, пучок, приводы, датчики ───
+
+_STA_TH = 2 * math.pi / 16
+_STA_CPMU = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+_STA_RF500 = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
+
+
+def _sta_base():
+    """8 ячеек «SP», 3 ГэВ, C = 67,2 м; промежутки DS+DS по 3 м (S01…S07; S08 — через s = 0); секступоль."""
+    els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, _STA_TH), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.2, "D1S"),
+           lt.Sext("SX", 0.2, 3.0), lt.Bend("B", 1.5, _STA_TH), lt.Drift(0.5, "D2"), lt.Monitor("BPM"),
+           lt.Drift(1.5, "DS")]
+    return lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
+
+
+def _sta_und():
+    """Три ондулятора с РАЗНЫМИ зазорами: перепутанный порядок und_NN при сдвиге старта изменил бы тюны."""
+    return lt.UndulatorSet([_STA_CPMU], [dict(name=f"U{k + 1}", type="CPMU18", straight=s, offset="center", gap=g)
+                                         for k, (s, g) in enumerate((("S02", 5.0), ("S04", 12.0), ("S06", 7.0)))])
+
+
+def _sta_cav():
+    return lt.CavitySet(_STA_RF500, [dict(name="RFA", type="RF500", at="start")])
+
+
+def _sta_scr():
+    return lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend")])
+
+
+def _sta_fac(**kw):
+    d = dict(undulators=_sta_und(), cavities=_sta_cav(), screens=_sta_scr())
+    d.update(kw)
+    return lt.Facility(_sta_base(), **d)
+
+
+_STA_PLANES = (lt.StartPlane(), lt.StartPlane("S03", "center"), lt.StartPlane("SP05.QF"),
+               lt.StartPlane("SP05.QF", side="exit"), lt.StartPlane("SP05.BPM.2", side="exit"),
+               lt.StartPlane("S05", 0.2), lt.StartPlane("start", 0.7), lt.StartPlane("SP05.SX", offset=-0.1))
+
+
+def _sta_row_of(fac, addr):
+    """Номер строки ядра (элемент j) по адресу экземпляра."""
+    M = fac.machine()
+    A = fac.build().instance_addresses()
+    E = M.elements
+    for j in range(len(E)):
+        if A[str(M.instances.instance_id[E.members(j)][0])] == addr:
+            return j
+    raise KeyError(addr)
+
+
+class _StaReset(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+
+# ============================================================================================ плоскость старта
+class TestStaStartPlane(_StaReset):
+    def test_object_and_validation(self):
+        p = lt.StartPlane("S05", "center")
+        self.assertEqual(p.to_dict(), {"at": "S05", "offset": "center", "side": "entry"})
+        self.assertEqual(lt.StartPlane.from_dict(p.to_dict()), p)
+        with self.assertRaises(AttributeError):
+            p.at = "S06"
+        with self.assertRaises(ValueError):
+            lt.StartPlane("SP05.QF", side="middle")
+        with self.assertRaises(ValueError):
+            lt.StartPlane("S05", "middle")
+        with self.assertRaises(TypeError):
+            lt.Facility(_sta_base(), start="S05")                          # один способ — объект StartPlane
+        f = _sta_fac()
+        self.assertEqual(f.replace(start=p).start, p)
+
+    def test_default_path_unchanged(self):
+        f = _sta_fac()
+        old = _sta_base().with_devices(undulators=_sta_und().active(), cavities=_sta_cav().active(),
+                                       types=[_STA_CPMU, _STA_RF500])
+        old.add_screens(list(_sta_scr()))
+        self.assertEqual(f.machine().fingerprint, old.machine().fingerprint)   # без start — как было, бит в бит
+        self.assertIsNone(f.machine().meta.start_m)
+
+    def _check_planes(self, f0, planes, tol_geo, tol_nu):
+        import ring_matrix as rm
+        b0 = f0.build()
+        C = b0.length
+        m_lin = lt.Model(nsl=8, rf="off")
+        r0 = f0.ring(m_lin)
+        self.addCleanup(r0.close)
+        t0 = rm.twiss(r0)
+        st0 = f0.rf_settings(lt.Model(nsl=8))
+        mags0 = sorted(b0.instance_addresses().values())
+        A0 = b0.addresses()
+        pos0 = {a: ps.center for a, ps, e in zip(A0, b0.survey(), b0.elements) if e.kind != "drift"}
+        scr0 = {s.name: s.center for s in b0.screen_positions()}
+        for sp in planes:
+            with self.subTest(start=sp):
+                f = f0.replace(start=sp)
+                b = f.build()
+                self.assertAlmostEqual(b.length, C, delta=1e-12 * C)
+                self.assertTrue(b.closure()["closed"])
+                self.assertEqual(sorted(b.instance_addresses().values()), mags0)       # адреса прежние
+                self.assertEqual(sorted(c["name"] for c in b.cells()), sorted(c["name"] for c in b0.cells()))
+                r = f.ring(m_lin)
+                self.addCleanup(r.close)
+                self.assertAlmostEqual(float(r.s_in[0]), b._start_lead, delta=1e-12)  # плоскость ядра — s = 0
+                self.assertAlmostEqual(r.circumference, r0.circumference, delta=tol_geo)
+                t = rm.twiss(r)
+                self.assertAlmostEqual(t["nux"], t0["nux"], delta=tol_nu)
+                self.assertAlmostEqual(t["nuy"], t0["nuy"], delta=tol_nu)
+                st = f.rf_settings(lt.Model(nsl=8))
+                self.assertAlmostEqual(st["U0"], st0["U0"], delta=1e-10 * st0["U0"])
+                self.assertAlmostEqual(st["rad"]["ex0"], st0["rad"]["ex0"], delta=1e-7 * st0["rad"]["ex0"])
+                self.assertAlmostEqual(st["phase_deg"], st0["phase_deg"], delta=1e-8)
+                for a, ps, e in zip(b.addresses(), b.survey(), b.elements):  # координаты зала — те же
+                    if e.kind != "drift":
+                        np.testing.assert_allclose(ps.center, pos0[a], atol=tol_geo)
+                for s in b.screen_positions():                                 # экраны — на тех же местах
+                    np.testing.assert_allclose(s.center, scr0[s.name], atol=tol_geo)
+                cav = b.cavities[0]                                            # резонатор at=start — s = 0 чистой
+                self.assertAlmostEqual(cav["s"], (0.25 - b.start_s) % C, delta=1e-9)
+                yield f, b, r
+
+    def test_invariants_over_planes(self):
+        """Решётка замкнута до 1e-14 м: плоскость старта ничего не меняет, кроме начала отсчёта."""
+        f0 = _sta_fac(undulators=None, screens=lt.ScreenSet([lt.Screen("SC2", "B[5]", 5.0, mode="bend")]))
+        self.assertLess(f0.build().closure()["gap_m"], 1e-12)
+        for f, b, r in self._check_planes(f0, _STA_PLANES, 1e-11, 1e-11):
+            pass
+
+    def test_invariants_with_undulators(self):
+        """Ондуляторы «жёсткий край» размыкают кольцо на ~1e-8 м: шов в другом месте — расхождения того же порядка."""
+        f0 = _sta_fac()
+        gap = f0.build().closure()["gap_m"]
+        self.assertLess(gap, 1e-7)
+        from synchrotronsim.knobs import knob
+        for f, b, r in self._check_planes(f0, _STA_PLANES[:6], 3 * gap + 1e-11, 1e-8):
+            for u in b.undulators:                                             # зазор манифеста — своему ондулятору
+                self.assertAlmostEqual(float(knob(r, f"undulator.{u['id']}.gap").get()[0]),
+                                       {"U1": 5.0, "U2": 12.0, "U3": 7.0}[u["name"]], delta=1e-6)
+            self.assertEqual(sorted(u["name"] for u in b.undulators), ["U1", "U2", "U3"])
+            self.assertEqual([u["id"] for u in b.undulators], ["und_01", "und_02", "und_03"])   # номер вдоль кольца
+            pos = {}
+            for k, e in enumerate(b.elements):
+                if e.group and e.group not in pos:
+                    pos[e.group] = k
+            self.assertEqual([u["name"] for u in b.undulators], sorted(pos, key=pos.get))
+
+    def test_drift_split_and_lead(self):
+        f = _sta_fac(start=lt.StartPlane("start", 0.7))
+        b = f.build()
+        A = b.addresses()
+        self.assertAlmostEqual(b.start_s, 0.7)
+        self.assertEqual(b.elements[0].kind, "drift"); self.assertEqual(b.elements[-1].kind, "drift")
+        self.assertAlmostEqual(b.elements[-1].L, 0.7 - 0.25 - 0.25, delta=1e-12)   # RF500 (0,5 м) на 0…0,5 м
+        self.assertEqual(A[0], A[-1])                                         # куски дрейфа — его адрес
+        self.assertAlmostEqual(b._start_lead, 0.8, delta=1e-12)
+        self.assertEqual(f.machine().meta.start_m, b._start_lead)
+        self.assertFalse(f.machine().meta.is_line)
+
+    def test_cell_split_find_and_groups(self):
+        f = _sta_fac(start=lt.StartPlane("SP04.QF"))                          # SP04 начинается дрейфом S03 (свободен)
+        b = f.build()
+        c = {x["name"]: x for x in b.cells()}["SP04"]
+        self.assertGreater(c["i_first"], c["i_last"])                         # разрезана: начало — в конце списка
+        ks = b.find("SP04")
+        self.assertEqual(ks, c["members"])
+        A = b.addresses()
+        self.assertEqual([A[k] for k in ks][:3], ["SP04.DS", "SP04.BPM.1", "SP04.QF"])   # 2-й DS ушёл под U2
+        self.assertEqual(A[0], "SP04.QF")                                     # плоскость — у входа SP04.QF
+        self.assertEqual(b.find("SP04.BPM.2"), [A.index("SP04.BPM.2")])
+        self.assertEqual(b.find("B[9]"), [A.index("SP05.B.1")])              # k-й — по чистой решётке
+        self.assertEqual(_sta_fac().build().find("B[9]"), [_sta_fac().build().addresses().index("SP05.B.1")])
+        g = {gr.group_id: gr for gr in f.machine().groups if str(gr.kind) == "cell"}
+        g0 = {gr.group_id: gr for gr in _sta_fac().machine().groups if str(gr.kind) == "cell"}
+        self.assertEqual(len(g["SP04"].instance_ids), len(g0["SP04"].instance_ids))
+        # имена кокпита (response.Index по группам ячеек машины) ≡ адресам установки и в разрезанной ячейке
+        from synchrotronsim.response import Index
+        f2 = _sta_fac(undulators=None, screens=None, start=lt.StartPlane("SP04.SX"))
+        r = f2.ring(lt.Model(nsl=4, rf="off"))
+        self.addCleanup(r.close)
+        M, A2 = f2.machine(), f2.build().instance_addresses()
+        want = [A2[str(M.instances.instance_id[M.elements.members(j)][0])] for j in range(len(M.elements))]
+        self.assertEqual(Index(r).names, want)
+        self.assertEqual((want[0], want[-1]), ("SP04.SX", "SP04.QD"))         # SP04 разрезана перед SX
+
+    def test_errors_and_orbit_same(self):
+        import ring_analysis as ra
+        b0 = _sta_base().girders_by_gap(0.3)
+        tol = {"quad": {"dx": 2e-5, "dy": 2e-5, "droll": 1e-4, "field": 1e-3}, "girder": {"dx": 1e-5, "dy": 1e-5},
+               "SP03.QD": {"frame": "global", "dX": 30e-6, "dZ": 10e-6, "rZ": 1e-4, "exact": True}}
+        e = lt.Errors(tol, seed=5)
+        f0 = lt.Facility(b0, cavities=_sta_cav(), errors=e)                  # замкнута до 1e-14 м (без ондуляторов)
+        T0 = e.table(f0.build())
+        m = lt.Model(nsl=8, rf="off")
+        r0 = f0.ring(m)
+        self.addCleanup(r0.close)
+        co0 = ra.closed_orbit(r0, dims=4)
+        row0 = np.asarray(r0.track_elements(co0[None, :]))[0, _sta_row_of(f0, "SP02.QF")]
+        self.assertGreater(float(np.max(np.abs(row0[:4]))), 1e-6)
+        for sp in (lt.StartPlane("S03", "center"), lt.StartPlane("SP05.QF"), lt.StartPlane("SP02.B.2", side="exit"),
+                   lt.StartPlane("SP05.SX", offset=-0.1)):                   # опора SP05 разрезана плоскостью
+            with self.subTest(start=sp):
+                f = f0.replace(start=sp)
+                T = e.table(f.build())
+                self.assertEqual(set(T), set(T0))
+                for a in T0:
+                    for k, v in T0[a].items():
+                        self.assertAlmostEqual(T[a].get(k, 0.0), v, delta=1e-14)     # ошибки ~1e-5: округление
+                r = f.ring(m)
+                self.addCleanup(r.close)
+                co = ra.closed_orbit(r, dims=4)
+                row = np.asarray(r.track_elements(co[None, :]))[0, _sta_row_of(f, "SP02.QF")]
+                np.testing.assert_allclose(row[:4], row0[:4], atol=1e-11)       # орбита в том же месте — та же
+
+    def test_bad_places(self):
+        with self.assertRaises(ValueError):
+            _sta_fac(start=lt.StartPlane("S02", "center")).build()            # внутри ондулятора U1
+        with self.assertRaises(ValueError):
+            _sta_fac(start=lt.StartPlane("SP05.QF", offset=0.1)).build()      # внутри квадруполя
+        with self.assertRaises(ValueError):
+            _sta_fac(start=lt.StartPlane("start", 0.1)).build()               # внутри резонатора RFA
+        with self.assertRaises(ValueError):
+            _sta_fac(start=lt.StartPlane("SP05.QFF")).build()                 # нет адреса
+        with self.assertRaises(ValueError):
+            _sta_fac(start=lt.StartPlane("SP05.QF", "center")).build()        # center — только у промежутка
+        with self.assertRaises(ValueError):
+            _sta_fac(start=lt.StartPlane("BPM")).build()                      # 16 элементов, а нужен один
+
+    def test_rotated_lattice_guards(self):
+        b = _sta_fac(start=lt.StartPlane("S03", "center")).build()
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                b.save(os.path.join(d, "x.ssmachine"))
+        with self.assertRaises(ValueError):
+            b.with_devices(cavities=[dict(name="X", type="RF500", at="S01")], types=[_STA_RF500])
+        with self.assertRaises(ValueError):
+            b._with_start(3)
+
+    def test_rf_ring_and_closed_orbit_6d(self):
+        import ring_analysis as ra
+        for sp in (None, lt.StartPlane("S03", "center")):
+            f = _sta_fac(start=sp)
+            r = f.ring(lt.Model(nsl=8, radiation="mean"))
+            self.addCleanup(r.close)
+            co = ra.closed_orbit(r, dims=6)
+            self.assertTrue(np.all(np.isfinite(co)))
+            self.assertLess(abs(float(co[5])), 1e-3)
+
+
+# ============================================================================================ паспорт
+class TestStaPassport(_StaReset):
+    def test_save_load_start_drives_beams(self):
+        dr = lt.Drives({"quad": {"slew": 0.05, "lag_tau": 0.1}, "SP05.QF": {"slew": 0.01, "lo": 0.0}})
+        bm = lt.Beam("twiss", n=10, emit_x=1e-9, emit_y=1e-10, sigma_delta=1e-3, sigma_z=3e-3,
+                     twiss=dict(betax=5.0, betay=3.0), center="zero", seed=4)
+        with tempfile.TemporaryDirectory() as d:
+            lat = lt.Lattice.load(_sta_base().save(os.path.join(d, "ring.ssmachine")))   # из документа — бит в бит
+            f = lt.Facility(lat, cavities=_sta_cav(), screens=lt.ScreenSet([lt.Screen("SC2", "B[5]", 5.0, mode="bend")]),
+                            start=lt.StartPlane("S03", "center"), drives=dr,
+                            errors=lt.Errors({"quad": {"dx": 1e-5}, "monitor": {"dx": 1e-5}}, seed=2))
+            p = f.save(os.path.join(d, "pass"), models={"fast": lt.Model(nsl=8)}, beams={"inj": bm})
+            import json
+            with open(p, encoding="utf-8") as fh:
+                toc = json.load(fh)
+            self.assertEqual(toc["start"], {"at": "S03", "offset": "center", "side": "entry"})
+            self.assertEqual(toc["beams"], {"inj": "beams/inj.json"})
+            self.assertAlmostEqual(toc["summary"]["start_s_m"], f.build().start_s)
+            g = lt.Facility.load(os.path.join(d, "pass"))
+            self.assertEqual(g.start, f.start)
+            self.assertEqual(g.drives, dr)
+            self.assertEqual(g.machine().fingerprint, f.machine().fingerprint)
+            self.assertEqual(lt.Beam.load(os.path.join(d, "pass", "beams", "inj.json")), bm)
+            # прежний паспорт (без start/drives) читается как раньше
+            p0 = _sta_fac().save(os.path.join(d, "old"))
+            h = lt.Facility.load(p0)
+            self.assertIsNone(h.start); self.assertIsNone(h.drives)
+        with self.assertRaises(TypeError):
+            f.save(tempfile.gettempdir(), beams={"x": {"kind": "twiss"}})
+
+
+# ============================================================================================ пучок
+class TestStaBeam(_StaReset):
+    def test_object_json_and_kinds(self):
+        b = lt.Beam("gaussian", n=5, sigma=[1e-5, 1e-6, 1e-5, 1e-6, 1e-3, 1e-3], center="zero", seed=3)
+        with self.assertRaises(AttributeError):
+            b.n = 6
+        Z = b.particles()
+        self.assertEqual(Z.shape, (5, 6))
+        np.testing.assert_array_equal(Z, lt.Beam("gaussian", n=5, sigma=b.sigma, center="zero", seed=3).particles())
+        Z[0, 0] = 1.0                                                          # копия: кэш не испорчен
+        self.assertNotEqual(b.particles()[0, 0], 1.0)
+        p = lt.Beam("particles", states=[[1e-3, 0, 0, 0, 0, 0], [0, 0, 1e-3, 0, 0, 0]], center=[1e-4, 0, 0, 0, 0, 0],
+                    offset=[0, 0, 2e-4, 0, 0, 0])
+        np.testing.assert_allclose(p.particles(), [[1.1e-3, 0, 2e-4, 0, 0, 0], [1e-4, 0, 1.2e-3, 0, 0, 0]])
+        self.assertEqual(p.n, 2)
+        with tempfile.TemporaryDirectory() as d:
+            for x in (b, p, lt.Beam("twiss", n=3, emit_x=1e-9, twiss=dict(betax=2.0, betay=3.0, etax=0.1)),
+                      lt.Beam("matched", n=3, emit_x=1e-9, emit_y=1e-11, sigma_delta=1e-3, sigma_z=2e-3)):
+                self.assertEqual(lt.Beam.load(x.save(os.path.join(d, "b.json"))), x)
+        self.assertEqual(b.replace(seed=4).seed, 4)
+        for bad in (dict(kind="twiss"), dict(kind="matched", n=3, sigma_delta=1e-3), dict(kind="nope", n=1),
+                    dict(kind="twiss", n=2, sigma=[0] * 6), dict(kind="twiss", n=2, center="here"),
+                    dict(kind="twiss", n=2, twiss=dict(betax=1.0, betay=1.0, bx=1.0))):
+            with self.assertRaises(ValueError):
+                lt.Beam(**bad)
+        with self.assertRaises(ValueError):
+            lt.Beam("twiss", n=3, emit_x=1e-9).particles()                    # Твисс и центр — с кольца
+
+    def test_equilibrium(self):
+        import ring_analysis as ra
+        f = _sta_fac(start=lt.StartPlane("S03", "center"), errors=lt.Errors({"quad": {"dx": 1e-5}}, seed=3))
+        model = lt.Model(nsl=8, radiation="quantum", seed=2026)
+        b = lt.Beam.equilibrium(f, model, n=4000, coupling=0.1)
+        self.assertEqual((b.kind, b.seed, b.n), ("twiss", 2026, 4000))
+        st = f.rf_settings(model.replace(radiation="mean"))
+        e0, sd = st["rad"]["ex0"], st["rad"]["Sdelta0"]
+        self.assertAlmostEqual(b.emit_x + b.emit_y, e0, delta=1e-12 * e0)
+        self.assertAlmostEqual(b.emit_y / b.emit_x, 0.1, places=12)
+        self.assertEqual(b.sigma_delta, sd)
+        r = f.ring(model.replace(radiation="mean"))
+        self.addCleanup(r.close)
+        co = ra.closed_orbit(r, dims=6)
+        np.testing.assert_allclose(b.center, co, atol=1e-15)                  # центр — орбита у старта
+        M = ra.one_turn_matrix(r, orbit=co)[1]
+        qs = ra.damping_from_matrix(M, r.circumference)["s"]["tune"]
+        from synchrotronsim import energy as en
+        sz = r.circumference * abs(st["eta"]) * sd / (2 * math.pi * qs * en.beta(3000.0))
+        self.assertAlmostEqual(b.sigma_z / sz, 1.0, delta=0.03)               # ≈ C·|η|·σδ/(2π·Qs·β0) (Qs ≈ 0,04)
+        Z = b.particles(f, model)
+        self.assertEqual(Z.shape, (4000, 6))
+        np.testing.assert_array_equal(Z, b.particles(f, model))               # кэш и детерминизм
+        for i in (0, 2, 5):                                                   # центр — в пределах 4σ/√n
+            self.assertLess(abs(Z[:, i].mean() - co[i]), 4 * Z[:, i].std() / math.sqrt(4000))
+        sx = math.sqrt(b.emit_x * b.twiss["betax"] + (b.twiss["etax"] * sd) ** 2)
+        self.assertAlmostEqual(Z[:, 0].std() / sx, 1.0, delta=0.05)
+        self.assertAlmostEqual(Z[:, 5].std() / sd, 1.0, delta=0.05)
+        self.assertAlmostEqual(Z[:, 4].std() / b.sigma_z, 1.0, delta=0.05)
+        m = lt.Beam.equilibrium(f, model, n=2000, kind="matched")
+        Zm = m.particles(f, model)
+        self.assertAlmostEqual(Zm[:, 5].std() / sd, 1.0, delta=0.1)
+        with self.assertRaises(ValueError):
+            lt.Beam.equilibrium(f, model.replace(rf="ideal"), n=10)           # равновесной длины нет
+        with self.assertRaises(ValueError):
+            lt.Beam.equilibrium(f.replace(cavities=None), model, n=10)        # ВЧ нет
+
+    def test_center_orbit_and_openpmd(self):
+        import ring_analysis as ra
+        f = _sta_fac(start=lt.StartPlane("SP05.QF"), errors=lt.Errors({"quad": {"dx": 1e-5}}, seed=3))
+        model = lt.Model(nsl=8, radiation="mean")
+        b = lt.Beam("twiss", n=50, emit_x=1e-9, emit_y=1e-11, sigma_delta=1e-3, sigma_z=3e-3, seed=1,
+                    offset=[1e-3, 0, 0, 0, 0, 0])
+        Z = b.particles(f, model)                                             # Твисс и орбита — с кольца модели
+        r = f.ring(model)
+        self.addCleanup(r.close)
+        co = ra.closed_orbit(r, dims=6)
+        from synchrotronsim import beam as bm_low
+        ref = bm_low.from_spec(dict(kind="twiss", n=50, emit_x=1e-9, emit_y=1e-11, sigma_delta=1e-3, sigma_t=3e-3,
+                                    offset=[1e-3, 0, 0, 0, 0, 0]), ring=r, orbit=co, seed=1)
+        np.testing.assert_allclose(Z, ref, rtol=0, atol=1e-15)                # один способ: тот же from_spec
+        with tempfile.TemporaryDirectory() as d:
+            p = b.save_particles(os.path.join(d, "beam.h5"), f, model)
+            bf = lt.Beam.load_particles(p)
+            np.testing.assert_allclose(bf.particles(f), Z, rtol=0, atol=1e-12)
+
+
+# ============================================================================================ приводы
+class TestStaDrives(_StaReset):
+    def test_levels_and_addresses(self):
+        b = _sta_fac().build()
+        d = lt.Drives({"*": {"slew": 9.0}, "quad": {"slew": 0.05, "lag_tau": 0.1}, "Q*": {"slew": 0.07},
+                       "QD": {"slew": 0.02}, "SP05.QF": {"slew": 0.01, "lo": 0.0, "hi": 2.0, "res": 1e-4},
+                       "cavity": {"volt": {"slew": 1.0}, "phase": {"slew": 100.0}}, "U2": {"gap": {"slew": 0.5}},
+                       "sext": {"slew": 0.5, "k2": {"slew": 0.3}}})
+        t = d.resolve(b)
+        self.assertEqual(t["SP05.QF.k1"]["selector"], "SP05.QF")
+        self.assertEqual((t["SP05.QF.k1"]["lo"], t["SP05.QF.k1"]["hi"], t["SP05.QF.k1"]["res"]), (0.0, 2.0, 1e-4))
+        self.assertEqual(t["SP04.QD.k1"]["selector"], "QD")                     # тип перекрыл шаблон
+        self.assertEqual(t["SP04.QF.k1"]["selector"], "Q*")                     # шаблон перекрыл вид
+        self.assertEqual(t["SP04.QF.k1"]["lag_tau"], 0.0)                       # уровень — целиком
+        self.assertEqual(t["SP01.SX.k2"]["slew"], 0.3)                          # параметр внутри записи
+        self.assertEqual(t["rf.RFA.volt"]["slew"], 1.0); self.assertEqual(t["rf.RFA.phase"]["slew"], 100.0)
+        self.assertEqual(t["undulator.U2.gap"]["selector"], "U2")
+        self.assertEqual(t["undulator.U1.gap"]["selector"], "*")
+        self.assertNotIn("SP01.BPM.1.k1", t)
+        self.assertFalse(any(k.startswith("SP01.B.") for k in t))               # изгибы (не dq) — без привода
+        with self.assertRaises(ValueError):
+            lt.Drives({"SP05.QFF": {"slew": 1.0}}).resolve(b)
+        with self.assertRaises(ValueError):
+            lt.Drives({"quad": {"slw": 1.0}})
+        with self.assertRaises(ValueError):
+            lt.Drives({"quad": {"slew": 0.0}})
+        with self.assertRaises(ValueError):
+            lt.Drives({"quad": {"k5": {"slew": 1.0}}})
+        with self.assertRaises(ValueError):
+            lt.Drives({"quad": {"lo": 1.0, "hi": 0.0}})
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            lt.Drives({"oct": {"slew": 1.0}}).resolve(b)
+        self.assertTrue(any("не задели" in str(x.message) for x in w))
+
+    def test_default_and_json(self):
+        from control.state import DRIVE_PROFILE_DEFAULTS
+        d = lt.Drives.default()
+        self.assertEqual(d.drives["kicker"], DRIVE_PROFILE_DEFAULTS["corr"])
+        self.assertEqual(d.drives["quad"], DRIVE_PROFILE_DEFAULTS["quad"])
+        self.assertIn("ДОПУЩЕНИЯ", d.note)
+        e = lt.Drives({"quad": {"slew": math.inf, "lo": -math.inf, "hi": 5.0}, "kicker": {"hkick": {"slew": 1.0}}})
+        with tempfile.TemporaryDirectory() as dd:
+            self.assertEqual(lt.Drives.load(e.save(os.path.join(dd, "drives.json"))), e)
+            self.assertEqual(lt.Drives.load(d.save(os.path.join(dd, "d.json"))), d)
+        f = _sta_fac(drives=d)
+        self.assertEqual(f.replace(drives=None).drives, None)
+        self.assertEqual(f.machine().fingerprint, _sta_fac().machine().fingerprint)   # приводы — не геометрия
+
+    def test_bank_physics(self):
+        T0 = 67.2 / 299792458.0
+        # только скорость: линейно до уставки, ровно в неё
+        bank = lt.DriveBank(["a"], slew=[50.0])                               # 50 1/м²/с: 1,12e-5 за оборот
+        n_ramp = math.ceil(0.001 / (50.0 * T0))                               # 90 оборотов до уставки
+        v, s = bank.advance(bank.rest([1.0]), [1.001], n_ramp + 5, T0)
+        np.testing.assert_allclose(v[:n_ramp, 0] - 1.0, 50.0 * T0 * np.arange(n_ramp), rtol=0, atol=1e-14)
+        self.assertEqual(v[n_ramp, 0], 1.001)                                 # ровно в уставку, без перелёта
+        self.assertEqual(s.out[0], 1.001)
+        # только запаздывание: точная экспонента
+        lag = lt.DriveBank(["a"], lag_tau=[1e-3])
+        v, s = lag.advance(lag.rest([0.0]), [1.0], 500, T0)
+        k = np.arange(500)
+        np.testing.assert_allclose(v[:, 0], 1.0 - np.exp(-k * T0 / 1e-3), rtol=0, atol=1e-12)
+        # скорость + запаздывание: аналитика τ·y′ = r − y при линейном r (от dt не зависит)
+        both = lt.DriveBank(["a"], slew=[0.05], lag_tau=[0.01])
+        t = 0.02
+        for dt in (T0, 10 * T0, 1e-4):
+            n = int(round(t / dt))
+            v, s = both.advance(both.rest([0.0]), [1.0], n, dt)
+            tt = n * dt
+            self.assertAlmostEqual(s.out[0], 0.05 * (tt - 0.01 * (1 - math.exp(-tt / 0.01))), delta=1e-13)
+        # куски — бит в бит как один интервал
+        P = lt.DriveBank(["a", "b", "c"], slew=[0.05, 1.0, math.inf], lag_tau=[0.01, 2e-4, 0.0], res=[0.0, 1e-5, 0.0])
+        st = P.rest([0.0, 0.0, 0.0])
+        v_all, s_all = P.advance(st, [1.0, 2e-3, -1.0], 1000, T0)
+        v_a, s_a = P.advance(st, [1.0, 2e-3, -1.0], 400, T0)
+        v_b, s_b = P.advance(s_a, [1.0, 2e-3, -1.0], 600, T0)
+        np.testing.assert_array_equal(np.vstack([v_a, v_b]), v_all)
+        np.testing.assert_array_equal(s_b.out, s_all.out)
+        self.assertEqual(v_all[1, 2], -1.0)                                   # без привода — мгновенно
+        # пределы и квант — у уставки; уставки по шагам
+        q = lt.DriveBank(["a"], lo=[-1.0], hi=[1.0], res=[0.3])
+        np.testing.assert_allclose(q.command([0.44, 5.0, -0.1]), [0.3, 0.9, -0.0], atol=1e-15)
+        cmd = np.r_[np.zeros(3), np.ones(3)][:, None]
+        v, s = lt.DriveBank(["a"]).advance(lt.DriveBank(["a"]).rest([0.0]), cmd, 6, T0)
+        np.testing.assert_array_equal(v[:, 0], [0, 0, 0, 0, 1, 1])
+        with self.assertRaises(ValueError):
+            P.advance(st, [1.0, 2.0], 5, T0)
+        # из таблицы resolve
+        tab = lt.Drives({"quad": {"slew": 0.05}}).resolve(_sta_fac().build())
+        B = lt.DriveBank.of(tab, ["SP01.QF.k1", "SP01.SX.k2"])
+        self.assertEqual(list(B.slew), [0.05, math.inf])
+
+    def test_limits_apply_rate_depends_on_dt(self):
+        """Почему не Limits.apply по оборотам: при dt ≪ τ его скорость ≈ slew·dt/τ (зависит от шага)."""
+        from control.state import Limits, Schema
+        L = Limits(Schema(["q"]))
+        L.set("q", slew=0.05, lag_tau=0.1)
+        T0, n = 3.7e-6, 2000
+        x = np.zeros(1)
+        for _ in range(n):
+            x = L.apply(x, np.ones(1), T0)
+        self.assertLess(float(x[0]), 1e-3 * 0.05 * n * T0)                    # в 1000+ раз медленнее
+        B = lt.DriveBank(["q"], slew=[0.05], lag_tau=[0.1])
+        v, s = B.advance(B.rest([0.0]), [1.0], n, T0)
+        tt = n * T0
+        self.assertAlmostEqual(s.out[0], 0.05 * (tt - 0.1 * (1 - math.exp(-tt / 0.1))), delta=1e-15)
+
+
+# ============================================================================================ датчики
+class TestStaMonitors(_StaReset):
+    def test_monitor_levels(self):
+        e = lt.Errors({"*": {"dx": 1e-5}, "monitor": {"dx": 3e-5, "droll": 1e-3},
+                       "SP03.BPM.2": {"dy": 7e-6, "droll": 2e-3, "exact": True}}, seed=7)
+        P = _sta_fac(errors=e).monitor_poses()
+        self.assertEqual(len(P), 16)
+        np.testing.assert_array_equal(P["SP03.BPM.2"], [0, 7e-6, 0, 0, 0, 2e-3])
+        self.assertNotEqual(P["SP01.BPM.1"][0], 0.0); self.assertNotEqual(P["SP01.BPM.1"][5], 0.0)
+        P2 = _sta_fac(errors=lt.Errors({"*": {"dx": 1e-5}}, seed=7)).monitor_poses()
+        self.assertTrue(all(not np.any(p) for p in P2.values()))               # «*» датчики не задевает
+        P3 = _sta_fac(errors=e, start=lt.StartPlane("SP05.QF")).monitor_poses()
+        for a in P:
+            np.testing.assert_allclose(P3[a], P[a], rtol=0, atol=1e-18)       # те же при любом старте
+
+    def test_bpm_reading_simple(self):
+        c = np.array([1e-4, 2e-5, -3e-4, 1e-5, 0.0, 1e-3])
+        np.testing.assert_allclose(lt.bpm_reading(c, [5e-5, -1e-5, 0, 0, 0, 0]), c - [5e-5, 0, -1e-5, 0, 0, 0],
+                                   atol=1e-18)
+        r = lt.bpm_reading(c, [0, 0, 0, 0, 0, 0.1])
+        self.assertAlmostEqual(r[0], math.cos(0.1) * c[0] + math.sin(0.1) * c[2], delta=1e-18)
+        self.assertAlmostEqual(r[2], -math.sin(0.1) * c[0] + math.cos(0.1) * c[2], delta=1e-18)
+        self.assertEqual(lt.bpm_reading(np.tile(c, (3, 2, 1)), np.zeros(6)).shape, (3, 2, 6))
+
+    def test_bpm_reading_equals_kernel_row(self):
+        """Строка ядра у сдвинутого датчика ≡ bpm_reading(строка без сдвига, поза)."""
+        pose = [1e-4, -5e-5, 3e-3, 2e-4, -3e-4, 5e-2]
+        for sp in (None, lt.StartPlane("S03", "center")):
+            f0 = _sta_fac(start=sp)
+            f1 = f0.replace(errors=lt.Errors({"SP03.BPM.2": dict(zip(("dx", "dy", "dz", "dyaw", "dpitch", "droll"),
+                                                                       pose), exact=True)}))
+            np.testing.assert_allclose(f1.monitor_poses()["SP03.BPM.2"], pose, rtol=0, atol=1e-18)
+            m = lt.Model(nsl=8, rf="off")
+            r0, r1 = f0.ring(m), f1.ring(m)
+            self.addCleanup(r0.close); self.addCleanup(r1.close)
+            st = np.array([[2e-4, 3e-5, -1e-4, 2e-5, 0.0, 1e-3], [-1e-4, -2e-5, 2e-4, 1e-5, 0.0, -2e-3]])
+            j = _sta_row_of(f0, "SP03.BPM.2")
+            a, b = np.asarray(r0.track_elements(st))[:, j], np.asarray(r1.track_elements(st))[:, j]
+            got = lt.bpm_reading(a, pose)
+            np.testing.assert_allclose(got[:, [0, 1, 2, 3, 5]], b[:, [0, 1, 2, 3, 5]], rtol=0, atol=1e-12)
+            np.testing.assert_allclose(got[:, 4], b[:, 4], rtol=0, atol=1e-9)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

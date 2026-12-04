@@ -229,21 +229,26 @@ class Index:
         cells = [g for g in (getattr(M, "groups", ()) or ()) if str(getattr(g, "kind", "")) == "cell"]
         if not cells:
             return None
-        cell_of = {}
+        cell_of, nth = {}, {}
         for g in cells:
-            for j in self.group(g.group_id):
+            js = self.group(g.group_id)
+            if 0 in js and self.n - 1 in js and len(js) < self.n:   # ячейка, разрезанная плоскостью старта
+                js = list(dict.fromkeys(self.element_of_instance(i) for i in g.instance_ids))   # (Facility(start=…)):
+            seen = defaultdict(int)                                   # повторы — по ходу пучка от НАЧАЛА ячейки
+            for j in js:
                 cell_of[j] = str(g.group_id)
+                seen[self.devs[j]] += 1
+                nth[j] = seen[self.devs[j]]
         per_cell = Counter((cell_of[i], self.devs[i]) for i in range(self.n) if i in cell_of)
         total = Counter(self.devs)
-        seen_c, seen_a = defaultdict(int), defaultdict(int)
+        seen_a = defaultdict(int)
         out = []
         for i in range(self.n):
             d = self.devs[i]
             seen_a[d] += 1
             if i in cell_of:
                 c = cell_of[i]
-                seen_c[(c, d)] += 1
-                out.append(f"{c}.{d}" if per_cell[(c, d)] == 1 else f"{c}.{d}.{seen_c[(c, d)]}")
+                out.append(f"{c}.{d}" if per_cell[(c, d)] == 1 else f"{c}.{d}.{nth[i]}")
             else:
                 out.append(d if total[d] == 1 else f"{d}[{seen_a[d]}]")
         return out

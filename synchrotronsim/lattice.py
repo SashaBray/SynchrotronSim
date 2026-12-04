@@ -1375,12 +1375,15 @@ class Lattice:
 
     # ---- ячейки и адреса элементов
     def cells(self) -> List[dict]:
-        """Супериоды решётки (вхождения lt.Cell) по порядку: {name, template, i_first, i_last}. Имена: шаблон,
-        встреченный несколько раз, — имя+номер (SP01…), один раз — имя; явные — cell.named(…)."""
+        """Супериоды решётки (вхождения lt.Cell) по порядку: {name, template, i_first, i_last, members}. Имена:
+        шаблон, встреченный несколько раз, — имя+номер (SP01…), один раз — имя; явные — cell.named(…). members —
+        индексы элементов по ходу пучка; у ячейки, разрезанной плоскостью старта (Facility(start=…)), i_first > i_last:
+        её начало — в конце списка, хвост — в начале (members — i_first…конец, затем 0…i_last)."""
         from collections import Counter
         cnt = Counter(t for t, fx, a, b in self._cells if fx is None)
         seen = Counter()
         out = []
+        n = len(self.elements)
         for t, fx, a, b in self._cells:
             if fx is not None:
                 nm = fx
@@ -1389,7 +1392,8 @@ class Lattice:
             else:
                 seen[t] += 1
                 nm = f"{t}{seen[t]:0{max(2, len(str(cnt[t])))}d}"
-            out.append(dict(name=nm, template=t, i_first=a, i_last=b))
+            members = list(range(a, b + 1)) if a <= b else list(range(a, n)) + list(range(0, b + 1))
+            out.append(dict(name=nm, template=t, i_first=a, i_last=b, members=members))
         names = [c["name"] for c in out]
         dup = sorted({n for n in names if names.count(n) > 1})
         if dup:
@@ -1399,12 +1403,16 @@ class Lattice:
 
     def addresses(self) -> List[str]:
         """Адрес каждого элемента: «<ячейка>.<тип>» (повтор типа в ячейке — «.<k>»); вне ячеек — «<тип>», а при
-        повторах в решётке — «<тип>[k]» (k-е вхождение вдоль кольца, с 1). Тип — e.dev (имя, если тип не задан)."""
+        повторах в решётке — «<тип>[k]» (k-е вхождение вдоль кольца, с 1). Тип — e.dev (имя, если тип не задан).
+        У решётки со сдвинутым стартом (Facility(start=…)) адреса — прежние, чистой решётки (хранятся явно)."""
         from collections import Counter, defaultdict
+        fixed = getattr(self, "_addr_fixed", None)
+        if fixed is not None and len(fixed) == len(self.elements):
+            return list(fixed)
         n = len(self.elements)
         cell_of = [None] * n
         for c in self.cells():
-            for k in range(c["i_first"], c["i_last"] + 1):
+            for k in c["members"]:
                 cell_of[k] = c["name"]
         per_cell = Counter((cell_of[k], self.elements[k].dev) for k in range(n) if cell_of[k] is not None)
         total = Counter(e.dev for e in self.elements)
@@ -1425,6 +1433,13 @@ class Lattice:
         """Адрес элемента номер k (индекс в self.elements)."""
         return self.addresses()[int(k)]
 
+    def _clean_order(self) -> List[int]:
+        """Индексы элементов в порядке ЧИСТОЙ решётки (от её s = 0): у решётки со сдвинутым стартом
+        (Facility(start=…)) — по кругу от элемента, бывшего первым; иначе — по порядку."""
+        k0 = int(getattr(self, "_clean_first", 0) or 0)
+        n = len(self.elements)
+        return list(range(k0, n)) + list(range(0, k0))
+
     def find(self, addr: str) -> List[int]:
         """Индексы элементов по адресу: «SP05.QF1A», «SP05.BPM.3» — точный адрес; «SP05» — вся ячейка; «QF1A» —
         все элементы типа; «QF1A[12]» — 12-й элемент типа вдоль кольца; шаблоны fnmatch по адресам и типам
@@ -1436,10 +1451,11 @@ class Lattice:
             return [A.index(s)]
         cells = {c["name"]: c for c in self.cells()}
         if s in cells:
-            return list(range(cells[s]["i_first"], cells[s]["i_last"] + 1))
+            return list(cells[s]["members"])
         m = re.fullmatch(r"(.+?)\[(\d+)\]", s)
-        if m:
-            ks = [k for k, e in enumerate(self.elements) if e.dev == m.group(1) or e.name == m.group(1)]
+        if m:                                              # k-е вдоль ЧИСТОЙ решётки (от её s = 0)
+            ks = [k for k in self._clean_order()
+                  if self.elements[k].dev == m.group(1) or self.elements[k].name == m.group(1)]
             j = int(m.group(2))
             if not 1 <= j <= len(ks):
                 raise ValueError(f"адрес {s!r}: {m.group(1)} встречается {len(ks)} раз")
@@ -1588,28 +1604,44 @@ class Lattice:
         return not any((e.angle and e.tilt) or (e.kind == "srot" and e.tilt) for e in self.elements)
 
     def survey(self) -> List[Pose]:
-        """Позы элементов по опорной орбите от (0, 0, 0) вдоль X (см. шапку модуля)."""
+        """Позы элементов по опорной орбите от (0, 0, 0) вдоль X (см. шапку модуля). У решётки со сдвинутым стартом
+        (Facility(start=…)) обход начинается в позе плоскости старта по чистой решётке — координаты зала те же."""
         return self._walk()[0]
 
-    def _walk(self):
-        """(позы, точка конца, рамка конца (ось, поперечная, верх))."""
+    def _walk(self, upto: Optional[int] = None):
+        """(позы, точка конца, рамка конца (ось, поперечная, верх)). upto — индекс элемента: вернуть
+        (точка, рамка, θ) у его ВХОДА (θ — накопленный угол плоской решётки, у неплоской — None). Начало обхода —
+        начало координат или поза плоскости старта (_origin решётки со сдвинутым стартом)."""
         import numpy as np
         out: List[Pose] = []
+        org = getattr(self, "_origin", None)
         if self.planar:
             x = y = th = s = 0.0
+            if org is not None:
+                x, y, th = float(org["P"][0]), float(org["P"][1]), float(org["th"])
             up = np.array([0.0, 0.0, 1.0])
-            for e in self.elements:
+            for k_el, e in enumerate(self.elements):
+                if k_el == upto:
+                    a = np.array([math.cos(th), math.sin(th), 0.0])
+                    return np.array([x, y, 0.0]), (a, np.cross(up, a), up), th
                 xc, yc, yaw, x, y, th = step(x, y, th, e.L, e.angle)
                 a = np.array([math.cos(yaw), math.sin(yaw), 0.0])
                 out.append(Pose(e, s, np.array([xc, yc, 0.0]), a, np.cross(up, a), up, yaw, 0.0,
                                 TILT_SIGN * e.tilt, True))
                 s += e.L
             a = np.array([math.cos(th), math.sin(th), 0.0])
+            if upto is not None:
+                return np.array([x, y, 0.0]), (a, np.cross(up, a), up), th
             return out, np.array([x, y, 0.0]), (a, np.cross(up, a), up)
         P = np.zeros(3)
         a, u, v = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+        if org is not None:
+            P = np.array(org["P"], float)
+            a, u, v = (np.array(org[k], float) for k in ("a", "u", "v"))
         s = 0.0
-        for e in self.elements:
+        for k_el, e in enumerate(self.elements):
+            if k_el == upto:
+                return P.copy(), (a.copy(), u.copy(), v.copy()), None
             psi = TILT_SIGN * float(e.tilt)
             L, th = float(e.L), float(e.angle)
             if e.kind == "srot":                                # плоскость поворота: рамка вокруг оси пучка
@@ -1636,24 +1668,33 @@ class Lattice:
                 raise RuntimeError(f"{e.name}: поза ящика не раскладывается в yaw/pitch/roll ({err:.3g})")
             out.append(Pose(e, s, Pm, am, um, vm, yaw, pitch, roll, False))
             s += L
+        if upto is not None:
+            return P.copy(), (a.copy(), u.copy(), v.copy()), None
         return out, P, (a, u, v)
 
     def closure(self) -> dict:
         """Замкнутость кольца: зазор конца и начала (м), Σ угла (рад, доля 2π), невязка угла (рад), closed —
         зазор < 1 мкм и невязка угла < 1 мкрад (кольцо), иначе линия (портал). У неплоской решётки невязка угла —
-        угол поворота рамки конца относительно рамки начала (ось, поперечная, верх)."""
+        угол поворота рамки конца относительно рамки начала (ось, поперечная, верх). Начало — начало обхода
+        (у решётки со сдвинутым стартом — плоскость старта)."""
         tot = sum(e.angle for e in self.elements)
         turns = round(tot / (2 * math.pi))
+        org = getattr(self, "_origin", None)
         if self.planar:
             x = y = th = 0.0
+            if org is not None:
+                x, y, th = float(org["P"][0]), float(org["P"][1]), float(org["th"])
             for e in self.elements:
                 _, _, _, x, y, th = step(x, y, th, e.L, e.angle)
             dth = tot - 2 * math.pi * turns
-            gap = math.hypot(x, y)
+            gap = math.hypot(x, y) if org is None else math.hypot(x - float(org["P"][0]), y - float(org["P"][1]))
         else:
             import numpy as np
             _, P, (a, u, v) = self._walk()
             R = np.column_stack([a, u, v])                    # конец в координатах начала (начало — единичная)
+            if org is not None:
+                R = np.column_stack([org["a"], org["u"], org["v"]]).T @ R
+                P = P - np.asarray(org["P"], float)
             w = 0.5 * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
             dth = math.atan2(float(np.linalg.norm(w)), 0.5 * (float(np.trace(R)) - 1.0))
             gap = float(np.linalg.norm(P))
@@ -1813,7 +1854,7 @@ class Lattice:
         grows = [g["row"] for g in groups] + self._girder_rows(iid_of, geo, lid)
         if self._cells:                                    # супериоды (lt.Cell) — группы вида cell: адреса SP05.QF1A
             grows += self._girder_rows(iid_of, geo, lid, kind="cell", chains=[
-                (c["name"], list(range(c["i_first"], c["i_last"] + 1))) for c in self.cells()])
+                (c["name"], c["members"]) for c in self.cells()])
         if grows:
             out["element_groups"] = {"header": ["group_id", "lattice_id", "kind", "pivot_x", "pivot_y", "pivot_z", "yaw",
                                                 "pitch", "roll", "instance_ids"],
@@ -1974,16 +2015,17 @@ class Lattice:
             src_s = str(sc.source).strip()
             m_k = re.fullmatch(r"(.+?)\[(\d+)\]", src_s)
             nm, kth = (m_k.group(1).strip(), int(m_k.group(2))) if m_k else (src_s, 1)
+            order = self._clean_order()                    # «ИМЯ[k]» — k-й вдоль ЧИСТОЙ решётки
             if "." in src_s and not m_k:                   # адрес в ячейке: SP05.SBM
                 try:
                     hit = set(self.find(src_s))
                 except ValueError:
                     hit = set()
-                ks = [k for k in sorted(hit) if k in iid_of and self.elements[k].kind == "dipole"
+                ks = [k for k in order if k in hit and k in iid_of and self.elements[k].kind == "dipole"
                       and self.elements[k].angle]
             else:
-                ks = [k for k, e in enumerate(self.elements) if k in iid_of and e.kind == "dipole" and e.angle
-                      and (e.name == nm or (not m_k and str(iid_of[k]) == nm))]
+                ks = [k for k in order if k in iid_of and self.elements[k].kind == "dipole" and self.elements[k].angle
+                      and (self.elements[k].name == nm or (not m_k and str(iid_of[k]) == nm))]
             if not ks:
                 raise ValueError(f"экран {sc.name}: нет изгиба {sc.source!r} (ИМЯ, ИМЯ[k] или instance_id)")
             if not 1 <= kth <= len(ks):
@@ -2048,7 +2090,10 @@ class Lattice:
         volt, harm = self.rf if self.rf else (0.0, 0)
         out = dict(label=self.name, energy_mev=self.energy_mev, rf=(float(volt), int(harm)),
                    superperiods=self.superperiods)
-        if self.is_line():
+        lead = getattr(self, "_start_lead", None)
+        if lead is not None:                               # кольцо со сдвинутым стартом: плоскость ядра — ровно s = 0
+            out["start_m"] = float(lead)                   # (finish_m нет — кольцо; иначе — середина стыка)
+        elif self.is_line():
             out["start_m"], out["finish_m"] = self.portals()
             tail = 0.0                                     # плоскости поворота за последним магнитом — рамка финиша
             for e in reversed(self.elements):
@@ -2118,6 +2163,10 @@ class Lattice:
                  sorted(self._und_type_of.items()), sorted((k, repr(v)) for k, v in self.undulator_types.items()),
                  sorted((k, repr(v)) for k, v in self.cavity_types.items()), repr(self.cavities),
                  repr(getattr(self, "undulators", None)))
+        if getattr(self, "_addr_fixed", None) is not None:  # сдвинутый старт: адреса, поза начала, плоскость ядра
+            org = self._origin
+            parts = parts + (self._addr_fixed, self._start_lead, self._clean_first,
+                             sorted((k, repr(v)) for k, v in org.items()) if org else None)
         return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
     def instance_addresses(self) -> Dict[str, str]:
@@ -2190,6 +2239,10 @@ class Lattice:
     def save(self, path: str, lattice_id: int = 900, **kw) -> str:
         """Документ машины `.ssmachine` (synchrotronsim.documents) — для Colab/Linux и хранилища ревизий."""
         from .documents import save_machine
+        if getattr(self, "_addr_fixed", None) is not None:
+            raise ValueError(f"{self.name}: решётка со сдвинутым стартом (Facility(start=…)) в документ не пишется — "
+                             f"адреса и ячейки чистой решётки в нём потерялись бы; сохраняйте установку "
+                             f"Facility.save (чистая решётка + плоскость старта)")
         return save_machine(self.machine(lattice_id), path, **kw)
 
     def write_tables(self, folder: str, lattice_id: int = 900) -> str:
@@ -2322,6 +2375,9 @@ class Lattice:
 
         Устаревшее как путь пользователя (работает как прежде; Facility.build вызывает его сам): установку
         собирайте объектами — Facility(lattice, undulators=UndulatorSet…, cavities=CavitySet…, screens=…)."""
+        if getattr(self, "_addr_fixed", None) is not None:
+            raise ValueError(f"{self.name}: устройства ставятся на ЧИСТУЮ решётку (места S01…, адреса — по ней), а "
+                             f"эта — со сдвинутым стартом; Facility(lattice, …, start=…) делает это сам")
         if isinstance(types, (UndulatorType, CavityType)):
             types = [types]
         if isinstance(types, dict):
@@ -2488,7 +2544,7 @@ class Lattice:
         out.girders = [(g, [old_to_new[i] for i in ks if i in old_to_new]) for g, ks in self.girders]
         out._cells = []                                    # ячейки: границы по уцелевшим элементам (дрейфы
         for (t, fx, a, b), c in zip(self._cells, self.cells() if self._cells else []):   # места под
-            kept = [old_to_new[i] for i in range(a, b + 1) if i in old_to_new]            # устройством уходят из
+            kept = [old_to_new[i] for i in c["members"] if i in old_to_new]               # устройством уходят из
             if kept:                                                                     # ячейки); имя — прежнее
                 out._cells.append([t, c["name"], kept[0], kept[-1]])
         out.undulator_types = dict(self.undulator_types)
@@ -2538,6 +2594,111 @@ class Lattice:
     def _split_drift(name, a, b, dev):
         """Дрейф a + устройство + дрейф b (нулевые дрейфы не ставятся)."""
         return ([Drift(a, f"{name}_DA")] if a > 0 else []) + list(dev) + ([Drift(b, f"{name}_DB")] if b > 0 else [])
+
+    def _with_start(self, k: int, u: float = 0.0) -> "Lattice":
+        """То же кольцо, начатое в плоскости на u метров за входом элемента k (u > 0 — только внутри дрейфа: он
+        режется на два, кусок до плоскости уходит в конец оборота). Путь пользователя — Facility(…, start=StartPlane(…)).
+        Сохраняют смысл: адреса (явный список — адреса чистой решётки, кусок дрейфа — адрес дрейфа), ячейки (имена
+        прежние; разрезанная плоскостью — i_first > i_last), опоры (порядок и члены по ходу пучка), экраны (источник
+        und_NN → имя ондулятора, instance_id изгиба → «ИМЯ[k]» по чистой решётке), ондуляторы (опись — по новому
+        порядку, und_NN — номер вдоль НОВОГО кольца, как у ядра), резонаторы (s — от плоскости). Обход геометрии
+        начинается в позе плоскости по этой решётке (координаты зала те же), плоскость ядра — ровно в s = 0
+        (паспорт start_m: путь от плоскости до входа первого магнита)."""
+        import numpy as np
+        if getattr(self, "_addr_fixed", None) is not None:
+            raise ValueError(f"{self.name}: старт уже сдвинут — сдвигайте от чистой решётки (Facility(start=…))")
+        els = self.elements
+        n = len(els)
+        k, u = int(k), float(u)
+        if not 0 <= k < n:
+            raise ValueError(f"плоскость старта: элемент {k} вне решётки (0…{n - 1})")
+        if self.is_line():
+            raise ValueError(f"{self.name}: открытая линия — старт у неё всегда на входе (порталы start_m/finish_m)")
+        if any(e.kind == "srot" for e in els):
+            raise ValueError(f"{self.name}: плоскость старта у решётки с поворотами рамки SROT пока не поддержана")
+        if u:
+            d = els[k]
+            if d.kind != "drift" or not 0.0 < u < d.L:
+                raise ValueError(f"плоскость старта на {u!r} м за входом {d.name} ({d.kind}, L = {d.L!r} м): внутри "
+                                 f"элемента — только у дрейфа")
+        A = self.addresses()
+        P, (a0, u0, v0), th0 = self._walk(upto=k)
+        if u:                                              # внутри дрейфа: прямая, рамка та же
+            P = P + u * a0
+        if u:
+            d = els[k]
+            d_head, d_tail = dataclasses.replace(d, L=u), dataclasses.replace(d, L=d.L - u)
+            new = [d_tail] + els[k + 1:] + els[:k] + [d_head]
+            A_new = [A[k]] + A[k + 1:] + A[:k] + [A[k]]
+        else:
+            new = els[k:] + els[:k]
+            A_new = A[k:] + A[:k]
+        N = len(new)
+
+        def seq(old):                                      # старые индексы (по ходу пучка) → новые
+            out = []
+            for i in old:
+                if i == k and u:
+                    out += [N - 1, 0]                      # кусок до плоскости — в конце, после — в начале
+                else:
+                    out.append(i - k if i >= k else n - k + i)
+            return out
+
+        out = Lattice(self.name, [], energy_mev=self.energy_mev, rf=self.rf, superperiods=self.superperiods,
+                      report=self.report, line=self.line, particle=self._particle)
+        out.elements = list(new)
+        out.aperture_rules = dict(self.aperture_rules)
+        out.girders = [(g, seq(ks)) for g, ks in self.girders]
+        for c in self.cells():                             # ячейки: имена — прежние (явно)
+            s_ = seq(c["members"])
+            out._cells.append([c["template"], c["name"], s_[0], s_[-1]])
+        out.undulator_types = dict(self.undulator_types)
+        out._und_type_of = dict(self._und_type_of)
+        out.cavity_types = dict(getattr(self, "cavity_types", {}))
+        first = {}
+        for kk, e in enumerate(new):
+            if e.group and e.group not in first:
+                first[e.group] = kk
+        unds = sorted((dict(x) for x in getattr(self, "undulators", []) or []), key=lambda x: first.get(x["name"], 0))
+        gid_name = {x["id"]: x["name"] for x in getattr(self, "undulators", []) or []}
+        for i, x in enumerate(unds, 1):
+            x["id"] = f"und_{i:02d}"
+        out.undulators = unds
+        out.undulator_gaps = {x["name"]: x["gap"] for x in unds}
+        s_of, s_ = {}, 0.0
+        for e in new:
+            if e.kind == "cavity":
+                s_of[getattr(e, "_cav_id", None) or e.name] = s_ + e.L / 2.0
+            s_ += e.L
+        cav = [dict(c, s=s_of.get(c["name"], c.get("s"))) for c in getattr(self, "cavities", []) or []]
+        out.cavities = sorted(cav, key=lambda c: c["s"] if c["s"] is not None else 0.0)
+        # экраны: источники, зависящие от порядка, — в устойчивую запись
+        iid_old = {}
+        cnt = 0
+        for kk, e in enumerate(els):
+            if e.kind not in NOT_MAGNETS:
+                cnt += 1
+                iid_old[str(cnt)] = kk
+        scr = []
+        for sc in self.screens:
+            src = str(sc.source).strip()
+            if sc.mode in ("axis", "global") and src in gid_name:
+                sc = dataclasses.replace(sc, source=gid_name[src])
+            elif sc.mode == "bend" and src in iid_old:
+                kb = iid_old[src]
+                e = els[kb]
+                if e.kind == "dipole" and e.angle:
+                    j = sum(1 for q in range(kb + 1) if els[q].kind == "dipole" and els[q].angle
+                            and els[q].name == e.name)
+                    sc = dataclasses.replace(sc, source=f"{e.name}[{j}]")
+            scr.append(sc)
+        out.screens = scr
+        out._addr_fixed = A_new
+        out._clean_first = (N - 1) if (u and k == 0) else ((n - k) % n if k else 0)
+        out._origin = dict(P=np.asarray(P, float), a=np.asarray(a0, float), u=np.asarray(u0, float),
+                           v=np.asarray(v0, float), th=(None if th0 is None else float(th0)))
+        out._start_lead = float(out.portals()[0])
+        return out
 
     def set_undulator_gaps(self, ring, gaps=None) -> Dict[str, float]:
         """Зазоры ондуляторов этой решётки в кольце ring (собранном из неё): gaps — число (всем), список (по порядку
@@ -3291,4 +3452,7 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
 # Установка из независимых объектов (решётка + ондуляторы + резонаторы + экраны + неточности) — synchrotronsim.facility;
 # реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorSet, lt.CavitySet, lt.ScreenSet,
 # lt.Errors, lt.Model (модель расчёта)
-from .facility import CavitySet, Errors, Facility, Model, ScreenSet, UndulatorSet  # noqa: E402,F401
+from .facility import (CavitySet, Errors, Facility, Model, ScreenSet, StartPlane, UndulatorSet,  # noqa: E402,F401
+                       bpm_reading)
+from .drives import DriveBank, Drives, DriveState  # noqa: E402,F401
+from .beam import Beam  # noqa: E402,F401

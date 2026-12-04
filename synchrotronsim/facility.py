@@ -13,6 +13,8 @@
     fac2 = fac.replace(undulators=fac.undulators.edit("U05", on=False))   # другой вариант — та же решётка
     fac.save("passport/", models={"fast": model}); fac = lt.Facility.load("passport/")   # паспорт набором файлов
     model = lt.Model.load("passport/models/fast.json")
+    fac3 = fac.replace(start=lt.StartPlane("S21", "center"), drives=lt.Drives.default())  # старт в S21, приводы
+    beam = lt.Beam.equilibrium(fac3, model.replace(radiation="quantum"), n=1000)   # равновесный пучок у старта
 
 Установка (ЧТО за машина) и модель расчёта (КАК её считать: срезы, порядок, излучение, зерно, грани, камеры) —
 разные объекты: Facility модель не хранит, кольцо — Facility.ring(model).
@@ -41,6 +43,11 @@
 droll = ω·A. СКО global разыгрываются в системе зала (тем же генератором) и затем переводятся; ондулятор — как целое
 (рамка устройства от входа первого полюса до выхода последнего). Смешивать ключи двух систем в одной записи нельзя.
 Таблица измерений (геодезия) — Errors.load_survey / save_survey: точные значения по адресам (CSV «;»).
+ДАТЧИКИ: вид "monitor" (СКО) и адрес "SP05.BPM.3" (exact) задают сдвиг/крен датчика, «*» их не трогает;
+Facility.monitor_poses() — позы, bpm_reading(центр, поза) — показание в рамке датчика.
+
+ПЛОСКОСТЬ СТАРТА — StartPlane (s = 0 кольца; места — по чистой решётке; см. класс), ПРИВОДЫ — synchrotronsim.drives
+(Drives, DriveBank), ПУЧОК — synchrotronsim.beam.Beam; всё — в паспорте установки (start, drives.json, beams/).
 """
 from __future__ import annotations
 
@@ -811,37 +818,239 @@ def _model_of(model, legacy: dict, who: str) -> Model:
                  radiation=given.get("radiation", "off"), seed=given.get("seed"))
 
 
+# ================================================================================================ плоскость старта
+START_SIDES = ("entry", "exit")
+
+
+class StartPlane:
+    """Плоскость старта пучка — s = 0 кольца установки (там пучок задаётся, там конец оборота и пооборотные
+    координаты). Неизменяемый объект; место — по ЧИСТОЙ решётке установки:
+      at="start"  — начало чистой решётки (s = 0 исходника) + offset (м по ходу пучка);
+      at="S05"    — промежуток Lattice.straights(min_length) чистой решётки: вход промежутка + offset (м) или
+                    offset="center" — его середина;
+      at=адрес    — элемент чистой решётки (SP05.QF1A, SP05.BPM.3, QF1A[12]): side="entry" (по умолчанию) — его ВХОД,
+                    side="exit" — выход; + offset (м по ходу пучка, может быть отрицательным).
+    Плоскость — только в пустом месте: внутри дрейфа (он режется на два) или на границе элементов; внутри магнита,
+    полюсов ондулятора или резонатора ненулевой длины — ValueError. На границе, где стоят элементы нулевой длины
+    (BPM, тонкий резонатор), адрес выбирает сторону сам (entry — перед элементом, exit — после), а s-место
+    (start/промежуток + offset) ставит плоскость ПЕРЕД ними (они — в начале оборота).
+    Facility(…, start=StartPlane(…)): собранная решётка — то же кольцо, начатое в плоскости (циклический сдвиг);
+    адреса, имена ячеек, опоры, экраны, места устройств и неточности сохраняют смысл (адреса не меняются); тюны, εx,
+    U0 — те же; s = 0 — плоскость, и плоскость наблюдения ядра — ровно в ней. Места устройств (S01…, at="start"
+    резонатора) — по ЧИСТОЙ решётке: резонатор at="start" стоит в s = 0 исходника, где бы ни был старт.
+    start=None (по умолчанию) — прежнее кольцо: элементы как в решётке, плоскость ядра — середина замыкающего
+    промежутка (у решётки, начатой и законченной равными дрейфами, как СИЛА, это s = 0)."""
+    __slots__ = ("at", "offset", "side")
+
+    def __init__(self, at: str = "start", offset=0.0, side: str = "entry"):
+        a = "start" if at is None or str(at).strip() == "" else str(at).strip()
+        if isinstance(offset, str):
+            if offset.strip().lower() not in ("center", "центр"):
+                raise ValueError(f"StartPlane: offset {offset!r} — число (м) или 'center' (середина промежутка)")
+            off = "center"
+        else:
+            if isinstance(offset, bool) or not math.isfinite(float(offset)):
+                raise ValueError(f"StartPlane: offset — конечное число (м), а не {offset!r}")
+            off = float(offset)
+        sd = str(side).strip().lower()
+        if sd not in START_SIDES:
+            raise ValueError(f"StartPlane: side — entry (вход элемента) | exit (выход), а не {side!r}")
+        if a.lower() == "start":
+            a = "start"
+        put = lambda k, v: object.__setattr__(self, k, v)
+        put("at", a)
+        put("offset", off)
+        put("side", sd)
+
+    def __setattr__(self, k, v):
+        raise AttributeError("StartPlane неизменяема — создайте новую")
+
+    def to_dict(self) -> dict:
+        return {"at": self.at, "offset": self.offset, "side": self.side}
+
+    @classmethod
+    def from_dict(cls, d) -> "StartPlane":
+        if isinstance(d, StartPlane):
+            return d
+        if isinstance(d, str):
+            return cls(d)
+        return cls(d.get("at", "start"), d.get("offset", 0.0), d.get("side", "entry"))
+
+    def _key(self):
+        return ("StartPlane", self.at, self.offset, self.side)
+
+    def __eq__(self, other):
+        return isinstance(other, StartPlane) and self._key() == other._key()
+
+    def __hash__(self):
+        return hash(self._key())
+
+    def __reduce__(self):
+        return (StartPlane, (self.at, self.offset, self.side))
+
+    def __repr__(self):
+        bits = [repr(self.at)]
+        if self.offset != 0.0:
+            bits.append(f"offset={self.offset!r}")
+        if self.side != "entry":
+            bits.append(f"side={self.side!r}")
+        return "StartPlane(" + ", ".join(bits) + ")"
+
+    def locate(self, clean: Lattice, built: Optional[Lattice] = None, min_length: float = 1.0):
+        """Где плоскость: (k, u, s) — индекс элемента собранной решётки built (None — сама clean), сдвиг u за его
+        входом (u > 0 — внутри дрейфа) и s плоскости по чистой решётке, м. Место — по чистой решётке clean."""
+        b = clean if built is None else built
+        C = float(clean.length)
+        tol = 1e-12 * max(1.0, C)
+        els = b.elements
+        s_b, acc = [], 0.0                                 # s входов элементов собранной решётки
+        for e in els:
+            s_b.append(acc)
+            acc += e.L
+        span = {}                                          # ондулятор — от входа первого полюса до выхода последнего
+        for i, e in enumerate(els):                        # (дрейфы между полюсами — тоже внутри устройства)
+            if e.group:
+                a0 = span.get(e.group, (s_b[i], None))[0]
+                span[e.group] = (a0, s_b[i] + e.L)
+
+        def free(k, s):                                    # плоскость у входа элемента k: не внутри устройства
+            for g, (a0, a1) in span.items():
+                if a0 + tol < s < a1 - tol:
+                    raise ValueError(f"StartPlane {self!r}: s = {s:.6f} м — внутри ондулятора {g} ({a0:.6f}…"
+                                     f"{a1:.6f} м); плоскость — только в пустом месте (дрейф или граница элементов)")
+            return k
+        if self.at == "start":
+            if self.offset == "center":
+                raise ValueError("StartPlane('start'): offset='center' — только у промежутка (S05)")
+            s = float(self.offset)
+        else:
+            st = {d["id"]: d for d in clean.straights(min_length)}
+            if self.at in st:
+                d = st[self.at]
+                off = d["length"] / 2.0 if self.offset == "center" else float(self.offset)
+                s = float(d["s_start"]) + off
+            else:
+                if self.offset == "center":
+                    raise ValueError(f"StartPlane({self.at!r}): offset='center' — только у промежутка (S05)")
+                try:
+                    ks = clean.find(self.at)
+                except ValueError:
+                    raise ValueError(f"StartPlane: {self.at!r} — нет ни промежутка (Lattice.straights(min_length="
+                                     f"{min_length}): {', '.join(st) or '—'}), ни элемента с таким адресом; start — "
+                                     f"начало решётки") from None
+                if len(ks) != 1:
+                    raise ValueError(f"StartPlane: {self.at!r} — {len(ks)} элементов; нужен один (SP05.QF1A, "
+                                     f"SP05.BPM.3, QF1A[12])")
+                kc = ks[0]
+                e = clean.elements[kc]
+                s_in = float(sum(x.L for x in clean.elements[:kc]))
+                s = s_in + (float(e.L) if self.side == "exit" else 0.0) + float(self.offset)
+                if self.offset == 0.0:                     # по адресу: сторона у элементов нулевой длины — его
+                    A_b = b.addresses()                    # (дрейф собранной решётки — если адрес на том же месте:
+                    if self.at in A_b:                     # устройства перенумеровывают дрейфы вне ячеек)
+                        kb = A_b.index(self.at)
+                        if abs(s_b[kb] - s_in) <= tol:
+                            if self.side == "exit":
+                                kb += 1
+                            s = s % C if C > 0 else s
+                            return free(kb % len(els), s), 0.0, s
+        if C > 0:
+            s = s % C
+            if C - s <= tol:
+                s = 0.0
+        k = next((i for i, x in enumerate(s_b) if x >= s - tol), len(els))
+        if k < len(els) and abs(s_b[k] - s) <= tol:
+            return free(k, s), 0.0, s
+        j = k - 1
+        e = els[j]
+        u = s - s_b[j]
+        if e.kind == "drift" and 0.0 < u < e.L:
+            return free(j, s), u, s
+        what = (f"ондулятора {e.group}" if e.group else f"резонатора {getattr(e, '_cav_id', None) or e.name}"
+                if e.kind == "cavity" else f"элемента {b.address(j)} ({e.kind})")
+        raise ValueError(f"StartPlane {self!r}: s = {s:.6f} м — внутри {what} ({s_b[j]:.6f}…{s_b[j] + e.L:.6f} м); "
+                         f"плоскость — только в пустом месте (дрейф или граница элементов)")
+
+
+# ================================================================================================ датчики
+def bpm_reading(center, pose):
+    """Показание датчика положения: центр пучка в ОПОРНОЙ рамке у номинального места датчика → в его СОБСТВЕННОЙ
+    рамке. center — (6,) или (…, 6): x, px, y, py, t, δ ядра (px, py — канонические, t — путь, м); pose — (dx, dy,
+    dz, dyaw, dpitch, droll) датчика в номинальной рамке (неточности установки: Facility.monitor_poses()). Геометрия
+    точная: прямая пучка (наклон p/|p|) пересекает плоскость датчика (сдвинута на (dx, dy, dz), повернута: рыскание
+    вокруг V, тангаж вокруг U — положительный опускает ось, крен вокруг оси — порядок MachineVariant); в его рамке:
+    x, y — точка пересечения, px, py — проекции импульса на оси датчика, t — плюс путь до плоскости, δ — та же.
+    Это ровно то, что ядро пишет в строку сдвинутого датчика (track_elements / track_bpm): строка элемента — в ЕГО
+    рамке. Поэтому функция — для центра в опорной рамке (датчики без своих ошибок в ядре, моменты по опорной
+    рамке); к строке ядра с уже сдвинутым датчиком её второй раз не применять. Для центроида пучка: преобразование
+    нелинейно лишь во втором порядке (px·dz, углы²) — показание по среднему = среднее показаний с точностью этих
+    членов."""
+    import errors as er
+    c = np.asarray(center, float)
+    shape = c.shape
+    if shape[-1] != 6:
+        raise ValueError(f"bpm_reading: center — 6 координат (x, px, y, py, t, δ), а не форма {shape}")
+    z = c.reshape(-1, 6)
+    dx, dy, dz, dyaw, dpitch, droll = (float(v) for v in np.asarray(pose, float).reshape(6))
+    A = np.array([0.0, 0.0, 1.0])                                   # локальные оси: x — U, y — V, s — A
+    U = np.array([1.0, 0.0, 0.0])
+    V = np.array([0.0, 1.0, 0.0])
+    A1, U1, V1 = A, U, V
+    if dyaw:
+        A1, U1 = er._rotate(A1, V1, dyaw), er._rotate(U1, V1, dyaw)
+    if dpitch:
+        A1, V1 = er._rotate(A1, U1, dpitch), er._rotate(V1, U1, dpitch)
+    if droll:
+        U1, V1 = er._rotate(U1, A1, droll), er._rotate(V1, A1, droll)
+    Cs = dx * U + dy * V + dz * A
+    x, px, y, py, t, d = (z[:, i] for i in range(6))
+    p = 1.0 + d
+    pz = np.sqrt(p * p - px * px - py * py)
+    P = np.column_stack([x, y, np.zeros_like(x)])
+    D = np.column_stack([px, py, pz]) / p[:, None]                  # единичное направление
+    L = ((Cs - P) @ A1) / (D @ A1)                                  # путь до плоскости датчика
+    Q = P + L[:, None] * D - Cs
+    out = np.column_stack([Q @ U1, p * (D @ U1), Q @ V1, p * (D @ V1), t + L, d])
+    return out.reshape(shape)
+
+
 # ================================================================================================ установка
 class Facility:
-    """Установка: чистая решётка (Lattice) + UndulatorSet + CavitySet + ScreenSet + Errors (все, кроме решётки,
-    необязательны) и имя. build() — решётка с устройствами и экранами, machine() — её Machine, ring() — кольцо ядра
+    """Установка: чистая решётка (Lattice) + UndulatorSet + CavitySet + ScreenSet + Errors + StartPlane (плоскость
+    старта, s = 0 кольца) + Drives (приводы) (все, кроме решётки, необязательны) и имя. build() — решётка с
+    устройствами и экранами (со start — начатая в плоскости старта), machine() — её Machine, ring() — кольцо ядра
     для трекинга (единственный рекомендуемый путь «установка → кольцо»), replace() — другой вариант, save/load —
-    паспорт установки набором файлов."""
+    паспорт установки набором файлов, monitor_poses() — позы датчиков из неточностей (показание — bpm_reading)."""
 
     def __init__(self, lattice: Lattice, undulators: Optional[UndulatorSet] = None,
                  cavities: Optional[CavitySet] = None, screens: Optional[ScreenSet] = None,
-                 errors: Optional[Errors] = None, name: str = "", min_length: float = 1.0):
+                 errors: Optional[Errors] = None, name: str = "", min_length: float = 1.0,
+                 start: Optional[StartPlane] = None, drives=None):
+        from .drives import Drives
         for v, cls, what in ((lattice, Lattice, "lattice"), (undulators, UndulatorSet, "undulators"),
                              (cavities, CavitySet, "cavities"), (screens, ScreenSet, "screens"),
-                             (errors, Errors, "errors")):
+                             (errors, Errors, "errors"), (start, StartPlane, "start"), (drives, Drives, "drives")):
             if v is not None and not isinstance(v, cls):
                 hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet.load(манифест, типы)",
                         "cavities": "CavitySet.load(манифест, типы)", "screens": "ScreenSet.load(csv)",
-                        "errors": "Errors(допуски, seed)"}[what]
+                        "errors": "Errors(допуски, seed)", "start": "StartPlane('S05', 'center')",
+                        "drives": "Drives({вид: {slew, lag_tau, …}}) или Drives.default()"}[what]
                 raise TypeError(f"Facility: {what} — {cls.__name__} ({hint}), а не {type(v).__name__}")
         if lattice is None:
             raise TypeError("Facility: нужна решётка (Lattice.load(путь))")
         self.lattice, self.undulators, self.cavities = lattice, undulators, cavities
         self.screens, self.errors = screens, errors
+        self.start, self.drives = start, drives
         self.name = str(name or lattice.name)
         self.min_length = float(min_length)
         self._cache = {}
 
     def replace(self, **parts) -> "Facility":
-        """Новая установка с заменёнными частями (lattice, undulators, cavities, screens, errors, name,
-        min_length); None — убрать часть. Исходная не меняется."""
+        """Новая установка с заменёнными частями (lattice, undulators, cavities, screens, errors, start, drives,
+        name, min_length); None — убрать часть. Исходная не меняется."""
         cur = dict(lattice=self.lattice, undulators=self.undulators, cavities=self.cavities, screens=self.screens,
-                   errors=self.errors, name=self.name, min_length=self.min_length)
+                   errors=self.errors, start=self.start, drives=self.drives, name=self.name,
+                   min_length=self.min_length)
         bad = sorted(set(parts) - set(cur))
         if bad:
             raise TypeError(f"Facility.replace: нет частей {bad}; есть {sorted(cur)}")
@@ -849,12 +1058,15 @@ class Facility:
         return Facility(**cur)
 
     def _key(self):
-        return (self.lattice._signature(), self.min_length,
-                *(p._key() if p is not None else None for p in (self.undulators, self.cavities, self.screens)))
+        k = (self.lattice._signature(), self.min_length,
+             *(p._key() if p is not None else None for p in (self.undulators, self.cavities, self.screens)))
+        return k if self.start is None else k + (self.start._key(),)    # без старта — ключ прежний
 
     def build(self) -> Lattice:
         """Решётка установки: устройства на местах по чистой решётке (Lattice.with_devices одним вызовом) +
-        экраны. Кэш по содержимому частей; результат не править на месте — правьте части и replace()."""
+        экраны; со start — то же кольцо, начатое в плоскости старта (StartPlane: циклический сдвиг, адреса прежние;
+        .start_s — s плоскости по чистой решётке, м). Кэш по содержимому частей; результат не править на месте —
+        правьте части и replace()."""
         k = self._key()
         if self._cache.get("key") != k:
             types = []
@@ -868,8 +1080,29 @@ class Facility:
                 types=types, min_length=self.min_length)
             if self.screens is not None and len(self.screens):
                 lat.add_screens(list(self.screens.screens))
+            if self.start is not None:                              # плоскость — по чистой решётке
+                kk, u, s = self.start.locate(self.lattice, lat, self.min_length)
+                lat = lat._with_start(kk, u)
+                lat.start_s = s
             self._cache = {"key": k, "lattice": lat}
         return self._cache["lattice"]
+
+    def monitor_poses(self, lattice_id: int = 900) -> Dict[str, np.ndarray]:
+        """Позы датчиков положения (kind monitor) из неточностей установки: {адрес: (dx, dy, dz, dyaw, dpitch,
+        droll)} в номинальной рамке датчика (опора + свой сдвиг — как ложится в ядро); без неточностей — нули.
+        Задаются в Errors видом "monitor" (СКО с зерном) или адресом "SP05.BPM.3" (exact); «*» датчики не задевает.
+        Показание по центру пучка в опорной рамке — bpm_reading(center, pose)."""
+        lat = self.build()
+        A = lat.addresses()
+        out = {A[k]: np.zeros(6) for k, e in enumerate(lat.elements) if e.kind == "monitor"}
+        v = self.variant(lattice_id)
+        if v is not None:
+            seen = set()
+            for a, p in zip(v.addresses, v.pose):
+                if a in out and a not in seen:                       # обмотки одного места — одна поза
+                    out[a] = np.asarray(p, float).copy()
+                    seen.add(a)
+        return out
 
     def machine(self, lattice_id: int = 900):
         """Machine собранной решётки (кэш)."""
@@ -1011,18 +1244,25 @@ class Facility:
         return ring
 
     # ---- паспорт установки
-    def save(self, folder: str, models: Optional[Dict[str, Model]] = None) -> str:
+    def save(self, folder: str, models: Optional[Dict[str, Model]] = None, beams: Optional[dict] = None) -> str:
         """Паспорт установки в папку: lattice.ssmachine (чистая решётка; загруженная из документа и не менявшаяся —
         тот же документ), undulators/placements.csv + типы <имя>.lte, cavities/cavities.csv + типы, screens.csv,
-        errors.json (допуски, зерно и разыгранные значения по адресам) и оглавление facility.json. models —
-        модели расчёта, с которыми считали ({имя: Model}): models/<имя>.json и ссылки в оглавлении (установка их не
-        хранит; читать — Model.load). Возврат пути к facility.json."""
+        errors.json (допуски, зерно и разыгранные значения по адресам), drives.json (приводы), плоскость старта
+        (start — в оглавлении) и оглавление facility.json. models — модели расчёта, с которыми считали
+        ({имя: Model}): models/<имя>.json; beams — описания пучков ({имя: Beam}): beams/<имя>.json (частицы —
+        отдельно, Beam.save_particles); ссылки — в оглавлении (установка их не хранит; читать — Model.load,
+        Beam.load). Возврат пути к facility.json."""
+        from .beam import Beam
         from .documents import save_machine
         from .model import particle_json
         models = dict(models or {})
         for k, m in models.items():
             if not isinstance(m, Model):
                 raise TypeError(f"Facility.save: модель {k!r} — lt.Model, а не {type(m).__name__}")
+        beams = dict(beams or {})
+        for k, bm in beams.items():
+            if not isinstance(bm, Beam):
+                raise TypeError(f"Facility.save: пучок {k!r} — lt.Beam, а не {type(bm).__name__}")
         os.makedirs(folder, exist_ok=True)
         lat = self.lattice
         src = getattr(lat, "_source_doc", None)
@@ -1045,16 +1285,23 @@ class Facility:
             toc["screens"] = rel(self.screens.save(os.path.join(folder, "screens.csv")))
         if self.errors is not None:
             toc["errors"] = rel(self.errors.save(os.path.join(folder, "errors.json"), lattice=self.build()))
-        if models:
-            names = [_safe(k) for k in models]
-            if len(set(names)) != len(names):
-                raise ValueError(f"Facility.save: имена моделей {list(models)} совпадают после очистки для файлов")
-            toc["models"] = {str(k): rel(m.save(os.path.join(folder, "models", _safe(k) + ".json")))
-                             for k, m in models.items()}
+        if self.start is not None:
+            toc["start"] = self.start.to_dict()
+        if self.drives is not None:
+            toc["drives"] = rel(self.drives.save(os.path.join(folder, "drives.json")))
+        for what, objs in (("models", models), ("beams", beams)):
+            if objs:
+                names = [_safe(k) for k in objs]
+                if len(set(names)) != len(names):
+                    raise ValueError(f"Facility.save: имена {what} {list(objs)} совпадают после очистки для файлов")
+                toc[what] = {str(k): rel(m.save(os.path.join(folder, what, _safe(k) + ".json")))
+                             for k, m in objs.items()}
         b = self.build()
         toc["summary"] = {"elements": len(b.elements), "circumference_m": b.length,
                           "undulators": len(getattr(b, "undulators", []) or []), "cavities": len(b.cavities),
                           "screens": len(b.screens), "rf": list(b.rf) if b.rf else None}
+        if self.start is not None:
+            toc["summary"]["start_s_m"] = float(b.start_s)          # плоскость по чистой решётке
         p = os.path.join(folder, "facility.json")
         with io.open(p, "w", encoding="utf-8") as f:
             json.dump(toc, f, ensure_ascii=False, indent=1)
@@ -1062,7 +1309,9 @@ class Facility:
 
     @classmethod
     def load(cls, path: str) -> "Facility":
-        """Установка из паспорта: папка или её facility.json."""
+        """Установка из паспорта: папка или её facility.json (модели и пучки паспорта — Model.load / Beam.load по
+        путям models/<имя>.json, beams/<имя>.json)."""
+        from .drives import Drives
         p = os.fspath(path)
         if os.path.isdir(p):
             p = os.path.join(p, "facility.json")
@@ -1082,13 +1331,17 @@ class Facility:
                    cavities=CavitySet.load(at(c["placements"]), [at(t) for t in c["types"]]) if c else None,
                    screens=ScreenSet.load(at(toc["screens"])) if toc.get("screens") else None,
                    errors=Errors.load(at(toc["errors"])) if toc.get("errors") else None,
+                   start=StartPlane.from_dict(toc["start"]) if toc.get("start") else None,
+                   drives=Drives.load(at(toc["drives"])) if toc.get("drives") else None,
                    name=toc.get("name", ""), min_length=float(toc.get("min_length", 1.0)))
 
     def __repr__(self):
         lat = self.lattice
         bits = [f"решётка {lat.name} ({len(lat.elements)} эл., C = {lat.length:.6g} м)"]
+        if self.start is not None:
+            bits.append(f"старт: {self.start!r}")
         for what, p in (("ондуляторы", self.undulators), ("резонаторы", self.cavities), ("экраны", self.screens),
-                        ("неточности", self.errors)):
+                        ("неточности", self.errors), ("приводы", self.drives)):
             if p is not None:
                 bits.append(f"{what}: {p!r}")
         return f"Facility({self.name!r}: " + "; ".join(bits) + ")"
