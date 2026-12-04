@@ -16181,5 +16181,267 @@ class TestTwoTypesMachine(_UndReset):
         self.assertGreater(fp["und_W"], 0.0)
 
 
+# ─── Резонаторы как устройства: тип, манифест, места, общее размещение with_devices ───
+
+_CAV_C = 299792458.0
+
+
+def _cav_base(first_drift=True):
+    """8 ячеек lt.Cell «SP», 3 ГэВ, C = 67,2 м; промежутки DS+DS по 3 м (S01…S07, S08 — через s = 0)."""
+    th = 2 * math.pi / 16
+    els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, th), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, th), lt.Drift(0.5, "D2"), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+    if not first_drift:
+        els = els[1:] + els[:1]
+    return lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
+
+
+def _cav_s_of(lat, pred):
+    s, out = 0.0, []
+    for e in lat.elements:
+        if pred(e):
+            out.append((s, s + e.L, e))
+        s += e.L
+    return out
+
+
+RF500 = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=2.0)
+
+
+class TestCavityType(unittest.TestCase):
+    def test_freq_harmonic(self):
+        C = _cav_base().length
+        self.assertAlmostEqual(C, 67.2, places=12)
+        self.assertEqual(RF500.harmonic_in(C, 3000.0), 112.0)              # round(f·C/c) = round(112.0003)
+        self.assertEqual(lt.CavityType("H", 0.2, harmonic=336).harmonic_in(C, 3000.0), 336.0)
+        self.assertEqual(lt.CavityType("H3", 0.2, order=3).harmonic_in(C, 3000.0, h_main=112), 336.0)
+        self.assertIsNone(lt.CavityType("X", 0.2).harmonic_in(C, 3000.0))
+        hp = lt.CavityType("P", 0.2, freq_mhz=499.654).harmonic_in(C, 3000.0, particle="proton")
+        b0 = 3000.0 / math.hypot(3000.0, 938.27208816)
+        self.assertEqual(hp, float(round(499.654e6 * C / b0 / _CAV_C)))     # у протона — C/β0
+        with self.assertRaises(ValueError):
+            lt.CavityType("Y", 0.2, harmonic=112, freq_mhz=500.0)
+        with self.assertRaises(ValueError):
+            lt.CavityType("Y", -0.1)
+
+    def test_file_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            for t in (RF500, lt.CavityType("HC", 0.3, harmonic=336.0), lt.CavityType("O3", 0.0, order=3),
+                      lt.CavityType("ANY", 0.4)):
+                p = t.to_lte(os.path.join(d, t.name + ".lte"), energy_mev=3000.0, length=67.2)
+                self.assertEqual(lt.CavityType.from_lte(p), t)
+                dev = lt.from_lte(p, energy_mev=3000.0)                      # годится и как .lte elegant
+                self.assertEqual([e.kind for e in dev.elements], ["cavity"])
+                self.assertAlmostEqual(dev.length, t.L, places=15)
+            txt = open(os.path.join(d, "HC.lte"), encoding="utf-8").read()
+            f = float(txt.split("FREQ=")[1].split()[0].rstrip(","))
+            self.assertAlmostEqual(f, 336 * _CAV_C / 67.2, delta=1e-6)       # кратность → частота по длине
+            p = os.path.join(d, "plain.lte")                                   # RFCA без строки типа
+            with open(p, "w") as fh:
+                fh.write("RFX: RFCA, L=0.4, VOLT=1.5e6, FREQ=499.654e6, PHASE=160\nL: LINE=(RFX)\n")
+            t = lt.CavityType.from_lte(p)
+            self.assertEqual((t.name, t.L, t.freq_mhz, t.volt_mv), ("RFX", 0.4, 499.654, 1.5))
+
+
+class TestCavityManifest(unittest.TestCase):
+    def test_file_column_names_in_dicts(self):
+        """Словари манифестов принимают и имена колонок файла (volt_mv, phase_deg, offset_m, gap_mm); неизвестный
+        ключ — ошибка, а не молчаливый пропуск."""
+        with tempfile.TemporaryDirectory() as d:
+            p = lt.write_cavity_placements(os.path.join(d, "c.csv"), [
+                dict(name="R1", type="T", at="start", volt_mv=2.5, phase_deg=160.0),
+                dict(name="R2", type="T", at="S03", offset_m=1.0, volt=1.5)])
+            rows = lt.read_cavity_placements(p)
+            q = lt.write_placements(os.path.join(d, "u.csv"), [dict(name="U", type="X", straight="S01",
+                                                                     offset_m=1.2, gap_mm=7.0)])
+            urows = lt.read_placements(q)
+        self.assertEqual((rows[0]["volt"], rows[0]["phase"]), (2.5, 160.0))
+        self.assertEqual((rows[1]["offset"], rows[1]["volt"]), (1.0, 1.5))
+        self.assertEqual((urows[0]["offset"], urows[0]["gap"]), (1.2, 7.0))
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
+            lt.write_cavity_placements(os.path.join(d, "c.csv"), [dict(name="R", type="T", voltage=2.0)])
+        t = lt.CavityType("T", L=0.3, harmonic=112, volt_mv=1.0)
+        lat = _cav_base().with_devices(cavities=[dict(name="R", type="T", at="S03", volt_mv=3.0)], types=t)
+        self.assertEqual(lat.cavities[0]["volt"], 3.0)                # volt_mv из словаря — не потерян
+        with self.assertRaises(ValueError):
+            _cav_base().with_devices(cavities=[dict(name="R", type="T", at="S03", volts=3.0)], types=t)
+
+    def test_read_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.csv")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("# резонаторы\nname;type;at;offset_m;volt_mv;phase_deg;on\nRFA;RF500;;;2,5;;1\n"
+                         "RFB;RF500;S05;center;;;1\nHC1;HC;SP03.D2.2;0,25;0,4;10,5;0\n")
+            rows = lt.read_cavity_placements(p)
+            self.assertEqual(rows[0], dict(name="RFA", type="RF500", at="start", offset=None, volt=2.5, phase=None,
+                                           on=True))
+            self.assertEqual(rows[1]["offset"], "center"); self.assertIsNone(rows[1]["volt"])
+            self.assertEqual(rows[2], dict(name="HC1", type="HC", at="SP03.D2.2", offset=0.25, volt=0.4, phase=10.5,
+                                           on=False))
+            q = lt.write_cavity_placements(os.path.join(d, "x", "c2.csv"), rows, header=["проба"])
+            self.assertEqual(lt.read_cavity_placements(q), rows)
+            self.assertIn("HC1;HC;SP03.D2.2;0,25;0,4;10,5;0", open(q, encoding="utf-8").read())
+
+
+class TestCavityPlacement(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+    def test_start(self):
+        b = _cav_base()
+        lat = b.with_devices(cavities=[dict(name="RFA", type="RF500", at="start")], types=RF500)
+        self.assertEqual(lat.elements[0].kind, "cavity")                      # вход ровно в s = 0
+        self.assertEqual(lat.elements[0].L, 0.5)
+        self.assertEqual(lat.length, b.length)
+        self.assertEqual(lat.rf, (2.0, 112))
+        self.assertEqual(lat.cavities[0]["at"], "start"); self.assertEqual(lat.cavities[0]["s"], 0.25)
+        self.assertEqual([c.cavity_id for c in lat.machine(1950).cavities], ["RFA"])
+        self.assertEqual(len(b.elements), 96)                                  # исходная не меняется
+        with self.assertRaises(ValueError):                                    # решётка начинается не с дрейфа
+            _cav_base(first_drift=False).with_devices(cavities=[dict(name="RFA", type="RF500", at="start")], types=RF500)
+        with self.assertRaises(ValueError):                                    # длиннее первого дрейфа
+            b.with_devices(cavities=[dict(name="R", type="LONG", at="start")], types=lt.CavityType("LONG", 1.6,
+                                                                                                    volt_mv=1.0))
+
+    def test_drift_address_and_offset(self):
+        b = _cav_base()
+        k = b.find("SP03.D2.2")[0]
+        s0 = sum(e.L for e in b.elements[:k])
+        hc = lt.CavityType("HC", 0.2, order=3)
+        lat = b.with_devices(cavities=[dict(name="RFA", type="RF500", at="start"),
+                                       dict(name="HC1", type="HC", at="SP03.D2.2", offset=0.3, volt=0.4,
+                                            phase=10.0)], types=[RF500, hc])
+        (a, e_, e), = _cav_s_of(lat, lambda e: e.kind == "cavity" and e.name == "HC1")
+        self.assertAlmostEqual(0.5 * (a + e_), s0 + 0.3, places=12)
+        self.assertTrue(e.cav_own); self.assertEqual(e.harmonic, 336.0); self.assertEqual(e.phase_deg, 10.0)
+        self.assertAlmostEqual(lat.length, b.length, places=12)
+        self.assertEqual(lat.rf, (2.0, 112))                                   # своё — не в общий ВЧ
+        with self.assertRaises(ValueError):                                    # адрес не дрейфа
+            b.with_devices(cavities=[dict(name="X", type="HC", at="SP03.QF", phase=0.0, volt=0.1)], types=hc)
+        with self.assertRaises(ValueError):                                    # не один элемент
+            b.with_devices(cavities=[dict(name="X", type="HC", at="D2", phase=0.0, volt=0.1)], types=hc)
+
+    def test_straight_fit_overlap(self):
+        b = _cav_base()
+        st = {d["id"]: d for d in b.straights()}
+        lat = b.with_devices(cavities=[dict(name="RFB", type="RF500", at="S05", offset="center", volt=1.0)],
+                             types=RF500)
+        (a, e_, _), = _cav_s_of(lat, lambda e: e.kind == "cavity")
+        self.assertAlmostEqual(0.5 * (a + e_), st["S05"]["s_start"] + 1.5, places=12)
+        self.assertEqual(lat.rf, (1.0, 112))
+        bad = [[dict(name="R", type="RF500", at="S05", offset=0.2)],            # не помещается (центр < L/2)
+               [dict(name="R", type="RF500", at="S05", offset=1.0),
+                dict(name="Q", type="RF500", at="S05", offset=1.3)],             # перекрытие
+               [dict(name="R", type="RF500", at="S99")],                         # нет места
+               [dict(name="R", type="RF500", at="S08", offset="center")]]        # через s = 0
+        for pl in bad:
+            with self.assertRaises(ValueError) as cm:
+                b.with_devices(cavities=pl, types=RF500)
+            if len(pl) == 2:
+                self.assertIn("R и Q", str(cm.exception))
+        two = b.with_devices(cavities=[dict(name="R", type="RF500", at="S05", offset=1.0),
+                                       dict(name="Q", type="RF500", at="S05", offset=2.0)], types=RF500)
+        self.assertEqual(two.rf, (4.0, 112))
+        self.assertEqual([c["name"] for c in two.cavities], ["R", "Q"])
+        with self.assertRaises(ValueError):                                    # доли на разных кратностях
+            b.with_devices(cavities=[dict(name="R", type="RF500", at="S05"),
+                                     dict(name="Q", type="H", at="S04", volt=1.0)],
+                           types=[RF500, lt.CavityType("H", 0.2, harmonic=336)])
+
+    def test_cavity_and_undulator_same_straight(self):
+        b = _cav_base()
+        ut = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+        und = [dict(name="UA", type="CPMU18", straight="S03", offset=1.0, gap=7.0),
+               dict(name="UB", type="CPMU18", straight="S06", offset="center", gap=5.0)]
+        cav = [dict(name="RFA", type="RF500", at="S03", offset=2.5), dict(name="RFB", type="RF500", at="start")]
+        only = b.with_undulators(und, ut)
+        both = b.with_devices(undulators=und, cavities=cav, types=[ut, RF500])
+        self.assertEqual(only.undulators, both.undulators)                    # id промежутков, номера und_NN
+        self.assertAlmostEqual(both.length, b.length, places=12)
+        pu = lambda L, g: [(round(a, 12), e.dev) for a, _, e in _cav_s_of(L, lambda e: e.group == g)]
+        for g in ("UA", "UB"):
+            self.assertEqual(pu(only, g), pu(both, g))                         # ондулятор там же
+        self.assertEqual([c["name"] for c in both.cavities], ["RFB", "RFA"])
+        st = {d["id"]: d for d in b.straights()}
+        self.assertAlmostEqual(both.cavities[1]["s"], st["S03"]["s_start"] + 2.5, places=12)
+        self.assertEqual(both.rf, (4.0, 112))
+        with self.assertRaises(ValueError):                                    # резонатор на ондуляторе
+            b.with_devices(undulators=und, cavities=[dict(name="X", type="RF500", at="S03", offset=1.2)],
+                           types=[ut, RF500])
+        # резонатор в дрейфе ВНУТРИ промежутка (адрес) + ондулятор в этом промежутке — слитая область
+        k = [i for i, a in enumerate(b.addresses()) if a == "SP03.DS.2"][0]
+        s_ds = sum(e.L for e in b.elements[:k])
+        mix = b.with_devices(undulators=und[:1], cavities=[dict(name="X", type="RF500", at="SP03.DS.2", offset=0.3)],
+                             types=[ut, RF500])
+        (a, e_, _), = _cav_s_of(mix, lambda e: e.kind == "cavity")
+        self.assertAlmostEqual(0.5 * (a + e_), s_ds + 0.3, places=12)
+        self.assertEqual(pu(only, "UA"), pu(mix, "UA"))
+
+
+class TestCavityRfPhysics(unittest.TestCase):
+    def test_rf_compensates_u0_and_knob(self):
+        import ring_analysis as ra
+        import ring_matrix as rm
+        from synchrotronsim import response as rs
+        from synchrotronsim.passport import ring_of
+        cav = [dict(name="RFA", type="RF500", at="start"), dict(name="RFB", type="RF500", at="S05")]
+        lat = _cav_base().with_devices(cavities=cav, types=RF500)
+        V, h = lat.rf
+        m = lat.machine(1951)
+        r0 = ring_of(m, nsl=8)
+        U0 = rm.radiation_integrals(r0)["U0"]
+        r0.close()
+        ph = 180.0 - math.degrees(math.asin(U0 / V))
+        rq = rs.make_ring(m, nsl=8, radiation="mean", rf=dict(volt_mv=V, harmonic=h, phase_deg=ph))
+        self.addCleanup(rq.close)
+        self.assertEqual({c["id"]: round(c["volt_mv"], 12) for c in rq.cavities()}, {"RFA": 2.0, "RFB": 2.0})
+        o6 = ra.closed_orbit(rq, dims=6)
+        self.assertTrue(np.all(np.isfinite(o6)))
+        self.assertLess(abs(float(o6[5])), 0.5 * U0 / 3000.0)                 # δ орбиты ≈ 0 (по сравнению с U0/E)
+        _, M = ra.one_turn_matrix(rq, orbit=o6)
+        d = ra.damping_from_matrix(M, lat.length)
+        qs0 = d["s"]["tune"]
+        self.assertGreater(qs0, 0.0); self.assertLess(d["s"]["tau_turns"], 1e6)   # затухание есть
+        rq.knob("rf.RFA.volt").set(6.0)                                      # 2 → 6 МВ на одном резонаторе
+        o6b = ra.closed_orbit(rq, dims=6)
+        _, M2 = ra.one_turn_matrix(rq, orbit=o6b)
+        qs1 = ra.damping_from_matrix(M2, lat.length)["s"]["tune"]
+        self.assertGreater(qs1, 1.3 * qs0)
+        self.result = (U0, ph, float(o6[5]), qs0, qs1)
+        print(f"\nU0 = {U0:.6f} МэВ, φs = {ph:.4f}°, δ_co = {float(o6[5]):.3e}, Qs: {qs0:.6f} → {qs1:.6f}")
+
+
+class TestCavitySaving(unittest.TestCase):
+    def test_ssmachine_from_machine(self):
+        from synchrotronsim.documents import load_machine
+        hc = lt.CavityType("HC", 0.2, order=3)
+        lat = _cav_base().with_devices(cavities=[dict(name="RFA", type="RF500", at="start"),
+                                            dict(name="HC1", type="HC", at="S04", offset=1.0, volt=0.4,
+                                                 phase=10.0)], types=[RF500, hc])
+        with tempfile.TemporaryDirectory() as d:
+            p = lat.save(os.path.join(d, "m.ssmachine"), lattice_id=1952)
+            m = load_machine(p)
+        cs = {c.cavity_id: c for c in m.cavities}
+        self.assertEqual(set(cs), {"RFA", "HC1"})
+        self.assertEqual((cs["HC1"].volt_mv, cs["HC1"].phase_deg, cs["HC1"].harmonic), (0.4, 10.0, 336.0))
+        self.assertEqual(cs["RFA"].volt_share, 1.0); self.assertEqual(cs["RFA"].note, "type=RF500;L=0.5")
+        self.assertEqual(m.meta.rf_volt_mv if hasattr(m.meta, "rf_volt_mv") else lat.rf[0], 2.0)
+        back = lt.from_machine(m)
+        self.assertEqual([c["name"] for c in back.cavities], ["RFA", "HC1"])
+        self.assertEqual([c["type"] for c in back.cavities], ["RF500", "HC"])
+        self.assertEqual(back.cavity_types["RF500"].L, 0.5)
+        ce = {e.name: e for e in back.elements if e.kind == "cavity"}
+        self.assertEqual(ce["RFA"].L, 0.5); self.assertEqual(ce["HC1"].L, 0.2)
+        self.assertAlmostEqual(back.length, lat.length, places=9)
+        self.assertEqual(back.rf, (2.0, 112))
+        m2 = back.machine(1953)                                                # круг: те же резонаторы
+        a = sorted((c.cavity_id, c.volt_share, c.volt_mv, c.phase_deg, c.harmonic, c.note) for c in m.cavities)
+        b = sorted((c.cavity_id, c.volt_share, c.volt_mv, c.phase_deg, c.harmonic, c.note) for c in m2.cavities)
+        self.assertEqual(a, b)
+        for c1, c2 in zip(sorted(m.cavities, key=lambda c: c.cavity_id), sorted(m2.cavities, key=lambda c: c.cavity_id)):
+            np.testing.assert_allclose(c1.point, c2.point, atol=1e-9)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

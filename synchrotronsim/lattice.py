@@ -868,11 +868,223 @@ def write_placements(path: str, placements: Sequence[dict], header: Sequence[str
     lines = [h if h.startswith("#") else "# " + h for h in header]
     lines.append("name;type;straight;offset_m;gap_mm;on")
     for p in placements:
+        p = _norm_row(p, _UND_KEYS, "ондулятор")
         off = p.get("offset", "center")
         gap = p.get("gap")
         lines.append(";".join([str(p["name"]), str(p["type"]), str(p["straight"]),
                                "center" if off == "center" else num(off),
                                "" if gap is None else num(gap), "1" if p.get("on", True) else "0"]))
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
+_CTYPE_TAG = "! CAVITY_TYPE"
+_C_LIGHT = 299792458.0
+
+
+def _rev_path(length: float, energy_mev: float, particle=None) -> float:
+    """Путь света за оборот опорной частицы c·T0, м: у e± — периметр (соглашение β = 1, как from_lte и ядро),
+    у прочих — C/β0 (β0 при импульсе energy_mev = p0c)."""
+    from .particles import get as _get_particle
+    P = _get_particle(particle)
+    if P.is_electron:
+        return float(length)
+    E = float(energy_mev)
+    return float(length) / (E / math.sqrt(E ** 2 + P.mass_mev ** 2))
+
+
+@dataclasses.dataclass
+class CavityType:
+    """Тип ВЧ-резонатора — устройство, которое хранится ОТДЕЛЬНО от решётки и вставляется в её дрейфы
+    (Lattice.with_devices). L — длина, м (на пути занимает L; ядро бьёт в центре, как тонкий резонатор).
+    Частота — одно из трёх (или ничего — кратность общего ВЧ кольца):
+      harmonic — кратность h (гармонический резонатор — n·h основной, своим числом);
+      freq_mhz — частота, МГц: кратность считается при вставке h = round(f·C/(β0·c)) по длине решётки и частице
+                 (как from_lte для RFCA; у e± β0 = 1);
+      order    — гармоника основной ВЧ: h = order·h_осн (h_осн — общий ВЧ решётки).
+    volt_mv — напряжение по умолчанию, МВ (манифест может задать своё)."""
+    name: str
+    L: float = 0.0
+    harmonic: Optional[float] = None
+    freq_mhz: Optional[float] = None
+    order: Optional[int] = None
+    volt_mv: Optional[float] = None
+
+    def __post_init__(self):
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ValueError("тип резонатора без имени")
+        self.L = float(self.L)
+        if self.L < 0:
+            raise ValueError(f"{self.name}: длина {self.L} < 0")
+        given = [k for k in ("harmonic", "freq_mhz", "order") if getattr(self, k) is not None]
+        if len(given) > 1:
+            raise ValueError(f"{self.name}: задайте одно из harmonic / freq_mhz / order, а заданы {', '.join(given)}")
+        if self.harmonic is not None:
+            self.harmonic = float(self.harmonic)
+            if not self.harmonic > 0:
+                raise ValueError(f"{self.name}: кратность {self.harmonic} ≤ 0")
+        if self.freq_mhz is not None:
+            self.freq_mhz = float(self.freq_mhz)
+            if not self.freq_mhz > 0:
+                raise ValueError(f"{self.name}: частота {self.freq_mhz} МГц ≤ 0")
+        if self.order is not None:
+            if int(self.order) != self.order or int(self.order) < 1:
+                raise ValueError(f"{self.name}: order — целое ≥ 1 (гармоника основной ВЧ), а не {self.order!r}")
+            self.order = int(self.order)
+        if self.volt_mv is not None:
+            self.volt_mv = float(self.volt_mv)
+
+    @property
+    def length(self) -> float:
+        return self.L
+
+    def harmonic_in(self, length: float, energy_mev: float, particle=None,
+                    h_main: Optional[float] = None) -> Optional[float]:
+        """Кратность резонатора в решётке длиной length, м, при импульсе energy_mev и частице; h_main — кратность
+        основной ВЧ (для order). None — тип частоты не задаёт (кратность общего ВЧ кольца)."""
+        if self.harmonic is not None:
+            return self.harmonic
+        if self.freq_mhz is not None:
+            return float(round(self.freq_mhz * 1e6 * _rev_path(length, energy_mev, particle) / _C_LIGHT))
+        if self.order is not None:
+            if h_main is None:
+                raise ValueError(f"{self.name}: order = {self.order} — гармоника основной ВЧ, а у решётки нет ВЧ "
+                                 f"(Lattice.rf) и нет долей общего ВЧ с кратностью")
+            return float(self.order * float(h_main))
+        return None
+
+    def to_lte(self, path: str, energy_mev: float = 6000.0, length: Optional[float] = None, particle=None) -> str:
+        """Файл устройства .lte: строка параметров типа «! CAVITY_TYPE …» в шапке и линия из одного RFCA (VOLT —
+        напряжение типа, PHASE не пишется). FREQ: freq_mhz — как есть; harmonic/order — только при заданной длине
+        кольца length, м (f = h·β0c/C при энергии energy_mev и частице), иначе FREQ нет (истина — строка типа).
+        Возврат пути."""
+        r = lambda v: repr(float(v))
+        kv = [f"name={self.name}", f"L={r(self.L)}"]
+        for k in ("harmonic", "freq_mhz", "order", "volt_mv"):
+            v = getattr(self, k)
+            if v is not None:
+                kv.append(f"{k}={v!r}" if k == "order" else f"{k}={r(v)}")
+        freq = None
+        if self.freq_mhz is not None:
+            freq = self.freq_mhz * 1e6
+        elif self.harmonic is not None and length:
+            freq = self.harmonic * _C_LIGHT / _rev_path(length, energy_mev, particle)
+        nm = re.sub(r"[^A-Za-z0-9_]", "_", self.name).upper() or "RF"
+        body = [f"{nm}: RFCA, L={r(self.L)}, VOLT={r((self.volt_mv or 0.0) * 1e6)}"]
+        if freq is not None:
+            body[0] += f", FREQ={r(freq)}"
+        what = (f"кратность h = {self.harmonic:g}" if self.harmonic is not None else
+                f"частота {self.freq_mhz:g} МГц (кратность — при вставке)" if self.freq_mhz is not None else
+                f"гармоника {self.order} основной ВЧ" if self.order is not None else "кратность общего ВЧ кольца")
+        head = [f"{_CTYPE_TAG} " + " ".join(kv),
+                f"! резонатор {self.name}: L = {self.L:g} м, {what}; напряжение по умолчанию "
+                f"{'—' if self.volt_mv is None else f'{self.volt_mv:g} МВ'}; фаза — у места установки (манифест)",
+                f"! записан SynchrotronSim (CavityType.to_lte); p0c = {float(energy_mev):g} МэВ/c"]
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(head + body + [f"{nm}_LINE: LINE=({nm})"]) + "\n")
+        return path
+
+    @classmethod
+    def from_lte(cls, path: str) -> "CavityType":
+        """Тип резонатора из файла устройства (CavityType.to_lte): параметры — из строки CAVITY_TYPE. Нет строки —
+        из первого RFCA файла (имя, L, FREQ → freq_mhz, VOLT → volt_mv)."""
+        kv = None
+        with io.open(path, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith(_CTYPE_TAG):
+                    kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_CTYPE_TAG):]))
+                    break
+        elems, _, order = read_lte(path)
+        rfca = [(nm, p) for nm, p in elems.items() if p.get("type") in ("RFCA", "RFCW", "RFCAVITY")]
+        if kv is not None:
+            t = cls(kv["name"], float(kv.get("L", 0.0)),
+                    harmonic=float(kv["harmonic"]) if "harmonic" in kv else None,
+                    freq_mhz=float(kv["freq_mhz"]) if "freq_mhz" in kv else None,
+                    order=int(kv["order"]) if "order" in kv else None,
+                    volt_mv=float(kv["volt_mv"]) if "volt_mv" in kv else None)
+            if rfca and abs(float(rfca[0][1].get("L", 0.0) or 0.0) - t.L) > 1e-12 * max(1.0, t.L):
+                raise ValueError(f"{path}: длина RFCA {rfca[0][0]} расходится со строкой типа (L = {t.L!r})")
+            return t
+        if not rfca:
+            raise ValueError(f"{path}: нет ни строки «{_CTYPE_TAG} …», ни элемента RFCA")
+        nm, p = rfca[0]
+        f = float(p.get("FREQ", 0.0) or 0.0)
+        return cls(nm, float(p.get("L", 0.0) or 0.0), freq_mhz=(f * 1e-6 if f else None),
+                   volt_mv=float(p.get("VOLT", 0.0) or 0.0) * 1e-6)
+
+
+def read_cavity_placements(path: str) -> List[dict]:
+    """Манифест резонаторов (CSV «;», десятичная запятая или точка; строки с «#» — комментарии):
+    name;type;at;offset_m;volt_mv;phase_deg;on
+      name      — имя резонатора = его id в машине (ручки rf.<name>.volt|phase|harmonic);
+      type      — имя типа (CavityType.name);
+      at        — место: start (пусто — тоже) — вход резонатора ровно в s = 0 (первый дрейф решётки); адрес дрейфа
+                  (SP05.DR_20, DR_20[3] — Lattice.find, ровно один дрейф); id промежутка (S05 — Lattice.straights);
+      offset_m  — сдвиг центра резонатора от начала места по ходу пучка, м, или center (середина места); пусто —
+                  center, а для start — L/2 (вход в s = 0);
+      volt_mv   — напряжение, МВ (пусто — напряжение типа);
+      phase_deg — пусто — резонатор — доля общего ВЧ кольца (фаза общая); задана — свои параметры (V, φ, h);
+      on        — 1 установлен / 0 нет (по умолчанию 1).
+    Возврат [{name, type, at, offset, volt, phase, on}] (offset None — по умолчанию места)."""
+    import csv
+    with io.open(path, encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
+    if not rows:
+        return []
+    head = [h.strip().lower() for h in rows[0]]
+    miss = [h for h in ("name", "type") if h not in head]
+    if miss:
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;type;at;offset_m;volt_mv;phase_deg;on)")
+    num = lambda v: float(v.replace(",", "."))
+    out = []
+    for r in rows[1:]:
+        d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
+        off = d.get("offset_m", "")
+        out.append(dict(name=d["name"], type=d["type"], at=(d.get("at", "") or "start"),
+                        offset=(None if off == "" else "center" if off.lower() in ("center", "центр") else num(off)),
+                        volt=(num(d["volt_mv"]) if d.get("volt_mv") else None),
+                        phase=(num(d["phase_deg"]) if d.get("phase_deg") else None),
+                        on=(d.get("on", "1") or "1").strip() not in ("0", "нет", "no", "false")))
+    return out
+
+
+_CAV_KEYS = {"name": "name", "type": "type", "at": "at", "offset": "offset", "offset_m": "offset", "volt": "volt",
+             "volt_mv": "volt", "phase": "phase", "phase_deg": "phase", "on": "on"}
+_UND_KEYS = {"name": "name", "type": "type", "straight": "straight", "offset": "offset", "offset_m": "offset",
+             "gap": "gap", "gap_mm": "gap", "on": "on"}
+
+
+def _norm_row(p: dict, keys: dict, what: str) -> dict:
+    """Запись манифеста к внутренним ключам (принимаются и имена колонок файла: volt_mv, phase_deg, offset_m, gap_mm);
+    неизвестный ключ — ValueError (опечатка не должна молча пропадать)."""
+    out = {}
+    for k, v in dict(p).items():
+        if k not in keys:
+            raise ValueError(f"{what} {p.get('name', '?')}: неизвестный ключ {k!r} (допустимы: "
+                             f"{', '.join(sorted(keys))})")
+        if keys[k] in out and out[keys[k]] != v:
+            raise ValueError(f"{what} {p.get('name', '?')}: ключ {keys[k]} задан дважды по-разному")
+        out[keys[k]] = v
+    return out
+
+
+def write_cavity_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
+    """Манифест резонаторов в CSV (обратное read_cavity_placements): name;type;at;offset_m;volt_mv;phase_deg;on,
+    «;», десятичная запятая. header — строки-комментарии в начало файла. Возврат пути."""
+    num = lambda v: repr(float(v)).replace(".", ",")
+    lines = [h if h.startswith("#") else "# " + h for h in header]
+    lines.append("name;type;at;offset_m;volt_mv;phase_deg;on")
+    for p in placements:
+        p = _norm_row(p, _CAV_KEYS, "резонатор")
+        off, v, ph = p.get("offset"), p.get("volt"), p.get("phase")
+        lines.append(";".join([str(p["name"]), str(p["type"]), str(p.get("at") or "start"),
+                               "" if off is None else "center" if off == "center" else num(off),
+                               "" if v is None else num(v), "" if ph is None else num(ph),
+                               "1" if p.get("on", True) else "0"]))
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -1138,6 +1350,9 @@ class Lattice:
         # типы ондуляторов (with_undulators, from_machine): {имя типа: UndulatorType}, {группа ондулятора: тип}
         self.undulator_types: Dict[str, "UndulatorType"] = {}
         self._und_type_of: Dict[str, str] = {}
+        # резонаторы-устройства (with_devices, from_machine): {имя типа: CavityType}, опись [{name, type, …}]
+        self.cavity_types: Dict[str, "CavityType"] = {}
+        self.cavities: List[dict] = []
         self.energy_mev = float(energy_mev)
         self.rf = rf
         self.superperiods = int(superperiods)
@@ -1484,7 +1699,7 @@ class Lattice:
                     while f"{e.name}_{k_c}" in used:
                         k_c += 1
                     cid = f"{e.name}_{k_c}"
-                cav.append([cid, lid, *pos, "", e.name,
+                cav.append([cid, lid, *pos, "", getattr(e, "_cav_note", e.name),
                             f(e.volt_mv) if e.cav_own else "", opt(e.phase_deg) if e.cav_own else "",
                             opt(e.harmonic) if e.cav_own else ""])
                 cav[-1].append((e.volt_mv, e.cav_own))  # временно: доля считается ниже (среди общих)
@@ -1981,72 +2196,221 @@ class Lattice:
     def with_undulators(self, placements, types, min_length: float = 1.0) -> "Lattice":
         """Новая решётка с ондуляторами в пустых промежутках (сама решётка не меняется). placements — путь к
         манифесту (read_placements) или список словарей {name, type, straight, offset, gap[, on]}: straight — id из
-        self.straights(min_length); offset — сдвиг ЦЕНТРА устройства от входа промежутка по ходу пучка, м, или
-        "center"; gap — зазор, мм (None — опорный). types — UndulatorType, их список или {имя: тип}. Устройство
-        обязано поместиться в промежуток (иначе ValueError); дрейфы промежутка заменяются двумя: до и после него.
-        Промежуток через начало кольца — только если устройство целиком по одну сторону от s = 0.
+        self.straights(min_length) (годится и любое место with_devices: start, адрес дрейфа); offset — сдвиг ЦЕНТРА
+        устройства от входа промежутка по ходу пучка, м, или "center"; gap — зазор, мм (None — опорный). types —
+        UndulatorType, их список или {имя: тип}. Устройство обязано поместиться (иначе ValueError); дрейфы
+        промежутка заменяются двумя: до и после него. В одном промежутке — несколько устройств, если не
+        перекрываются. Промежуток через начало кольца — только если устройство целиком по одну сторону от s = 0.
         Результат: .undulators — [{name, id (und_NN — номер вдоль кольца), type, straight, offset, gap}],
         .undulator_gaps — {имя: зазор}; зазоры ставятся в ядро — lat.set_undulator_gaps(ring) (по манифесту) или
         lat.set_undulator_gaps(ring, {"U05": 8.0, …}). Типов в машине — сколько угодно: машина (machine(),
         .ssmachine) несёт тип каждого ондулятора (таблица undulator_types), ручка зазора и излучение — по типу
         ЭТОГО ондулятора. Общая модель undulator_sr.P (потребители без типов) ставится по типу, только если он
-        один; при нескольких типах она не меняется."""
-        if isinstance(placements, (str, os.PathLike)):
-            placements = read_placements(str(placements))
-        if isinstance(types, UndulatorType):
+        один; при нескольких типах она не меняется. Частный случай with_devices(undulators=…)."""
+        return self.with_devices(undulators=placements, types=types, min_length=min_length)
+
+    def _place(self, at, min_length: float, st: Dict[str, dict]) -> dict:
+        """Место установки устройства по ИСХОДНОЙ решётке: start | id промежутка | адрес дрейфа. Возврат
+        {label, kind, length, pieces: [(i_first, i_last, начало куска от входа места, длина куска)]}."""
+        els = self.elements
+        s = "start" if at is None or str(at).strip() == "" else str(at).strip()
+        if s.lower() == "start":
+            if not els or els[0].kind != "drift":
+                raise ValueError(f"место start: решётка начинается не с дрейфа ({els[0].name if els else 'пусто'}) — "
+                                 f"резонатор входом в s = 0 не поставить; начните решётку дрейфом или укажите "
+                                 f"адрес дрейфа / промежуток")
+            j = 0
+            while j + 1 < len(els) and els[j + 1].kind == "drift":
+                j += 1
+            L = sum(els[k].L for k in range(0, j + 1))
+            return dict(label="start", kind="start", length=L, pieces=[(0, j, 0.0, L)])
+        if s in st:
+            d = st[s]
+            if d["wrap"]:
+                (a1, b1), (a2, b2) = d["pieces"]
+                L1 = sum(els[k].L for k in range(a1, b1 + 1))
+                L2 = sum(els[k].L for k in range(a2, b2 + 1))
+                return dict(label=s, kind="straight", length=d["length"], pieces=[(a1, b1, 0.0, L1), (a2, b2, L1, L2)])
+            return dict(label=s, kind="straight", length=d["length"],
+                        pieces=[(d["i_first"], d["i_last"], 0.0, d["length"])])
+        try:
+            ks = self.find(s)
+        except ValueError:
+            raise ValueError(f"место {s!r}: нет ни промежутка (Lattice.straights(min_length={min_length}): "
+                             f"{', '.join(st) or '—'}), ни элемента с таким адресом; start — вход в s = 0") from None
+        if len(ks) != 1:
+            raise ValueError(f"место {s!r}: адрес указывает на {len(ks)} элементов — нужен один дрейф "
+                             f"(SP05.DR_20, DR_20[3])")
+        k = ks[0]
+        if els[k].kind != "drift":
+            raise ValueError(f"место {s!r}: элемент {els[k].name} — {els[k].kind}, а не дрейф")
+        return dict(label=s, kind="drift", length=float(els[k].L), pieces=[(k, k, 0.0, float(els[k].L))])
+
+    def with_devices(self, undulators=None, cavities=None, types=(), min_length: float = 1.0) -> "Lattice":
+        """Новая решётка с устройствами (сама решётка не меняется): ондуляторы (манифест read_placements или
+        список {name, type, straight, offset, gap[, on]}) и резонаторы (манифест read_cavity_placements или список
+        {name, type, at, offset, volt, phase[, on]}). types — UndulatorType и CavityType (один, список или
+        {имя: тип}). ВСЕ места разрешаются по ИСХОДНОЙ решётке (id промежутков S01… и адреса не съезжают от
+        соседних вставок): start — вход устройства в s = 0 (первые дрейфы решётки; сдвиг по умолчанию L/2),
+        id промежутка, адрес дрейфа (Lattice.find — ровно один дрейф). Сдвиг — центр устройства от начала места по
+        ходу пучка, м, или "center". Несколько устройств в одном месте (и в дрейфе внутри промежутка) — можно, если
+        не перекрываются (иначе ValueError с именами); дрейфы места заменяются дрейфами между устройствами
+        (<имя>_DA перед первым, <имя>_DB после каждого).
+        Ондуляторы — как with_undulators (.undulators, .undulator_gaps, типы в машине). Резонаторы: имя из
+        манифеста = cavity_id машины (ручка rf.<имя>.volt|phase|harmonic); фаза не задана — доля общего ВЧ кольца:
+        Lattice.rf = (Σ V долей, h), h — из типа (частота → кратность по длине и частице; тип без частоты — h
+        прежнего rf), разные h у долей — ValueError; фаза задана — свои V, φ, h (h типа; нет — общая).
+        Результат .cavities — [{name, type, at, offset, volt, phase, harmonic, own, s}] по положению, .cavity_types.
+        Ячейки, опоры, экраны и камеры переносятся."""
+        if isinstance(types, (UndulatorType, CavityType)):
             types = [types]
-        if not isinstance(types, dict):
-            types = {t.name: t for t in types}
+        if isinstance(types, dict):
+            types = list(types.values())
+        u_types = {t.name: t for t in types if isinstance(t, UndulatorType)}
+        c_types = {t.name: t for t in types if isinstance(t, CavityType)}
+        if isinstance(undulators, (str, os.PathLike)):
+            undulators = read_placements(str(undulators))
+        if isinstance(cavities, (str, os.PathLike)):
+            cavities = read_cavity_placements(str(cavities))
+        rows = [r for r in (_norm_row(p, _UND_KEYS, "ондулятор") for p in (undulators or ())) if r.get("on", True)]
+        crows = [r for r in (_norm_row(p, _CAV_KEYS, "резонатор") for p in (cavities or ())) if r.get("on", True)]
         st = {d["id"]: d for d in self.straights(min_length)}
-        rows = [dict(p) for p in placements if p.get("on", True)]
-        used = {}
         for p in rows:
-            if p["type"] not in types:
-                raise ValueError(f"{p['name']}: тип {p['type']!r} не задан (есть: {', '.join(types)})")
-            if p["straight"] not in st:
-                raise ValueError(f"{p['name']}: нет промежутка {p['straight']!r} (Lattice.straights(min_length="
-                                 f"{min_length}): {', '.join(st)})")
-            if p["straight"] in used:
-                raise ValueError(f"{p['name']}: промежуток {p['straight']} уже занят ({used[p['straight']]})")
-            used[p["straight"]] = p["name"]
+            if p["type"] not in u_types:
+                raise ValueError(f"{p['name']}: тип ондулятора {p['type']!r} не задан (есть: {', '.join(u_types)})")
+        for p in crows:
+            if p["type"] not in c_types:
+                raise ValueError(f"{p['name']}: тип резонатора {p['type']!r} не задан (есть: {', '.join(c_types)})")
         kinds = {p["type"] for p in rows}
         one_type = len(kinds) == 1                         # общая модель undulator_sr.P — только при одном типе
         for tn in kinds:
-            if callable(types[tn].gap_law):
+            if callable(u_types[tn].gap_law):
                 raise ValueError(f"{tn}: закон зазора-функция в машину не пишется — задайте таблицей "
                                  f"(UndulatorType.tabulated(зазоры))")
         names = [p["name"] for p in rows]
         if len(set(names)) != len(names):
             raise ValueError("имена ондуляторов в манифесте повторяются")
-        # типы устройств полюсов: первый тип — und_UE0/und_UPP/und_UPM/und_UE1 (как прежде), k-й — с хвостом _k
-        # (свои длины полюсов; семейство machines.family — то же, инструменты опознают полюса)
+        cnames = [p["name"] for p in crows]
+        if len(set(cnames)) != len(cnames):
+            raise ValueError("имена резонаторов в манифесте повторяются")
+        both = sorted(set(names) & set(cnames))
+        if both:
+            raise ValueError(f"имена ондуляторов и резонаторов совпадают: {', '.join(both)}")
+        old_cav = {getattr(e, "_cav_id", None) or e.name for e in self.elements if e.kind == "cavity"}
+        dup = sorted(old_cav & set(cnames))
+        if dup:
+            raise ValueError(f"резонаторы {', '.join(dup)} в решётке уже есть")
+        # ---- ВЧ: кратности резонаторов (частота → кратность по длине ИСХОДНОЙ решётки; вставка её не меняет)
+        C, E, part = self.length, self.energy_mev, self._particle
+        h_old = float(self.rf[1]) if self.rf and self.rf[1] else None
+        shared_old = [e for e in self.elements if e.kind == "cavity" and not e.cav_own and e.crab_deg is None]
+        h_of = {}
+        for p in crows:
+            t = c_types[p["type"]]
+            if t.order is None:
+                h_of[p["name"]] = t.harmonic_in(C, E, part)
+        hs = {h_of[p["name"]] for p in crows if p.get("phase") is None and h_of.get(p["name"]) is not None}
+        if len(hs) > 1:
+            lst = ", ".join(f"{p['name']} h = {h_of[p['name']]:g}" for p in crows
+                            if p.get("phase") is None and h_of.get(p["name"]) is not None)
+            raise ValueError(f"доли общего ВЧ на разных кратностях ({lst}) — у долей кратность одна; резонатор на "
+                             f"другой частоте — со своими параметрами (phase_deg в манифесте)")
+        h_main = next(iter(hs)) if hs else h_old
+        if hs and shared_old and h_old is not None and h_main != h_old:
+            raise ValueError(f"в решётке уже есть доли общего ВЧ на кратности h = {h_old:g}, а новые — на "
+                             f"h = {h_main:g}")
+        for p in crows:
+            t = c_types[p["type"]]
+            if t.order is not None:
+                h_of[p["name"]] = t.harmonic_in(C, E, part, h_main=h_main)
+            if p.get("phase") is None and h_of[p["name"]] is None and h_main is None:
+                raise ValueError(f"{p['name']}: доля общего ВЧ, а кратности нет ни у типа {t.name}, ни у решётки "
+                                 f"(Lattice.rf)")
+            if p.get("phase") is None and t.order is not None and h_of[p["name"]] != h_main:
+                raise ValueError(f"{p['name']}: тип {t.name} — гармоника {t.order} основной ВЧ; долей общего ВЧ "
+                                 f"быть не может — задайте phase_deg (свои параметры)")
+            v = p.get("volt") if p.get("volt") is not None else t.volt_mv
+            if v is None:
+                raise ValueError(f"{p['name']}: напряжение не задано ни в манифесте, ни у типа {t.name}")
+            p["_V"] = float(v)
+        # ---- места и устройства
         order_t = list(dict.fromkeys(list(self._und_type_of.values()) + [p["type"] for p in rows]))
         suffix = {tn: ("" if k == 0 else f"_{k + 1}") for k, tn in enumerate(order_t)}
-        # замены: индекс первого дрейфа куска → (индекс последнего, новые элементы)
-        repl = {}
-        for p in rows:
-            t, d = types[p["type"]], st[p["straight"]]
-            Ld, Ls = t.length, d["length"]
-            c = Ls / 2.0 if p["offset"] == "center" else float(p["offset"])
-            a, b = c - Ld / 2.0, Ls - c - Ld / 2.0
-            tol = 1e-12 * max(1.0, Ls)
-            if a < -tol or b < -tol:
-                raise ValueError(f"{p['name']}: устройство {Ld:g} м с центром {c:g} м от входа не помещается в "
-                                 f"промежуток {p['straight']} длиной {Ls:g} м (центр — от {Ld / 2:g} до {Ls - Ld / 2:g} м)")
-            a, b = max(a, 0.0), max(b, 0.0)
-            dev = t.elements(self.energy_mev, group=p["name"], set_model=one_type, dev_suffix=suffix[p["type"]])
-            if d["wrap"]:
-                (a1, b1), (a2, b2) = d["pieces"]
-                L1 = sum(self.elements[k].L for k in range(a1, b1 + 1))
-                if c + Ld / 2.0 <= L1 + tol:                  # целиком в конце кольца
-                    repl[a1] = (b1, self._split_drift(p["name"], a, L1 - a - Ld, dev))
-                elif c - Ld / 2.0 >= L1 - tol:                # целиком в начале кольца
-                    repl[a2] = (b2, self._split_drift(p["name"], c - Ld / 2.0 - L1, b, dev))
+        devs = []                                          # {name, region, lo, Ld, tail, els}
+        for kind, src in (("und", rows), ("cav", crows)):
+            for p in src:
+                at = p["straight"] if kind == "und" else p.get("at")
+                pl = self._place(at, min_length, st)
+                if kind == "und":
+                    t = u_types[p["type"]]
+                    dev = t.elements(self.energy_mev, group=p["name"], set_model=one_type,
+                                     dev_suffix=suffix[p["type"]])
+                else:
+                    t = c_types[p["type"]]
+                    own = p.get("phase") is not None
+                    e = Cavity(p["name"], t.L, volt_mv=p["_V"], phase_deg=p.get("phase"),
+                               harmonic=(h_of[p["name"]] if own else None), own=own, device=t.name)
+                    e._cav_id = str(p["name"])                 # id машины = имя манифеста (tables)
+                    e._cav_note = f"type={t.name};L={t.L!r}"   # тип и длина — в note таблицы (from_machine)
+                    dev = [e]
+                Ld, Ls = t.length, pl["length"]
+                off = p.get("offset")
+                if off is None:
+                    off = "center" if (kind == "und" or pl["kind"] != "start") else Ld / 2.0
+                c = Ls / 2.0 if off == "center" else float(off)
+                a, b = c - Ld / 2.0, Ls - c - Ld / 2.0
+                tol = 1e-12 * max(1.0, Ls)
+                if a < -tol or b < -tol:
+                    raise ValueError(f"{p['name']}: устройство {Ld:g} м с центром {c:g} м от входа не помещается в "
+                                     f"{'промежуток ' if pl['kind'] == 'straight' else 'место '}{pl['label']} длиной "
+                                     f"{Ls:g} м (центр — от {Ld / 2:g} до {Ls - Ld / 2:g} м)")
+                pieces = pl["pieces"]
+                for q, (i1, i2, o, Lp) in enumerate(pieces):
+                    if (len(pieces) == 1 or (q == 0 and c + Ld / 2.0 <= o + Lp + tol)
+                            or (q > 0 and c - Ld / 2.0 >= o - tol)):
+                        last = q == len(pieces) - 1
+                        lo = c - Ld / 2.0 - o
+                        tail = (Ls - c - Ld / 2.0) if last else (Lp - lo - Ld)
+                        break
                 else:
                     raise ValueError(f"{p['name']}: устройство пересекает начало кольца s = 0 (промежуток "
-                                     f"{p['straight']}) — сдвиньте его или начните кольцо в другом месте")
+                                     f"{pl['label']}) — сдвиньте его или начните кольцо в другом месте")
+                p["_place"], p["_c"] = pl, c
+                devs.append(dict(name=p["name"], region=(i1, i2), lo=lo, Ld=Ld, tail=tail, els=dev))
+        # ---- области замены: пересекающиеся куски (дрейф внутри промежутка) сливаются в одну
+        s_in, s = [], 0.0
+        for e in self.elements:
+            s_in.append(s)
+            s += e.L
+        regs = sorted({d["region"] for d in devs})
+        merged = []
+        for a, b in regs:
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
             else:
-                repl[d["i_first"]] = (d["i_last"], self._split_drift(p["name"], a, b, dev))
+                merged.append([a, b])
+        repl = {}
+        for a, b in merged:
+            ds = [d for d in devs if a <= d["region"][0] and d["region"][1] <= b]
+            Lr = sum(self.elements[k].L for k in range(a, b + 1))
+            for d in ds:
+                if d["region"] != (a, b):                  # в координаты слитой области
+                    d["lo"] = (s_in[d["region"][0]] - s_in[a]) + d["lo"]
+                    d["tail"] = Lr - d["lo"] - d["Ld"]
+            ds.sort(key=lambda d: (d["lo"], d["lo"] + d["Ld"]))
+            tol = 1e-12 * max(1.0, Lr)
+            part = []
+            for k, d in enumerate(ds):
+                gap = d["lo"] if k == 0 else d["lo"] - (ds[k - 1]["lo"] + ds[k - 1]["Ld"])
+                if k > 0 and gap < -tol:
+                    raise ValueError(f"{ds[k - 1]['name']} и {d['name']} перекрываются на {-gap:.6g} м — разнесите "
+                                     f"их (центры, длины)")
+                if gap > 0:
+                    part.append(Drift(gap, f"{d['name']}_DA" if k == 0 else f"{ds[k - 1]['name']}_DB"))
+                part += list(d["els"])
+            if ds[-1]["tail"] > 0:
+                part.append(Drift(ds[-1]["tail"], f"{ds[-1]['name']}_DB"))
+            repl[a] = (b, part)
         new, old_to_new, k = [], {}, 0
         while k < len(self.elements):
             if k in repl:
@@ -2063,27 +2427,51 @@ class Lattice:
         out.aperture_rules = dict(self.aperture_rules)
         out.girders = [(g, [old_to_new[i] for i in ks if i in old_to_new]) for g, ks in self.girders]
         out._cells = []                                    # ячейки: границы по уцелевшим элементам (дрейфы
-        for (t, fx, a, b), c in zip(self._cells, self.cells() if self._cells else []):   # промежутка под
+        for (t, fx, a, b), c in zip(self._cells, self.cells() if self._cells else []):   # места под
             kept = [old_to_new[i] for i in range(a, b + 1) if i in old_to_new]            # устройством уходят из
             if kept:                                                                     # ячейки); имя — прежнее
                 out._cells.append([t, c["name"], kept[0], kept[-1]])
-        # номер вдоль кольца: порядок вставленных устройств по положению
-        pos = {}
-        for kk, e in enumerate(new):
-            if e.group and e.group in names and e.group not in pos:
-                pos[e.group] = kk
-        order = sorted(names, key=lambda nm: pos[nm])
-        by = {p["name"]: p for p in rows}
-        out.undulators = [dict(name=nm, id=f"und_{i:02d}", type=by[nm]["type"], straight=by[nm]["straight"],
-                               offset=by[nm]["offset"], gap=(by[nm]["gap"] if by[nm].get("gap") is not None
-                                                             else types[by[nm]["type"]].gap_ref))
-                          for i, nm in enumerate(order, 1)]
-        out.undulator_gaps = {u["name"]: u["gap"] for u in out.undulators}
         out.undulator_types = dict(self.undulator_types)
         out._und_type_of = dict(self._und_type_of)
-        for p in rows:
-            out.undulator_types[p["type"]] = types[p["type"]]
-            out._und_type_of[p["name"]] = p["type"]
+        out.cavity_types = dict(getattr(self, "cavity_types", {}))
+        if rows:
+            # номер вдоль кольца: порядок вставленных устройств по положению
+            pos = {}
+            for kk, e in enumerate(new):
+                if e.group and e.group in names and e.group not in pos:
+                    pos[e.group] = kk
+            order = sorted(names, key=lambda nm: pos[nm])
+            by = {p["name"]: p for p in rows}
+            out.undulators = [dict(name=nm, id=f"und_{i:02d}", type=by[nm]["type"], straight=by[nm]["straight"],
+                                   offset=by[nm]["offset"], gap=(by[nm]["gap"] if by[nm].get("gap") is not None
+                                                                 else u_types[by[nm]["type"]].gap_ref))
+                              for i, nm in enumerate(order, 1)]
+            for p in rows:
+                out.undulator_types[p["type"]] = u_types[p["type"]]
+                out._und_type_of[p["name"]] = p["type"]
+        else:
+            out.undulators = [dict(u) for u in getattr(self, "undulators", [])]
+        out.undulator_gaps = {u["name"]: u["gap"] for u in out.undulators}
+        # резонаторы: ВЧ кольца и опись
+        cav = [dict(c) for c in getattr(self, "cavities", [])]
+        if crows:
+            if any(p.get("phase") is None for p in crows):
+                vs = sum(e.volt_mv for e in new if e.kind == "cavity" and not e.cav_own and e.crab_deg is None)
+                out.rf = (float(vs), int(round(h_main)))
+            s_of, s = {}, 0.0
+            for e in new:
+                if e.kind == "cavity" and getattr(e, "_cav_id", None) in cnames:
+                    s_of[e._cav_id] = s + e.L / 2.0
+                s += e.L
+            for p in crows:
+                own = p.get("phase") is not None
+                cav.append(dict(name=p["name"], type=p["type"], at=p["_place"]["label"], offset=p["_c"],
+                                volt=p["_V"], phase=p.get("phase"),
+                                harmonic=(h_of[p["name"]] if own or h_of[p["name"]] is not None else h_main),
+                                own=own, s=s_of[p["name"]]))
+                out.cavity_types[p["type"]] = c_types[p["type"]]
+            cav.sort(key=lambda c: c["s"])
+        out.cavities = cav
         return out
 
     @staticmethod
@@ -2326,21 +2714,34 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         el_of_j: Dict[int, int] = {}                       # элемент машины j → индекс в out
         km_of = {sp.instance_id: sp for sp in (getattr(machine, "kickmaps", ()) or ())}
 
+        cav_dev = []                                       # резонаторы-устройства: (Cavity машины, тип, длина)
+
         def gap(g):
             Lg = gaps[g]
             pos = 0.0
             if jumps is not None and g < n and jumps[g]:
                 out.append(Rotate(float(jumps[g]) / TILT_SIGN))
             for u, c in sorted(cav_at.get(g, []), key=lambda x: x[0]):
-                if u * Lg - pos > 1e-12:
-                    out.append(Drift(u * Lg - pos))
+                # резонатор-устройство (with_devices): тип и длина — в note («type=…;L=…»); длина ставится, если
+                # помещается в промежуток (иначе — точкой в центре, как прежде)
+                mt_ = re.fullmatch(r"type=([^;]*);L=(\S+)", str(getattr(c, "note", "") or ""))
+                Lc = float(mt_.group(2)) if mt_ else 0.0
+                if Lc > 0 and not (u * Lg - Lc / 2.0 >= pos - 1e-12 and u * Lg + Lc / 2.0 <= Lg + 1e-12):
+                    report[f"резонатор {c.cavity_id}: длина {Lc:g} м не помещается — точкой"] += 1
+                    Lc = 0.0
+                if u * Lg - Lc / 2.0 - pos > 1e-12:
+                    out.append(Drift(u * Lg - Lc / 2.0 - pos))
                 own = getattr(c, "own", False)
-                out.append(Cavity(c.cavity_id, 0.0, volt_mv=(float(c.volt_mv) if own and c.volt_mv is not None
-                                                             else float(c.volt_share) * volt),
+                out.append(Cavity(c.cavity_id, Lc, volt_mv=(float(c.volt_mv) if own and c.volt_mv is not None
+                                                            else float(c.volt_share) * volt),
                                   phase_deg=c.phase_deg if own else None, harmonic=c.harmonic if own else None,
-                                  own=own, crab_deg=getattr(c, "crab_deg", None)))
+                                  own=own, crab_deg=getattr(c, "crab_deg", None),
+                                  **(dict(device=mt_.group(1)) if mt_ else {})))
                 out[-1]._cav_id = str(c.cavity_id)            # tables() сохранит id (без суффикса _N: RF_1 ≠ RF_1_1)
-                pos = u * Lg
+                if mt_:
+                    out[-1]._cav_note = str(c.note)
+                    cav_dev.append((c, mt_.group(1), float(mt_.group(2))))
+                pos = u * Lg + Lc / 2.0
             if Lg - pos > 1e-12:
                 out.append(Drift(Lg - pos))
             elif Lg - pos < -1e-9:
@@ -2458,7 +2859,24 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             lat.undulator_types[t.type_id] = UndulatorType.from_spec(t)
             for gid in t.group_ids:
                 lat._und_type_of[str(gid)] = t.type_id
-        iid_new, cnt = {}, 0                               # индекс в out → instance_id, который даст tables()
+        if cav_dev:                                        # резонаторы-устройства: опись и типы (длина; частота
+            s_of, s_ = {}, 0.0                             # типа в машину не пишется — кратность из резонатора)
+            for e in out:
+                if e.kind == "cavity":
+                    s_of[getattr(e, "_cav_id", e.name)] = s_ + e.L / 2.0
+                s_ += e.L
+            rf_h = float(inf["rf"][1]) if inf["rf"][1] else None
+            for c, tn, Lc in cav_dev:
+                own = getattr(c, "own", False)
+                h = (c.harmonic if own and c.harmonic is not None else rf_h)
+                lat.cavity_types.setdefault(tn, CavityType(tn, Lc, harmonic=h))
+                lat.cavities.append(dict(name=str(c.cavity_id), type=tn, at=None, offset=None,
+                                         volt=(float(c.volt_mv) if own and c.volt_mv is not None
+                                               else float(c.volt_share) * volt),
+                                         phase=(c.phase_deg if own else None), harmonic=h, own=own,
+                                         s=s_of.get(str(c.cavity_id))))
+            lat.cavities.sort(key=lambda d: d["s"] if d["s"] is not None else 0.0)
+        iid_new, cnt = {}, 0                              # индекс в out → instance_id, который даст tables()
         for k, e in enumerate(out):
             if e.kind not in NOT_MAGNETS:
                 cnt += 1

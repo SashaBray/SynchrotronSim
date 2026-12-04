@@ -533,6 +533,39 @@ lat.set_undulator_gaps(ring, {"U05": 8.0, "U19": 6.5})   # отдельным (�
   (известная ошибка). Зазоры — в рабочем диапазоне закона.
 - **Тесты** — `TestUndulatorPlacement`, `TestTypeFromLattice`, `TestGapLaw`, `TestTwoTypesMachine`.
 
+**Резонаторы отдельно от решётки и общее размещение устройств.**
+
+```python
+rf = lt.CavityType("RF350", L=0.5, harmonic=1296, volt_mv=2.0)      # или freq_mhz=350.0 | order=3 (гармоника n·h)
+rf.to_lte("workspace/lte/rf350.lte")                                 # строка ! CAVITY_TYPE в шапке; from_lte
+cav = [dict(name="RF1", type="RF350", at="start", volt_mv=2.0),      # вход в s = 0
+       dict(name="RF2", type="RF350", at="SP20.DR_09", offset=0.3), # центр в 0,3 м от начала дрейфа DR_09 в SP20
+       dict(name="RF3", type="RF350", at="S03")]                     # в промежутке, по центру
+lat_d = lat.with_devices(undulators=placements, cavities=cav, types=[cpmu, rf])
+ring.knob("rf.RF1.volt").set(3.0)                                    # ручка по имени из манифеста
+```
+
+- **Тип.** Частота задаётся одним из трёх способов: `harmonic`, `freq_mhz` (кратность при вставке
+  round(f·C/(β0c))) или `order` (n-я гармоника основной ВЧ). Ничего не задано — h общего ВЧ кольца.
+- **Манифест** (`lt.read_cavity_placements` / `write_cavity_placements`): `name;type;at;offset_m;volt_mv;phase_deg;on`.
+  - `at`: `start` или пусто — вход ровно в s = 0; адрес одного дрейфа (`SP05.DR_20`, `DR_20[3]`); промежуток `S05`.
+  - `offset_m` — центр от начала места; пусто — `center`, у `start` — L/2.
+- **ВЧ.** Пустая `phase_deg` — доля общего ВЧ, тогда `lat.rf = (ΣV, h)`. Заданная фаза — свои V, φ, h.
+- **Общее размещение** `with_devices(undulators=…, cavities=…, types=[…])`:
+  - все места разрешаются по ИСХОДНОЙ решётке, номера промежутков не съезжают;
+  - в одном промежутке может стоять несколько устройств, если они не перекрываются, иначе ValueError с именами;
+  - `with_undulators` — частный случай, результат бит в бит прежний.
+- **Результат** несёт `.cavities` (имя, тип, место, сдвиг, V, φ, h, own, s) и `.cavity_types`. Имя из манифеста —
+  `cavity_id` машины.
+- **Сохранение.** Тип и длина пишутся в `note` таблицы `rf_cavities` и переживают `.ssmachine` и `from_machine`.
+- **Ограничения.**
+  - Свой резонатор (с фазой) нулевой длины на `start` ядро не примет: он попадает в плоскость наблюдения. Задайте
+    L > 0 или сдвиг.
+  - Длина резонатора — только геометрия: толчок в центре, без коэффициента пролёта и RF-фокусировки.
+- **ВЧ СИЛА в репозитории.** 8 МВ, h = 1296, что при C = 1110,089 м соответствует 350 МГц. Число и место
+  резонаторов — допущение.
+- **Тесты** — `TestCavityType`, `TestCavityManifest`, `TestCavityPlacement`, `TestCavityRfPhysics`, `TestCavitySaving`.
+
 **Манифест экранов.** Экраны задаются относительно источника и хранятся своим файлом, как ондуляторы.
 
 ```python
