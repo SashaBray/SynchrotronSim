@@ -1474,7 +1474,10 @@ class Lattice:
         return self.extend(Undulator(period, n_periods, B0=B0, K=K, energy_mev=self.energy_mev, name=name, **kw))
 
     def screen(self, name, source, dist_m=0.0, **kw) -> "Lattice":
-        """Фотонный экран (Screen) — в таблицу screens машины (dist_m не нужен при mode="global")."""
+        """Фотонный экран (Screen) — в таблицу screens машины (dist_m не нужен при mode="global").
+
+        Устаревшее (работает как прежде): экраны установки — ScreenSet([Screen(…), …]) или ScreenSet.load(csv) в
+        Facility(…, screens=…)."""
         self.screens.append(Screen(name, str(source), float(dist_m), **kw))
         return self
 
@@ -2075,6 +2078,57 @@ class Lattice:
         """Машина → решётка конструктора (см. функцию from_machine)."""
         return from_machine(machine, name=name, nsl=nsl)
 
+    @classmethod
+    def load(cls, path: str, energy_mev: Optional[float] = None, particle=None, **kw) -> "Lattice":
+        """Решётка из файла — единственный загрузчик: .ssmachine (документ машины; ячейки, опоры, экраны, устройства
+        сохраняются; energy_mev/particle — необязательная сверка с паспортом документа, расхождение — ValueError)
+        или .lte elegant (энергия и частица в формат не входят — energy_mev обязателен, particle — по умолчанию
+        электрон; ячеек нет — адреса вида QF1A[12]; прочие аргументы from_lte — в kw: line, rf, superperiods…).
+        Решётка из документа помнит его: пока она не изменена, Facility.save пишет тот же документ (бит в бит —
+        повторная разборка таблиц сдвигает длины дрейфов на ~1e-13)."""
+        p = os.fspath(path)
+        ext = os.path.splitext(p)[1].lower()
+        if ext == ".ssmachine":
+            from .documents import load_machine
+            if kw:
+                raise ValueError(f"{p}: аргументы {', '.join(sorted(kw))} — только для .lte")
+            m = load_machine(p)
+            lat = from_machine(m)
+            if energy_mev is not None and float(energy_mev) != lat.energy_mev:
+                raise ValueError(f"{p}: энергия документа {lat.energy_mev!r} МэВ, а задана {float(energy_mev)!r}")
+            if particle is not None:
+                from .model import particle_canon
+                if particle_canon(particle) != lat._particle:
+                    raise ValueError(f"{p}: частица документа {lat.particle.name}, а задана {particle!r}")
+            lat._source_doc = (m, lat._signature())
+            return lat
+        if ext == ".lte":
+            if energy_mev is None:
+                raise ValueError(f"{p}: в .lte нет энергии — задайте energy_mev (p0c, МэВ/c) и, если не электрон, "
+                                 f"particle")
+            return from_lte(p, energy_mev=float(energy_mev), particle=particle, **kw)
+        raise ValueError(f"{p}: решётка — .ssmachine или .lte, а не {ext or 'файл без расширения'}")
+
+    def _signature(self) -> str:
+        """Отпечаток содержимого решётки (элементы, ячейки, опоры, экраны, камеры, паспорт, устройства) — для кэша
+        Facility и проверки «решётка не менялась после загрузки». Не путь в ядро: сравнивает только «то же ли»."""
+        parts = (self.name, self.energy_mev, self.rf, self.superperiods, self.line, repr(self._particle),
+                 [(repr(e), getattr(e, "_cav_id", None), getattr(e, "_cav_note", None)) for e in self.elements],
+                 self._cells, self.girders, [repr(s) for s in self.screens], sorted(self.aperture_rules.items()),
+                 sorted(self._und_type_of.items()), sorted((k, repr(v)) for k, v in self.undulator_types.items()),
+                 sorted((k, repr(v)) for k, v in self.cavity_types.items()), repr(self.cavities),
+                 repr(getattr(self, "undulators", None)))
+        return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
+
+    def instance_addresses(self) -> Dict[str, str]:
+        """{instance_id машины machine() (строка): адрес элемента (Lattice.addresses)} — по магнитам (всё, кроме
+        дрейфов, резонаторов и поворотов рамки, в порядке решётки; номер = порядок, как в tables). Адреса магнитов
+        чистой решётки не меняются от вставки устройств (те занимают дрейфы и получают свои типы) — по ним
+        неточности установки (facility.Errors) одинаковы при любой расстановке ондуляторов и резонаторов."""
+        A = self.addresses()
+        ks = [k for k, e in enumerate(self.elements) if e.kind not in NOT_MAGNETS]
+        return {str(i): A[k] for i, k in enumerate(ks, 1)}
+
     def magnets(self) -> List[Element]:
         """Элементы, ставшие строками Machine (без дрейфов и резонаторов). Номер элемента ядра j — индекс в
         machine_members() (элементы нулевой длины одного вида в одной точке склеиваются в один магнит)."""
@@ -2206,7 +2260,10 @@ class Lattice:
         lat.set_undulator_gaps(ring, {"U05": 8.0, …}). Типов в машине — сколько угодно: машина (machine(),
         .ssmachine) несёт тип каждого ондулятора (таблица undulator_types), ручка зазора и излучение — по типу
         ЭТОГО ондулятора. Общая модель undulator_sr.P (потребители без типов) ставится по типу, только если он
-        один; при нескольких типах она не меняется. Частный случай with_devices(undulators=…)."""
+        один; при нескольких типах она не меняется. Частный случай with_devices(undulators=…).
+
+        Устаревшее (работает как прежде): установку собирайте объектами — Facility(lattice,
+        undulators=UndulatorSet.load(манифест, типы), …).build() / .ring()."""
         return self.with_devices(undulators=placements, types=types, min_length=min_length)
 
     def _place(self, at, min_length: float, st: Dict[str, dict]) -> dict:
@@ -2261,7 +2318,10 @@ class Lattice:
         Lattice.rf = (Σ V долей, h), h — из типа (частота → кратность по длине и частице; тип без частоты — h
         прежнего rf), разные h у долей — ValueError; фаза задана — свои V, φ, h (h типа; нет — общая).
         Результат .cavities — [{name, type, at, offset, volt, phase, harmonic, own, s}] по положению, .cavity_types.
-        Ячейки, опоры, экраны и камеры переносятся."""
+        Ячейки, опоры, экраны и камеры переносятся.
+
+        Устаревшее как путь пользователя (работает как прежде; Facility.build вызывает его сам): установку
+        собирайте объектами — Facility(lattice, undulators=UndulatorSet…, cavities=CavitySet…, screens=…)."""
         if isinstance(types, (UndulatorType, CavityType)):
             types = [types]
         if isinstance(types, dict):
@@ -3226,3 +3286,8 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
             lat.report["RFCA на своей частоте → резонатор со своими параметрами"] = \
                 lat.report.get("RFCA на своей частоте → резонатор со своими параметрами", 0) + 1
     return lat
+
+
+# Установка из независимых объектов (решётка + ондуляторы + резонаторы + экраны + неточности) — synchrotronsim.facility;
+# реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorSet, lt.CavitySet, lt.ScreenSet, lt.Errors
+from .facility import CavitySet, Errors, Facility, ScreenSet, UndulatorSet  # noqa: E402,F401

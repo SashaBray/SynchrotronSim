@@ -1,0 +1,698 @@
+# -*- coding: utf-8 -*-
+"""Установка из независимых объектов: чистая решётка + ондуляторы + резонаторы + экраны + неточности.
+
+    from synchrotronsim import lattice as lt
+    fac = lt.Facility(lt.Lattice.load("sila26.ssmachine"),
+                      undulators=lt.UndulatorSet.load("placements.csv", "cpmu18.lte"),
+                      cavities=lt.CavitySet.load("cavities.csv", "rf350.lte"),
+                      screens=lt.ScreenSet.load("screens.csv"),
+                      errors=lt.Errors({"quad": {"dx": 10e-6}, "SP05.QF1A": {"dx": 50e-6, "exact": True}}, seed=7),
+                      name="СИЛА-26")
+    ring = fac.ring(nsl=10, radiation="mean")       # ВЧ из резонаторов (синхронная фаза по U0), ошибки, зазоры
+    fac2 = fac.replace(undulators=fac.undulators.edit("U05", on=False))   # другой вариант — та же решётка
+    fac.save("passport/"); fac = lt.Facility.load("passport/")            # паспорт установки набором файлов
+
+Части не зависят друг от друга и от порядка передачи: все места устройств ищутся по ЧИСТОЙ решётке
+(Lattice.with_devices одним вызовом), экраны добавляются к собранной. Части считаются неизменными: правка — новая
+часть и Facility.replace (сборка кэшируется по содержимому частей).
+
+НЕТОЧНОСТИ (Errors) — допуски на трёх уровнях и зерно; разыгрываются при сборке кольца (Facility.ring) на собранной
+решётке. Уровни (более конкретный перекрывает общий ЦЕЛИКОМ): адрес элемента (SP05.QF1A, SP05.BPM.3; ондулятор — по
+имени из манифеста, U05) → тип (QF1A; тип ондулятора CPMU18) → шаблон (Q*, SP05.*: по типам и адресам; у
+ондуляторов — по имени и типу) → вид (quad, dipole, dq, sext, oct, kicker, monitor, …; undulator — все ондуляторы) →
+«*» (вся установка, кроме датчиков и меток). Значения — СКО гаусса, обрезанного на ±cutoff·σ; с "exact": True —
+точные (сдвинуть SP05.QF1A ровно на dx = 50 мкм). Число у элемента зависит только от зерна и его адреса (свой
+генератор [seed, crc32(адрес)]), поэтому ошибки магнитов те же при любой расстановке устройств. Полюса ондуляторов
+своих ошибок не получают: ондулятор — одно жёсткое устройство (сдвиг и поворот вокруг его центра, field — δ поля всех
+полюсов). Опоры: ключ "girder" (как MachineVariant.random). Наложение на кольцо — MachineVariant (живые команды ядра).
+"""
+from __future__ import annotations
+
+import fnmatch
+import io
+import json
+import math
+import os
+import re
+import zlib
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+from .lattice import (_CAV_KEYS, _UND_KEYS, CavityType, Lattice, Screen, UndulatorType, _norm_row, _orthonormal,
+                      read_cavity_placements, read_placements, read_screens, write_cavity_placements, write_placements,
+                      write_screens)
+
+FORMAT = "synchrotronsim.facility/1"
+ERR_FORMAT = "synchrotronsim.errors/1"
+_ERR_KEYS = ("dx", "dy", "dz", "dyaw", "dpitch", "droll", "field")
+
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", str(name)) or "type"
+
+
+def _types_dict(types, cls, what: str) -> Dict[str, object]:
+    """Типы устройств: объект, путь к файлу устройства .lte, их список или {имя: тип} → {имя: тип}."""
+    if types is None:
+        return {}
+    if isinstance(types, (cls, str, os.PathLike)):
+        types = [types]
+    if isinstance(types, dict):
+        types = list(types.values())
+    out = {}
+    for t in types:
+        if isinstance(t, (str, os.PathLike)):
+            t = cls.from_lte(os.fspath(t))
+        if not isinstance(t, cls):
+            raise TypeError(f"{what}: тип — {cls.__name__} или путь к его .lte, а не {type(t).__name__}")
+        if t.name in out and out[t.name] is not t:
+            raise ValueError(f"{what}: два разных типа с именем {t.name}")
+        out[t.name] = t
+    return out
+
+
+def _num_or_center(v, who):
+    if v is None:
+        return None
+    if isinstance(v, str):
+        if v.strip().lower() in ("center", "центр"):
+            return "center"
+        raise ValueError(f"{who}: сдвиг {v!r} — число (м) или center")
+    return float(v)
+
+
+# ================================================================================================ части установки
+class _DeviceSet:
+    _keys: dict = {}
+    _what = ""
+    _type_cls = object
+
+    def __init__(self, types, placements=()):
+        self.types = _types_dict(types, self._type_cls, self._what)
+        self.placements = [self._row(p) for p in placements]
+        names = [p["name"] for p in self.placements]
+        dup = sorted({n for n in names if names.count(n) > 1})
+        if dup:
+            raise ValueError(f"{self._what}: имена повторяются: {', '.join(dup)}")
+        miss = sorted({p["type"] for p in self.placements} - set(self.types))
+        if miss:
+            raise ValueError(f"{self._what}: типы {', '.join(miss)} не заданы (есть: {', '.join(self.types) or '—'})")
+
+    def _row(self, p) -> dict:
+        raise NotImplementedError
+
+    @property
+    def names(self) -> List[str]:
+        return [p["name"] for p in self.placements]
+
+    def active(self) -> List[dict]:
+        """Записи с on = 1 (то, что ставится в решётку)."""
+        return [dict(p) for p in self.placements if p["on"]]
+
+    def __len__(self):
+        return len(self.active())
+
+    def edit(self, name: str, **fields):
+        """Новый набор, где у записи name поля заменены (имена колонок манифеста тоже: gap_mm, offset_m, volt_mv…);
+        on=False — снять устройство. Тот же набор не меняется."""
+        rows = [dict(p) for p in self.placements]
+        hit = [k for k, p in enumerate(rows) if p["name"] == name]
+        if not hit:
+            raise ValueError(f"{self._what}: нет записи {name!r} (есть: {', '.join(self.names)})")
+        fixed = _norm_row(dict(fields), self._keys, self._what)
+        rows[hit[0]].update(fixed)
+        return type(self)(self.types, rows)
+
+    def _save_types(self, folder: str, energy_mev: Optional[float] = None) -> List[str]:
+        out = []
+        for t in self.types.values():
+            kw = {}
+            if energy_mev is not None and getattr(t, "poles", 0) is None:   # «жёсткий край»: полюса — при энергии
+                kw["energy_mev"] = float(energy_mev)                         # решётки (вставка без пересчёта углов)
+            out.append(t.to_lte(os.path.join(folder, _safe(t.name) + ".lte"), **kw))
+        return out
+
+    def __repr__(self):
+        from collections import Counter
+        c = Counter(p["type"] for p in self.placements if p["on"])
+        off = sum(1 for p in self.placements if not p["on"])
+        return (f"{type(self).__name__}({self._what}: {len(self)} — " + (", ".join(f"{t} ×{n}" for t, n in c.items())
+                or "нет") + (f"; снято {off}" if off else "") + f"; типы {', '.join(self.types) or '—'})")
+
+    def _key(self):
+        return (type(self).__name__, repr(self.placements), sorted((k, repr(v)) for k, v in self.types.items()))
+
+
+class UndulatorSet(_DeviceSet):
+    """Ондуляторы установки: типы (UndulatorType; {имя: тип}) + расстановка — записи манифеста
+    {name, type, straight, offset ("center" | м от входа промежутка), gap (мм; None — опорный зазор типа), on}
+    (read_placements; принимаются и имена колонок offset_m, gap_mm). Места — по чистой решётке (Lattice.straights,
+    адрес дрейфа, start)."""
+    _keys, _what, _type_cls = _UND_KEYS, "ондуляторы", UndulatorType
+
+    def _row(self, p) -> dict:
+        r = _norm_row(p, _UND_KEYS, "ондулятор")
+        for k in ("name", "type", "straight"):
+            if not str(r.get(k, "")).strip():
+                raise ValueError(f"ондулятор {r.get('name', '?')}: не задано {k}")
+        off = _num_or_center(r.get("offset", "center"), r["name"])
+        return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(), straight=str(r["straight"]).strip(),
+                    offset="center" if off is None else off,
+                    gap=None if r.get("gap") is None else float(r["gap"]), on=bool(r.get("on", True)))
+
+    @classmethod
+    def load(cls, manifest: str, types) -> "UndulatorSet":
+        """Из манифеста CSV (read_placements) и типов (UndulatorType, путь к .lte, список)."""
+        return cls(types, read_placements(os.fspath(manifest)))
+
+    def save(self, manifest: str, with_types: bool = True, energy_mev: Optional[float] = None) -> List[str]:
+        """Манифест CSV (write_placements; «;», десятичная запятая) и, при with_types, файлы типов <имя>.lte рядом.
+        energy_mev — энергия, при которой записать полюса типа «жёсткий край» (энергия решётки: после файла тип —
+        явная решётка полюсов, и при той же энергии элементы бит в бит); явные решётки — при своей. Возврат путей
+        [манифест, типы…]."""
+        out = [write_placements(os.fspath(manifest), self.placements, header=["ондуляторы установки (UndulatorSet)"])]
+        if with_types:
+            out += self._save_types(os.path.dirname(os.path.abspath(os.fspath(manifest))), energy_mev)
+        return out
+
+
+class CavitySet(_DeviceSet):
+    """Резонаторы установки: типы (CavityType) + расстановка — записи манифеста {name, type, at (start | id
+    промежутка | адрес дрейфа), offset (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase
+    (° — свои параметры; None — доля общего ВЧ), on} (read_cavity_placements)."""
+    _keys, _what, _type_cls = _CAV_KEYS, "резонаторы", CavityType
+
+    def _row(self, p) -> dict:
+        r = _norm_row(p, _CAV_KEYS, "резонатор")
+        for k in ("name", "type"):
+            if not str(r.get(k, "")).strip():
+                raise ValueError(f"резонатор {r.get('name', '?')}: не задано {k}")
+        at = r.get("at")
+        return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(),
+                    at="start" if at is None or str(at).strip() == "" else str(at).strip(),
+                    offset=_num_or_center(r.get("offset"), r["name"]),
+                    volt=None if r.get("volt") is None else float(r["volt"]),
+                    phase=None if r.get("phase") is None else float(r["phase"]), on=bool(r.get("on", True)))
+
+    @classmethod
+    def load(cls, manifest: str, types) -> "CavitySet":
+        """Из манифеста CSV (read_cavity_placements) и типов (CavityType, путь к .lte, список)."""
+        return cls(types, read_cavity_placements(os.fspath(manifest)))
+
+    def save(self, manifest: str, with_types: bool = True) -> List[str]:
+        """Манифест CSV (write_cavity_placements) и, при with_types, файлы типов <имя>.lte рядом."""
+        out = [write_cavity_placements(os.fspath(manifest), self.placements,
+                                       header=["резонаторы установки (CavitySet)"])]
+        if with_types:
+            out += self._save_types(os.path.dirname(os.path.abspath(os.fspath(manifest))))
+        return out
+
+
+class ScreenSet:
+    """Фотонные экраны установки: список Screen (имена не повторяются)."""
+
+    def __init__(self, screens=()):
+        self.screens = list(screens)
+        for s in self.screens:
+            if not isinstance(s, Screen):
+                raise TypeError(f"экран — lt.Screen, а не {type(s).__name__}")
+        names = [s.name for s in self.screens]
+        dup = sorted({n for n in names if names.count(n) > 1})
+        if dup:
+            raise ValueError(f"экраны с одинаковыми именами: {', '.join(dup)}")
+
+    @classmethod
+    def load(cls, path: str) -> "ScreenSet":
+        return cls(read_screens(os.fspath(path)))
+
+    def save(self, path: str) -> str:
+        return write_screens(os.fspath(path), self.screens, header=["фотонные экраны установки (ScreenSet)"])
+
+    def __len__(self):
+        return len(self.screens)
+
+    def __iter__(self):
+        return iter(self.screens)
+
+    def __repr__(self):
+        from collections import Counter
+        c = Counter(s.mode for s in self.screens)
+        return f"ScreenSet({len(self.screens)} экранов: " + (", ".join(f"{m} {n}" for m, n in c.items()) or "—") + ")"
+
+    def _key(self):
+        return ("ScreenSet", [repr(s) for s in self.screens])
+
+
+# ================================================================================================ неточности
+class Errors:
+    """Неточности установки: допуски {селектор: {dx, dy, dz (м), dyaw, dpitch, droll (рад), field (отн.)
+    [, "exact": True]}} + зерно seed + обрезка cutoff (в σ). Селекторы и порядок — в шапке модуля; "girder":
+    {"dx": σ, "dy": σ} — опоры. Разыгрываются на собранной решётке установки (realize) при Facility.ring."""
+
+    def __init__(self, tolerances: dict, seed: Optional[int] = None, cutoff: float = 2.5, note: str = ""):
+        tol = {}
+        for sel, spec in dict(tolerances).items():
+            sel = str(sel).strip()
+            spec = dict(spec or {})
+            allowed = ("dx", "dy") if sel == "girder" else _ERR_KEYS + ("exact",)
+            bad = sorted(set(spec) - set(allowed))
+            if bad:
+                raise ValueError(f"неточности {sel}: неизвестные ключи {bad}; есть {list(allowed)}")
+            if sel == "girder" and spec.get("exact"):
+                raise ValueError("неточности girder: только СКО (exact не поддержан)")
+            tol[sel] = {k: (bool(v) if k == "exact" else float(v)) for k, v in spec.items()}
+        drawn = any(any(v for k, v in s.items() if k != "exact") and not s.get("exact") for s in tol.values())
+        if drawn and seed is None:
+            raise ValueError("неточности: заданы СКО — нужно зерно seed (повторяемость розыгрыша)")
+        if not cutoff > 0:
+            raise ValueError("неточности: cutoff > 0")
+        self.tolerances, self.seed, self.cutoff, self.note = tol, (None if seed is None else int(seed)), float(cutoff), note
+
+    def replace(self, tolerances=None, seed=None, cutoff=None) -> "Errors":
+        """Копия с другими допусками / зерном / обрезкой (другая машина ансамбля — replace(seed=…))."""
+        return Errors(self.tolerances if tolerances is None else tolerances, self.seed if seed is None else seed,
+                      self.cutoff if cutoff is None else cutoff, self.note)
+
+    def __repr__(self):
+        return f"Errors({len(self.tolerances)} селекторов: {', '.join(self.tolerances) or '—'}; seed {self.seed})"
+
+    def _key(self):
+        return ("Errors", sorted((k, sorted(v.items())) for k, v in self.tolerances.items()), self.seed, self.cutoff)
+
+    # ---- файл
+    def to_dict(self) -> dict:
+        return {"format": ERR_FORMAT, "seed": self.seed, "cutoff": self.cutoff, "note": self.note,
+                "tolerances": self.tolerances}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Errors":
+        if not str(d.get("format", "")).startswith("synchrotronsim.errors/"):
+            raise ValueError("не неточности установки SynchrotronSim (format synchrotronsim.errors/…)")
+        return cls(d["tolerances"], d.get("seed"), d.get("cutoff", 2.5), d.get("note", ""))
+
+    def save(self, path: str, lattice: Optional[Lattice] = None) -> str:
+        """JSON: допуски, зерно, обрезка; с lattice (собранная решётка установки, Facility.build()) — ещё и
+        разыгранные значения по адресам ("realized", для чтения: при загрузке пересчитываются из допусков и зерна)."""
+        d = self.to_dict()
+        if lattice is not None:
+            d["realized"] = self.table(lattice)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        return path
+
+    @classmethod
+    def load(cls, path: str) -> "Errors":
+        with io.open(path, encoding="utf-8") as f:
+            return cls.from_dict(json.load(f))
+
+    # ---- розыгрыш
+    def _value(self, spec, rng_key) -> List[float]:
+        """Поза (6) и поле: точные значения или гаусс с обрезкой — свой генератор на элемент [seed, crc32(адрес)]."""
+        if spec.get("exact"):
+            return [float(spec.get(k, 0.0)) for k in _ERR_KEYS]
+        rng = np.random.default_rng([int(self.seed or 0), zlib.crc32(rng_key.encode("utf-8"))])
+        out = []
+        for k in _ERR_KEYS:
+            s = float(spec.get(k, 0.0))
+            v = 0.0
+            if s:
+                while True:
+                    x = rng.standard_normal()
+                    if abs(x) <= self.cutoff:
+                        v = float(x * s)
+                        break
+            out.append(v)
+        return out
+
+    def _resolve(self, addr: str, dev: str, kind: str, names: Sequence[str] = ()):
+        """Спецификация элемента по уровням: адрес → тип → шаблон (длиннейший) → вид → «*». names — имена для
+        шаблонов (адрес, тип; у ондулятора — имя и тип). Возврат (селектор, спец) или (None, None)."""
+        T = self.tolerances
+        if addr in T:
+            return addr, T[addr]
+        if dev in T:
+            return dev, T[dev]
+        pats = [p for p in T if p not in ("*", "girder") and any(ch in p for ch in "*?[")
+                and any(fnmatch.fnmatchcase(n, p) for n in (addr, dev, *names))]
+        if pats:
+            p = sorted(pats, key=len)[-1]
+            return p, T[p]
+        if kind in T:
+            return kind, T[kind]
+        if "*" in T and kind not in ("monitor", "marker"):
+            return "*", T["*"]
+        return None, None
+
+    def realize(self, lattice: Lattice, lattice_id: int = 900, machine=None):
+        """Розыгрыш на собранной решётке установки → MachineVariant (instance_id машины lattice.machine(), адреса —
+        для чтения); его apply(ring) кладёт ошибки в ядро. Селектор-адрес, которого нет, — ValueError."""
+        import errors as _er
+        import matrix_tracker as mt
+        from .machines import girders_of
+        from .variant import MachineVariant
+        M = machine if machine is not None else lattice.machine(lattice_id)
+        E = M.elements
+        amap = lattice.instance_addresses()                         # iid → адрес
+        ks = [k for k, e in enumerate(lattice.elements) if e.kind not in ("drift", "cavity", "srot")]
+        el_of = {str(i): lattice.elements[k] for i, k in enumerate(ks, 1)}
+        unds = {u["name"]: u for u in getattr(lattice, "undulators", []) or []}
+        A_all = set(amap.values())
+        for sel in self.tolerances:                                 # адрес-опечатка не должна пропасть молча
+            if "." in sel and not any(ch in sel for ch in "*?[") and sel not in A_all:
+                raise ValueError(f"неточности: адреса {sel!r} в решётке {lattice.name} нет (пример: SP05.QF1A)")
+        used = set()
+        ids, pose, fld, adr = [], [], [], []
+
+        def put(j, p, f, a):
+            if not any(p) and not f:
+                return
+            for iid in M.instances.instance_id[E.members(j)]:
+                ids.append(str(iid)); pose.append(list(p)); fld.append(float(f)); adr.append(amap.get(str(iid), a))
+
+        gsig = self.tolerances.get("girder")
+        gmove = {}
+        if gsig:
+            gmove = MachineVariant._girder_moves(M, girders_of(M), gsig,
+                                                 np.random.default_rng([int(self.seed or 0), 0x6172]), self.cutoff)
+        poles: Dict[str, List[int]] = {}
+        for j in range(len(E)):
+            iid0 = str(M.instances.instance_id[E.members(j)][0])
+            e = el_of[iid0]
+            if e.group and e.group in unds:                         # полюс ондулятора — устройство целиком ниже
+                poles.setdefault(e.group, []).append(j)
+                continue
+            a = amap[iid0]
+            sel, spec = self._resolve(a, str(E.device_type[j]), str(E.kind[j]))
+            v = self._value(spec, a) if spec else [0.0] * 7
+            if sel:
+                used.add(sel)
+            p, f = v[:6], v[6]
+            if j in gmove:
+                p = MachineVariant._compose(E, j, gmove[j], p)
+            put(j, p, f, a)
+        for name, js in poles.items():                              # ондулятор — жёсткое устройство
+            u = unds[name]
+            sel, spec = self._resolve(name, u["type"], "undulator")
+            if not spec:
+                continue
+            used.add(sel)
+            v = self._value(spec, name)
+            if not any(v):
+                continue
+            for j, p in zip(js, _rigid_poses(E, js, v[:6], mt, _er)):
+                put(j, p, v[6], name)
+        for sel in self.tolerances:
+            if sel not in used and sel not in ("girder", "*") and not (sel in unds):
+                import warnings
+                warnings.warn(f"неточности: селектор {sel!r} не задел ни одного элемента решётки {lattice.name}",
+                              stacklevel=2)
+        meta = {"tolerances": self.tolerances, "cutoff": self.cutoff, "source": "facility.Errors"}
+        return MachineVariant(int(M.lattice_id), self.seed, ids, np.asarray(pose, float).reshape(-1, 6),
+                              np.asarray(fld, float), note=self.note, meta=meta, addresses=adr)
+
+    def table(self, lattice: Lattice, lattice_id: int = 900) -> Dict[str, dict]:
+        """Разыгранные значения по адресам (первая обмотка магнита; ондулятор — по имени, поза центра, field):
+        {адрес: {dx…field}} только ненулевые."""
+        v = self.realize(lattice, lattice_id)
+        unds = getattr(lattice, "undulators", []) or []
+        names = {u["name"] for u in unds}
+        amap = lattice.instance_addresses()
+        ks = [k for k, e in enumerate(lattice.elements) if e.kind not in ("drift", "cavity", "srot")]
+        pole = {amap[str(i)] for i, k in enumerate(ks, 1) if lattice.elements[k].group in names}
+        out = {}
+        for a, p, f in zip(v.addresses, v.pose, v.field):
+            if a in out or a in pole:
+                continue
+            d = {k: float(x) for k, x in zip(_ERR_KEYS, list(p) + [f]) if x}
+            if d:
+                out[a] = d
+        for u in unds:                                              # ондулятор: значения устройства (не полюсов)
+            sel, spec = self._resolve(u["name"], u["type"], "undulator")
+            if spec:
+                d = {k: float(x) for k, x in zip(_ERR_KEYS, self._value(spec, u["name"])) if x}
+                if d:
+                    out[u["name"]] = d
+        return out
+
+
+def _rigid_poses(E, js, p, mt, er):
+    """Позы полюсов (в их номинальных рамках) при жёстком смещении ондулятора: сдвиг (dx, dy, dz) в рамке
+    устройства и поворот вокруг его центра (рыскание вокруг v, тангаж вокруг u, крен вокруг оси — порядок
+    MachineVariant). Центр и ось устройства — от входа первого полюса до выхода последнего."""
+    dx, dy, dz, dyaw, dpitch, droll = p
+    fr = lambda j: [np.asarray(x, float) for x in mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j]))]
+    cen = lambda j: np.array([float(E.x[j]), float(E.y[j]), float(E.z[j])])
+    a_f, u_f, _ = fr(js[0]); a_l = fr(js[-1])[0]
+    p_in = cen(js[0]) - 0.5 * float(E.eff_length[js[0]]) * a_f
+    p_out = cen(js[-1]) + 0.5 * float(E.eff_length[js[-1]]) * a_l
+    C = 0.5 * (p_in + p_out)
+    A, U, V = _orthonormal(p_out - p_in, u_f)
+    A1, U1, V1 = A, U, V
+    if dyaw:
+        A1, U1 = er._rotate(A1, V1, dyaw), er._rotate(U1, V1, dyaw)
+    if dpitch:
+        A1, V1 = er._rotate(A1, U1, dpitch), er._rotate(V1, U1, dpitch)
+    if droll:
+        U1, V1 = er._rotate(U1, A1, droll), er._rotate(V1, A1, droll)
+    B0 = np.vstack([A, U, V])
+    R = lambda w: (B0 @ w) @ np.vstack([A1, U1, V1])               # w в рамке устройства → повёрнутая рамка
+    d = dx * U + dy * V + dz * A
+    out = []
+    for j in js:
+        a0, u0, v0 = fr(j)
+        c0 = cen(j)
+        c1 = C + d + R(c0 - C)
+        a1, u1 = R(a0), R(u0)
+        Bp = np.vstack([a0, u0, v0])
+        ry, rp, rr = er._angles_from_frame(Bp @ a1, Bp @ u1)
+        dv = c1 - c0
+        out.append([float(dv @ u0), float(dv @ v0), float(dv @ a0), float(ry), float(rp), float(rr)])
+    return out
+
+
+# ================================================================================================ установка
+class Facility:
+    """Установка: чистая решётка (Lattice) + UndulatorSet + CavitySet + ScreenSet + Errors (все, кроме решётки,
+    необязательны) и имя. build() — решётка с устройствами и экранами, machine() — её Machine, ring() — кольцо ядра
+    для трекинга (единственный рекомендуемый путь «установка → кольцо»), replace() — другой вариант, save/load —
+    паспорт установки набором файлов."""
+
+    def __init__(self, lattice: Lattice, undulators: Optional[UndulatorSet] = None,
+                 cavities: Optional[CavitySet] = None, screens: Optional[ScreenSet] = None,
+                 errors: Optional[Errors] = None, name: str = "", min_length: float = 1.0):
+        for v, cls, what in ((lattice, Lattice, "lattice"), (undulators, UndulatorSet, "undulators"),
+                             (cavities, CavitySet, "cavities"), (screens, ScreenSet, "screens"),
+                             (errors, Errors, "errors")):
+            if v is not None and not isinstance(v, cls):
+                hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet.load(манифест, типы)",
+                        "cavities": "CavitySet.load(манифест, типы)", "screens": "ScreenSet.load(csv)",
+                        "errors": "Errors(допуски, seed)"}[what]
+                raise TypeError(f"Facility: {what} — {cls.__name__} ({hint}), а не {type(v).__name__}")
+        if lattice is None:
+            raise TypeError("Facility: нужна решётка (Lattice.load(путь))")
+        self.lattice, self.undulators, self.cavities = lattice, undulators, cavities
+        self.screens, self.errors = screens, errors
+        self.name = str(name or lattice.name)
+        self.min_length = float(min_length)
+        self._cache = {}
+
+    def replace(self, **parts) -> "Facility":
+        """Новая установка с заменёнными частями (lattice, undulators, cavities, screens, errors, name,
+        min_length); None — убрать часть. Исходная не меняется."""
+        cur = dict(lattice=self.lattice, undulators=self.undulators, cavities=self.cavities, screens=self.screens,
+                   errors=self.errors, name=self.name, min_length=self.min_length)
+        bad = sorted(set(parts) - set(cur))
+        if bad:
+            raise TypeError(f"Facility.replace: нет частей {bad}; есть {sorted(cur)}")
+        cur.update(parts)
+        return Facility(**cur)
+
+    def _key(self):
+        return (self.lattice._signature(), self.min_length,
+                *(p._key() if p is not None else None for p in (self.undulators, self.cavities, self.screens)))
+
+    def build(self) -> Lattice:
+        """Решётка установки: устройства на местах по чистой решётке (Lattice.with_devices одним вызовом) +
+        экраны. Кэш по содержимому частей; результат не править на месте — правьте части и replace()."""
+        k = self._key()
+        if self._cache.get("key") != k:
+            types = []
+            if self.undulators is not None:
+                types += list(self.undulators.types.values())
+            if self.cavities is not None:
+                types += list(self.cavities.types.values())
+            lat = self.lattice.with_devices(
+                undulators=self.undulators.active() if self.undulators is not None else None,
+                cavities=self.cavities.active() if self.cavities is not None else None,
+                types=types, min_length=self.min_length)
+            if self.screens is not None and len(self.screens):
+                lat.add_screens(list(self.screens.screens))
+            self._cache = {"key": k, "lattice": lat}
+        return self._cache["lattice"]
+
+    def machine(self, lattice_id: int = 900):
+        """Machine собранной решётки (кэш)."""
+        lat = self.build()
+        mk = ("machine", int(lattice_id))
+        if mk not in self._cache:
+            self._cache[mk] = lat.machine(int(lattice_id))
+        return self._cache[mk]
+
+    def variant(self, lattice_id: int = 900):
+        """Разыгранные неточности (MachineVariant на machine(lattice_id)) или None без errors."""
+        if self.errors is None:
+            return None
+        return self.errors.realize(self.build(), lattice_id, machine=self.machine(lattice_id))
+
+    # ---- ВЧ
+    def rf_settings(self, nsl: int = 40, order: int = 4, nsl_dev=None, lattice_id: int = 900) -> dict:
+        """ВЧ установки: напряжение (Σ долей общего ВЧ, МВ) и кратность — из резонаторов; синхронная фаза — по
+        потере энергии на СИ за оборот U0 (ring_matrix.radiation_integrals проектного кольца с зазорами
+        ондуляторов из манифеста, без неточностей) за вычетом прибавки резонаторов со своими параметрами
+        |q|·V·sin φ: выше перехода (η > 0) φs = 180° − asin(s), ниже — asin(s), s = (U0 − прибавка)/(|q|·V).
+        Возврат {volt_mv, harmonic, phase_deg, U0, eta, alphac, rad} (rad — все интегралы излучения этого кольца:
+        εx, σδ, αc, затухания — для пучка). Напряжения не хватает — ValueError."""
+        import ring_matrix as rm
+        from . import energy as en
+        from .passport import ring_of
+        lat = self.build()
+        if not lat.rf:
+            raise ValueError(f"{self.name}: нет общего ВЧ (резонаторов-долей) — задайте CavitySet или rf=dict(…)")
+        V, h = float(lat.rf[0]), float(lat.rf[1])
+        M = self.machine(lattice_id)
+        r0 = ring_of(M, nsl=nsl, order=order, **({"nsl_dev": nsl_dev} if nsl_dev else {}))
+        try:
+            if getattr(lat, "undulators", None):
+                lat.set_undulator_gaps(r0)
+            rad = rm.radiation_integrals(r0)
+        finally:
+            r0.close()
+        P = lat.particle
+        q = abs(float(P.charge))
+        add = sum(q * float(c.volt_mv) * math.sin(math.radians(float(c.phase_deg or 0.0)))
+                  for c in M.cavities if c.own and c.crab_deg is None and c.volt_mv is not None)
+        U0 = float(rad["U0"])
+        eta = float(rad["alphac"]) - 1.0 / float(en.gamma(lat.energy_mev, P)) ** 2
+        s = (U0 - add) / (q * V)
+        if not abs(s) < 1.0:
+            raise ValueError(f"{self.name}: напряжения ВЧ не хватает: U0 = {U0:.6g} МэВ (с учётом своих резонаторов "
+                             f"{U0 - add:.6g}), |q|·V = {q * V:.6g} МэВ")
+        if eta == 0.0:
+            raise ValueError(f"{self.name}: η = 0 (критическая энергия) — синхронной фазы нет")
+        ph = 180.0 - math.degrees(math.asin(s)) if eta > 0 else math.degrees(math.asin(s))
+        return dict(volt_mv=V, harmonic=h, phase_deg=ph, U0=U0, eta=eta, alphac=float(rad["alphac"]), rad=dict(rad))
+
+    def ring(self, nsl: int = 40, order: int = 4, radiation: str = "off", seed: Optional[int] = None,
+             nsl_dev: Optional[dict] = None, rf=None, lattice_id: int = 900, **kw):
+        """Кольцо ядра (CppRing) для трекинга: интегратор (nsl срезов, порядок order, свои срезы nsl_dev={тип: n}),
+        излучение radiation off | mean | quantum (seed — зерно квантового шума), ВЧ: None — по резонаторам
+        установки, если они есть; True — обязательно по ним (rf_settings: V, h, синхронная фаза); False — без ВЧ;
+        dict(volt_mv, harmonic[, phase_deg]) — явно (нет phase_deg — синхронная по этому V). Неточности (errors)
+        разыгрываются и накладываются базовыми возмущениями, зазоры ондуляторов — из манифеста. kw — прочие
+        аргументы CppRing (apertures, kickers, …)."""
+        from .passport import ring_of
+        lat = self.build()
+        M = self.machine(lattice_id)
+        if rf is None:
+            rf = bool(lat.rf)
+        if rf is True:
+            st = self.rf_settings(nsl, order, nsl_dev, lattice_id)
+            rf = dict(volt_mv=st["volt_mv"], harmonic=st["harmonic"], phase_deg=st["phase_deg"])
+        elif isinstance(rf, dict):
+            rf = dict(rf)
+            if rf.get("phase_deg") is None:
+                old = lat.rf
+                lat.rf = (float(rf["volt_mv"]), int(round(float(rf["harmonic"]))))
+                try:
+                    rf["phase_deg"] = self.rf_settings(nsl, order, nsl_dev, lattice_id)["phase_deg"]
+                finally:
+                    lat.rf = old
+        elif rf is False:
+            rf = None
+        else:
+            raise TypeError("Facility.ring: rf — None | True | False | dict(volt_mv, harmonic[, phase_deg])")
+        args = dict(nsl=nsl, order=order, radiation=radiation, rf=rf)
+        if seed is not None:
+            args["seed"] = int(seed)
+        if nsl_dev:
+            args["nsl_dev"] = dict(nsl_dev)
+        ring = ring_of(M, **args, **kw)
+        if self.errors is not None:
+            self.errors.realize(lat, lattice_id, machine=M).apply(ring)
+        if getattr(lat, "undulators", None):
+            lat.set_undulator_gaps(ring)
+        return ring
+
+    # ---- паспорт установки
+    def save(self, folder: str) -> str:
+        """Паспорт установки в папку: lattice.ssmachine (чистая решётка; загруженная из документа и не менявшаяся —
+        тот же документ), undulators/placements.csv + типы <имя>.lte, cavities/cavities.csv + типы, screens.csv,
+        errors.json (допуски, зерно и разыгранные значения по адресам) и оглавление facility.json. Возврат пути к
+        facility.json."""
+        from .documents import save_machine
+        from .model import particle_json
+        os.makedirs(folder, exist_ok=True)
+        lat = self.lattice
+        src = getattr(lat, "_source_doc", None)
+        lp = os.path.join(folder, "lattice.ssmachine")
+        if src is not None and src[1] == lat._signature():
+            save_machine(src[0], lp)
+        else:
+            lat.save(lp)
+        toc = {"format": FORMAT, "name": self.name, "energy_mev": lat.energy_mev,
+               "particle": particle_json(lat._particle) or "electron", "min_length": self.min_length,
+               "lattice": "lattice.ssmachine"}
+        rel = lambda p: os.path.relpath(p, folder).replace(os.sep, "/")
+        if self.undulators is not None:
+            ps = self.undulators.save(os.path.join(folder, "undulators", "placements.csv"), energy_mev=lat.energy_mev)
+            toc["undulators"] = {"placements": rel(ps[0]), "types": [rel(p) for p in ps[1:]]}
+        if self.cavities is not None:
+            ps = self.cavities.save(os.path.join(folder, "cavities", "cavities.csv"))
+            toc["cavities"] = {"placements": rel(ps[0]), "types": [rel(p) for p in ps[1:]]}
+        if self.screens is not None:
+            toc["screens"] = rel(self.screens.save(os.path.join(folder, "screens.csv")))
+        if self.errors is not None:
+            toc["errors"] = rel(self.errors.save(os.path.join(folder, "errors.json"), lattice=self.build()))
+        b = self.build()
+        toc["summary"] = {"elements": len(b.elements), "circumference_m": b.length,
+                          "undulators": len(getattr(b, "undulators", []) or []), "cavities": len(b.cavities),
+                          "screens": len(b.screens), "rf": list(b.rf) if b.rf else None}
+        p = os.path.join(folder, "facility.json")
+        with io.open(p, "w", encoding="utf-8") as f:
+            json.dump(toc, f, ensure_ascii=False, indent=1)
+        return p
+
+    @classmethod
+    def load(cls, path: str) -> "Facility":
+        """Установка из паспорта: папка или её facility.json."""
+        p = os.fspath(path)
+        if os.path.isdir(p):
+            p = os.path.join(p, "facility.json")
+        with io.open(p, encoding="utf-8") as f:
+            toc = json.load(f)
+        if not str(toc.get("format", "")).startswith("synchrotronsim.facility/"):
+            raise ValueError(f"{p}: не паспорт установки (format synchrotronsim.facility/…)")
+        base = os.path.dirname(os.path.abspath(p))
+        at = lambda r: os.path.join(base, *str(r).split("/"))
+        part = toc.get("particle")
+        lat = Lattice.load(at(toc["lattice"]), energy_mev=toc.get("energy_mev"),
+                           particle=None if part in (None, "electron") else part)
+        u = toc.get("undulators")
+        c = toc.get("cavities")
+        return cls(lat,
+                   undulators=UndulatorSet.load(at(u["placements"]), [at(t) for t in u["types"]]) if u else None,
+                   cavities=CavitySet.load(at(c["placements"]), [at(t) for t in c["types"]]) if c else None,
+                   screens=ScreenSet.load(at(toc["screens"])) if toc.get("screens") else None,
+                   errors=Errors.load(at(toc["errors"])) if toc.get("errors") else None,
+                   name=toc.get("name", ""), min_length=float(toc.get("min_length", 1.0)))
+
+    def __repr__(self):
+        lat = self.lattice
+        bits = [f"решётка {lat.name} ({len(lat.elements)} эл., C = {lat.length:.6g} м)"]
+        for what, p in (("ондуляторы", self.undulators), ("резонаторы", self.cavities), ("экраны", self.screens),
+                        ("неточности", self.errors)):
+            if p is not None:
+                bits.append(f"{what}: {p!r}")
+        return f"Facility({self.name!r}: " + "; ".join(bits) + ")"

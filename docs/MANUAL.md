@@ -478,6 +478,44 @@ E) — ОБЩИЕ на процесс; `Undulator(…, set_model=True)` став
 возвращает CPMU18 СИЛА. В одной машине — один тип ондулятора. Экраны — геометрия undulators/build_screens.py (экран
 смотрит на источник). Тест — `TestBuilderUndulatorScreens`.
 
+**Установка (Facility): как делать.** Установка собирается из независимых объектов. Это единственный рекомендуемый
+путь от файлов к кольцу для трекинга.
+
+```python
+lat = lt.Lattice.load("workspace/lte/sila26.ssmachine")                          # чистая решётка (.ssmachine | .lte)
+und = lt.UndulatorSet.load("workspace/lte/placements.csv", "workspace/lte/cpmu18.lte")   # ондуляторы: расстановка + типы
+cav = lt.CavitySet.load("workspace/lte/cavities.csv", "workspace/lte/rf350.lte")         # резонаторы
+scr = lt.ScreenSet.load("workspace/lte/screens.csv")                             # экраны
+err = lt.Errors({"*": {"dx": 10e-6, "dy": 10e-6}, "quad": {"field": 2e-4},      # неточности установки
+                 "SP05.QF1A": {"dx": 50e-6, "exact": True}, "U05": {"dy": 30e-6}}, seed=7)
+fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err, name="СИЛА-26")
+ring = fac.ring(nsl=10, order=4, radiation="quantum", seed=2026)                 # ВЧ, фаза, ошибки, зазоры — сами
+fac2 = fac.replace(undulators=und.edit("U05", on=False))                         # другой вариант на той же решётке
+fac.save("workspace/facility_sila26"); fac = lt.Facility.load("workspace/facility_sila26")   # паспорт установки
+```
+
+- **Части — объекты.** Каждую часть можно загрузить, сохранить и отредактировать отдельно; `edit` возвращает новый
+  набор. Порядок частей неважен: места устройств ищутся по чистой решётке. `fac.build()` — решётка с устройствами и
+  экранами, `fac.machine()` — машина.
+- **`fac.ring(...)`** — ВЧ из резонаторов. Синхронная фаза считается по U0 кольца с зазорами манифеста: при η > 0
+  φs = 180° − asin(U0/V), иначе asin. Напряжения не хватает — ValueError. Неточности наложены, зазоры поставлены.
+  `fac.rf_settings(...)` → V, h, φs, U0, η, αc и все интегралы излучения (`rad`).
+- **Неточности `Errors(допуски, seed, cutoff=2.5)`.**
+  - Уровни от конкретного к общему: адрес (`SP05.QF1A`, `SP05.BPM.3`, ондулятор `U05`) → тип (`QF1A`) → шаблон
+    (`Q*`, `SP05.*`) → вид (`quad`, `dipole`, …, `undulator`) → `*` (кроме датчиков и меток). Более конкретный уровень
+    заменяет общий целиком.
+  - `"exact": True` — точное значение вместо розыгрыша; `"girder"` — опоры.
+  - Ондулятор двигается как целое: сдвиг и поворот вокруг центра, `field` — общий множитель поля.
+  - Ошибки элемента зависят только от зерна и адреса, поэтому переживают `replace`.
+  - Несуществующий адрес — ValueError; селектор, ничего не задевший, — предупреждение.
+  - Файл: допуски, зерно и разыгранные значения (`realized`). `fac.variant()` — MachineVariant для кольца.
+- **Паспорт** `fac.save(папка)` / `Facility.load(папка | facility.json)`: `facility.json` (оглавление),
+  `lattice.ssmachine`, `undulators/`, `cavities/` (манифест + файлы типов), `screens.csv`, `errors.json`. Туда и
+  обратно — бит в бит, если решётка загружена из документа и не менялась; иначе до ~1e-13 по длинам дрейфов.
+- **Устаревшие** `with_undulators`, `with_devices`, `Lattice.screen` работают, но для новых сценариев — `Facility`.
+- **Тесты** — `TestFacilityParts`, `TestFacilityBuild`, `TestFacilityRing`, `TestFacilityErrors`,
+  `TestFacilityPassport`.
+
 **Ондуляторы отдельно от решётки: тип, промежутки, манифест, зазоры.** Основная решётка хранится без ондуляторов,
 устройство — своим файлом, места установки и зазоры — манифестом; кольцо с ондуляторами собирается перед расчётом.
 

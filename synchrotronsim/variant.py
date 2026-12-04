@@ -45,7 +45,9 @@ def _pose_delta(row0, row1, ci):
 
 @dataclass
 class MachineVariant:
-    """Ошибки одной машины: элементы (instance_id первой обмотки), поза (n, 6) и ошибка поля (n,)."""
+    """Ошибки одной машины: элементы (instance_id первой обмотки), поза (n, 6) и ошибка поля (n,).
+    addresses — необязательные адреса тех же строк в решётке конструктора (SP05.QF1A; Lattice.instance_addresses) —
+    для чтения человеком; их пишет розыгрыш установки (synchrotronsim.facility.Errors.realize)."""
     lattice_id: int
     seed: Optional[int]
     instance_ids: List[str]
@@ -53,6 +55,7 @@ class MachineVariant:
     field: np.ndarray
     note: str = ""
     meta: dict = field(default_factory=dict)
+    addresses: Optional[List[str]] = None
 
     # ---- розыгрыш ------------------------------------------------------------------------------------
     @classmethod
@@ -281,17 +284,23 @@ class MachineVariant:
                 "field": rms(self.field)}
 
     def to_dict(self) -> dict:
-        return {"format": "synchrotronsim.variant/1", "lattice_id": self.lattice_id, "seed": self.seed,
-                "instance_ids": list(self.instance_ids), "pose": self.pose.tolist(), "field": self.field.tolist(),
-                "note": self.note, "meta": dict(self.meta)}
+        d = {"format": "synchrotronsim.variant/1", "lattice_id": self.lattice_id, "seed": self.seed,
+             "instance_ids": list(self.instance_ids), "pose": self.pose.tolist(), "field": self.field.tolist(),
+             "note": self.note, "meta": dict(self.meta)}
+        if self.addresses is not None:                     # необязательный ключ: прежние файлы читаются как были
+            d["addresses"] = list(self.addresses)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "MachineVariant":
         if not str(d.get("format", "")).startswith("synchrotronsim.variant/"):
             raise ValueError("не вариант машины SynchrotronSim")
+        a = d.get("addresses")
+        if a is not None and len(a) != len(d["instance_ids"]):
+            raise ValueError("вариант: адресов и instance_id — разное число")
         return cls(int(d["lattice_id"]), d.get("seed"), list(d["instance_ids"]),
                    np.asarray(d["pose"], float).reshape(-1, 6), np.asarray(d["field"], float),
-                   d.get("note", ""), dict(d.get("meta") or {}))
+                   d.get("note", ""), dict(d.get("meta") or {}), None if a is None else [str(x) for x in a])
 
     def save(self, path: str) -> str:
         with open(path, "w", encoding="utf-8") as f:

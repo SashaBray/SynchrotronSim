@@ -16443,5 +16443,371 @@ class TestCavitySaving(unittest.TestCase):
             np.testing.assert_allclose(c1.point, c2.point, atol=1e-9)
 
 
+# ─── Объекты установки: Facility, UndulatorSet, CavitySet, ScreenSet, Errors, паспорт ───
+from synchrotronsim.variant import MachineVariant   # noqa: E402
+
+_FAC_TH = 2 * math.pi / 16
+_FAC_CPMU = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+U30 = lt.UndulatorType.hard_edge("U30", 0.030, 15, gap_ref=10.0,
+                                 gap_law=((6.0, 8.0, 10.0, 14.0, 20.0, 30.0), (1.30, 1.12, 0.95, 0.70, 0.45, 0.22)))
+RF500 = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
+
+
+def _fac_base():
+    """8 ячеек «SP», 3 ГэВ, C = 67,2 м; промежутки DS+DS по 3 м (S01…S07, S08 — через s = 0)."""
+    els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, _FAC_TH), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, _FAC_TH), lt.Drift(0.5, "D2"), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+    return lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
+
+
+def _fac_und_set(where=("S02", "S04", "S06")):
+    rows = [dict(name=f"U{k + 1}", type="CPMU18", straight=s, offset="center", gap=5.0) for k, s in enumerate(where)]
+    return lt.UndulatorSet([_FAC_CPMU, U30], rows)
+
+
+def _fac_cav_set():
+    return lt.CavitySet(RF500, [dict(name="RFA", type="RF500", at="start")])
+
+
+def _fac_scr_set():
+    return lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend")])
+
+
+def fac(**kw):
+    d = dict(undulators=_fac_und_set(), cavities=_fac_cav_set(), screens=_fac_scr_set())
+    d.update(kw)
+    return lt.Facility(_fac_base(), **d)
+
+
+class _FacReset(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+
+class TestFacilityParts(_FacReset):
+    def test_undulator_set_roundtrip_and_edit(self):
+        s = lt.UndulatorSet([_FAC_CPMU, U30], [dict(name="UA", type="CPMU18", straight="S02", offset_m=0.0, gap_mm=7.0),
+                                          dict(name="UB", type="U30", straight="S05", offset="center")])
+        self.assertEqual(s.placements[0]["offset"], 0.0)                     # 0 не превращается в center
+        self.assertIsNone(s.placements[1]["gap"])
+        with tempfile.TemporaryDirectory() as d:
+            ps = s.save(os.path.join(d, "u", "placements.csv"))
+            self.assertEqual(len(ps), 3)                                    # манифест + 2 типа
+            s2 = lt.UndulatorSet.load(ps[0], ps[1:])
+        self.assertEqual(s2.placements, s.placements)
+        for n in ("CPMU18", "U30"):
+            a, b = s.types[n], s2.types[n]
+            self.assertEqual((a.period, a.n_periods, a.B0_ref, a.gap_ref, a.table), (b.period, b.n_periods, b.B0_ref,
+                                                                                      b.gap_ref, b.table))
+        s3 = s.edit("UA", gap_mm=9.0, on=False)
+        self.assertEqual(s.placements[0]["gap"], 7.0)                       # исходный не меняется
+        self.assertEqual((s3.placements[0]["gap"], s3.placements[0]["on"], len(s3), len(s)), (9.0, False, 1, 2))
+        with self.assertRaises(ValueError):
+            lt.UndulatorSet(_FAC_CPMU, [dict(name="X", type="NOPE", straight="S01")])
+        with self.assertRaises(ValueError):
+            lt.UndulatorSet(_FAC_CPMU, [dict(name="X", type="CPMU18", straight="S01", gapp=1.0)])   # опечатка ключа
+        with self.assertRaises(ValueError):
+            s.edit("NOPE", gap=1.0)
+        self.assertIn("CPMU18 ×1", repr(s))
+
+    def test_cavity_and_screen_sets(self):
+        hc = lt.CavityType("HC", 0.2, order=3)
+        c = lt.CavitySet([RF500, hc], [dict(name="RFA", type="RF500", at="start"),
+                                       dict(name="HC1", type="HC", at="S04", offset=1.0, volt=0.4, phase=10.0)])
+        sc = _fac_scr_set()
+        with tempfile.TemporaryDirectory() as d:
+            ps = c.save(os.path.join(d, "c", "cavities.csv"))
+            c2 = lt.CavitySet.load(ps[0], ps[1:])
+            p = sc.save(os.path.join(d, "screens.csv"))
+            sc2 = lt.ScreenSet.load(p)
+        self.assertEqual(c2.placements, c.placements)
+        self.assertEqual(repr(c2.types["HC"]), repr(hc)); self.assertEqual(repr(c2.types["RF500"]), repr(RF500))
+        self.assertEqual([repr(s) for s in sc2], [repr(s) for s in sc])
+        with self.assertRaises(ValueError):
+            lt.ScreenSet([lt.Screen("A", "U1", 1.0), lt.Screen("A", "U2", 1.0)])
+
+    def test_lattice_load(self):
+        lat = _fac_base()
+        with tempfile.TemporaryDirectory() as d:
+            p = lat.save(os.path.join(d, "r.ssmachine"))
+            a = lt.Lattice.load(p)
+            self.assertEqual(len(a.cells()), 8)                             # ячейки из документа
+            with self.assertRaises(ValueError):
+                lt.Lattice.load(p, energy_mev=6000.0)                       # расходится с документом
+            self.assertEqual(lt.Lattice.load(p, energy_mev=3000.0).energy_mev, 3000.0)
+            q = lt.Lattice("line", [lt.Drift(1.0), lt.Quad("Q", 0.2, 1.0), lt.Drift(1.0)], energy_mev=1000.0,
+                           line=True).to_lte(os.path.join(d, "l.lte"))
+            with self.assertRaises(ValueError):
+                lt.Lattice.load(q)                                         # .lte без энергии
+            b = lt.Lattice.load(q, energy_mev=1000.0)
+            self.assertEqual(b.energy_mev, 1000.0)
+            with self.assertRaises(ValueError):
+                lt.Lattice.load(os.path.join(d, "x.txt"))
+
+
+class TestFacilityBuild(_FacReset):
+    def test_build_equals_with_devices(self):
+        f = fac()
+        old = _fac_base().with_devices(undulators=_fac_und_set().active(), cavities=_fac_cav_set().active(), types=[_FAC_CPMU, U30, RF500])
+        old.add_screens(list(_fac_scr_set()))
+        self.assertEqual(f.machine().fingerprint, old.machine().fingerprint)
+        self.assertEqual(f.build().tables(), old.tables())                  # таблицы бит в бит
+        self.assertEqual(len(f.build().undulators), 3); self.assertEqual(f.build().rf, (4.0, 112))
+        self.assertIs(f.build(), f.build())                                 # кэш
+
+    def test_order_independence_and_replace(self):
+        lat = _fac_base()
+        sig = lat._signature()
+        U, C, S = _fac_und_set(), _fac_cav_set(), _fac_scr_set()
+        f1 = lt.Facility(lat, undulators=U, cavities=C, screens=S)
+        f2 = lt.Facility(lat, screens=S, cavities=C, undulators=U)
+        f3 = lt.Facility(lat).replace(cavities=C).replace(screens=S).replace(undulators=U)
+        f4 = lt.Facility(lat).replace(undulators=U).replace(screens=S).replace(cavities=C)
+        fps = {f.machine().fingerprint for f in (f1, f2, f3, f4)}
+        self.assertEqual(len(fps), 1)
+        # другая расстановка: решётка та же, прежняя установка не изменилась
+        g = f1.replace(undulators=_fac_und_set(("S01", "S03")))
+        self.assertNotEqual(g.machine().fingerprint, f1.machine().fingerprint)
+        self.assertEqual(lat._signature(), sig)
+        self.assertEqual([u["straight"] for u in g.build().undulators], ["S01", "S03"])
+        self.assertEqual([u["straight"] for u in f1.build().undulators], ["S02", "S04", "S06"])
+        self.assertEqual(len(f1.replace(undulators=U.edit("U2", on=False)).build().undulators), 2)
+        with self.assertRaises(TypeError):
+            f1.replace(undulator=U)
+        with self.assertRaises(TypeError):
+            lt.Facility(lat, undulators="placements.csv")                  # один способ — объекты
+
+
+class TestFacilityRing(_FacReset):
+    def test_rf_sync_phase_and_closed_orbit(self):
+        import ring_analysis as ra
+        import ring_matrix as rm
+        from synchrotronsim.passport import ring_of
+        f = fac()
+        st = f.rf_settings(nsl=8)
+        self.assertEqual((st["volt_mv"], st["harmonic"]), (4.0, 112.0))
+        # та же фаза, что паспорт ring_matrix (по знаку η) на кольце с этим ВЧ
+        r = ring_of(f.machine(), nsl=8, rf=dict(volt_mv=4.0, harmonic=112, phase_deg=0.0))
+        f.build().set_undulator_gaps(r)
+        rad = rm.radiation_integrals(r)
+        r.close()
+        self.assertAlmostEqual(st["phase_deg"], rad["phi_s"], places=10)
+        self.assertGreater(st["eta"], 0.0); self.assertGreater(st["phase_deg"], 90.0)
+        self.assertAlmostEqual(st["phase_deg"], 180.0 - math.degrees(math.asin(st["U0"] / 4.0)), places=12)
+        rq = f.ring(nsl=8, radiation="mean")
+        self.addCleanup(rq.close)
+        self.assertEqual(rq.rf["phase_deg"], st["phase_deg"])
+        o6 = ra.closed_orbit(rq, dims=6)
+        self.assertTrue(np.all(np.isfinite(o6)))
+        self.assertLess(abs(float(o6[5])), 0.6 * st["U0"] / 3000.0)         # ВЧ возвращает U0: δ — пила ±U0/2E
+        r0 = f.ring(nsl=8, rf=False)
+        self.addCleanup(r0.close)
+        self.assertIsNone(r0.rf)
+        rd = f.ring(nsl=8, rf=dict(volt_mv=6.0, harmonic=112))             # фаза — синхронная при этом V
+        self.addCleanup(rd.close)
+        self.assertAlmostEqual(rd.rf["phase_deg"], 180.0 - math.degrees(math.asin(st["U0"] / 6.0)), places=10)
+        self.assertEqual(f.build().rf, (4.0, 112))                          # временная подмена ВЧ не осталась
+        with self.assertRaises(ValueError):
+            fac(cavities=None).ring(nsl=8, rf=True)                         # ВЧ нет
+        with self.assertRaises(ValueError):                                 # напряжения не хватает
+            fac(cavities=lt.CavitySet(RF500, [dict(name="RFA", type="RF500", at="start", volt=0.1)])).rf_settings(8)
+        self.result = st
+
+    def test_gaps_enter_ring_and_u0(self):
+        import ring_matrix as rm
+        f = fac()
+        g = f.replace(undulators=f.undulators.edit("U1", gap=12.0).edit("U2", gap=12.0).edit("U3", gap=12.0))
+        a, b = f.rf_settings(nsl=8), g.rf_settings(nsl=8)
+        self.assertLess(b["U0"], a["U0"])                                   # шире зазор — слабее поле — меньше СИ
+        ra_, rb = f.ring(nsl=8, rf=False), g.ring(nsl=8, rf=False)
+        self.addCleanup(ra_.close); self.addCleanup(rb.close)
+        self.assertNotEqual(rm.twiss(ra_)["nuy"], rm.twiss(rb)["nuy"])     # зазоры манифеста поставлены
+        self.result = (a["U0"], b["U0"])
+
+
+class TestFacilityErrors(_FacReset):
+    def _rows(self, v):
+        out = {}
+        for a, p, f in zip(v.addresses, v.pose, v.field):
+            out.setdefault(a, (tuple(p), f))
+        return out
+
+    def test_levels_exact_and_poles(self):
+        f = fac()
+        e = lt.Errors({"*": {"dx": 1e-5}, "quad": {"dy": 2e-5}, "Q*": {"droll": 1e-4}, "QD": {"field": 1e-3},
+                       "SP05.QF": {"dx": 50e-6, "exact": True}, "SP03.BPM.2": {"dy": 7e-6, "exact": True},
+                       "U2": {"dx": 30e-6, "dyaw": 20e-6, "exact": True}}, seed=7)
+        v = e.realize(f.build())
+        R = self._rows(v)
+        self.assertEqual(R["SP05.QF"], ((50e-6, 0, 0, 0, 0, 0), 0.0))     # адрес: точно и целиком
+        self.assertEqual(R["SP03.BPM.2"][0][1], 7e-6)                      # датчик — только адресом
+        self.assertNotIn("SP01.BPM.1", R)                                  # «*» не трогает датчики
+        q = R["SP02.QF"]                                                   # шаблон Q* перекрыл вид quad
+        self.assertEqual((q[0][0], q[0][1], q[1]), (0.0, 0.0, 0.0)); self.assertNotEqual(q[0][5], 0.0)
+        qd = R["SP02.QD"]                                                  # тип QD перекрыл шаблон
+        self.assertEqual(qd[0], (0.0,) * 6); self.assertNotEqual(qd[1], 0.0)
+        b = R["SP02.B.1"]                                                  # изгиб — «*»
+        self.assertNotEqual(b[0][0], 0.0); self.assertEqual(b[0][1:], (0.0,) * 5)
+        # полюса: своих ошибок нет; U2 сдвинут как целое (dx у всех полюсов ≈ 30 мкм ± поворот вокруг центра)
+        lat = f.build()
+        amap = lat.instance_addresses()
+        ks = [k for k, el in enumerate(lat.elements) if el.kind not in lt.NOT_MAGNETS]
+        grp = {amap[str(i)]: lat.elements[k].group for i, k in enumerate(ks, 1)}
+        self.assertEqual({grp[a] for a in v.addresses if grp.get(a)}, {"U1", "U2", "U3"})   # U1/U3 — по «*»
+        und_rows = [(a, p) for a, p in zip(v.addresses, v.pose) if grp.get(a) == "U2"]
+        dx = np.array([p[0] for _, p in und_rows])
+        self.assertAlmostEqual(float(dx.mean()), 30e-6, delta=1e-9)        # центр — на 30 мкм
+        self.assertGreater(float(dx.max() - dx.min()), 1e-6)               # рыскание 20 мкрад × ±0,27 м
+        self.assertTrue(np.allclose([p[3] for _, p in und_rows], 20e-6, atol=1e-6))
+        tb = e.table(lat)
+        self.assertEqual(tb["U2"], {"dx": 30e-6, "dyaw": 20e-6})
+        self.assertFalse(any(grp.get(a) for a in tb))                      # в таблице — устройство, не полюса
+
+    def test_star_moves_undulators_as_devices(self):
+        f = fac()
+        v = lt.Errors({"*": {"dx": 1e-5}}, seed=3).realize(f.build())
+        lat = f.build()
+        amap = lat.instance_addresses()
+        ks = [k for k, el in enumerate(lat.elements) if el.kind not in lt.NOT_MAGNETS]
+        grp = {amap[str(i)]: lat.elements[k].group for i, k in enumerate(ks, 1)}
+        for u in ("U1", "U2", "U3"):
+            dxs = np.array([p[0] for a, p in zip(v.addresses, v.pose) if grp.get(a) == u])
+            self.assertEqual(len(dxs), 60)                                 # жёсткий сдвиг: у всех полюсов один
+            np.testing.assert_allclose(dxs, dxs[0], rtol=1e-7)             # (рамки полюсов повёрнуты на ~1e-4)
+
+    def test_survives_replace_and_typos(self):
+        e = lt.Errors({"quad": {"dx": 1e-5, "field": 1e-3}, "dipole": {"dy": 1e-5}}, seed=11)
+        f = fac(errors=e)
+        g = f.replace(undulators=_fac_und_set(("S01", "S05")))
+        h = f.replace(undulators=None, cavities=None, screens=None)
+        a, b, c = (self._rows(x.variant()) for x in (f, g, h))
+        mags = {k: v for k, v in c.items()}
+        self.assertTrue(mags)
+        for k, val in mags.items():                                        # ошибки магнитов — по адресам, те же
+            self.assertEqual(a[k], val); self.assertEqual(b[k], val)
+        self.assertNotEqual(lt.Errors(e.tolerances, seed=12).realize(h.build()).pose.tolist(),
+                            h.variant().pose.tolist())
+        with self.assertRaises(ValueError):
+            lt.Errors({"SP05.QFF": {"dx": 1e-5}}, seed=1).realize(f.build())   # адрес-опечатка
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            lt.Errors({"sextupole": {"dx": 1e-5}}, seed=1).realize(f.build())
+        self.assertTrue(any("не задел" in str(x.message) for x in w))
+        with self.assertRaises(ValueError):
+            lt.Errors({"quad": {"dx": 1e-5}})                              # СКО без зерна
+        with self.assertRaises(ValueError):
+            lt.Errors({"quad": {"dxx": 1e-5}}, seed=1)
+        lt.Errors({"SP05.QF": {"dx": 1e-5, "exact": True}})               # точные — зерно не нужно
+
+    def test_girders_as_machine_variant(self):
+        lat = _fac_base().girders_by_gap(0.3)
+        tol = {"girder": {"dx": 1e-5, "dy": 1e-5}, "quad": {"dx": 1e-5}}
+        v = lt.Errors(tol, seed=4).realize(lat)                        # без устройств: опоры — тот же розыгрыш
+        ref = MachineVariant.random(lat.machine(), {"girder": tol["girder"]}, seed=4)
+        A = self._rows(v)
+        amap = lat.instance_addresses()
+        for iid, p in zip(ref.instance_ids, ref.pose):
+            a = amap[iid]
+            if not a.split(".")[-1].startswith("Q"):                    # у квадруполей — ещё и своя ошибка
+                np.testing.assert_allclose(A[a][0], p, rtol=0, atol=1e-18)
+        self.assertTrue(any(abs(A[a][0][0]) > 0 for a in A if ".Q" in a))
+
+    def test_errors_on_ring(self):
+        import ring_analysis as ra
+        e = lt.Errors({"quad": {"dx": 20e-6, "dy": 20e-6}}, seed=5)
+        f0, f1 = fac(), fac(errors=e)
+        r0, r1 = f0.ring(nsl=8, rf=False), f1.ring(nsl=8, rf=False)
+        self.addCleanup(r0.close); self.addCleanup(r1.close)
+        o0, o1 = ra.closed_orbit(r0, dims=4), ra.closed_orbit(r1, dims=4)
+        self.assertGreater(float(np.max(np.abs(o1[:4] - o0[:4]))), 1e-6)   # орбиту сдвинули ошибки
+        # ≡ тот же вариант руками на кольце без ошибок
+        r2 = f0.ring(nsl=8, rf=False)
+        self.addCleanup(r2.close)
+        f1.variant().apply(r2)
+        np.testing.assert_array_equal(ra.closed_orbit(r2, dims=4), o1)
+
+    def test_variant_addresses_file(self):
+        v = fac(errors=lt.Errors({"quad": {"dx": 1e-5}}, seed=2)).variant()
+        d = v.to_dict()
+        self.assertEqual(len(d["addresses"]), len(d["instance_ids"]))
+        v2 = MachineVariant.from_dict(d)
+        self.assertEqual(v2.addresses, v.addresses)
+        d.pop("addresses")                                                 # прежний файл — без адресов
+        self.assertIsNone(MachineVariant.from_dict(d).addresses)
+        with tempfile.TemporaryDirectory() as dd:
+            e = lt.Errors({"quad": {"dx": 1e-5}, "SP01.QF": {"dx": 1e-6, "exact": True}}, seed=2)
+            p = e.save(os.path.join(dd, "e.json"), lattice=fac().build())
+            e2 = lt.Errors.load(p)
+            import json
+            with open(p, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["realized"]["SP01.QF"], {"dx": 1e-6})
+        self.assertEqual(e2._key(), e._key())
+
+
+class TestFacilityPassport(_FacReset):
+    def _check(self, f, g, exact=True):
+        import ring_matrix as rm
+        if exact:
+            self.assertEqual(g.machine().fingerprint, f.machine().fingerprint)
+        rf, rg = f.ring(nsl=8, rf=False), g.ring(nsl=8, rf=False)
+        self.addCleanup(rf.close); self.addCleanup(rg.close)
+        tf, tg = rm.twiss(rf), rm.twiss(rg)
+        sf, sg = f.rf_settings(8), g.rf_settings(8)
+        tol = 0.0 if exact else 1e-9
+        for k in ("nux", "nuy"):
+            self.assertLessEqual(abs(tf[k] - tg[k]), tol * abs(tf[k]))
+        self.assertLessEqual(abs(sf["U0"] - sg["U0"]), tol * sf["U0"])
+        self.assertEqual(sf["phase_deg"] if exact else round(sf["phase_deg"], 6),
+                         sg["phase_deg"] if exact else round(sg["phase_deg"], 6))
+        bf, bg = f.build(), g.build()
+        self.assertEqual((len(bf.undulators), len(bf.cavities), [s.name for s in bf.screens]),
+                         (len(bg.undulators), len(bg.cavities), [s.name for s in bg.screens]))
+        self.assertEqual(f.errors._key(), g.errors._key())
+        vf, vg = f.variant(), g.variant()
+        self.assertEqual(vf.addresses, vg.addresses)
+        if exact:
+            np.testing.assert_array_equal(vf.pose, vg.pose); np.testing.assert_array_equal(vf.field, vg.field)
+        return tf, sf
+
+    def test_roundtrip_loaded_lattice_bitwise(self):
+        e = lt.Errors({"quad": {"dx": 1e-5, "field": 1e-3}, "U1": {"dy": 2e-5, "exact": True}}, seed=9)
+        with tempfile.TemporaryDirectory() as d:
+            lat = lt.Lattice.load(_fac_base().save(os.path.join(d, "clean.ssmachine")))
+            # типы — из файлов устройств (как у пользователя); тип «жёсткий край» после файла — явная решётка
+            # полюсов (элементы те же, в таблице типа появляется энергия файла) — см. test_hard_edge_type_file
+            tps = [lt.UndulatorType.from_lte(t.to_lte(os.path.join(d, t.name + ".lte"), energy_mev=3000.0))
+                   for t in (_FAC_CPMU, U30)]
+            U = lt.UndulatorSet(tps, _fac_und_set().placements)
+            f = lt.Facility(lat, undulators=U, cavities=_fac_cav_set(), screens=_fac_scr_set(), errors=e, name="Проба")
+            p = f.save(os.path.join(d, "pass"))
+            self.assertTrue(p.endswith("facility.json"))
+            g = lt.Facility.load(os.path.join(d, "pass"))
+            g2 = lt.Facility.load(g.save(os.path.join(d, "pass2")))      # и второй круг
+            names = sorted(os.listdir(os.path.join(d, "pass")))
+            self.assertEqual(names, ["cavities", "errors.json", "facility.json", "lattice.ssmachine", "screens.csv",
+                                     "undulators"])
+        self.assertEqual(g.name, "Проба")
+        tw, st = self._check(f, g)
+        self._check(f, g2)
+        self.result = (tw["nux"], tw["nuy"], st["U0"])
+
+    def test_hard_edge_type_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = fac().replace(lattice=lt.Lattice.load(_fac_base().save(os.path.join(d, "clean.ssmachine"))))
+            g = lt.Facility.load(f.save(os.path.join(d, "p")))
+        self.assertIsNone(f.undulators.types["CPMU18"].poles); self.assertIsNotNone(g.undulators.types["CPMU18"].poles)
+        ta, tb = f.build().tables(), g.build().tables()
+        for k in ta:                                                       # всё бит в бит, кроме энергии типа
+            if k != "undulator_types":
+                self.assertEqual(ta[k], tb[k], k)
+
+    def test_roundtrip_constructed_lattice(self):
+        f = fac(errors=lt.Errors({"quad": {"dx": 1e-5}}, seed=9))           # решётка набрана в коде (не документ)
+        with tempfile.TemporaryDirectory() as d:
+            g = lt.Facility.load(f.save(d))
+        self._check(f, g, exact=False)                                     # длины дрейфов через таблицы — 1e-13
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
