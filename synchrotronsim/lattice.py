@@ -3289,5 +3289,6 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
 
 
 # Установка из независимых объектов (решётка + ондуляторы + резонаторы + экраны + неточности) — synchrotronsim.facility;
-# реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorSet, lt.CavitySet, lt.ScreenSet, lt.Errors
-from .facility import CavitySet, Errors, Facility, ScreenSet, UndulatorSet  # noqa: E402,F401
+# реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorSet, lt.CavitySet, lt.ScreenSet,
+# lt.Errors, lt.Model (модель расчёта)
+from .facility import CavitySet, Errors, Facility, Model, ScreenSet, UndulatorSet  # noqa: E402,F401

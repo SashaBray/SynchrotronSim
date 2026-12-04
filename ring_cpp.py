@@ -23,7 +23,8 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
     set_rf_mod(phase, amp)            → модуляция фазы (град) и амплитуды ВЧ по абсолютному времени (waveforms.Wave)
     junction(states, A, B)            → стык двух произвольных плоскостей (проверка матриц стыков)
 
-rf = dict(volt_mv, harmonic, phase_deg[, freq_hz][, harm_n, harm_volt_mv, harm_phase_deg]) — harm_* — активный
+rf = dict(volt_mv, harmonic, phase_deg[, freq_hz][, harm_n, harm_volt_mv, harm_phase_deg][, ideal_delta]) — ideal_delta —
+идеальный ВЧ (на резонаторах δ ← ideal_delta, без синхротронных колебаний; RFIDEAL); harm_* — активный
 гармонический резонатор (двойная ВЧ: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF)); без freq_hz f_RF = h·c/C (как всегда); с freq_hz —
 расстроенный резонатор, C_RF = h·c/f_RF (см. шапку src/matrix_ring_serve.h).
 
@@ -319,6 +320,9 @@ class _PipeBackend:
     def rf_harm(self, n, volt, phase):
         self._text(f"RFH {float(n)!r} {float(volt)!r} {float(phase)!r}")
 
+    def rf_ideal(self, on, delta):
+        self._text(f"RFIDEAL {1 if on else 0} {float(delta)!r}")
+
     def edge_order(self, k):
         self._text(f"EDGE {int(k)}")
 
@@ -485,7 +489,7 @@ class _ExtBackend:
             rf=dict(ring.rf) if ring.rf else None, design_mev=ring.design_mev, nsl=ring.nsl, order=ring.order,
             seed=ring.seed, ws=ring.ws, nsl_dev=dict(ring.nsl_dev), machine=ring.machine,
             apertures="db" if _is_db(ring.apertures_spec) else None,     # явные камеры шлёт CppRing._start
-            finish_m=getattr(ring, "finish_m", None))
+            finish_m=getattr(ring, "finish_m", None), nsl_el=dict(getattr(ring, "nsl_el", None) or {}))
         # кикеры шлёт CppRing._start (общий путь обоих бэкендов и копий)
         x = self.x
         self.n_mag, self.circumference, self.n_pieces = x.n_mag, x.circumference, x.n_pieces
@@ -513,6 +517,9 @@ class _ExtBackend:
 
     def rf_harm(self, n, volt, phase):
         self.x._r.set_rf_harm(float(n), float(volt), float(phase))
+
+    def rf_ideal(self, on, delta):
+        self.x._r.set_rf_ideal(bool(on), float(delta))
 
     def edge_order(self, k):
         self.x._r.set_edge_order(int(k))
@@ -612,7 +619,7 @@ class CppRing:
     def __init__(self, lattice=1, start_before_first_m=None, settings=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, timeout=None, nsl_dev=None,
                  backend=None, machine=None, radiation=None, kickers=None, apertures="db", rf_mod=None,
-                 edge_order=1, finish_m=None, twiss0=None, orbit0=None, particle=None):
+                 edge_order=1, finish_m=None, twiss0=None, orbit0=None, particle=None, nsl_el=None):
         self.backend = choose_backend(backend, timeout)   # "ext" (в процессе) | "pipe" (сервер) — см. шапку
         dn, do = _default_slices()
         # машина (synchrotronsim.model.Machine): готовый документ — ядро ext строится из него, таблиц не читает;
@@ -678,6 +685,12 @@ class CppRing:
                 continue
             if k and n > 0:
                 self.nsl_dev[str(k)] = n
+        # срезы сектор/кик-тела ОТДЕЛЬНЫХ элементов {j: n} поверх nsl/nsl_dev (facility.Model, срезы по адресу):
+        # часть свежего кольца (переживают RESET, копии наследуют); только бэкенд ext
+        from synchrotronsim.engine import _nsl_el_from
+        self.nsl_el = _nsl_el_from(nsl_el)
+        if self.nsl_el and self.backend != "ext":
+            raise ValueError("CppRing: срезы отдельных элементов (nsl_el) — только бэкенд ext")
         self.ws = ws                            # путь к workspace с ВОЗМУЩЁННОЙ решёткой (ансамбли ошибок); None — обычная БД
         self.timeout = timeout                  # сторож: команда дольше timeout с → убить процесс (защита от зависаний)
         self.settings = settings
@@ -740,6 +753,8 @@ class CppRing:
             self._send_rf()
         if self.rf and float(self.rf.get("harm_n") or 0.0) > 0:      # двойная ВЧ: гармонический резонатор — RFH
             self._send_rf_harm()
+        if self.rf and self.rf.get("ideal_delta") is not None:       # идеальный ВЧ: δ после резонатора — RFIDEAL
+            self._be.rf_ideal(True, float(self.rf["ideal_delta"]))
         if getattr(self, "edge_order", 1) != 1:                      # грани изгибов 2-го порядка — EDGE
             self._be.edge_order(self.edge_order)
         self._kmaps = dict(getattr(self, "_kmaps", {}))
@@ -961,6 +976,9 @@ class CppRing:
         self._send_rf()
         if any(k.startswith("harm_") for k in kw) or float(self.rf.get("harm_n") or 0.0) > 0:
             self._send_rf_harm()
+        if "ideal_delta" in kw:                                       # идеальный ВЧ вкл./выкл. (None — выкл.)
+            d = self.rf.get("ideal_delta")
+            self._be.rf_ideal(d is not None, float(d or 0.0))
         return self
 
     def rf_circumference(self):
@@ -1495,6 +1513,8 @@ class CppRing:
             self._send_rf()
             if harm_was or float(self.rf.get("harm_n") or 0.0) > 0:
                 self._send_rf_harm()
+            d = self.rf.get("ideal_delta")
+            self._be.rf_ideal(d is not None, float(d or 0.0))
         self._py = None
         self._transient = []
         self._perturb = list(st["base"])
@@ -1555,6 +1575,8 @@ class CppRing:
         h.update(repr((self.lattice, self.sr, self.isr, self.rf, repr(float(self.design_mev)), self.nsl, self.order,
                        sorted(self.nsl_dev.items()), sorted(self._kmaps), self.edge_order,
                        self.rf_cavities)).encode())
+        if getattr(self, "nsl_el", None):              # без срезов по элементам — прежний отпечаток
+            h.update(b"NSLEL" + repr(sorted(self.nsl_el.items())).encode())
         return h.hexdigest()[:16]
 
     def multipoles(self):

@@ -489,17 +489,47 @@ scr = lt.ScreenSet.load("workspace/lte/screens.csv")                            
 err = lt.Errors({"*": {"dx": 10e-6, "dy": 10e-6}, "quad": {"field": 2e-4},      # неточности установки
                  "SP05.QF1A": {"dx": 50e-6, "exact": True}, "U05": {"dy": 30e-6}}, seed=7)
 fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err, name="СИЛА-26")
-ring = fac.ring(nsl=10, order=4, radiation="quantum", seed=2026)                 # ВЧ, фаза, ошибки, зазоры — сами
+model = lt.Model(nsl=10, order=4, slices={"SP05.QF1A": 40}, radiation="quantum", seed=2026, rf="sine")   # КАК считать
+ring = fac.ring(model)                                                           # ВЧ, фаза, ошибки, зазоры — сами
 fac2 = fac.replace(undulators=und.edit("U05", on=False))                         # другой вариант на той же решётке
-fac.save("workspace/facility_sila26"); fac = lt.Facility.load("workspace/facility_sila26")   # паспорт установки
+fac.save("workspace/facility_sila26", models={"tracking": model})                # паспорт установки + модели
+fac = lt.Facility.load("workspace/facility_sila26"); model = lt.Model.load("workspace/facility_sila26/models/tracking.json")
 ```
 
 - **Части — объекты.** Каждую часть можно загрузить, сохранить и отредактировать отдельно; `edit` возвращает новый
   набор. Порядок частей неважен: места устройств ищутся по чистой решётке. `fac.build()` — решётка с устройствами и
   экранами, `fac.machine()` — машина.
-- **`fac.ring(...)`** — ВЧ из резонаторов. Синхронная фаза считается по U0 кольца с зазорами манифеста: при η > 0
-  φs = 180° − asin(U0/V), иначе asin. Напряжения не хватает — ValueError. Неточности наложены, зазоры поставлены.
-  `fac.rf_settings(...)` → V, h, φs, U0, η, αc и все интегралы излучения (`rad`).
+- **Модель расчёта `lt.Model` — КАК считать** (установка `Facility` — ЧТО считать; установка модель не хранит).
+  Неизменяемый объект; `model.replace(radiation="mean")` — другая модель, `model.save(json)` / `lt.Model.load(json)`.
+  Поля:
+  - `nsl` (40) — срезов сектор/кик-тела у каждого магнита; `order` (4) — порядок схемы Йошиды: 2, 4, 6;
+  - `slices` — свои срезы `{ключ: n}`, решётку не правят. Ключ — адрес экземпляра (`SP05.QF1A`; ондулятор `U05` —
+    все его полюса), тип (`QF1A`), шаблон (`Q*`, `SP05.*`), вид (`quad`, `dipole`, `dq`, `sext`, …). Приоритет —
+    адрес → тип → шаблон (длиннейший) → вид, как у неточностей; остальным — `nsl`. Нет такого адреса — ValueError;
+    тип/шаблон/вид, не задевший ни одного элемента, — предупреждение. `model.resolve_slices(fac.build(), fac.machine())`
+    показывает, кому сколько. ВАЖНО: `n_slices` элемента решётки (замена копией, N_SLICES) — это «ящик» кика
+    корректора, а не срезы тела линзы: свои срезы — только через `slices`;
+  - `radiation` — `off | mean | quantum`; `seed` — зерно квантового шума (None — зерно ядра по умолчанию);
+  - `edge_order` — грани изгибов 1 (линза, как elegant) | 2 (+ TRANSPORT 2-го порядка);
+  - `apertures` — учитывать камеры установки (потери на стенках): True | False;
+  - `rf` — модель ВЧ: `"sine"` — синусоидальные резонаторы установки (V, h из `CavitySet`, φs по U0; у установки без
+    резонаторов ВЧ нет), `"ideal"` — идеальный: после резонатора δ = `rf_delta` (0 — проектная энергия), затухание
+    без синхротронных колебаний; `"off"` — без ВЧ. 
+  Что НЕ модель: геометрия камер, резонаторы (место `at`, V, h), ондуляторы, неточности — установка; импульсные
+  кикеры (`kickers`), модуляция ВЧ (`rf_mod`), иная рабочая точка ВЧ (`rf=dict(volt_mv, harmonic[, phase_deg])`) —
+  опыт, аргументы `fac.ring`.
+- **`fac.ring(model)`** — единственный путь «установка + модель → кольцо». ВЧ — по `model.rf`; синхронная фаза
+  считается по U0 кольца модели с зазорами манифеста: при η > 0 φs = 180° − asin(U0/V), иначе asin. Напряжения не
+  хватает — ValueError. Неточности наложены, зазоры поставлены (зазоры — транзит ядра: `apply_perturb`/RESET их
+  снимают). `fac.rf_settings(model)` → V, h, φs, U0, η, αc и все интегралы излучения (`rad`) при интеграторе модели.
+  Прежние аргументы `fac.ring(nsl=…, order=…, radiation=…, seed=…, nsl_dev=…, rf=True|False)` работают (устаревшие),
+  смешивать их с моделью нельзя (TypeError).
+- **Резонаторы.** `cav = lt.CavitySet.load("cavities.csv", "rf350.lte")`; правка — новый набор:
+  `cav.edit("RF1", volt_mv=9.0)`, перенос — `cav.edit("RF1", at="S21", offset="center")` (`at`: `start` — s = 0,
+  номер свободного промежутка или адрес дрейфа; `offset` — `center` или м от входа промежутка); снять — `on=False`.
+- **Паспорт и модели.** `fac.save(папка, models={"fast": m1, "precise": m2})` пишет `models/<имя>.json` и ссылки в
+  `facility.json` (`"models"`); `lt.Facility.load(папка)` возвращает установку, модели читает `lt.Model.load`.
+  Тесты — `TestModelObject`, `TestModelSlices`, `TestModelRing`.
 - **Неточности `Errors(допуски, seed, cutoff=2.5)`.**
   - Уровни от конкретного к общему: адрес (`SP05.QF1A`, `SP05.BPM.3`, ондулятор `U05`) → тип (`QF1A`) → шаблон
     (`Q*`, `SP05.*`) → вид (`quad`, `dipole`, …, `undulator`) → `*` (кроме датчиков и меток). Более конкретный уровень

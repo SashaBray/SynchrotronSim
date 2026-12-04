@@ -105,6 +105,9 @@ struct RingConfig {
     double freq_hz = 0;                              // ≤ 0 ⇒ f_RF = h·c/C (C_RF = периметр); > 0 ⇒ C_RF = h·c/f_RF
     // активный гармонический резонатор (двойная ВЧ): ΔE += V_h·share·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — нет
     double harm_n = 0, harm_volt_mv = 0, harm_phase_deg = 0;
+    // идеальный ВЧ (RFIDEAL): на каждом ускоряющем резонаторе (и в плоскости, если резонатор там) δ ← ideal_delta —
+    // заданная энергия, какой бы частица ни прилетела: потери возмещены, синхротронных колебаний нет (как RfSpec IDEAL)
+    bool rf_ideal = false; double ideal_delta = 0;
     uint64_t seed = 12345;
 };
 
@@ -357,6 +360,7 @@ struct RingModel {
         pieces_stale = true;
     }
     // RFH n V_h φ_h — гармонический резонатор (кратность n к основной ВЧ); живёт в cfg ⇒ переживает RESET.
+    void setRfIdeal(bool on, double delta) { cfg.rf_ideal = on; cfg.ideal_delta = delta; }
     void setRfHarm(double n, double volt_mv, double phase_deg) {
         if (n < 0) throw std::runtime_error("RFH: кратность n должна быть ≥ 0");
         cfg.harm_n = n; cfg.harm_volt_mv = volt_mv; cfg.harm_phase_deg = phase_deg;
@@ -426,6 +430,7 @@ struct RingModel {
     // RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются — Ring.rf_kick.
     // Tabs — абсолютное время прохода (c·t, м): при модуляции φ ← φ + w_φ(Tabs/c), V ← V·(1 + w_a(Tabs/c)).
     double rfKick(double t, double d, double share = 1.0, double Tabs = 0.0) const {
+        if (cfg.rf_ideal) return cfg.ideal_delta;           // идеальный ВЧ: энергия после резонатора задана
         const double PI = 3.14159265358979323846;
         double dE;
         if (rfmod.on()) {
@@ -495,6 +500,7 @@ struct RingModel {
             crabKick(s, V, ph * PI / 180.0, hc, c_rf, cfg.design_mev, c.cav_crab, tau, cfg.mass_mev, std::fabs(cfg.charge));
             return;
         }
+        if (cfg.rf_ideal) { s.delta = cfg.ideal_delta; return; }   // идеальный ВЧ — и у резонаторов со своими V/φ/h
         s.delta = c.cavOwn() ? rfKickOwn(tau, s.delta, c, Tabs) : rfKick(tau, s.delta, c.cav_share, Tabs);
     }
     // Дрейф prev → события промежутка перед mags[j] (j = n — хвост до плоскости): резонаторы (при включённом ВЧ)
@@ -1354,6 +1360,10 @@ inline int serveRing(RingModel& R) {
                 double e; is >> e;
                 if (is.fail()) throw std::runtime_error("ENERGY: ожидается энергия, МэВ");
                 R.setEnergy(e); sendText({});
+            } else if (cmd == "RFIDEAL") {                   // идеальный ВЧ: on δ (энергия после резонатора)
+                int on; double d; is >> on >> d;
+                if (is.fail()) throw std::runtime_error("RFIDEAL: ожидается on delta");
+                R.setRfIdeal(on != 0, d); sendText({});
             } else if (cmd == "RFH") {                       // гармонический резонатор: n V_h φ_h
                 double n, v, ph; is >> n >> v >> ph;
                 if (is.fail()) throw std::runtime_error("RFH: ожидается n volt_mv phase_deg");

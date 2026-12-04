@@ -17109,5 +17109,303 @@ class TestErrorsSurveyTable(_FacReset):
         np.testing.assert_array_equal(g.variant().pose, f.variant().pose)
 
 
+# ─── Модель расчёта lt.Model и Facility.ring(model) ───
+import copy                                                 # noqa: E402
+import dataclasses                                          # noqa: E402
+import json                                                 # noqa: E402
+
+_MDL_TH = 2 * math.pi / 16
+_MDL_CPMU = lt.UndulatorType("CPMU18", 0.018, 30, 1.1, 5.0)
+_MDL_RF = lt.CavityType("RF500", 0.5, freq_mhz=499.654, volt_mv=4.0)
+_MDL_X = np.array([[1e-4, 2e-5, -1e-4, 1e-5, 0.0, 2e-4], [-3e-4, 0.0, 2e-4, -2e-5, 0.0, -1e-4]])
+
+
+def _mdl_lat():
+    """8 ячеек «SP», 3 ГэВ: адреса SP01.QF, SP01.QD, SP01.B.1, SP01.BPM.2, …; промежутки S01…S08."""
+    els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, _MDL_TH), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4, "D1"),
+           lt.Bend("B", 1.5, _MDL_TH), lt.Drift(0.5, "D2"), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
+    return lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
+
+
+def _mdl_fac(lat=None, errors=True, und=True):
+    return lt.Facility(lat or _mdl_lat(),
+                       undulators=lt.UndulatorSet([_MDL_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
+                                                                     offset="center", gap=6.0)]) if und else None,
+                       cavities=lt.CavitySet(_MDL_RF, [dict(name="RFA", type="RF500", at="start")]),
+                       errors=lt.Errors({"quad": {"dx": 10e-6, "dy": 5e-6, "field": 1e-4},
+                                         "SP04.QD": {"droll": 1e-4, "exact": True}}, seed=11) if errors else None)
+
+
+def _mdl_trk(r, x=_MDL_X, n=1):
+    return np.asarray(r.track(np.array(x, float), n))
+
+
+def _mdl_j(fac, addr):
+    """Номер элемента ядра по адресу собранной решётки."""
+    b, M = fac.build(), fac.machine()
+    iid = next(i for i, a in b.instance_addresses().items() if a == addr)
+    E = M.elements
+    return next(j for j in range(len(E)) if iid in [str(v) for v in M.instances.instance_id[E.members(j)]])
+
+
+def _mdl_ideal_supported():
+    """Идеальный ВЧ в ядре кольца (Model(rf='ideal') строится) — пока нет: правка C++ у координатора."""
+    try:
+        _mdl_fac(errors=False, und=False).ring(lt.Model(nsl=2, rf="ideal")).close()
+        return True
+    except NotImplementedError:
+        return False
+
+
+class _MdlBase(unittest.TestCase):
+    def tearDown(self):
+        lt.undulator_model(reset=True)
+
+    def ring(self, fac, *a, **kw):
+        r = fac.ring(*a, **kw)
+        self.addCleanup(r.close)
+        return r
+
+
+class TestModelObject(_MdlBase):
+    def test_fields_replace_immutable(self):
+        m = lt.Model(nsl=8, slices={"SP05.QF1A": 10, "Q*": 6})
+        self.assertEqual((m.nsl, m.order, m.radiation, m.seed, m.edge_order, m.apertures, m.rf, m.rf_delta),
+                         (8, 4, "off", None, 1, True, "sine", 0.0))
+        self.assertEqual(m.slices, {"SP05.QF1A": 10, "Q*": 6})
+        m.slices["X"] = 3                                              # копия: модель не меняется
+        self.assertNotIn("X", m.slices)
+        with self.assertRaises(AttributeError):
+            m.nsl = 3
+        m2 = m.replace(nsl=12, radiation="mean")
+        self.assertEqual((m.nsl, m.radiation), (8, "off"))
+        self.assertEqual((m2.nsl, m2.radiation, m2.slices), (12, "mean", m.slices))
+        self.assertEqual(m, lt.Model(nsl=8, slices={"SP05.QF1A": 10, "Q*": 6}))
+        self.assertEqual(hash(m), hash(lt.Model(nsl=8, slices={"Q*": 6, "SP05.QF1A": 10})))
+        self.assertEqual(lt.Model(slices=None), lt.Model(slices={}))
+        self.assertNotEqual(m, m2)
+        self.assertIn("SP05.QF1A: 10", repr(m)); self.assertIn("radiation='off'", repr(m))
+        self.assertIn("rf_delta=0.001", repr(lt.Model(rf="ideal", rf_delta=1e-3)))
+        self.assertEqual(lt.Model(rf="none").rf, "off")
+        self.assertEqual(copy.deepcopy(m2), m2)
+        for bad in (dict(order=3), dict(radiation="full"), dict(nsl=0), dict(edge_order=3), dict(slices={"*": 5}),
+                    dict(slices={"QF": 0}), dict(rf="cosine"), dict(rf_delta=1e-3), dict(rf="ideal", rf_delta=math.nan)):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                lt.Model(**bad)
+        with self.assertRaises(TypeError):
+            lt.Model(apertures="db")
+        with self.assertRaises(TypeError):
+            m.replace(nsl_dev={"QF": 3})
+
+    def test_save_load(self):
+        m = lt.Model(nsl=10, order=6, slices={"SP05.QF": 20, "quad": 7}, radiation="quantum", seed=2026,
+                     edge_order=2, apertures=False, rf="ideal", rf_delta=-2e-3)
+        with tempfile.TemporaryDirectory() as d:
+            p = m.save(os.path.join(d, "sub", "precise.json"))
+            self.assertEqual(lt.Model.load(p), m)
+            with io.open(p, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["format"], "synchrotronsim.model/1")
+            bad = os.path.join(d, "bad.json")
+            with io.open(bad, "w", encoding="utf-8") as f:
+                json.dump({"format": "synchrotronsim.errors/1"}, f)
+            with self.assertRaises(ValueError):
+                lt.Model.load(bad)
+
+    def test_facility_save_models(self):
+        f = _mdl_fac()
+        fast = lt.Model(nsl=5)
+        precise = lt.Model(nsl=40, slices={"SP03.QF": 60}, radiation="mean", rf="off")
+        with tempfile.TemporaryDirectory() as d:
+            p = f.save(d, models={"fast": fast, "precise": precise})
+            with io.open(p, encoding="utf-8") as fh:
+                toc = json.load(fh)
+            self.assertEqual(toc["models"], {"fast": "models/fast.json", "precise": "models/precise.json"})
+            self.assertEqual(lt.Model.load(os.path.join(d, "models", "precise.json")), precise)
+            g = lt.Facility.load(d)                                     # установка — без моделей
+            self.assertIsInstance(g, lt.Facility)
+            self.assertFalse(hasattr(g, "models"))
+            r = self.ring(g, precise)
+            self.assertEqual(r.nsl_el, {_mdl_j(g, "SP03.QF"): 60})
+            # загруженная решётка — та же до округления текстом (≈1e-14), как и без модели
+            np.testing.assert_allclose(_mdl_trk(r), _mdl_trk(self.ring(f, precise)), rtol=0, atol=1e-12)
+            with self.assertRaises(TypeError):
+                f.save(d, models={"x": {"nsl": 5}})
+
+
+class TestModelSlices(_MdlBase):
+    def test_address_is_one_element_and_survives_reset_clone(self):
+        f = _mdl_fac(und=False)                                         # зазоры ондуляторов RESET снимает — без них
+        base = self.ring(f, lt.Model(nsl=4, rf="off"))
+        r = self.ring(f, lt.Model(nsl=4, slices={"SP03.QF": 12}, rf="off"))
+        j = _mdl_j(f, "SP03.QF")
+        self.assertEqual(r.nsl_el, {j: 12})
+        self.assertEqual(r.nsl_dev, {})
+        a = _mdl_trk(r)
+        self.assertFalse(np.array_equal(a, _mdl_trk(base)))              # срезы этой линзы влияют
+        live = base.clone()                                             # ≡ живым срезам ядра у этого элемента
+        self.addCleanup(live.close)
+        live._be.x._r.set_nsl([j], 12)
+        np.testing.assert_array_equal(a, _mdl_trk(live))
+        r.apply_perturb()                                               # RESET: срезы — часть свежего кольца
+        np.testing.assert_array_equal(a, _mdl_trk(r))
+        c = r.clone(); self.addCleanup(c.close)
+        np.testing.assert_array_equal(a, _mdl_trk(c))
+        k = r.with_kick(j, 0.0); self.addCleanup(k.close)               # копия-наследник (_spawn)
+        np.testing.assert_array_equal(a, _mdl_trk(k))
+        self.assertNotEqual(r.fingerprint(), base.fingerprint())        # кэши откликов различают срезы
+
+    def test_element_n_slices_is_box_only(self):
+        # срезы экземпляра заменой копией (n_slices элемента) — это «ящик» кика корректора, у линзы трек не меняется:
+        # поэтому срезы по адресу — модель расчёта, а не правка решётки
+        lat = _mdl_lat()
+        k = lat.find("SP03.QF")[0]
+        lat.elements[k] = dataclasses.replace(lat.elements[k], n_slices=12)
+        a = _mdl_trk(self.ring(_mdl_fac(lat), lt.Model(nsl=4, rf="off")))
+        np.testing.assert_array_equal(a, _mdl_trk(self.ring(_mdl_fac(), lt.Model(nsl=4, rf="off"))))
+
+    def test_type_equals_nsl_dev_and_all_addresses(self):
+        f = _mdl_fac()
+        r_t = self.ring(f, lt.Model(nsl=4, slices={"QF": 12}, rf="off"))
+        self.assertEqual((r_t.nsl_dev, r_t.nsl_el), ({"QF": 12}, {}))
+        r_old = self.ring(f, nsl=4, nsl_dev={"QF": 12}, rf=False)        # прежний вызов
+        r_adr = self.ring(f, lt.Model(nsl=4, slices={f"SP{c:02d}.QF": 12 for c in range(1, 9)}, rf="off"))
+        self.assertEqual(len(r_adr.nsl_el), 8)
+        a = _mdl_trk(r_t, n=3)
+        np.testing.assert_array_equal(a, _mdl_trk(r_old, n=3))
+        np.testing.assert_array_equal(a, _mdl_trk(r_adr, n=3))           # поэлементные срезы ≡ срезам по типу
+
+    def test_priorities(self):
+        f = _mdl_fac()
+        b, M = f.build(), f.machine()
+        m = lt.Model(nsl=4, slices={"quad": 5, "Q*": 6, "QF": 7, "SP02.QF": 9, "SP06.QD": 11, "SP03.*": 3,
+                                    "dipole": 2, "U1": 1}, rf="off")
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            res = m.resolve_slices(b, M)
+        self.assertTrue(any("'quad'" in str(x.message) for x in w))      # все линзы ушли выше вида — предупреждение
+        self.assertEqual(res["nsl_dev"], {"QF": 7})                      # тип — целиком срезами по типу
+        el = res["nsl_el"]
+        E = M.elements
+        j = lambda a: _mdl_j(f, a)
+        self.assertEqual(el[j("SP02.QF")], 9)                            # адрес > тип
+        self.assertNotIn(j("SP03.QF"), el)                               # тип > шаблон SP03.*
+        self.assertEqual(el[j("SP06.QD")], 11)                           # адрес > шаблон
+        self.assertEqual(el[j("SP03.QD")], 3)                            # длиннейший шаблон: SP03.* > Q*
+        self.assertEqual(el[j("SP01.QD")], 6)                            # шаблон > вид quad
+        self.assertEqual(el[j("SP03.B.2")], 3)                           # шаблон > вид dipole
+        self.assertEqual(el[j("SP05.B.1")], 2)                           # вид
+        self.assertEqual(el[j("SP03.BPM.1")], 3)
+        self.assertNotIn(j("SP05.BPM.1"), el)                            # монитор — не задет
+        poles = [jj for jj in range(len(E)) if str(E.device_type[jj]).startswith("und_")]
+        self.assertTrue(poles)
+        self.assertEqual({el[jj] for jj in poles}, {1})                  # имя ондулятора — все его полюса
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = self.ring(f, m)
+        self.assertEqual(r.nsl_el, el)
+        self.assertTrue(np.all(np.isfinite(_mdl_trk(r))))
+
+    def test_longest_pattern_wins(self):
+        f = _mdl_fac()
+        res = lt.Model(slices={"S*": 3, "SP03.Q*": 9}).resolve_slices(f.build(), f.machine())
+        self.assertEqual(res["nsl_el"][_mdl_j(f, "SP03.QD")], 9)
+        self.assertEqual(res["nsl_el"][_mdl_j(f, "SP04.QD")], 3)
+
+    def test_missing_address_and_unused_keys(self):
+        f = _mdl_fac()
+        with self.assertRaises(ValueError) as cm:
+            f.ring(lt.Model(slices={"SP09.QF": 5}, rf="off"))
+        self.assertIn("SP09.QF", str(cm.exception))
+        with self.assertRaises(ValueError):
+            f.rf_settings(lt.Model(slices={"SP01.QX": 5}))
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            r = f.ring(lt.Model(nsl=4, slices={"QF1A": 60, "oct": 3}, rf="off"))   # модель другой установки
+            r.close()
+        self.assertTrue(any("QF1A" in str(x.message) for x in w))
+
+
+class TestModelRing(_MdlBase):
+    def test_ring_model_equals_legacy_call(self):
+        f = _mdl_fac()
+        m = lt.Model(nsl=6, order=4, radiation="mean", slices={"QD": 9})
+        new = self.ring(f, m)
+        old = self.ring(f, nsl=6, order=4, radiation="mean", nsl_dev={"QD": 9})
+        pos = self.ring(f, 6, radiation="mean", nsl_dev={"QD": 9})       # прежний позиционный nsl
+        self.assertEqual(new.rf, old.rf)
+        a = _mdl_trk(new, n=5)
+        np.testing.assert_array_equal(a, _mdl_trk(old, n=5))
+        np.testing.assert_array_equal(a, _mdl_trk(pos, n=5))
+        self.assertEqual(f.rf_settings(m)["phase_deg"], f.rf_settings(nsl=6, nsl_dev={"QD": 9})["phase_deg"])
+        self.assertEqual(f.rf_settings(lt.Model(nsl=6))["U0"], f.rf_settings(6)["U0"])
+        off_new = self.ring(f, lt.Model(nsl=6, rf="off"))
+        off_old = self.ring(f, nsl=6, rf=False)
+        self.assertIsNone(off_new.rf)
+        np.testing.assert_array_equal(_mdl_trk(off_new, n=3), _mdl_trk(off_old, n=3))
+        rd_new = self.ring(f, lt.Model(nsl=6), rf=dict(volt_mv=6.0, harmonic=112))   # рабочая точка опыта
+        rd_old = self.ring(f, nsl=6, rf=dict(volt_mv=6.0, harmonic=112))
+        self.assertEqual(rd_new.rf, rd_old.rf)
+        o = self.ring(f, lt.Model(order=2, nsl=5, rf="off"), kickers=[])  # kw опыта — как прежде
+        self.assertEqual((o.order, o.nsl), (2, 5))
+
+    def test_radiation_seed_edges_apertures_from_model(self):
+        f = _mdl_fac(errors=False)
+        rm_ = self.ring(f, lt.Model(nsl=4, radiation="mean"))
+        self.assertEqual((rm_.sr, rm_.isr), (True, False))
+        q1 = self.ring(f, lt.Model(nsl=4, radiation="quantum", seed=7))
+        q2 = self.ring(f, lt.Model(nsl=4, radiation="quantum", seed=7))
+        q3 = self.ring(f, lt.Model(nsl=4, radiation="quantum", seed=8))
+        self.assertEqual((q1.sr, q1.isr, q1.seed), (True, True, 7))
+        a = _mdl_trk(q1, n=3)
+        np.testing.assert_array_equal(a, _mdl_trk(q2, n=3))              # то же зерно — тот же шум
+        self.assertFalse(np.array_equal(a, _mdl_trk(q3, n=3)))
+        off = self.ring(f, lt.Model(nsl=4, rf="off"))
+        self.assertEqual((off.sr, off.isr), (False, False))
+        e2 = self.ring(f, lt.Model(nsl=4, edge_order=2, rf="off"))
+        self.assertEqual(e2.edge_order, 2)
+        ol = self.ring(f, nsl=4, rf=False, edge_order=2)                  # прежний путь: грани — аргументом
+        np.testing.assert_array_equal(_mdl_trk(e2), _mdl_trk(ol))
+        na = self.ring(f, lt.Model(nsl=4, apertures=False, rf="off"))
+        self.assertIsNone(na.apertures_spec)
+
+    def test_rf_sine_has_synchrotron_oscillations(self):
+        f = _mdl_fac(errors=False, und=False)
+        r = self.ring(f, lt.Model(nsl=4, rf="sine"))
+        self.assertEqual((r.rf["volt_mv"], r.rf["harmonic"]), (4.0, 112.0))
+        tbt = np.asarray(r.track_tbt(np.array([[0, 0, 0, 0, 0, 2e-3]], float), 400, 0.05))
+        d = tbt[0, :, 5]
+        self.assertTrue(np.all(np.isfinite(d)))
+        self.assertGreater(d.max() - d.min(), 2e-3)                      # δ качается (размах ~ удвоенного отклонения)
+        flips = np.count_nonzero(np.diff(np.sign(d - d.mean())) != 0)
+        self.assertGreaterEqual(flips, 4)                                # несколько полупериодов за 400 оборотов
+        self.assertLess(np.abs(d).max(), 5e-3)                           # в сепаратрисе
+
+    def test_rf_ideal(self):
+        f = _mdl_fac(errors=False, und=False)
+        m = lt.Model(nsl=4, rf="ideal", rf_delta=1e-3)
+        if not _mdl_ideal_supported():
+            with self.assertRaises(NotImplementedError):
+                f.ring(m)
+            self.skipTest("идеальный ВЧ в ядре кольца — после правки C++ (Ring.set_rf_ideal / RFIDEAL)")
+        r = self.ring(f, m)
+        tbt = np.asarray(r.track_tbt(np.array([[0, 0, 0, 0, 0, -2e-3]], float), 200, 0.05))
+        d = tbt[0, 1:, 5]
+        np.testing.assert_allclose(d, 1e-3, rtol=0, atol=1e-12)          # после оборота δ = заданной, без колебаний
+
+    def test_mixing_is_error(self):
+        f = _mdl_fac(errors=False)
+        m = lt.Model(nsl=4, rf="off")
+        for kw in (dict(nsl=8), dict(radiation="mean"), dict(nsl_dev={"QF": 3}), dict(edge_order=2),
+                   dict(apertures=None), dict(sr=True), dict(rf=False), dict(rf=True),
+                   dict(rf=dict(volt_mv=4.0, harmonic=112))):
+            with self.assertRaises(TypeError, msg=str(kw)):
+                f.ring(m, **kw)
+        with self.assertRaises(TypeError):
+            f.rf_settings(m, nsl=8)
+        with self.assertRaises(TypeError):
+            f.ring({"nsl": 4})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

@@ -64,6 +64,17 @@ def _nsl_dev_from(nsl_dev):
     return out
 
 
+def _nsl_el_from(nsl_el):
+    """Срезы отдельных элементов {j: n} (номер элемента ядра → срезов сектор/кик-тела, n ≥ 1)."""
+    out = {}
+    for j, n in dict(nsl_el or {}).items():
+        j, n = int(j), int(n)
+        if n < 1:
+            raise ValueError(f"срезы элемента {j}: n ≥ 1, а не {n}")
+        out[j] = n
+    return out
+
+
 def omp_threads():
     return _eng_mod.omp_threads()
 
@@ -105,7 +116,7 @@ class ExtRing:
     def __init__(self, lattice=1, start_before_first_m=None, sr=False, isr=False, rf=None,
                  design_mev=6000.0, nsl=None, order=None, seed=12345, ws=None, nsl_dev=None,
                  machine=None, source="db", _ring=None, radiation=None, kickers=None, apertures="db",
-                 rf_mod=None, finish_m=None):
+                 rf_mod=None, finish_m=None, nsl_el=None):
         """source="db" (по умолчанию) — решётка из модели `Machine` (`synchrotronsim.db`, ws ⇒ overlay):
         C++ получает массивы и не читает диск ни при сборке, ни при RESET; machine= — готовая Machine.
         source="csv" — C++ сам читает таблицы ws (как сервер; для сверок).
@@ -113,7 +124,8 @@ class ExtRing:
         (beam_injection.load_kickers), переживают RESET. apertures — камеры: "db" (по умолчанию) — apertures.csv
         (source="csv" — читает C++, иначе synchrotronsim.apertures по модели); None — без камер; массив (n, 5).
         finish_m — ОТКРЫТАЯ ЛИНИЯ: финиш в finish_m за выходом последнего магнита (портал; нужен и
-        start_before_first_m); None — кольцо."""
+        start_before_first_m); None — кольцо. nsl_el — срезы сектор/кик-тела отдельных элементов {j: n} поверх
+        nsl/nsl_dev (часть свежего кольца: переживают RESET, копии наследуют)."""
         dn, do = _default_slices()
         self.lattice = int(machine.lattice_id if machine is not None else lattice)
         self.lead = start_before_first_m
@@ -126,6 +138,7 @@ class ExtRing:
         self.rf_mod = tuple(rf_mod) if rf_mod else (None, None)      # модуляция ВЧ (фаза, амплитуда): waveforms.Wave
         self.nsl = int(nsl or dn); self.order = int(order or do); self.seed = int(seed)
         self.nsl_dev = _nsl_dev_from(nsl_dev)
+        self.nsl_el = _nsl_el_from(nsl_el)
         self.ws = ws
         self.source = "machine" if machine is not None else source
         if _ring is not None:                                        # clone(): готовое C++-кольцо
@@ -154,7 +167,9 @@ class ExtRing:
             raise ValueError(f"ExtRing: source = db | csv, не {source!r}")
         if self.finish_m is not None:                                # открытая линия — до снимка свежего кольца
             self._r.set_finish(self.finish_m)
-        self._fresh = self._r.snapshot()                             # свежее кольцо: RESET = откат к нему (мс)
+        for n in sorted(set(self.nsl_el.values())):                  # срезы отдельных элементов — до снимка
+            self._r.set_nsl([j for j, m in sorted(self.nsl_el.items()) if m == n], n)
+        self._fresh = self._r.snapshot()                            # свежее кольцо: RESET = откат к нему (мс)
         if self.rf and float(self.rf.get("freq_hz") or 0.0) > 0:     # как CppRing: частота — командой после сборки
             self._send_rf()
         if self.kickers:                                             # кикеры опыта переживают RESET (reset_to)

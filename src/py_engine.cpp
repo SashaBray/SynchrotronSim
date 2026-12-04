@@ -434,6 +434,9 @@ struct Ring {
     std::pair<double, double> particle() {
         std::lock_guard<std::mutex> g(mu); return {R.cfg.mass_mev, R.cfg.charge};
     }
+    void set_rf_ideal(bool on, double delta) {
+        std::lock_guard<std::mutex> g(mu); R.setRfIdeal(on, delta);
+    }
     void set_rf_harm(double n, double volt_mv, double phase_deg) {
         std::lock_guard<std::mutex> g(mu); R.setRfHarm(n, volt_mv, phase_deg);
     }
@@ -604,6 +607,8 @@ NB_MODULE(_engine, m) {
         .def("set_particle", &Ring::set_particle, "mass_mev"_a, "charge"_a,
              "частица пучка: масса, МэВ, и заряд в e со знаком (электрон 0.51099895069, −1); переживает RESET")
         .def("particle", &Ring::particle, "(масса, МэВ; заряд, e) частицы пучка")
+        .def("set_rf_ideal", &Ring::set_rf_ideal, "on"_a, "delta"_a,
+             "идеальный ВЧ: на резонаторах δ ← delta (энергия после резонатора задана; без синхротронных колебаний)")
         .def("set_rf_harm", &Ring::set_rf_harm, "n"_a, "volt_mv"_a, "phase_deg"_a,
              "гармонический резонатор: ΔE += V_h·sin(φ_h + 2π·n·h·t/C_RF); n = 0 — снять")
         .def("set_rf_mod", &Ring::set_rf_mod, "phase"_a, "amp"_a,

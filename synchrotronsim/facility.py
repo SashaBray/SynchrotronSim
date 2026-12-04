@@ -8,9 +8,14 @@
                       screens=lt.ScreenSet.load("screens.csv"),
                       errors=lt.Errors({"quad": {"dx": 10e-6}, "SP05.QF1A": {"dx": 50e-6, "exact": True}}, seed=7),
                       name="СИЛА-26")
-    ring = fac.ring(nsl=10, radiation="mean")       # ВЧ из резонаторов (синхронная фаза по U0), ошибки, зазоры
+    model = lt.Model(nsl=10, radiation="mean", slices={"SP05.QF1A": 40})  # КАК считать (модель расчёта)
+    ring = fac.ring(model)                          # ВЧ из резонаторов (синхронная фаза по U0), ошибки, зазоры
     fac2 = fac.replace(undulators=fac.undulators.edit("U05", on=False))   # другой вариант — та же решётка
-    fac.save("passport/"); fac = lt.Facility.load("passport/")            # паспорт установки набором файлов
+    fac.save("passport/", models={"fast": model}); fac = lt.Facility.load("passport/")   # паспорт набором файлов
+    model = lt.Model.load("passport/models/fast.json")
+
+Установка (ЧТО за машина) и модель расчёта (КАК её считать: срезы, порядок, излучение, зерно, грани, камеры) —
+разные объекты: Facility модель не хранит, кольцо — Facility.ring(model).
 
 Части не зависят друг от друга и от порядка передачи: все места устройств ищутся по ЧИСТОЙ решётке
 (Lattice.with_devices одним вызовом), экраны добавляются к собранной. Части считаются неизменными: правка — новая
@@ -610,6 +615,202 @@ def _rigid_poses(E, js, p, mt, er):
     return out
 
 
+# ================================================================================================ модель расчёта
+MODEL_FORMAT = "synchrotronsim.model/1"
+_MODEL_FIELDS = ("nsl", "order", "slices", "radiation", "seed", "edge_order", "apertures", "rf", "rf_delta")
+RF_MODELS = ("sine", "ideal", "off")                                # модель ВЧ (как mt.RF_TYPES: none → off)
+
+
+def _pos_int(v, who, allowed=None) -> int:
+    if isinstance(v, bool) or not isinstance(v, (int, np.integer)) and not (isinstance(v, float) and v.is_integer()):
+        raise TypeError(f"Model: {who} — целое число, а не {v!r}")
+    v = int(v)
+    if allowed is not None and v not in allowed:
+        raise ValueError(f"Model: {who} — одно из {allowed}, а не {v}")
+    if v < 1:
+        raise ValueError(f"Model: {who} ≥ 1, а не {v}")
+    return v
+
+
+class Model:
+    """Модель расчёта — КАК считать (установка Facility — ЧТО считать). Неизменяемый объект:
+      nsl        — срезов сектор/кик-тела у каждого магнита (больше — точнее и медленнее);
+      order      — порядок симплектической схемы Йошиды: 2, 4, 6;
+      slices     — свои срезы {ключ: n}; ключ — адрес экземпляра (SP05.QF1A; ондулятор — по имени, U05: все его
+                   полюса), тип (QF1A), шаблон fnmatch по адресам и типам (Q*, SP05.*), вид (quad, dipole, dq, sext,
+                   oct, kicker, …). Приоритет — адрес → тип → шаблон (длиннейший) → вид, как у Errors; остальным — nsl.
+                   Решётку не правит: тип — срезы ядра по типу (nsl_dev), адрес/шаблон/вид — срезы отдельных
+                   элементов кольца (CppRing nsl_el). Адреса (ключ с «.» без шаблона), которого нет, — ValueError;
+                   тип/вид/шаблон, не задевший ни одного элемента, — предупреждение (модель годится и для другой
+                   установки);
+      radiation  — излучение: off | mean | quantum;
+      seed       — зерно квантового шума (None — зерно ядра по умолчанию);
+      edge_order — грани изгибов: 1 (линза, как elegant) | 2 (+ TRANSPORT 2-го порядка);
+      apertures  — учитывать камеры установки (потери частиц на стенках): True | False;
+      rf         — модель ВЧ: "sine" — синусоидальные резонаторы установки (CavitySet: V, h; синхронная фаза — по U0;
+                   у установки без резонаторов ВЧ нет); "ideal" — идеальный: после резонатора у частицы δ = rf_delta,
+                   какой бы она ни прилетела (затухание без синхротронных колебаний; места — резонаторы установки,
+                   нет их — конец оборота); "off" — без ВЧ;
+      rf_delta   — δ после идеального резонатора (только rf="ideal"; 0 — проектная энергия).
+    Не модель: геометрия камер, резонаторы (место, V, h), ондуляторы, неточности — установка (Facility); импульсные
+    кикеры (kickers), модуляция ВЧ (rf_mod), рабочая точка ВЧ иная, чем у резонаторов (rf=dict) — опыт (аргументы
+    Facility.ring).
+    replace(**поля) — другая модель; save(json) / Model.load(json)."""
+    __slots__ = _MODEL_FIELDS
+
+    def __init__(self, nsl: int = 40, order: int = 4, slices: Optional[dict] = None, radiation: str = "off",
+                 seed: Optional[int] = None, edge_order: int = 1, apertures: bool = True, rf: str = "sine",
+                 rf_delta: float = 0.0):
+        from .modes import RADIATION
+        sl = {}
+        for k, n in dict(slices or {}).items():
+            k = str(k).strip()
+            if not k:
+                raise ValueError("Model: пустой ключ срезов")
+            if k == "*":
+                raise ValueError("Model: срезы всех магнитов — поле nsl, а не slices={'*': …}")
+            sl[k] = _pos_int(n, f"срезы {k}")
+        rad = str(radiation).strip().lower()
+        if rad not in RADIATION:
+            raise ValueError(f"Model: radiation — {' | '.join(RADIATION)}, а не {radiation!r}")
+        if not isinstance(apertures, (bool, np.bool_)):
+            raise TypeError(f"Model: apertures — True | False (камеры — часть установки), а не {apertures!r}")
+        rfm = str(rf).strip().lower()
+        rfm = "off" if rfm == "none" else rfm
+        if rfm not in RF_MODELS:
+            raise ValueError(f"Model: rf — {' | '.join(RF_MODELS)}, а не {rf!r}")
+        if isinstance(rf_delta, bool) or not math.isfinite(float(rf_delta)):
+            raise ValueError(f"Model: rf_delta — конечное число, а не {rf_delta!r}")
+        if float(rf_delta) != 0.0 and rfm != "ideal":
+            raise ValueError("Model: rf_delta — только у идеального ВЧ (rf='ideal')")
+        put = lambda k, v: object.__setattr__(self, k, v)
+        put("nsl", _pos_int(nsl, "nsl"))
+        put("order", _pos_int(order, "order", (2, 4, 6)))
+        put("slices", sl)
+        put("radiation", rad)
+        put("seed", None if seed is None else int(seed))
+        put("edge_order", _pos_int(edge_order, "edge_order", (1, 2)))
+        put("apertures", bool(apertures))
+        put("rf", rfm)
+        put("rf_delta", float(rf_delta))
+
+    def __setattr__(self, k, v):
+        raise AttributeError("Model неизменяема — Model.replace(**поля)")
+
+    def __getattribute__(self, k):
+        v = object.__getattribute__(self, k)
+        return dict(v) if k == "slices" else v                      # копия: правка не трогает модель
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in _MODEL_FIELDS}
+
+    def replace(self, **fields) -> "Model":
+        """Новая модель с заменёнными полями (nsl, order, slices, radiation, seed, edge_order, apertures, rf,
+        rf_delta)."""
+        bad = sorted(set(fields) - set(_MODEL_FIELDS))
+        if bad:
+            raise TypeError(f"Model.replace: нет полей {bad}; есть {list(_MODEL_FIELDS)}")
+        d = self.to_dict()
+        d.update(fields)
+        return Model(**d)
+
+    def __eq__(self, other):
+        return isinstance(other, Model) and self.to_dict() == other.to_dict()
+
+    def __reduce__(self):                                           # copy/pickle: через конструктор
+        return (Model, tuple(getattr(self, k) for k in _MODEL_FIELDS))
+
+    def __hash__(self):
+        d = self.to_dict()
+        d["slices"] = tuple(sorted(d["slices"].items()))
+        return hash(tuple(d.items()))
+
+    def __repr__(self):
+        sl = ", ".join(f"{k}: {n}" for k, n in self.slices.items())
+        return (f"Model(nsl={self.nsl}, order={self.order}, slices={{{sl}}}, radiation={self.radiation!r}, "
+                f"seed={self.seed}, edge_order={self.edge_order}, apertures={self.apertures}, rf={self.rf!r}"
+                + (f", rf_delta={self.rf_delta!r}" if self.rf == "ideal" else "") + ")")
+
+    # ---- файл
+    def save(self, path: str) -> str:
+        """JSON модели (format synchrotronsim.model/1). Возврат пути."""
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8") as f:
+            json.dump({"format": MODEL_FORMAT, **self.to_dict()}, f, ensure_ascii=False, indent=1)
+        return path
+
+    @classmethod
+    def load(cls, path: str) -> "Model":
+        with io.open(os.fspath(path), encoding="utf-8") as f:
+            d = json.load(f)
+        if not str(d.pop("format", "")).startswith("synchrotronsim.model/"):
+            raise ValueError(f"{path}: не модель расчёта SynchrotronSim (format synchrotronsim.model/…)")
+        bad = sorted(set(d) - set(_MODEL_FIELDS))
+        if bad:
+            raise ValueError(f"{path}: неизвестные поля модели {bad}")
+        return cls(**d)
+
+    # ---- срезы на собранной решётке
+    def resolve_slices(self, lattice: Lattice, machine) -> Dict[str, dict]:
+        """Срезы модели на собранной решётке установки и её Machine: {"nsl_dev": {тип: n}, "nsl_el": {j: n}}
+        (j — номер элемента ядра). Тип — целиком срезами по типу; элементы, выбранные адресом/шаблоном/видом, —
+        поэлементно (адрес перекрывает и тип)."""
+        S = self.slices
+        if not S:
+            return {"nsl_dev": {}, "nsl_el": {}}
+        E = machine.elements
+        amap = lattice.instance_addresses()
+        el_of = {str(i): e for i, e in enumerate(lattice.magnets(), 1)}
+        unds = {u["name"] for u in getattr(lattice, "undulators", []) or []}
+        A_all = set(amap.values())
+        for k in S:
+            if "." in k and not any(ch in k for ch in "*?[") and k not in A_all:
+                raise ValueError(f"Model: адреса {k!r} в решётке {lattice.name} нет (пример: SP05.QF1A)")
+        pats = [k for k in S if any(ch in k for ch in "*?[")]
+        used, dev_n, el_n = set(), {}, {}
+        for j in range(len(E)):
+            iids = [str(i) for i in machine.instances.instance_id[E.members(j)]]
+            addrs = [amap[i] for i in iids if i in amap]
+            grp = getattr(el_of.get(iids[0]), "group", "") or ""
+            dev, kind = str(E.device_type[j]), str(E.kind[j])
+            hit = next((a for a in addrs if a in S), None)
+            if hit is None and grp in unds and grp in S:
+                hit = grp
+            if hit is None and dev in S:                            # тип — срезами ядра по типу (nsl_dev)
+                dev_n[dev] = S[dev]
+                used.add(dev)
+                continue
+            if hit is None:
+                pm = [p for p in pats if any(fnmatch.fnmatchcase(n, p) for n in (*addrs, dev, grp) if n)]
+                hit = sorted(pm, key=len)[-1] if pm else (kind if kind in S else None)
+            if hit is not None:
+                el_n[j] = S[hit]
+                used.add(hit)
+        left = [k for k in S if k not in used]
+        if left:
+            import warnings
+            warnings.warn(f"Model: ключи срезов {left} не задели ни одного элемента решётки {lattice.name}",
+                          stacklevel=3)
+        return {"nsl_dev": dev_n, "nsl_el": el_n}
+
+
+def _model_of(model, legacy: dict, who: str) -> Model:
+    """Модель из аргумента model или из устаревших nsl/order/radiation/seed/nsl_dev (смешивать нельзя)."""
+    if isinstance(model, (int, np.integer)) and not isinstance(model, bool):   # прежний позиционный nsl
+        if legacy.get("nsl") is not None:
+            raise TypeError(f"{who}: nsl задан дважды")
+        legacy["nsl"], model = int(model), None
+    given = {k: v for k, v in legacy.items() if v is not None}
+    if model is not None:
+        if not isinstance(model, Model):
+            raise TypeError(f"{who}: model — lt.Model(…), а не {type(model).__name__}")
+        if given:
+            raise TypeError(f"{who}: модель задана — {sorted(given)} задаются в ней (Model.replace)")
+        return model
+    return Model(nsl=given.get("nsl", 40), order=given.get("order", 4), slices=given.get("nsl_dev"),
+                 radiation=given.get("radiation", "off"), seed=given.get("seed"))
+
+
 # ================================================================================================ установка
 class Facility:
     """Установка: чистая решётка (Lattice) + UndulatorSet + CavitySet + ScreenSet + Errors (все, кроме решётки,
@@ -684,23 +885,46 @@ class Facility:
             return None
         return self.errors.realize(self.build(), lattice_id, machine=self.machine(lattice_id))
 
+    # ---- модель расчёта на этой установке
+    def _model_args(self, model: Model, lattice_id: int) -> dict:
+        """Аргументы CppRing интегратора модели: nsl, order, срезы по типам (nsl_dev) и по элементам (nsl_el),
+        грани (edge_order). Кэш разрешения срезов — по содержимому частей."""
+        args = dict(nsl=model.nsl, order=model.order)
+        if model.slices:
+            ck = ("slices", int(lattice_id), tuple(model.slices.items()))
+            if ck not in self._cache:                               # build() — до записи (сборка сбрасывает кэш)
+                lat, M = self.build(), self.machine(lattice_id)
+                self._cache[ck] = model.resolve_slices(lat, M)
+            r = self._cache[ck]
+            if r["nsl_dev"]:
+                args["nsl_dev"] = dict(r["nsl_dev"])
+            if r["nsl_el"]:
+                args["nsl_el"] = dict(r["nsl_el"])
+        if model.edge_order != 1:
+            args["edge_order"] = model.edge_order
+        return args
+
     # ---- ВЧ
-    def rf_settings(self, nsl: int = 40, order: int = 4, nsl_dev=None, lattice_id: int = 900) -> dict:
-        """ВЧ установки: напряжение (Σ долей общего ВЧ, МВ) и кратность — из резонаторов; синхронная фаза — по
-        потере энергии на СИ за оборот U0 (ring_matrix.radiation_integrals проектного кольца с зазорами
-        ондуляторов из манифеста, без неточностей) за вычетом прибавки резонаторов со своими параметрами
-        |q|·V·sin φ: выше перехода (η > 0) φs = 180° − asin(s), ниже — asin(s), s = (U0 − прибавка)/(|q|·V).
-        Возврат {volt_mv, harmonic, phase_deg, U0, eta, alphac, rad} (rad — все интегралы излучения этого кольца:
-        εx, σδ, αc, затухания — для пучка). Напряжения не хватает — ValueError."""
+    def rf_settings(self, model: Optional[Model] = None, order: Optional[int] = None, nsl_dev=None,
+                    lattice_id: int = 900, nsl: Optional[int] = None) -> dict:
+        """ВЧ установки при модели расчёта model (lt.Model; None — Model()): напряжение (Σ долей общего ВЧ, МВ) и
+        кратность — из резонаторов; синхронная фаза — по потере энергии на СИ за оборот U0
+        (ring_matrix.radiation_integrals проектного кольца модели с зазорами ондуляторов из манифеста, без
+        неточностей) за вычетом прибавки резонаторов со своими параметрами |q|·V·sin φ: выше перехода (η > 0)
+        φs = 180° − asin(s), ниже — asin(s), s = (U0 − прибавка)/(|q|·V). Возврат {volt_mv, harmonic, phase_deg,
+        U0, eta, alphac, rad} (rad — все интегралы излучения этого кольца: εx, σδ, αc, затухания — для пучка).
+        Напряжения не хватает — ValueError. Устаревшее: nsl (и число первым аргументом), order, nsl_dev вместо
+        model — работают как прежде."""
         import ring_matrix as rm
         from . import energy as en
         from .passport import ring_of
+        model = _model_of(model, dict(nsl=nsl, order=order, nsl_dev=nsl_dev), "Facility.rf_settings")
         lat = self.build()
         if not lat.rf:
             raise ValueError(f"{self.name}: нет общего ВЧ (резонаторов-долей) — задайте CavitySet или rf=dict(…)")
         V, h = float(lat.rf[0]), float(lat.rf[1])
         M = self.machine(lattice_id)
-        r0 = ring_of(M, nsl=nsl, order=order, **({"nsl_dev": nsl_dev} if nsl_dev else {}))
+        r0 = ring_of(M, **self._model_args(model, lattice_id))
         try:
             if getattr(lat, "undulators", None):
                 lat.set_undulator_gaps(r0)
@@ -722,21 +946,44 @@ class Facility:
         ph = 180.0 - math.degrees(math.asin(s)) if eta > 0 else math.degrees(math.asin(s))
         return dict(volt_mv=V, harmonic=h, phase_deg=ph, U0=U0, eta=eta, alphac=float(rad["alphac"]), rad=dict(rad))
 
-    def ring(self, nsl: int = 40, order: int = 4, radiation: str = "off", seed: Optional[int] = None,
-             nsl_dev: Optional[dict] = None, rf=None, lattice_id: int = 900, **kw):
-        """Кольцо ядра (CppRing) для трекинга: интегратор (nsl срезов, порядок order, свои срезы nsl_dev={тип: n}),
-        излучение radiation off | mean | quantum (seed — зерно квантового шума), ВЧ: None — по резонаторам
-        установки, если они есть; True — обязательно по ним (rf_settings: V, h, синхронная фаза); False — без ВЧ;
-        dict(volt_mv, harmonic[, phase_deg]) — явно (нет phase_deg — синхронная по этому V). Неточности (errors)
-        разыгрываются и накладываются базовыми возмущениями, зазоры ондуляторов — из манифеста. kw — прочие
-        аргументы CppRing (apertures, kickers, …)."""
+    def ring(self, model: Optional[Model] = None, rf=None, lattice_id: int = 900, *, nsl: Optional[int] = None,
+             order: Optional[int] = None, radiation: Optional[str] = None, seed: Optional[int] = None,
+             nsl_dev: Optional[dict] = None, **kw):
+        """Кольцо ядра (CppRing) для трекинга: установка + модель расчёта model (lt.Model: срезы, порядок, свои
+        срезы slices, излучение, зерно, грани, камеры, модель ВЧ; None — Model()). ВЧ — по модели: rf="sine" —
+        резонаторы установки (V, h из CavitySet, синхронная фаза — rf_settings; нет резонаторов — без ВЧ),
+        "ideal" — идеальный, "off" — без ВЧ. Аргумент rf — рабочая точка ВЧ опыта при rf="sine":
+        dict(volt_mv, harmonic[, phase_deg]) вместо резонаторов (нет phase_deg — синхронная по этому V). Неточности
+        (errors) разыгрываются и накладываются базовыми возмущениями, зазоры ондуляторов — из манифеста (зазоры —
+        транзит ядра: apply_perturb/RESET их снимает). kw — аргументы опыта CppRing (kickers, rf_mod).
+        Устаревшее: nsl (и число первым аргументом), order, radiation, seed, nsl_dev вместо model и rf = None |
+        True | False (по резонаторам, если есть | обязательно по ним | без ВЧ) — работают как прежде; вместе с
+        моделью — TypeError."""
         from .passport import ring_of
+        given = isinstance(model, Model)
+        model = _model_of(model, dict(nsl=nsl, order=order, radiation=radiation, seed=seed, nsl_dev=nsl_dev),
+                          "Facility.ring")
+        if not given and "edge_order" in kw:                        # устаревший путь: грани — аргументом CppRing
+            model = model.replace(edge_order=kw.pop("edge_order"))
+        own = sorted(k for k in kw if k in ("sr", "isr", "edge_order", "nsl_el") or (given and k == "apertures"))
+        if own:
+            raise TypeError(f"Facility.ring: {own} — поля модели расчёта (lt.Model: radiation, edge_order, slices, "
+                            f"apertures; явные камеры — ring.set_apertures)")
+        if given and isinstance(rf, bool):
+            raise TypeError("Facility.ring: ВЧ вкл./выкл. — модель расчёта: Model(rf='sine' | 'ideal' | 'off')")
+        if given and rf is not None and model.rf != "sine":
+            raise TypeError(f"Facility.ring: рабочая точка rf=dict — только у Model(rf='sine'), а не {model.rf!r}")
         lat = self.build()
         M = self.machine(lattice_id)
+        if model.rf == "off":
+            rf = False
+        elif model.rf == "ideal":                                   # идеальный ВЧ: на резонаторах установки (нет их —
+            V, h = lat.rf if lat.rf else (0.0, 1)                   # в плоскости наблюдения) δ ← rf_delta
+            rf = dict(volt_mv=float(V), harmonic=float(h), phase_deg=0.0, ideal_delta=float(model.rf_delta))
         if rf is None:
             rf = bool(lat.rf)
         if rf is True:
-            st = self.rf_settings(nsl, order, nsl_dev, lattice_id)
+            st = self.rf_settings(model, lattice_id=lattice_id)
             rf = dict(volt_mv=st["volt_mv"], harmonic=st["harmonic"], phase_deg=st["phase_deg"])
         elif isinstance(rf, dict):
             rf = dict(rf)
@@ -744,18 +991,18 @@ class Facility:
                 old = lat.rf
                 lat.rf = (float(rf["volt_mv"]), int(round(float(rf["harmonic"]))))
                 try:
-                    rf["phase_deg"] = self.rf_settings(nsl, order, nsl_dev, lattice_id)["phase_deg"]
+                    rf["phase_deg"] = self.rf_settings(model, lattice_id=lattice_id)["phase_deg"]
                 finally:
                     lat.rf = old
         elif rf is False:
             rf = None
         else:
             raise TypeError("Facility.ring: rf — None | True | False | dict(volt_mv, harmonic[, phase_deg])")
-        args = dict(nsl=nsl, order=order, radiation=radiation, rf=rf)
-        if seed is not None:
-            args["seed"] = int(seed)
-        if nsl_dev:
-            args["nsl_dev"] = dict(nsl_dev)
+        args = dict(self._model_args(model, lattice_id), radiation=model.radiation, rf=rf)
+        if model.seed is not None:
+            args["seed"] = int(model.seed)
+        if not model.apertures:
+            args["apertures"] = None
         ring = ring_of(M, **args, **kw)
         if self.errors is not None:
             self.errors.realize(lat, lattice_id, machine=M).apply(ring)
@@ -764,13 +1011,18 @@ class Facility:
         return ring
 
     # ---- паспорт установки
-    def save(self, folder: str) -> str:
+    def save(self, folder: str, models: Optional[Dict[str, Model]] = None) -> str:
         """Паспорт установки в папку: lattice.ssmachine (чистая решётка; загруженная из документа и не менявшаяся —
         тот же документ), undulators/placements.csv + типы <имя>.lte, cavities/cavities.csv + типы, screens.csv,
-        errors.json (допуски, зерно и разыгранные значения по адресам) и оглавление facility.json. Возврат пути к
-        facility.json."""
+        errors.json (допуски, зерно и разыгранные значения по адресам) и оглавление facility.json. models —
+        модели расчёта, с которыми считали ({имя: Model}): models/<имя>.json и ссылки в оглавлении (установка их не
+        хранит; читать — Model.load). Возврат пути к facility.json."""
         from .documents import save_machine
         from .model import particle_json
+        models = dict(models or {})
+        for k, m in models.items():
+            if not isinstance(m, Model):
+                raise TypeError(f"Facility.save: модель {k!r} — lt.Model, а не {type(m).__name__}")
         os.makedirs(folder, exist_ok=True)
         lat = self.lattice
         src = getattr(lat, "_source_doc", None)
@@ -793,6 +1045,12 @@ class Facility:
             toc["screens"] = rel(self.screens.save(os.path.join(folder, "screens.csv")))
         if self.errors is not None:
             toc["errors"] = rel(self.errors.save(os.path.join(folder, "errors.json"), lattice=self.build()))
+        if models:
+            names = [_safe(k) for k in models]
+            if len(set(names)) != len(names):
+                raise ValueError(f"Facility.save: имена моделей {list(models)} совпадают после очистки для файлов")
+            toc["models"] = {str(k): rel(m.save(os.path.join(folder, "models", _safe(k) + ".json")))
+                             for k, m in models.items()}
         b = self.build()
         toc["summary"] = {"elements": len(b.elements), "circumference_m": b.length,
                           "undulators": len(getattr(b, "undulators", []) or []), "cavities": len(b.cavities),
