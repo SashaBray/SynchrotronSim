@@ -805,6 +805,26 @@ class Screen:
             raise ValueError(f"экран {self.name}: dist_m > 0")
 
 
+@dataclasses.dataclass
+class ScreenPose:
+    """Положение экрана в пространстве (Lattice.screen_positions): center — центр, м; normal — нормаль (на источник);
+    u, v — оси плоскости экрана (ширина, высота); dist_m — до источника, м; source — источник, как задан (U05,
+    SP05.SBM); source_ref — он же в машине (und_NN или instance_id изгиба)."""
+    name: str
+    source: str
+    source_ref: str
+    source_kind: str
+    mode: str
+    center: object
+    normal: object
+    u: object
+    v: object
+    dist_m: float
+    width_mm: float
+    height_mm: float
+    extract_mrad: float = 0.0
+
+
 def _rotv(vec, axis, ang):
     import numpy as np
     v = np.asarray(vec, float); a = np.asarray(axis, float)
@@ -1056,6 +1076,25 @@ class Lattice:
             raise ValueError(f"экраны с одинаковыми именами: {', '.join(dup)}")
         self.screens.extend(screens)
         return self
+
+    def screen_positions(self) -> List["ScreenPose"]:
+        """Где стоят экраны решётки (по номинальной геометрии): [ScreenPose] в порядке self.screens — центр, нормаль
+        (смотрит на источник), оси плоскости u/v, расстояние до источника, источник (как задан и в машине)."""
+        import numpy as np
+        if not self.screens:
+            return []
+        t = self.tables()["screens"]
+        out = []
+        given = {s.name: s.source for s in self.screens}
+        for r in t["rows"]:
+            d = dict(zip(t["header"], r))
+            v3 = lambda p: np.array([float(d[p + "x"]), float(d[p + "y"]), float(d[p + "z"])])
+            out.append(ScreenPose(name=d["screen_id"], source=given.get(d["screen_id"], d["source_ref"]),
+                                  source_ref=d["source_ref"], source_kind=d["source_kind"],
+                                  mode=d["mode"], center=v3("c"), normal=v3("n"), u=v3("u"), v=v3("v"),
+                                  dist_m=float(d["dist_m"]), width_mm=float(d["width_mm"]),
+                                  height_mm=float(d["height_mm"]), extract_mrad=float(d["extract_mrad"])))
+        return out
 
     def add_girder(self, members, name: Optional[str] = None) -> "Lattice":
         """Опора (гирдер): элементы members — индексы в self.elements (range, список) или сами элементы (по

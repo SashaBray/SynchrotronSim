@@ -534,6 +534,8 @@ lat_id.add_screens("workspace/lte/screens.csv")    # или список Screen
 - **Режимы.** `axis` — центр в dist_m вдоль оси от середины ондулятора. `bend` — центр в dist_m по касательной в
   точке дуги `extract_mrad` от входа (пусто — середина дуги). `global` — центр (gx, gy, gz) в рамке решётки, экран
   смотрит на середину ондулятора.
+- **Где стоят экраны** — `lat_id.screen_positions()`: список ScreenPose (name, source как задан, source_ref в машине,
+  center, normal, u, v, dist_m, width_mm, height_mm, mode, extract_mrad), по номинальной геометрии.
 - **Сохранение машины целиком** — `lat_id.save("…ssmachine")`: туда входят и ондуляторы, и экраны.
 - **Тест** — `TestScreenManifest`.
 

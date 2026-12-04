@@ -15872,6 +15872,12 @@ class TestScreenManifest(unittest.TestCase):
         piv = np.array([float(s5[k]) for k in ("cx", "cy", "cz")]) - 20.0 * a    # середина ондулятора
         self.assertAlmostEqual(float(g["dist_m"]), float(np.linalg.norm(C - piv)), places=9)
         self.assertTrue(np.allclose(n, -(C - piv) / np.linalg.norm(C - piv)))     # смотрит на источник
+        P = {p.name: p for p in lat.screen_positions()}                    # то же — объектами
+        self.assertEqual([p.name for p in lat.screen_positions()], ["S1", "S2", "S3", "S4", "S5"])
+        self.assertEqual((P["S3"].source, P["S3"].source_kind), ("B[3]", "bend"))
+        self.assertEqual(P["S3"].source_ref, rows["S3"]["source_ref"])
+        self.assertTrue(np.allclose(P["S4"].center, C)); self.assertTrue(np.allclose(P["S4"].normal, n))
+        self.assertAlmostEqual(P["S4"].dist_m, float(g["dist_m"]), places=12)
         self.assertAlmostEqual(np.linalg.norm(n), 1.0, places=12)
 
     def test_errors(self):
