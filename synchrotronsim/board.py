@@ -137,8 +137,9 @@ class Catalog:
             if g is None:
                 g = getattr(types.get(u.get("type")), "gap_ref", None)
             self.und_gap[u["name"]] = None if g is None else float(g)
-        self.cavities = [str(c["name"]) for c in (getattr(lat, "cavities", []) or [])]
-        self.has_rf = bool(lat.rf)
+        real = fac.rf_mode["kind"] == "sine"                # у идеальных резонаторов настраивать нечего
+        self.cavities = [str(c["name"]) for c in (getattr(lat, "cavities", []) or [])] if real else []
+        self.has_rf = bool(lat.rf) and real
         self.drives = fac.drives.resolve(lat) if fac.drives is not None else {}
         self.C = float(lat.length)
         self.beta0 = float(en.beta(lat.energy_mev, lat.particle))

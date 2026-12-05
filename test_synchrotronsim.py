@@ -17149,15 +17149,6 @@ def _mdl_j(fac, addr):
     return next(j for j in range(len(E)) if iid in [str(v) for v in M.instances.instance_id[E.members(j)]])
 
 
-def _mdl_ideal_supported():
-    """Идеальный ВЧ в ядре кольца (Model(rf='ideal') строится) — пока нет: правка C++ у координатора."""
-    try:
-        _mdl_fac(errors=False, und=False).ring(lt.Model(nsl=2, rf="ideal")).close()
-        return True
-    except NotImplementedError:
-        return False
-
-
 class _MdlBase(unittest.TestCase):
     def tearDown(self):
         lt.undulator_model(reset=True)
@@ -17171,8 +17162,8 @@ class _MdlBase(unittest.TestCase):
 class TestModelObject(_MdlBase):
     def test_fields_replace_immutable(self):
         m = lt.Model(nsl=8, slices={"SP05.QF1A": 10, "Q*": 6})
-        self.assertEqual((m.nsl, m.order, m.radiation, m.seed, m.edge_order, m.apertures, m.rf, m.rf_delta),
-                         (8, 4, "off", None, 1, True, "sine", 0.0))
+        self.assertEqual((m.nsl, m.order, m.radiation, m.seed, m.edge_order, m.apertures),
+                         (8, 4, "off", None, 1, True))
         self.assertEqual(m.slices, {"SP05.QF1A": 10, "Q*": 6})
         m.slices["X"] = 3                                              # копия: модель не меняется
         self.assertNotIn("X", m.slices)
@@ -17186,11 +17177,15 @@ class TestModelObject(_MdlBase):
         self.assertEqual(lt.Model(slices=None), lt.Model(slices={}))
         self.assertNotEqual(m, m2)
         self.assertIn("SP05.QF1A: 10", repr(m)); self.assertIn("radiation='off'", repr(m))
-        self.assertIn("rf_delta=0.001", repr(lt.Model(rf="ideal", rf_delta=1e-3)))
-        self.assertEqual(lt.Model(rf="none").rf, "off")
+        for old in (dict(rf="sine"), dict(rf="off"), dict(rf_delta=1e-3)):   # ВЧ — у резонаторов установки
+            with self.assertRaises(TypeError) as cm:
+                lt.Model(**old)
+            self.assertIn("CavityType", str(cm.exception))
+        with self.assertRaises(TypeError):
+            m.replace(rf="off")
         self.assertEqual(copy.deepcopy(m2), m2)
         for bad in (dict(order=3), dict(radiation="full"), dict(nsl=0), dict(edge_order=3), dict(slices={"*": 5}),
-                    dict(slices={"QF": 0}), dict(rf="cosine"), dict(rf_delta=1e-3), dict(rf="ideal", rf_delta=math.nan)):
+                    dict(slices={"QF": 0})):
             with self.assertRaises(ValueError, msg=str(bad)):
                 lt.Model(**bad)
         with self.assertRaises(TypeError):
@@ -17200,7 +17195,7 @@ class TestModelObject(_MdlBase):
 
     def test_save_load(self):
         m = lt.Model(nsl=10, order=6, slices={"SP05.QF": 20, "quad": 7}, radiation="quantum", seed=2026,
-                     edge_order=2, apertures=False, rf="ideal", rf_delta=-2e-3)
+                     edge_order=2, apertures=False)
         with tempfile.TemporaryDirectory() as d:
             p = m.save(os.path.join(d, "sub", "precise.json"))
             self.assertEqual(lt.Model.load(p), m)
@@ -17211,11 +17206,19 @@ class TestModelObject(_MdlBase):
                 json.dump({"format": "synchrotronsim.errors/1"}, f)
             with self.assertRaises(ValueError):
                 lt.Model.load(bad)
+            old = os.path.join(d, "old.json")                           # файл до 2026-12-05: rf «sine» — как теперь
+            with io.open(old, "w", encoding="utf-8") as f:
+                json.dump({"format": "synchrotronsim.model/1", "nsl": 6, "rf": "sine", "rf_delta": 0.0}, f)
+            self.assertEqual(lt.Model.load(old), lt.Model(nsl=6))
+            with io.open(old, "w", encoding="utf-8") as f:
+                json.dump({"format": "synchrotronsim.model/1", "nsl": 6, "rf": "off"}, f)
+            with self.assertRaises(ValueError):
+                lt.Model.load(old)
 
     def test_facility_save_models(self):
         f = _mdl_fac()
         fast = lt.Model(nsl=5)
-        precise = lt.Model(nsl=40, slices={"SP03.QF": 60}, radiation="mean", rf="off")
+        precise = lt.Model(nsl=40, slices={"SP03.QF": 60}, radiation="mean")
         with tempfile.TemporaryDirectory() as d:
             p = f.save(d, models={"fast": fast, "precise": precise})
             with io.open(p, encoding="utf-8") as fh:
@@ -17236,8 +17239,8 @@ class TestModelObject(_MdlBase):
 class TestModelSlices(_MdlBase):
     def test_address_is_one_element_and_survives_reset_clone(self):
         f = _mdl_fac(und=False)                                         # зазоры ондуляторов RESET снимает — без них
-        base = self.ring(f, lt.Model(nsl=4, rf="off"))
-        r = self.ring(f, lt.Model(nsl=4, slices={"SP03.QF": 12}, rf="off"))
+        base = self.ring(f, lt.Model(nsl=4))
+        r = self.ring(f, lt.Model(nsl=4, slices={"SP03.QF": 12}))
         j = _mdl_j(f, "SP03.QF")
         self.assertEqual(r.nsl_el, {j: 12})
         self.assertEqual(r.nsl_dev, {})
@@ -17261,15 +17264,15 @@ class TestModelSlices(_MdlBase):
         lat = _mdl_lat()
         k = lat.find("SP03.QF")[0]
         lat.elements[k] = dataclasses.replace(lat.elements[k], n_slices=12)
-        a = _mdl_trk(self.ring(_mdl_fac(lat), lt.Model(nsl=4, rf="off")))
-        np.testing.assert_array_equal(a, _mdl_trk(self.ring(_mdl_fac(), lt.Model(nsl=4, rf="off"))))
+        a = _mdl_trk(self.ring(_mdl_fac(lat), lt.Model(nsl=4)))
+        np.testing.assert_array_equal(a, _mdl_trk(self.ring(_mdl_fac(), lt.Model(nsl=4))))
 
     def test_type_equals_nsl_dev_and_all_addresses(self):
         f = _mdl_fac()
-        r_t = self.ring(f, lt.Model(nsl=4, slices={"QF": 12}, rf="off"))
+        r_t = self.ring(f, lt.Model(nsl=4, slices={"QF": 12}))
         self.assertEqual((r_t.nsl_dev, r_t.nsl_el), ({"QF": 12}, {}))
-        r_old = self.ring(f, nsl=4, nsl_dev={"QF": 12}, rf=False)        # прежний вызов
-        r_adr = self.ring(f, lt.Model(nsl=4, slices={f"SP{c:02d}.QF": 12 for c in range(1, 9)}, rf="off"))
+        r_old = self.ring(f, nsl=4, nsl_dev={"QF": 12})                  # прежний вызов (ВЧ по резонаторам)
+        r_adr = self.ring(f, lt.Model(nsl=4, slices={f"SP{c:02d}.QF": 12 for c in range(1, 9)}))
         self.assertEqual(len(r_adr.nsl_el), 8)
         a = _mdl_trk(r_t, n=3)
         np.testing.assert_array_equal(a, _mdl_trk(r_old, n=3))
@@ -17279,7 +17282,7 @@ class TestModelSlices(_MdlBase):
         f = _mdl_fac()
         b, M = f.build(), f.machine()
         m = lt.Model(nsl=4, slices={"quad": 5, "Q*": 6, "QF": 7, "SP02.QF": 9, "SP06.QD": 11, "SP03.*": 3,
-                                    "dipole": 2, "U1": 1}, rf="off")
+                                    "dipole": 2, "U1": 1})
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             res = m.resolve_slices(b, M)
@@ -17315,13 +17318,13 @@ class TestModelSlices(_MdlBase):
     def test_missing_address_and_unused_keys(self):
         f = _mdl_fac()
         with self.assertRaises(ValueError) as cm:
-            f.ring(lt.Model(slices={"SP09.QF": 5}, rf="off"))
+            f.ring(lt.Model(slices={"SP09.QF": 5}))
         self.assertIn("SP09.QF", str(cm.exception))
         with self.assertRaises(ValueError):
             f.rf_settings(lt.Model(slices={"SP01.QX": 5}))
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            r = f.ring(lt.Model(nsl=4, slices={"QF1A": 60, "oct": 3}, rf="off"))   # модель другой установки
+            r = f.ring(lt.Model(nsl=4, slices={"QF1A": 60, "oct": 3}))   # модель другой установки
             r.close()
         self.assertTrue(any("QF1A" in str(x.message) for x in w))
 
@@ -17339,14 +17342,18 @@ class TestModelRing(_MdlBase):
         np.testing.assert_array_equal(a, _mdl_trk(pos, n=5))
         self.assertEqual(f.rf_settings(m)["phase_deg"], f.rf_settings(nsl=6, nsl_dev={"QD": 9})["phase_deg"])
         self.assertEqual(f.rf_settings(lt.Model(nsl=6))["U0"], f.rf_settings(6)["U0"])
-        off_new = self.ring(f, lt.Model(nsl=6, rf="off"))
-        off_old = self.ring(f, nsl=6, rf=False)
+        f0 = f.replace(cavities=None)                                   # без ВЧ — установка без резонаторов
+        off_new = self.ring(f0, lt.Model(nsl=6))
+        off_old = self.ring(f0, nsl=6, rf=False)
         self.assertIsNone(off_new.rf)
         np.testing.assert_array_equal(_mdl_trk(off_new, n=3), _mdl_trk(off_old, n=3))
-        rd_new = self.ring(f, lt.Model(nsl=6), rf=dict(volt_mv=6.0, harmonic=112))   # рабочая точка опыта
-        rd_old = self.ring(f, nsl=6, rf=dict(volt_mv=6.0, harmonic=112))
-        self.assertEqual(rd_new.rf, rd_old.rf)
-        o = self.ring(f, lt.Model(order=2, nsl=5, rf="off"), kickers=[])  # kw опыта — как прежде
+        f_off = f.replace(cavities=f.cavities.edit("*", on=False))     # или резонаторы сняты (on = 0)
+        self.assertIsNone(self.ring(f_off, lt.Model(nsl=6)).rf)
+        with self.assertRaises(TypeError):                               # рабочая точка ВЧ — резонаторы/доска
+            f.ring(lt.Model(nsl=6), rf=dict(volt_mv=6.0, harmonic=112))
+        rd_old = self.ring(f, nsl=6, rf=dict(volt_mv=6.0, harmonic=112))   # устаревший вызов — как прежде
+        self.assertEqual(rd_old.rf["volt_mv"], 6.0)
+        o = self.ring(f, lt.Model(order=2, nsl=5), kickers=[])  # kw опыта — как прежде
         self.assertEqual((o.order, o.nsl), (2, 5))
 
     def test_radiation_seed_edges_apertures_from_model(self):
@@ -17360,18 +17367,18 @@ class TestModelRing(_MdlBase):
         a = _mdl_trk(q1, n=3)
         np.testing.assert_array_equal(a, _mdl_trk(q2, n=3))              # то же зерно — тот же шум
         self.assertFalse(np.array_equal(a, _mdl_trk(q3, n=3)))
-        off = self.ring(f, lt.Model(nsl=4, rf="off"))
+        off = self.ring(f, lt.Model(nsl=4))
         self.assertEqual((off.sr, off.isr), (False, False))
-        e2 = self.ring(f, lt.Model(nsl=4, edge_order=2, rf="off"))
+        e2 = self.ring(f, lt.Model(nsl=4, edge_order=2))
         self.assertEqual(e2.edge_order, 2)
-        ol = self.ring(f, nsl=4, rf=False, edge_order=2)                  # прежний путь: грани — аргументом
+        ol = self.ring(f, nsl=4, edge_order=2)                            # прежний путь: грани — аргументом
         np.testing.assert_array_equal(_mdl_trk(e2), _mdl_trk(ol))
-        na = self.ring(f, lt.Model(nsl=4, apertures=False, rf="off"))
+        na = self.ring(f, lt.Model(nsl=4, apertures=False))
         self.assertIsNone(na.apertures_spec)
 
     def test_rf_sine_has_synchrotron_oscillations(self):
         f = _mdl_fac(errors=False, und=False)
-        r = self.ring(f, lt.Model(nsl=4, rf="sine"))
+        r = self.ring(f, lt.Model(nsl=4))
         self.assertEqual((r.rf["volt_mv"], r.rf["harmonic"]), (4.0, 112.0))
         tbt = np.asarray(r.track_tbt(np.array([[0, 0, 0, 0, 0, 2e-3]], float), 400, 0.05))
         d = tbt[0, :, 5]
@@ -17382,20 +17389,18 @@ class TestModelRing(_MdlBase):
         self.assertLess(np.abs(d).max(), 5e-3)                           # в сепаратрисе
 
     def test_rf_ideal(self):
+        comp = lt.CavityType("COMP", kind="ideal", delta=1e-3)             # идеальный резонатор — тип установки
         f = _mdl_fac(errors=False, und=False)
-        m = lt.Model(nsl=4, rf="ideal", rf_delta=1e-3)
-        if not _mdl_ideal_supported():
-            with self.assertRaises(NotImplementedError):
-                f.ring(m)
-            self.skipTest("идеальный ВЧ в ядре кольца — после правки C++ (Ring.set_rf_ideal / RFIDEAL)")
-        r = self.ring(f, m)
+        f = f.replace(cavities=lt.CavitySet([comp], [dict(name="C1", type="COMP", at="start")]))
+        self.assertEqual(f.rf_mode, {"kind": "ideal", "delta": 1e-3})
+        r = self.ring(f, lt.Model(nsl=4))
         tbt = np.asarray(r.track_tbt(np.array([[0, 0, 0, 0, 0, -2e-3]], float), 200, 0.05))
         d = tbt[0, 1:, 5]
         np.testing.assert_allclose(d, 1e-3, rtol=0, atol=1e-12)          # после оборота δ = заданной, без колебаний
 
     def test_mixing_is_error(self):
         f = _mdl_fac(errors=False)
-        m = lt.Model(nsl=4, rf="off")
+        m = lt.Model(nsl=4)
         for kw in (dict(nsl=8), dict(radiation="mean"), dict(nsl_dev={"QF": 3}), dict(edge_order=2),
                    dict(apertures=None), dict(sr=True), dict(rf=False), dict(rf=True),
                    dict(rf=dict(volt_mv=4.0, harmonic=112))):
@@ -17493,7 +17498,7 @@ class TestStaStartPlane(_StaReset):
         import ring_matrix as rm
         b0 = f0.build()
         C = b0.length
-        m_lin = lt.Model(nsl=8, rf="off")
+        m_lin = lt.Model(nsl=8)
         r0 = f0.ring(m_lin)
         self.addCleanup(r0.close)
         t0 = rm.twiss(r0)
@@ -17586,7 +17591,7 @@ class TestStaStartPlane(_StaReset):
         # имена кокпита (response.Index по группам ячеек машины) ≡ адресам установки и в разрезанной ячейке
         from synchrotronsim.response import Index
         f2 = _sta_fac(undulators=None, screens=None, start=lt.StartPlane("SP04.SX"))
-        r = f2.ring(lt.Model(nsl=4, rf="off"))
+        r = f2.ring(lt.Model(nsl=4))
         self.addCleanup(r.close)
         M, A2 = f2.machine(), f2.build().instance_addresses()
         want = [A2[str(M.instances.instance_id[M.elements.members(j)][0])] for j in range(len(M.elements))]
@@ -17599,9 +17604,9 @@ class TestStaStartPlane(_StaReset):
         tol = {"quad": {"dx": 2e-5, "dy": 2e-5, "droll": 1e-4, "field": 1e-3}, "girder": {"dx": 1e-5, "dy": 1e-5},
                "SP03.QD": {"frame": "global", "dX": 30e-6, "dZ": 10e-6, "rZ": 1e-4, "exact": True}}
         e = lt.Errors(tol, seed=5)
-        f0 = lt.Facility(b0, cavities=_sta_cav(), errors=e)                  # замкнута до 1e-14 м (без ондуляторов)
+        f0 = lt.Facility(b0, errors=e)              # без ВЧ (4D-орбита); замкнута до 1e-14 м (без ондуляторов)
         T0 = e.table(f0.build())
-        m = lt.Model(nsl=8, rf="off")
+        m = lt.Model(nsl=8)
         r0 = f0.ring(m)
         self.addCleanup(r0.close)
         co0 = ra.closed_orbit(r0, dims=4)
@@ -17749,7 +17754,8 @@ class TestStaBeam(_StaReset):
         Zm = m.particles(f, model)
         self.assertAlmostEqual(Zm[:, 5].std() / sd, 1.0, delta=0.1)
         with self.assertRaises(ValueError):
-            lt.Beam.equilibrium(f, model.replace(rf="ideal"), n=10)           # равновесной длины нет
+            lt.Beam.equilibrium(f.replace(cavities=lt.CavitySet(
+                [lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])), model, n=10)
         with self.assertRaises(ValueError):
             lt.Beam.equilibrium(f.replace(cavities=None), model, n=10)        # ВЧ нет
 
@@ -17914,7 +17920,7 @@ class TestStaMonitors(_StaReset):
             f1 = f0.replace(errors=lt.Errors({"SP03.BPM.2": dict(zip(("dx", "dy", "dz", "dyaw", "dpitch", "droll"),
                                                                        pose), exact=True)}))
             np.testing.assert_allclose(f1.monitor_poses()["SP03.BPM.2"], pose, rtol=0, atol=1e-18)
-            m = lt.Model(nsl=8, rf="off")
+            m = lt.Model(nsl=8)
             r0, r1 = f0.ring(m), f1.ring(m)
             self.addCleanup(r0.close); self.addCleanup(r1.close)
             st = np.array([[2e-4, 3e-5, -1e-4, 2e-5, 0.0, 1e-3], [-1e-4, -2e-5, 2e-4, 1e-5, 0.0, -2e-3]])
@@ -18279,7 +18285,7 @@ class TestStbSchedule(_StbBase):
                 r.track_accum(P, 2, **kw)
         self.assertTrue(_stb_bits(r.track(P, 2), before))
         self.assertEqual(r._transient, [])
-        off = self.ring(_stb_fac(cav=False), rf="off")
+        off = self.ring(_stb_fac(cav=False))
         with self.assertRaises(ValueError):
             off.track_accum(P, 1, schedule=[("RF_VOLT", None, [1.0])])
 
@@ -18335,7 +18341,7 @@ def _stc_row(fac, addr):
     return catalog(fac).row(addr)
 
 
-_STC_OFF = dict(nsl=6, radiation="off", rf="off")
+_STC_OFF = dict(nsl=6, radiation="off")
 _STC_MEAN = dict(nsl=6, radiation="mean")
 
 
@@ -18632,10 +18638,9 @@ class TestStcDrives(_StcBase):
         rr = self.ring(f)
         ref = rr.track_accum(S, 8, rows=[], schedule=[("CAV_PHASE", "RFA", [150.0]), ("RF_VOLT", None, [4.4])])
         self.assertTrue(_stc_bits(ref["final"], st.particles))
-        with self.assertRaises(ValueError):                            # ВЧ на модели без ВЧ
-            bb = lt.Board(f)
-            bb.request("rf.volt", 4.2)
-            self.sim(f, **_STC_OFF).run(bb, S, 2)
+        f_off = f.replace(cavities=f.cavities.edit("*", on=False))     # резонаторы сняты — ВЧ нет
+        with self.assertRaises(ValueError):                            # ВЧ у установки без ВЧ — нет такого параметра
+            lt.Board(f_off).request("rf.volt", 4.2)
 
     def test_one_simulator_two_boards(self):
         """Один симулятор, две доски (ветвление): ядро следует за пришедшей доской — то же, что свой симулятор."""
@@ -18750,7 +18755,7 @@ els = [lt.Drift(1.5, "DS"), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Drift
        lt.Bend("B", 1.5, {th!r}), lt.Drift(0.5, "D2"), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.4, "D1"),
        lt.Bend("B", 1.5, {th!r}), lt.Drift(0.5, "D2"), lt.Monitor("BPM"), lt.Drift(1.5, "DS")]
 fac = lt.Facility(lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0))
-sim = lt.Simulator(fac, lt.Model(nsl=4, rf="off"))
+sim = lt.Simulator(fac, lt.Model(nsl=4))
 board = lt.Board(fac)
 rec = lt.Recorder(["bpm", "time"], path={path!r}, chunk=2)
 rec.attach(board)
@@ -19107,6 +19112,91 @@ class TestCellLayout(unittest.TestCase):
         ref = _ctl_ref()
         self.assertEqual(lat.addresses(), ref.addresses())
         self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
+
+
+# ─── ВЧ — свойство резонаторов установки (CavityType kind, инструменты CavitySet), без Model.rf ───
+
+class TestCavityRfMode(unittest.TestCase):
+    """Режим ВЧ задают резонаторы: CavityType(kind="sine" | "ideal", delta), CavitySet.edit/add/remove/with_types,
+    один режим на кольцо, ВЧ в самой решётке при установке — ошибка, резонаторы только со своими V/φ."""
+
+    def ring(self, fac, model=None):
+        r = fac.ring(model or lt.Model(nsl=4))
+        self.addCleanup(r.close)
+        return r
+
+    def test_cavity_type_kind(self):
+        comp = lt.CavityType("COMP", kind="ideal", delta=-1e-3)
+        self.assertEqual((comp.kind, comp.delta, comp.volt_mv, comp.harmonic), ("ideal", -1e-3, None, None))
+        self.assertEqual(lt.CavityType("RF", harmonic=112, volt_mv=4.0).kind, "sine")
+        for bad in (dict(kind="cosine"), dict(delta=1e-3), dict(kind="ideal", volt_mv=1.0),
+                    dict(kind="ideal", harmonic=112), dict(kind="ideal", delta=math.nan)):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                lt.CavityType("X", **bad)
+        with tempfile.TemporaryDirectory() as d:
+            for t in (comp, _MDL_RF):
+                back = lt.CavityType.from_lte(t.to_lte(os.path.join(d, t.name + ".lte")))
+                self.assertEqual(back, t)
+            with open(os.path.join(d, "RF500.lte"), encoding="utf-8") as fh:
+                self.assertNotIn("kind=", fh.read())                 # файл настоящего — как прежде
+
+    def test_cavityset_tools(self):
+        rf3 = lt.CavityType("RF1500", 0.0, order=3, volt_mv=1.0)
+        c = lt.CavitySet(_MDL_RF, [dict(name="RFA", type="RF500", at="start"),
+                                   dict(name="RFB", type="RF500", at="S04", offset="center")])
+        self.assertEqual(c.mode, {"kind": "sine", "delta": 0.0})
+        c2 = c.edit("RFB", volt_mv=2.5)
+        self.assertEqual([p["volt"] for p in c2.placements], [None, 2.5])
+        self.assertEqual([p["volt"] for p in c.placements], [None, None])     # исходный набор не меняется
+        off = c.edit("*", on=False)                                   # шаблон: все сняты, записи остались
+        self.assertEqual((len(off), off.names, off.mode["kind"]), (0, ["RFA", "RFB"], None))
+        c3 = c.with_types(rf3).add(name="HC1", type="RF1500", at="S06", offset="center", phase_deg=90.0)
+        self.assertEqual(c3.names, ["RFA", "RFB", "HC1"])
+        self.assertEqual(c3.remove("RF*").names, ["HC1"])
+        with self.assertRaises(ValueError):
+            c.edit("NOPE", on=False)
+        with self.assertRaises(ValueError):
+            c.edit("RFA", type="RF1500")                              # типа нет в наборе
+        with self.assertRaises(ValueError):                           # настоящие и идеальные вместе — ядро не умеет
+            c.with_types(lt.CavityType("COMP", kind="ideal")).add(name="C1", type="COMP", at="S02")
+        ideal = lt.CavitySet([lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])
+        with self.assertRaises(ValueError):                           # у идеального нет напряжения
+            ideal.edit("C1", volt_mv=1.0)
+
+    def test_two_cavities_and_own_only(self):
+        f = _mdl_fac(errors=False, und=False)
+        two = f.replace(cavities=f.cavities.add(name="RFB", type="RF500", at="S04", offset="center"))
+        r2 = self.ring(two)
+        self.assertEqual(r2.rf["volt_mv"], 8.0)                       # две доли общего ВЧ по 4 МВ
+        self.assertEqual(len(r2.cavities()), 2)
+        own = f.replace(cavities=lt.CavitySet(_MDL_RF, [                # оба со своими V и φ — общего ВЧ нет
+            dict(name="RFA", type="RF500", at="start", volt_mv=3.0, phase_deg=170.0),
+            dict(name="RFB", type="RF500", at="S04", offset="center", volt_mv=2.0, phase_deg=175.0)]))
+        ro = self.ring(own)
+        self.assertEqual(ro.rf["volt_mv"], 0.0)
+        self.assertEqual(sorted(c["volt_mv"] for c in ro.cavities()), [2.0, 3.0])
+        st = own.rf_settings(lt.Model(nsl=4))
+        self.assertIsNone(st["phase_deg"])
+        self.assertGreater(st["U0"], 0.0)
+        tbt = np.asarray(ro.track_tbt(np.array([[0, 0, 0, 0, 0, 1e-3]], float), 300, 0.05))
+        d = tbt[0, :, 5]
+        self.assertTrue(np.all(np.isfinite(d)))
+        self.assertGreaterEqual(np.count_nonzero(np.diff(np.sign(d - d.mean())) != 0), 2)   # синхротронные колебания
+
+    def test_rf_in_lattice_with_facility_is_error(self):
+        lat = _mdl_lat()
+        lat.rf = (4.0, 112)
+        with self.assertRaises(ValueError) as cm:
+            lt.Facility(lat).ring(lt.Model(nsl=4))
+        self.assertIn("CavitySet", str(cm.exception))
+        with self.assertRaises(ValueError):                           # и вместе с резонаторами — ВЧ задан дважды
+            lt.Facility(lat, cavities=lt.CavitySet(_MDL_RF, [dict(name="RFA", type="RF500", at="start")])).ring(
+                lt.Model(nsl=4))
+        r = lt.Facility(_mdl_lat()).ring(lt.Model(nsl=4))             # без резонаторов — без ВЧ, честно
+        self.addCleanup(r.close)
+        self.assertIsNone(r.rf)
+        with self.assertRaises(ValueError):
+            lt.Facility(_mdl_lat()).rf_settings(lt.Model(nsl=4))
 
 
 if __name__ == "__main__":

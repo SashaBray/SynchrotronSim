@@ -153,7 +153,7 @@ class Simulator:
         if self._ring is None:
             r = self.facility.ring(self.model)
             self._base = dict(r.set_values())
-            if self.model.rf == "sine" and r.rf:
+            if self.facility.rf_mode["kind"] == "sine" and r.rf:
                 self._rf0 = {"rf.volt": float(r.rf["volt_mv"]), "rf.phase": float(r.rf["phase_deg"])}
                 for c in r.cavities():
                     self._rf0[f"rf.{c['id']}.volt"] = float(c["volt_mv"])
@@ -259,8 +259,8 @@ class Simulator:
         if p.mode in ("rf", "cav"):
             v = self._rf0.get(p.addr)
             if v is None:
-                raise ValueError(f"Simulator: {p.addr} — у кольца модели нет этого ВЧ (Model(rf='sine') и резонаторы "
-                                 f"установки; сейчас rf={self.model.rf!r})")
+                raise ValueError(f"Simulator: {p.addr} — у кольца нет этого ВЧ (нужны настоящие резонаторы установки; "
+                                 f"сейчас {self.facility.rf_mode['kind'] or 'резонаторов нет'})")
             return v
         return float(p.design)
 

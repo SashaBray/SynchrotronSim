@@ -515,7 +515,7 @@ scr = lt.ScreenSet.load("workspace/lte/screens.csv")                            
 err = lt.Errors({"*": {"dx": 10e-6, "dy": 10e-6}, "quad": {"field": 2e-4},      # неточности установки
                  "SP05.QF1A": {"dx": 50e-6, "exact": True}, "U05": {"dy": 30e-6}}, seed=7)
 fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err, name="СИЛА-26")
-model = lt.Model(nsl=10, order=4, slices={"SP05.QF1A": 40}, radiation="quantum", seed=2026, rf="sine")   # КАК считать
+model = lt.Model(nsl=10, order=4, slices={"SP05.QF1A": 40}, radiation="quantum", seed=2026)   # КАК считать
 ring = fac.ring(model)                                                           # ВЧ, фаза, ошибки, зазоры — сами
 fac2 = fac.replace(undulators=und.edit("U05", on=False))                         # другой вариант на той же решётке
 fac.save("workspace/facility_sila26", models={"tracking": model})                # паспорт установки + модели
@@ -537,22 +537,29 @@ fac = lt.Facility.load("workspace/facility_sila26"); model = lt.Model.load("work
     корректора, а не срезы тела линзы: свои срезы — только через `slices`;
   - `radiation` — `off | mean | quantum`; `seed` — зерно квантового шума (None — зерно ядра по умолчанию);
   - `edge_order` — грани изгибов 1 (линза, как elegant) | 2 (+ TRANSPORT 2-го порядка);
-  - `apertures` — учитывать камеры установки (потери на стенках): True | False;
-  - `rf` — модель ВЧ: `"sine"` — синусоидальные резонаторы установки (V, h из `CavitySet`, φs по U0; у установки без
-    резонаторов ВЧ нет), `"ideal"` — идеальный: после резонатора δ = `rf_delta` (0 — проектная энергия), затухание
-    без синхротронных колебаний; `"off"` — без ВЧ. 
-  Что НЕ модель: геометрия камер, резонаторы (место `at`, V, h), ондуляторы, неточности — установка; импульсные
-  кикеры (`kickers`), модуляция ВЧ (`rf_mod`), иная рабочая точка ВЧ (`rf=dict(volt_mv, harmonic[, phase_deg])`) —
-  опыт, аргументы `fac.ring`.
-- **`fac.ring(model)`** — единственный путь «установка + модель → кольцо». ВЧ — по `model.rf`; синхронная фаза
+  - `apertures` — учитывать камеры установки (потери на стенках): True | False.
+  Что НЕ модель: геометрия камер, резонаторы — ВСЁ о ВЧ (место `at`, тип, V, φ, h, настоящий или идеальный —
+  `CavitySet`/`CavityType`, см. «Резонаторы» ниже), ондуляторы, неточности — установка; импульсные кикеры
+  (`kickers`), модуляция ВЧ (`rf_mod`) — опыт, аргументы `fac.ring`. Прежние поля модели `rf`/`rf_delta` (до
+  2026-12-05) — TypeError с подсказкой; файл модели с `rf: "sine"` читается (как теперь), с иным — ValueError.
+- **`fac.ring(model)`** — единственный путь «установка + модель → кольцо». ВЧ — по резонаторам установки
+  (`fac.rf_mode`: нет включённых — ВЧ нет; настоящие — синус; идеальные — δ ← delta); синхронная фаза
   считается по U0 кольца модели с зазорами манифеста: при η > 0 φs = 180° − asin(U0/V), иначе asin. Напряжения не
   хватает — ValueError. Неточности наложены, зазоры поставлены (зазоры — транзит ядра: `apply_perturb`/RESET их
   снимают). `fac.rf_settings(model)` → V, h, φs, U0, η, αc и все интегралы излучения (`rad`) при интеграторе модели.
-  Прежние аргументы `fac.ring(nsl=…, order=…, radiation=…, seed=…, nsl_dev=…, rf=True|False)` работают (устаревшие),
-  смешивать их с моделью нельзя (TypeError).
-- **Резонаторы.** `cav = lt.CavitySet.load("cavities.csv", "rf350.lte")`; правка — новый набор:
-  `cav.edit("RF1", volt_mv=9.0)`, перенос — `cav.edit("RF1", at="S21", offset="center")` (`at`: `start` — s = 0,
-  номер свободного промежутка или адрес дрейфа; `offset` — `center` или м от входа промежутка); снять — `on=False`.
+  Прежние аргументы `fac.ring(nsl=…, order=…, radiation=…, seed=…, nsl_dev=…, rf=True|False|dict)` работают
+  (устаревшие), смешивать их с моделью нельзя (TypeError). ВЧ в самой решётке (паспорт `Lattice.rf` или резонаторы
+  из .lte) у установки с моделью — ValueError: резонаторы задаются только `CavitySet` (иначе ВЧ задан дважды).
+- **Резонаторы — всё о ВЧ (2026-12-05).** `cav = lt.CavitySet.load("cavities.csv", "rf350.lte")`. Инструменты —
+  новый набор, исходный не меняется: `cav.edit("RF1", volt_mv=9.0)`, перенос — `cav.edit("RF1", at="S21",
+  offset="center")`, другой тип — `cav.edit("RF1", type="RF350B")`, снять — `cav.edit("RF1", on=False)` (имя или шаблон:
+  `cav.edit("*", on=False)` — без ВЧ, записи остаются), `cav.add(name=…, type=…, at=…)`, `cav.remove("RF2")`,
+  `cav.with_types(тип…)` (добавить/заменить тип). Режим — `cav.mode`/`fac.rf_mode` = {kind: None | "sine" | "ideal",
+  delta}. Тип: `lt.CavityType(..., kind="sine")` — настоящий (по умолчанию), `lt.CavityType("COMP", kind="ideal",
+  delta=0.0)` — идеальный компенсатор: после него δ = delta, синхротронных колебаний нет; у идеального нет V и частоты
+  (и в манифесте — ни V, ни φ). Несколько резонаторов и типов — можно (доли общего ВЧ, свои V/φ/h, гармонический
+  `order=3`); только со своими V/φ — тоже (общего ВЧ нет, `rf_settings` → φs = None). Ядро пока ведёт один режим на
+  кольцо: настоящие и идеальные вместе, идеальные с разными delta — ValueError. Тесты — `TestCavityRfMode`.
 - **Паспорт и модели.** `fac.save(папка, models={"fast": m1, "precise": m2})` пишет `models/<имя>.json` и ссылки в
   `facility.json` (`"models"`); `lt.Facility.load(папка)` возвращает установку, модели читает `lt.Model.load`.
   Тесты — `TestModelObject`, `TestModelSlices`, `TestModelRing`.
@@ -609,7 +616,7 @@ fac = lt.Facility(lat, undulators=und, errors=geo)
 fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err,
                   start=lt.StartPlane("S21", "center"),            # s = 0 кольца — середина промежутка S21
                   drives=lt.Drives.default())                      # приводы: правдоподобные ДОПУЩЕНИЯ
-model = lt.Model(nsl=10, rf="sine", radiation="quantum", seed=2026)
+model = lt.Model(nsl=10, radiation="quantum", seed=2026)
 beam = lt.Beam.equilibrium(fac, model, n=1000, coupling=0.1)       # равновесный пучок у старта
 particles = beam.particles(fac, model)                             # (n, 6) — состояния ядра у старта
 fac.save("workspace/facility_sila26", models={"tracking": model}, beams={"equilibrium": beam})
@@ -639,11 +646,13 @@ beam.save_particles("workspace/beam.h5", fac, model); b2 = lt.Beam.load_particle
   м пути c·t, `twiss` — dict у старта или None — Твисс кольца), `"matched"` (по модам матрицы оборота, связь учтена;
   εz = σδ·σz), `"gaussian"` (6 СКО), `"particles"` (явные смещения), `"file"` (openPMD). `center` — `"orbit"`
   (замкнутая орбита кольца модели у старта), `"zero"` или 6 чисел; `offset` — сдвиг центра (инжекция); `seed`.
-  `particles(fac, model)` — частицы (кэш; орбита/Твисс — на кольце модели без квантового шума, 6D при `rf="sine"`);
+  `particles(fac, model)` — частицы (кэш; орбита/Твисс — на кольце модели без квантового шума, 6D при настоящих
+  резонаторах);
   розыгрыш — прежний `beam.from_spec` (низкоуровневый). `save/load` — JSON описания, `save_particles` /
   `load_particles` — частицы openPMD.
 - **`Beam.equilibrium(fac, model, n, coupling=0.1, seed=None, kind="twiss")`** — то, что раньше собирали вручную:
-  кольцо `radiation="mean"` с ВЧ модели (`rf="sine"`, иначе ValueError — равновесной длины нет) и неточностями;
+  кольцо `radiation="mean"` с резонаторами установки (настоящими, иначе ValueError — равновесной длины нет) и
+  неточностями;
   центр — замкнутая 6D-орбита у старта, Твисс там же; εx, σδ — интегралы излучения (`rf_settings`); связь
   κ = εy/εx при εx + εy = ε0; σz — по продольной собственной моде матрицы оборота (σz/σδ = |v_t|/|v_δ|,
   ≈ C·|η|·σδ/(2π·Qs·β0)). Прежний способ «Qs по следу блока 2×2» годится, только когда резонатор в плоскости старта:

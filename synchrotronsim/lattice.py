@@ -1026,13 +1026,19 @@ class CavityType:
       freq_mhz — частота, МГц: кратность считается при вставке h = round(f·C/(β0·c)) по длине решётки и частице
                  (как from_lte для RFCA; у e± β0 = 1);
       order    — гармоника основной ВЧ: h = order·h_осн (h_осн — общий ВЧ решётки).
-    volt_mv — напряжение по умолчанию, МВ (манифест может задать своё)."""
+    volt_mv — напряжение по умолчанию, МВ (манифест может задать своё).
+    kind — как резонатор действует на частицу: "sine" (по умолчанию) — настоящий: ΔE = |q|·V·sin(φ + 2πh·t/C_RF),
+      синхротронные колебания; "ideal" — идеальный: после него у частицы δ = delta, какой бы она ни прилетела (потери
+      возмещены, синхротронных колебаний нет); у идеального нет напряжения и частоты (только delta, 0 — проектная
+      энергия). Ядро пока ведёт один режим ВЧ на кольцо: настоящие и идеальные вместе — ValueError (cavity_mode)."""
     name: str
     L: float = 0.0
     harmonic: Optional[float] = None
     freq_mhz: Optional[float] = None
     order: Optional[int] = None
     volt_mv: Optional[float] = None
+    kind: str = "sine"
+    delta: float = 0.0
 
     def __post_init__(self):
         self.name = str(self.name).strip()
@@ -1058,6 +1064,19 @@ class CavityType:
             self.order = int(self.order)
         if self.volt_mv is not None:
             self.volt_mv = float(self.volt_mv)
+        self.kind = str(self.kind).strip().lower()
+        if self.kind not in CAVITY_KINDS:
+            raise ValueError(f"{self.name}: kind — {' | '.join(CAVITY_KINDS)}, а не {self.kind!r}")
+        if isinstance(self.delta, bool) or not math.isfinite(float(self.delta)):
+            raise ValueError(f"{self.name}: delta — конечное число, а не {self.delta!r}")
+        self.delta = float(self.delta)
+        if self.kind == "ideal":
+            extra = [k for k in ("harmonic", "freq_mhz", "order", "volt_mv") if getattr(self, k) is not None]
+            if extra:
+                raise ValueError(f"{self.name}: идеальный резонатор (kind='ideal') — без напряжения и частоты (после "
+                                 f"него δ = delta); лишние: {', '.join(extra)}")
+        elif self.delta != 0.0:
+            raise ValueError(f"{self.name}: delta — только у идеального резонатора (kind='ideal')")
 
     @property
     def length(self) -> float:
@@ -1066,7 +1085,10 @@ class CavityType:
     def harmonic_in(self, length: float, energy_mev: float, particle=None,
                     h_main: Optional[float] = None) -> Optional[float]:
         """Кратность резонатора в решётке длиной length, м, при импульсе energy_mev и частице; h_main — кратность
-        основной ВЧ (для order). None — тип частоты не задаёт (кратность общего ВЧ кольца)."""
+        основной ВЧ (для order). None — тип частоты не задаёт (кратность общего ВЧ кольца). У идеального — 1
+        (кратность ему не нужна: δ после него задана)."""
+        if self.kind == "ideal":
+            return 1.0
         if self.harmonic is not None:
             return self.harmonic
         if self.freq_mhz is not None:
@@ -1089,6 +1111,8 @@ class CavityType:
             v = getattr(self, k)
             if v is not None:
                 kv.append(f"{k}={v!r}" if k == "order" else f"{k}={r(v)}")
+        if self.kind != "sine":
+            kv += [f"kind={self.kind}", f"delta={r(self.delta)}"]
         freq = None
         if self.freq_mhz is not None:
             freq = self.freq_mhz * 1e6
@@ -1098,7 +1122,8 @@ class CavityType:
         body = [f"{nm}: RFCA, L={r(self.L)}, VOLT={r((self.volt_mv or 0.0) * 1e6)}"]
         if freq is not None:
             body[0] += f", FREQ={r(freq)}"
-        what = (f"кратность h = {self.harmonic:g}" if self.harmonic is not None else
+        what = (f"идеальный: δ после него = {self.delta:g}" if self.kind == "ideal" else
+                f"кратность h = {self.harmonic:g}" if self.harmonic is not None else
                 f"частота {self.freq_mhz:g} МГц (кратность — при вставке)" if self.freq_mhz is not None else
                 f"гармоника {self.order} основной ВЧ" if self.order is not None else "кратность общего ВЧ кольца")
         head = [f"{_CTYPE_TAG} " + " ".join(kv),
@@ -1127,7 +1152,8 @@ class CavityType:
                     harmonic=float(kv["harmonic"]) if "harmonic" in kv else None,
                     freq_mhz=float(kv["freq_mhz"]) if "freq_mhz" in kv else None,
                     order=int(kv["order"]) if "order" in kv else None,
-                    volt_mv=float(kv["volt_mv"]) if "volt_mv" in kv else None)
+                    volt_mv=float(kv["volt_mv"]) if "volt_mv" in kv else None,
+                    kind=kv.get("kind", "sine"), delta=float(kv.get("delta", 0.0)))
             if rfca and abs(float(rfca[0][1].get("L", 0.0) or 0.0) - t.L) > 1e-12 * max(1.0, t.L):
                 raise ValueError(f"{path}: длина RFCA {rfca[0][0]} расходится со строкой типа (L = {t.L!r})")
             return t
@@ -1172,6 +1198,37 @@ def read_cavity_placements(path: str) -> List[dict]:
                         phase=(num(d["phase_deg"]) if d.get("phase_deg") else None),
                         on=(d.get("on", "1") or "1").strip() not in ("0", "нет", "no", "false")))
     return out
+
+
+CAVITY_KINDS = ("sine", "ideal")
+
+
+def cavity_mode(rows, types) -> Tuple[Optional[str], float]:
+    """Режим ВЧ по включённым резонаторам (записи манифеста rows, типы {имя: CavityType}): (None | "sine" | "ideal",
+    delta идеальных). Ядро пока ведёт один режим ВЧ на кольцо: настоящие и идеальные вместе, идеальные с разными
+    delta — ValueError; идеальный с напряжением или фазой в манифесте — ValueError."""
+    by = {}
+    for p in rows:
+        if not p.get("on", True):
+            continue
+        t = types[p["type"]]
+        if t.kind == "ideal" and (p.get("volt") is not None or p.get("phase") is not None):
+            raise ValueError(f"{p['name']}: идеальный резонатор {t.name} — без напряжения и фазы в манифесте (после "
+                             f"него δ = delta типа)")
+        by.setdefault(t.kind, []).append((p["name"], t))
+    if not by:
+        return None, 0.0
+    if len(by) > 1:
+        lst = "; ".join(f"{k}: {', '.join(n for n, _ in v)}" for k, v in by.items())
+        raise ValueError(f"резонаторы: настоящие (kind='sine') и идеальные (kind='ideal') вместе ({lst}) — ядро пока "
+                         f"ведёт один режим ВЧ на кольцо")
+    kind = next(iter(by))
+    if kind == "ideal":
+        ds = sorted({t.delta for _, t in by["ideal"]})
+        if len(ds) > 1:
+            raise ValueError(f"идеальные резонаторы с разными delta {ds} — ядро пока ведёт одно δ на кольцо")
+        return "ideal", ds[0]
+    return "sine", 0.0
 
 
 _CAV_KEYS = {"name": "name", "type": "type", "at": "at", "offset": "offset", "offset_m": "offset", "volt": "volt",
@@ -2593,6 +2650,7 @@ class Lattice:
         dup = sorted(old_cav & set(cnames))
         if dup:
             raise ValueError(f"резонаторы {', '.join(dup)} в решётке уже есть")
+        cavity_mode(crows, c_types)                        # один режим ВЧ на кольцо; идеальный — без V и φ
         # ---- ВЧ: кратности резонаторов (частота → кратность по длине ИСХОДНОЙ решётки; вставка её не меняет)
         C, E, part = self.length, self.energy_mev, self._particle
         h_old = float(self.rf[1]) if self.rf and self.rf[1] else None
@@ -2623,6 +2681,8 @@ class Lattice:
                 raise ValueError(f"{p['name']}: тип {t.name} — гармоника {t.order} основной ВЧ; долей общего ВЧ "
                                  f"быть не может — задайте phase_deg (свои параметры)")
             v = p.get("volt") if p.get("volt") is not None else t.volt_mv
+            if t.kind == "ideal":                          # напряжение не нужно: δ после резонатора задана
+                v = 0.0
             if v is None:
                 raise ValueError(f"{p['name']}: напряжение не задано ни в манифесте, ни у типа {t.name}")
             p["_V"] = float(v)

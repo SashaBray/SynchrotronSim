@@ -63,6 +63,7 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 
 from .lattice import (_CAV_KEYS, _UND_KEYS, CavityType, Lattice, Screen, UndulatorType, _norm_row, _orthonormal,
+                      cavity_mode,
                       read_cavity_placements, read_placements, read_screens, write_cavity_placements, write_placements,
                       write_screens)
 
@@ -138,16 +139,37 @@ class _DeviceSet:
     def __len__(self):
         return len(self.active())
 
-    def edit(self, name: str, **fields):
-        """Новый набор, где у записи name поля заменены (имена колонок манифеста тоже: gap_mm, offset_m, volt_mv…);
-        on=False — снять устройство. Тот же набор не меняется."""
-        rows = [dict(p) for p in self.placements]
-        hit = [k for k, p in enumerate(rows) if p["name"] == name]
+    def _hits(self, name: str) -> List[int]:
+        hit = [k for k, p in enumerate(self.placements) if fnmatch.fnmatchcase(p["name"], str(name))]
         if not hit:
-            raise ValueError(f"{self._what}: нет записи {name!r} (есть: {', '.join(self.names)})")
+            raise ValueError(f"{self._what}: нет записи {name!r} (есть: {', '.join(self.names) or '—'})")
+        return hit
+
+    def edit(self, name: str, **fields):
+        """Новый набор, где у записей name поля заменены (имя или шаблон fnmatch: "*" — все; имена колонок манифеста
+        тоже: gap_mm, offset_m, volt_mv, phase_deg…; type — другой тип из набора); on=False — снять устройство (запись
+        остаётся). Тот же набор не меняется."""
+        rows = [dict(p) for p in self.placements]
         fixed = _norm_row(dict(fields), self._keys, self._what)
-        rows[hit[0]].update(fixed)
+        for k in self._hits(name):
+            rows[k].update(fixed)
         return type(self)(self.types, rows)
+
+    def add(self, **row):
+        """Новый набор с ещё одной записью (поля — как у манифеста: name, type, место, …)."""
+        return type(self)(self.types, [dict(p) for p in self.placements] + [row])
+
+    def remove(self, name: str):
+        """Новый набор без записей name (имя или шаблон fnmatch)."""
+        drop = set(self._hits(name))
+        return type(self)(self.types, [dict(p) for k, p in enumerate(self.placements) if k not in drop])
+
+    def with_types(self, *types):
+        """Новый набор с добавленными или заменёнными (по имени) типами."""
+        new = dict(self.types)
+        for t in types:
+            new.update(_types_dict(t, self._type_cls, self._what))
+        return type(self)(new, [dict(p) for p in self.placements])
 
     def _save_types(self, folder: str, energy_mev: Optional[float] = None) -> List[str]:
         out = []
@@ -203,10 +225,23 @@ class UndulatorSet(_DeviceSet):
 
 
 class CavitySet(_DeviceSet):
-    """Резонаторы установки: типы (CavityType) + расстановка — записи манифеста {name, type, at (start | id
-    промежутка | адрес дрейфа), offset (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase
-    (° — свои параметры; None — доля общего ВЧ), on} (read_cavity_placements)."""
+    """Резонаторы установки — ВСЁ о ВЧ: типы (CavityType: длина, частота, напряжение, kind — настоящий "sine" или
+    идеальный "ideal" с delta) + расстановка — записи манифеста {name, type, at (start | id промежутка | адрес
+    дрейфа), offset (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase (° — свои параметры;
+    None — доля общего ВЧ), on} (read_cavity_placements). Инструменты (новый набор; этот не меняется): edit(имя |
+    шаблон, поля) — настройки, type, on=False — снять; add(запись), remove(имя), with_types(тип…). mode — режим ВЧ
+    {kind: None | "sine" | "ideal", delta}: нет включённых резонаторов — ВЧ нет."""
     _keys, _what, _type_cls = _CAV_KEYS, "резонаторы", CavityType
+
+    def __init__(self, types, placements=()):
+        super().__init__(types, placements)
+        cavity_mode(self.placements, self.types)        # один режим ВЧ на кольцо; идеальный — без V и φ
+
+    @property
+    def mode(self) -> dict:
+        """Режим ВЧ по включённым резонаторам: {"kind": None | "sine" | "ideal", "delta": δ после идеального}."""
+        k, d = cavity_mode(self.placements, self.types)
+        return {"kind": k, "delta": d}
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _CAV_KEYS, "резонатор")
@@ -624,8 +659,10 @@ def _rigid_poses(E, js, p, mt, er):
 
 # ================================================================================================ модель расчёта
 MODEL_FORMAT = "synchrotronsim.model/1"
-_MODEL_FIELDS = ("nsl", "order", "slices", "radiation", "seed", "edge_order", "apertures", "rf", "rf_delta")
-RF_MODELS = ("sine", "ideal", "off")                                # модель ВЧ (как mt.RF_TYPES: none → off)
+_MODEL_FIELDS = ("nsl", "order", "slices", "radiation", "seed", "edge_order", "apertures")
+_MODEL_RF_HINT = ("ВЧ — свойство резонаторов установки, а не модели расчёта: CavityType(kind='sine' | 'ideal', "
+                  "delta=…) в CavitySet; без ВЧ — установка без резонаторов (facility.replace(cavities=None)) или "
+                  "cavities.edit('*', on=False)")
 
 
 def _pos_int(v, who, allowed=None) -> int:
@@ -653,22 +690,20 @@ class Model:
       radiation  — излучение: off | mean | quantum;
       seed       — зерно квантового шума (None — зерно ядра по умолчанию);
       edge_order — грани изгибов: 1 (линза, как elegant) | 2 (+ TRANSPORT 2-го порядка);
-      apertures  — учитывать камеры установки (потери частиц на стенках): True | False;
-      rf         — модель ВЧ: "sine" — синусоидальные резонаторы установки (CavitySet: V, h; синхронная фаза — по U0;
-                   у установки без резонаторов ВЧ нет); "ideal" — идеальный: после резонатора у частицы δ = rf_delta,
-                   какой бы она ни прилетела (затухание без синхротронных колебаний; места — резонаторы установки,
-                   нет их — конец оборота); "off" — без ВЧ;
-      rf_delta   — δ после идеального резонатора (только rf="ideal"; 0 — проектная энергия).
-    Не модель: геометрия камер, резонаторы (место, V, h), ондуляторы, неточности — установка (Facility); импульсные
-    кикеры (kickers), модуляция ВЧ (rf_mod), рабочая точка ВЧ иная, чем у резонаторов (rf=dict) — опыт (аргументы
-    Facility.ring).
+      apertures  — учитывать камеры установки (потери частиц на стенках): True | False.
+    Не модель: геометрия камер, резонаторы (место, тип, V, φ, настоящий или идеальный — CavitySet), ондуляторы,
+    неточности — установка (Facility); импульсные кикеры (kickers), модуляция ВЧ (rf_mod) — опыт (аргументы
+    Facility.ring). Прежние поля rf/rf_delta (до 2026-12-05) — TypeError с подсказкой.
     replace(**поля) — другая модель; save(json) / Model.load(json)."""
     __slots__ = _MODEL_FIELDS
 
     def __init__(self, nsl: int = 40, order: int = 4, slices: Optional[dict] = None, radiation: str = "off",
-                 seed: Optional[int] = None, edge_order: int = 1, apertures: bool = True, rf: str = "sine",
-                 rf_delta: float = 0.0):
+                 seed: Optional[int] = None, edge_order: int = 1, apertures: bool = True, **legacy):
         from .modes import RADIATION
+        if legacy:
+            if set(legacy) & {"rf", "rf_delta"}:
+                raise TypeError(f"Model: {_MODEL_RF_HINT}")
+            raise TypeError(f"Model: неизвестные поля {sorted(legacy)}; есть {list(_MODEL_FIELDS)}")
         sl = {}
         for k, n in dict(slices or {}).items():
             k = str(k).strip()
@@ -682,14 +717,6 @@ class Model:
             raise ValueError(f"Model: radiation — {' | '.join(RADIATION)}, а не {radiation!r}")
         if not isinstance(apertures, (bool, np.bool_)):
             raise TypeError(f"Model: apertures — True | False (камеры — часть установки), а не {apertures!r}")
-        rfm = str(rf).strip().lower()
-        rfm = "off" if rfm == "none" else rfm
-        if rfm not in RF_MODELS:
-            raise ValueError(f"Model: rf — {' | '.join(RF_MODELS)}, а не {rf!r}")
-        if isinstance(rf_delta, bool) or not math.isfinite(float(rf_delta)):
-            raise ValueError(f"Model: rf_delta — конечное число, а не {rf_delta!r}")
-        if float(rf_delta) != 0.0 and rfm != "ideal":
-            raise ValueError("Model: rf_delta — только у идеального ВЧ (rf='ideal')")
         put = lambda k, v: object.__setattr__(self, k, v)
         put("nsl", _pos_int(nsl, "nsl"))
         put("order", _pos_int(order, "order", (2, 4, 6)))
@@ -698,8 +725,6 @@ class Model:
         put("seed", None if seed is None else int(seed))
         put("edge_order", _pos_int(edge_order, "edge_order", (1, 2)))
         put("apertures", bool(apertures))
-        put("rf", rfm)
-        put("rf_delta", float(rf_delta))
 
     def __setattr__(self, k, v):
         raise AttributeError("Model неизменяема — Model.replace(**поля)")
@@ -712,8 +737,9 @@ class Model:
         return {k: getattr(self, k) for k in _MODEL_FIELDS}
 
     def replace(self, **fields) -> "Model":
-        """Новая модель с заменёнными полями (nsl, order, slices, radiation, seed, edge_order, apertures, rf,
-        rf_delta)."""
+        """Новая модель с заменёнными полями (nsl, order, slices, radiation, seed, edge_order, apertures)."""
+        if set(fields) & {"rf", "rf_delta"}:
+            raise TypeError(f"Model.replace: {_MODEL_RF_HINT}")
         bad = sorted(set(fields) - set(_MODEL_FIELDS))
         if bad:
             raise TypeError(f"Model.replace: нет полей {bad}; есть {list(_MODEL_FIELDS)}")
@@ -735,8 +761,7 @@ class Model:
     def __repr__(self):
         sl = ", ".join(f"{k}: {n}" for k, n in self.slices.items())
         return (f"Model(nsl={self.nsl}, order={self.order}, slices={{{sl}}}, radiation={self.radiation!r}, "
-                f"seed={self.seed}, edge_order={self.edge_order}, apertures={self.apertures}, rf={self.rf!r}"
-                + (f", rf_delta={self.rf_delta!r}" if self.rf == "ideal" else "") + ")")
+                f"seed={self.seed}, edge_order={self.edge_order}, apertures={self.apertures})")
 
     # ---- файл
     def save(self, path: str) -> str:
@@ -752,6 +777,10 @@ class Model:
             d = json.load(f)
         if not str(d.pop("format", "")).startswith("synchrotronsim.model/"):
             raise ValueError(f"{path}: не модель расчёта SynchrotronSim (format synchrotronsim.model/…)")
+        if "rf" in d or "rf_delta" in d:                            # файл до 2026-12-05: настоящий ВЧ — как теперь
+            rf_old, d_old = str(d.pop("rf", "sine")), float(d.pop("rf_delta", 0.0) or 0.0)
+            if rf_old != "sine" or d_old != 0.0:
+                raise ValueError(f"{path}: модель ВЧ {rf_old!r} (rf_delta = {d_old:g}) в файле модели — {_MODEL_RF_HINT}")
         bad = sorted(set(d) - set(_MODEL_FIELDS))
         if bad:
             raise ValueError(f"{path}: неизвестные поля модели {bad}")
@@ -1138,6 +1167,11 @@ class Facility:
         return args
 
     # ---- ВЧ
+    @property
+    def rf_mode(self) -> dict:
+        """Режим ВЧ установки по её резонаторам: {"kind": None | "sine" | "ideal", "delta": δ после идеального}."""
+        return self.cavities.mode if self.cavities is not None else {"kind": None, "delta": 0.0}
+
     def rf_settings(self, model: Optional[Model] = None, order: Optional[int] = None, nsl_dev=None,
                     lattice_id: int = 900, nsl: Optional[int] = None) -> dict:
         """ВЧ установки при модели расчёта model (lt.Model; None — Model()): напряжение (Σ долей общего ВЧ, МВ) и
@@ -1153,10 +1187,11 @@ class Facility:
         from .passport import ring_of
         model = _model_of(model, dict(nsl=nsl, order=order, nsl_dev=nsl_dev), "Facility.rf_settings")
         lat = self.build()
-        if not lat.rf:
-            raise ValueError(f"{self.name}: нет общего ВЧ (резонаторов-долей) — задайте CavitySet или rf=dict(…)")
-        V, h = float(lat.rf[0]), float(lat.rf[1])
         M = self.machine(lattice_id)
+        own_only = not lat.rf and any(c.own and c.crab_deg is None for c in M.cavities)
+        if not lat.rf and not own_only:
+            raise ValueError(f"{self.name}: у установки нет резонаторов — задайте CavitySet")
+        V, h = (0.0, None) if own_only else (float(lat.rf[0]), float(lat.rf[1]))
         r0 = ring_of(M, **self._model_args(model, lattice_id))
         try:
             if getattr(lat, "undulators", None):
@@ -1170,6 +1205,9 @@ class Facility:
                   for c in M.cavities if c.own and c.crab_deg is None and c.volt_mv is not None)
         U0 = float(rad["U0"])
         eta = float(rad["alphac"]) - 1.0 / float(en.gamma(lat.energy_mev, P)) ** 2
+        if own_only:                                               # все резонаторы со своими V, φ: общего ВЧ нет
+            return dict(volt_mv=0.0, harmonic=None, phase_deg=None, U0=U0, eta=eta, alphac=float(rad["alphac"]),
+                        rad=dict(rad))
         s = (U0 - add) / (q * V)
         if not abs(s) < 1.0:
             raise ValueError(f"{self.name}: напряжения ВЧ не хватает: U0 = {U0:.6g} МэВ (с учётом своих резонаторов "
@@ -1202,17 +1240,26 @@ class Facility:
         if own:
             raise TypeError(f"Facility.ring: {own} — поля модели расчёта (lt.Model: radiation, edge_order, slices, "
                             f"apertures; явные камеры — ring.set_apertures)")
-        if given and isinstance(rf, bool):
-            raise TypeError("Facility.ring: ВЧ вкл./выкл. — модель расчёта: Model(rf='sine' | 'ideal' | 'off')")
-        if given and rf is not None and model.rf != "sine":
-            raise TypeError(f"Facility.ring: рабочая точка rf=dict — только у Model(rf='sine'), а не {model.rf!r}")
+        if given and rf is not None:
+            raise TypeError("Facility.ring: ВЧ — резонаторы установки (CavitySet: тип, V, φ, on), рабочие значения во "
+                            "время опыта — доска (rf.volt, rf.<резонатор>.volt); аргумент rf — только у устаревшего "
+                            "вызова без модели")
+        if given and (self.lattice.rf or any(e.kind == "cavity" for e in self.lattice.elements)):
+            raise ValueError(f"{self.name}: ВЧ в самой решётке (паспорт Lattice.rf или резонаторы из .lte) — у установки "
+                             f"резонаторы задаются только CavitySet (иначе ВЧ задан дважды); уберите ВЧ из решётки")
         lat = self.build()
         M = self.machine(lattice_id)
-        if model.rf == "off":
-            rf = False
-        elif model.rf == "ideal":                                   # идеальный ВЧ: на резонаторах установки (нет их —
-            V, h = lat.rf if lat.rf else (0.0, 1)                   # в плоскости наблюдения) δ ← rf_delta
-            rf = dict(volt_mv=float(V), harmonic=float(h), phase_deg=0.0, ideal_delta=float(model.rf_delta))
+        if given:
+            mode = self.rf_mode
+            if mode["kind"] is None:                                # нет включённых резонаторов — ВЧ нет
+                rf = False
+            elif mode["kind"] == "ideal":                           # идеальный ВЧ: на резонаторах δ ← delta
+                rf = dict(volt_mv=0.0, harmonic=1.0, phase_deg=0.0, ideal_delta=float(mode["delta"]))
+            elif not lat.rf:                                        # только резонаторы со своими V, φ, h
+                h_own = next(float(c.harmonic) for c in M.cavities if c.own and c.harmonic)
+                rf = dict(volt_mv=0.0, harmonic=h_own, phase_deg=0.0)
+            else:
+                rf = True
         if rf is None:
             rf = bool(lat.rf)
         if rf is True:

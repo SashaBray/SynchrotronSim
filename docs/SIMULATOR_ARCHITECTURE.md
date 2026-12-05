@@ -97,7 +97,7 @@
 
 ```python
 facility = lt.Facility(lattice, undulators=…, cavities=…, screens=…, errors=…, drives=…, start=…)
-model    = lt.Model(nsl=10, radiation="quantum", seed=2026, rf="sine")
+model    = lt.Model(nsl=10, radiation="quantum", seed=2026)      # ВЧ — у резонаторов установки (CavitySet)
 beam     = lt.Beam.equilibrium(facility, model, n=1000, coupling=0.1)
 board    = lt.Board(facility)
 recorder = lt.Recorder(["bpm", "averages", "field:SP05.QF1A.k1", "beam"], path="workspace/runs/run_001")

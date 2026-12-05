@@ -366,7 +366,7 @@ class Beam:
     def particles(self, facility=None, model=None) -> np.ndarray:
         """Частицы (n, 6) — состояния ядра в плоскости старта установки. Кольцо нужно, если центр — орбита, вид
         matched или Твисс не задан: facility.ring(model) с излучением без квантового шума (mean вместо quantum);
-        орбита — 6D при ВЧ "sine", иначе 4D (при rf_delta идеального ВЧ). Кэш по (установка с неточностями, модель);
+        орбита — 6D при настоящих резонаторах, иначе 4D (при delta идеальных). Кэш по (установка с неточностями, модель);
         возвращается копия."""
         from .facility import Facility, Model
         need = self._needs_ring()
@@ -408,8 +408,9 @@ class Beam:
                 m = self._optics_model(model)
                 ring = facility.ring(m)
                 if self.center == "orbit":
-                    six = m.rf == "sine" and bool(ring.rf)
-                    d0 = m.rf_delta if m.rf == "ideal" else 0.0
+                    mode = facility.rf_mode
+                    six = mode["kind"] == "sine" and bool(ring.rf)
+                    d0 = mode["delta"] if mode["kind"] == "ideal" else 0.0
                     orbit = np.asarray(ra.closed_orbit(ring, delta=d0, dims=6 if six else 4), float).reshape(6)
             if self.kind != "file":
                 if self.center == "zero":
@@ -452,15 +453,16 @@ class Beam:
             при малом Qs — прежняя формула C·αc·σδ/(2π·Qs) у электронов).
         kind — "twiss" (гаусс по Твиссу) или "matched" (по модам матрицы оборота, связь учтена). Возврат —
         неизменяемое описание с готовыми числами (Твисс, центр): частицы — particles() без пересчёта кольца. seed —
-        зерно розыгрыша (None — зерно модели, нет его — 0). Без ВЧ "sine" равновесной длины нет — ValueError."""
+        зерно розыгрыша (None — зерно модели, нет его — 0). Без настоящих резонаторов равновесной длины нет — ValueError."""
         import ring_analysis as ra
         from .facility import Facility, Model
         from . import energy as en
         if not isinstance(facility, Facility) or not isinstance(model, Model):
             raise TypeError("Beam.equilibrium(facility, model, n): установка lt.Facility и модель lt.Model")
-        if model.rf != "sine":
-            raise ValueError(f"Beam.equilibrium: ВЧ модели {model.rf!r} — равновесной длины сгустка нет "
-                             f"(синхротронных колебаний нет); задайте Beam(kind='twiss', sigma_z=…) или Model(rf='sine')")
+        if facility.rf_mode["kind"] != "sine":
+            raise ValueError(f"Beam.equilibrium: у установки нет настоящих резонаторов (CavityType kind='sine'; сейчас "
+                             f"{facility.rf_mode['kind'] or 'резонаторов нет'}) — равновесной длины сгустка нет "
+                             f"(синхротронных колебаний нет); задайте Beam(kind='twiss', sigma_z=…)")
         k = float(coupling)
         if not (math.isfinite(k) and k >= 0.0):
             raise ValueError(f"Beam.equilibrium: coupling — εy/εx ≥ 0, а не {coupling!r}")
@@ -492,8 +494,9 @@ class Beam:
         if seed is None:
             seed = model.seed if model.seed is not None else 0
         note = (f"равновесный у старта: ε0 = {e0:.6g} м·рад, κ = {k:g}, σδ = {sd:.6g}, Qs = {Qs:.6g}, "
-                f"σz = {sz:.6g} м (C·|η|·σδ/(2π·Qs·β0) = {sz_formula:.6g} м), ВЧ {st['volt_mv']:g} МВ, "
-                f"h = {st['harmonic']:g}, φs = {st['phase_deg']:.4f}°")
+                f"σz = {sz:.6g} м (C·|η|·σδ/(2π·Qs·β0) = {sz_formula:.6g} м), "
+                + (f"ВЧ {st['volt_mv']:g} МВ, h = {st['harmonic']:g}, φs = {st['phase_deg']:.4f}°"
+                   if st["harmonic"] is not None else "резонаторы со своими V, φ"))
         return cls(kind=kind, n=n, emit_x=e0 / (1.0 + k), emit_y=k * e0 / (1.0 + k), sigma_delta=sd, sigma_z=sz,
                    twiss=twd, center=[float(x) for x in co], offset=offset, seed=int(seed), note=note)
 
