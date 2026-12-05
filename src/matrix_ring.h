@@ -96,12 +96,16 @@ struct Aperture {
 struct Loss { long turn = -1; long elem = -1; int where = 0; double x = 0, y = 0; };
 
 // Узел кольца: физэлемент (тело) + глобальная геометрия. Плоскость инжекции — тоже узел (is_plane, тело=id).
+// РАСКЛАДКА (2026-12-05, ради кэша): поля, которые оборот читает на каждом узле (флаги, рамки стыковки, камера, затем
+// горячая голова физэлемента — см. Element), идут подряд в начале узла; описание и прочая геометрия — после. Кольцо с
+// ондуляторами (~10⁴ узлов по ~1,7 КБ) в L3 не помещается, и разбросанные по узлу поля стоили промахов на каждом узле.
 struct Node {
-    std::string dev, kind;
     bool   is_plane = false, monitor = false, sector = false, same_plane_as_prev = false;
-    Element phys;
-    Vec3   center, axis, uhat, vhat, entry, exit;   // «ящик» (для стыков)
     Frame  fr_in, fr_out;                            // рамки стыковки (у сектора — криволинейные)
+    Aperture ap;                                     // камера узла (форма 0 — нет)
+    Element phys;
+    std::string dev, kind;
+    Vec3   center, axis, uhat, vhat, entry, exit;   // «ящик» (для стыков)
     double theta0_0 = 0, edge1_0 = 0, edge2_0 = 0;   // исходные угол/грани изгиба (база BSCALE — живой зазор ИД)
     Vec3   center_0, axis_0, uhat_0, vhat_0;         // номинальный «ящик» (база живых сдвигов/поворотов DX…DROLL)
     double mis[6] = {0, 0, 0, 0, 0, 0};              // живое рассогласование в своей рамке: dx dy dz dyaw dpitch droll
@@ -118,7 +122,6 @@ struct Node {
     bool   cav_err = false;
     double cav_dz = 0, cav_tx = 0, cav_ty = 0, cav_scale = 1.0;
     bool   kicker = false; int kick_idx = -1;        // узел-импульсный кикер (индекс в Injection::kickers)
-    Aperture ap;                                     // камера узла (форма 0 — нет)
     // Плоскость инжекции — тело=тождество; иначе физдвижок (Element::body сам даёт дрейф для не-sector/не-kick).
     State  body(const State& s, IsrRng* rng = nullptr) const { return is_plane ? s : phys.body(s, rng); }
 };

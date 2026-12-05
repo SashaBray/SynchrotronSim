@@ -11,6 +11,8 @@
 // Python-ядро остаётся эталоном для разработки/опытов; нововведения переносятся сюда и валидируются.
 #pragma once
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <random>
@@ -88,12 +90,82 @@ struct Yoshida {
 };
 using Yoshida4 = Yoshida;   // прежнее имя (порядок 4 по умолчанию)
 
+// ln x для x ∈ (0, 1] — ровно log mingw-w64 (__logl_internal, libmingwex): |x − 1| ≤ 0,29 — fyl2xp1(x − 1), иначе
+// fyl2x(x), множитель ln 2 — fldln2, результат x87 округляется в double. Те же команды прямо в коде — без проверок
+// класса числа, вызовов и 80-битных пересылок библиотеки (2026-12-05, ускорение ISR). Точность x87 (53 бита у процесса
+// Python, 64 у exe) на fyl2x/fyl2xp1 не действует, x − 1 здесь точен (лемма Стербенца) ⇒ один результат в любом
+// процессе. Вне MinGW (glibc, UCRT, MSVC) — std::log: там другой log, и поток шума должен остаться прежним.
+#if defined(__MINGW32__) && !defined(_UCRT) && (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+#define SS_LOG_X87 1
+inline double log01_x87(double x) {
+    long double r;
+    if (std::fabs(x - 1.0) <= 0.29) {                            // 0,29 — порог mingw (константа limit)
+        long double t = (long double)(x - 1.0);
+        __asm__("fldln2\n\tfxch %%st(1)\n\tfyl2xp1" : "=t"(r) : "0"(t) : "st(7)");
+    } else {
+        long double t = (long double)x;
+        __asm__("fldln2\n\tfxch %%st(1)\n\tfyl2x" : "=t"(r) : "0"(t) : "st(7)");
+    }
+    return (double)r;
+}
+// Самопроверка один раз на процесс: log01_x87 ≡ std::log на 4096 точках обеих ветвей (иная сборка libm — молча
+// откат на std::log, поток шума прежний).
+inline bool log01_x87_ok() {
+    static const bool ok = [] {
+        std::mt19937_64 g(20261205);
+        for (int i = 0; i < 4096; ++i) {
+            const uint64_t u = g();
+            double x = (i & 1) ? (double)(u >> 11) * 0x1p-53 : 1.0 - (double)(u >> 11) * 0x1p-55;
+            if (!(x > 0.0)) x = 0.5;
+            const double a = std::log(x), b = log01_x87(x);
+            if (std::memcmp(&a, &b, sizeof(double)) != 0) return false;
+        }
+        return true;
+    }();
+    return ok;
+}
+#endif
+inline double log01(double x) {
+#ifdef SS_LOG_X87
+    static const bool fast = log01_x87_ok();
+    if (fast) return log01_x87(x);
+#endif
+    return std::log(x);
+}
+
 // Генератор квантового возбуждения: у каждой частицы свой поток (детерминизм при OpenMP).
-struct IsrRng {
+// Поток — ровно std::normal_distribution<double>{0, 1} libstdc++ над std::mt19937_64 (полярный метод Марсальи из
+// bits/random.tcc; generate_canonical<double, 53> у 64-битного генератора — одна выборка u, double(u)/2⁶⁴, ≥ 1 —
+// nextafter(1, 0)), записанный здесь без накладных расходов: ln — log01, перевод u в double — без ветвления (две
+// точные 32-битные половины, одно округление — то же, что у компилятора). Бит в бит прежний поток (проверено на 10⁸
+// чисел четырёх зёрен и 10⁸ логарифмов, в т. ч. при точности x87 53 бита). alignas — свою строку кэша у генераторов
+// соседних частиц (вектор генераторов накопления: хвост одного не делит строку с головой другого).
+struct alignas(64) IsrRng {
     std::mt19937_64 gen;
-    std::normal_distribution<double> norm{0.0, 1.0};
+    double saved = 0.0;
+    bool saved_on = false;
     explicit IsrRng(uint64_t seed) : gen(seed) {}
-    double operator()() { return norm(gen); }
+    double canon() {
+        const uint64_t u = gen();
+        const double r = ((double)(u >> 32) * 4294967296.0 + (double)(u & 0xFFFFFFFFULL)) * 0x1p-64;
+        return r >= 1.0 ? 0x1.fffffffffffffp-1 : r;
+    }
+    double operator()() {
+        double ret;
+        if (saved_on) { saved_on = false; ret = saved; }
+        else {
+            double x, y, r2;
+            do {
+                x = 2.0 * canon() - 1.0;
+                y = 2.0 * canon() - 1.0;
+                r2 = x * x + y * y;
+            } while (r2 > 1.0 || r2 == 0.0);
+            const double mult = std::sqrt(-2 * log01(r2) / r2);
+            saved = x * mult; saved_on = true;
+            ret = y * mult;
+        }
+        return ret * 1.0 + 0.0;                                  // ret·σ + μ при σ = 1, μ = 0 (−0 → +0, как было)
+    }
 };
 
 // Точный дрейф на длину ell (δ-корректный, канонический) — matrix_tracker._drift.
@@ -143,36 +215,52 @@ struct KickMapT {
 };
 
 struct Element {
-    std::string kind;
-    double Leff = 0.0;
+    // ── ГОЛОВА ЭЛЕМЕНТА (2026-12-05, раскладка ради кэша): всё, что диспетчер body() и секторное/киковое тело читают на
+    //    каждом проходе, — подряд в начале (прежде эти поля были разбросаны по ~12 строкам кэша килобайтного элемента, а
+    //    кольцо с ондуляторами в L3 не помещается). Флаги видов тел (матрица, соленоид, линзы, вещество, сепаратор, 6D
+    //    встречный, мультиполь) описаны ниже, у своих параметров. ──
+    bool   mat_on = false, solenoid = false, bb6_on = false, lens_on = false, nl_on = false, matter_on = false,
+           es_on = false, mp_on = false;
+    bool   sector = false;                                // изгиб (dipole/dq) с theta0≠0 → секторный интегратор
+    bool   kick   = false;                                // прямой мультиполь (quad/sext/oct)
     int    nsl  = 5;
+    int    edge_order = 1;                                // грани изгиба: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка
+    int    qfringe = 0;                                   // края квадруполя (параметр fringe, см. ниже)
+    double Leff = 0.0;
     double theta0 = 0, k1 = 0, k1v = 0, k2 = 0, k3 = 0;   // силы по опорной жёсткости
     double ks = 0;                                        // скью-квадрупольный градиент (связь x↔y)
+    double hkick = 0;                                     // однородный ГОР. кик корректора, рад (возмущение/коррекция)
+    double vkick = 0;                                     // однородный ВЕРТ. кик корректора, рад
+    double fse = 0;                                       // ошибка поля изгиба (FSE elegant CSBEND): поле ×(1+fse) при
+                                                          // НЕПОДВИЖНОЙ геометрии (рамки, грани) — рассогласование с энергией
+    double rad_coef = 0;                                  // распределённое СИ (классическое)
+    double isr_coef = 0;                                  // квантовое возбуждение (ISR), нужен IsrRng
     double kEdge1 = 0, kEdge2 = 0;                        // краевые линзы E1/E2 (гор.; верт. без фринджа)
     // ФРИНДЖ (мягкий спад поля, elegant HGAP/FINT): верт. линза грани tg(E−ψ/(1+δ))/ρ, ψ = L_f/ρ·(1+sin²E)/cosE.
     // ψ=0 ⇒ верт. коэффициент = kEdge (жёсткий край, прежнее поведение бит-в-бит). matrix_tracker._edge_kv.
     double edge1 = 0, edge2 = 0, rinv = 0;                // углы граней (рад, знак БД) и 1/ρ (знак по изгибу)
     double psi1 = 0, psi2 = 0;                            // фриндж-поправки углов граней
-    double lf1 = 0, lf2 = 0;                              // длины спада поля L_f (для пересчёта ψ в setBend)
-    bool   sector = false;                                // изгиб (dipole/dq) с theta0≠0 → секторный интегратор
-    bool   kick   = false;                                // прямой мультиполь (quad/sext/oct)
-    double rad_coef = 0;                                  // распределённое СИ (классическое)
-    double isr_coef = 0;                                  // квантовое возбуждение (ISR), нужен IsrRng
-    double fse = 0;                                       // ошибка поля изгиба (FSE elegant CSBEND): поле ×(1+fse) при
-                                                          // НЕПОДВИЖНОЙ геометрии (рамки, грани) — рассогласование с энергией
-    double hkick = 0;                                     // однородный ГОР. кик корректора, рад (возмущение/коррекция)
-    double vkick = 0;                                     // однородный ВЕРТ. кик корректора, рад
-    int    nsl_box = 40;                                  // срезов «ящика» из БД (n_slices) — для кика корректора
-    int    edge_order = 1;                                // грани изгиба: 1 — линза (elegant по умолчанию), 2 — + TRANSPORT 2-го порядка
+    double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
+    double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
+    // ПРЕКЭШ коэффициентов поля сектора (csbend_fields при b4 = 0): постоянные элемента — те же выражения от bₙ, h в том
+    // же порядке, посчитанные один раз в precache, а не на каждом кике (9 делений на 6, 24, 12, 3 и ~20 умножений на
+    // кик; 2026-12-05). Поле — бит-в-бит прежнее (sectorFields ≡ csbend_fields).
+    double cy2 = 0, cy3 = 0, cy5 = 0, cy6 = 0, cy7 = 0, cy8 = 0;   // Fy: при x², x³, y², x·y², x²·y², y⁴
+    double cx3 = 0, cx5 = 0, cx6 = 0;                             // Fx: при x²·y, y³, x·y³
     std::shared_ptr<const KickMapT> kmap;                 // кик-карта ИД на элементе без поля (KMAP); пусто — нет
+    std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
+    Yoshida ys;
+    std::vector<double> mpB, mpA;                         // ПРЕКЭШ Kₙ/n!, Jₙ/n! мультиполя (см. mpK ниже)
+    // ── остальное: описание, параметры особых тел ──
+    std::string kind;
+    double lf1 = 0, lf2 = 0;                              // длины спада поля L_f (для пересчёта ψ в setBend)
+    int    nsl_box = 40;                                  // срезов «ящика» из БД (n_slices) — для кика корректора
     // ПАРАМЕТРЫ ЭЛЕМЕНТА (таблица element_params, живая команда PARAM; Element::setParam):
-    //   соленоид (вид solenoid): Bs — продольное поле, Тл; ks = QP·Bs = Bs/(Bρ0) (KS elegant/MAD-X), 1/м;
-    //   края квадруполя (любой элемент с K1): fringe — 1 вход, 2 выход, 3 оба (жёсткий край Ли-Уайтинга);
-    //   матричный элемент (вид matrix): C1…C6, R11…R66, T111…T666 — z′ = C + R·z + Σ T_ijk z_j z_k, путь t += Leff.
+    //   соленоид (вид solenoid; флаг solenoid): Bs — продольное поле, Тл; ks = QP·Bs = Bs/(Bρ0) (KS elegant/MAD-X), 1/м;
+    //   края квадруполя (любой элемент с K1): fringe — 1 вход, 2 выход, 3 оба (жёсткий край Ли-Уайтинга; qfringe);
+    //   матричный элемент (вид matrix; флаг mat_on): C1…C6, R11…R66, T111…T666 — z′ = C + R·z + Σ T_ijk z_j z_k, путь
+    //   t += Leff.
     double sol_B = 0.0, sol_ks = 0.0;
-    bool   solenoid = false;
-    int    qfringe = 0;
-    bool   mat_on = false;
     std::vector<double> mC, mR, mT;                       // 6, 36, 216 (mT пуст — без второго порядка)
     //   линза-пучок (вид lens; lens_field.h): lens_K — сила, м (Δp = −K·g·(X·I_x, Y·I_y), X = x − x0; K > 0
     //   фокусирует; нормирована, как поля магнитов: следует за энергией), lens_sx/lens_sy — σ гаусса, м;
@@ -180,8 +268,7 @@ struct Element {
     //   центр, м; lens_sz/lens_z0 — продольная модуляция g(τ) = exp(−(τ−z0)²/2σz²) (замороженный пространственный
     //   заряд; 0 — без модуляции; энергия не меняется — как у Xsuite SpaceChargeBiGaussian);
     //   нелинейная линза Данилова–Нагайцева (вид lens): nl_k — knll, м; nl_c — cnll, м (≡ MAD-X NLLENS).
-    //   Длина > 0 — nsl срезов дрейф·удар/nsl·дрейф.
-    bool   lens_on = false, nl_on = false;
+    //   Длина > 0 — nsl срезов дрейф·удар/nsl·дрейф. Флаги lens_on (lens_K ≠ 0), nl_on (nl_k ≠ 0) — в голове.
     double lens_K = 0, lens_sx = 0, lens_sy = 0, lens_x0 = 0, lens_y0 = 0, lens_r1 = 0, lens_r2 = 0;
     double lens_sz = 0, lens_z0 = 0, nl_k = 0, nl_c = 0;
     int    lens_prof = 0;
@@ -191,8 +278,8 @@ struct Element {
     //   θ0 = 13,6 МэВ/(βcp)·√(t/X0)·(1 + 0,038·ln(t/(X0·β²))), совместно смещение и угол по длине элемента L:
     //   x += L·θ0·(z1/√12 + z2/2), x′ += θ0·z2 (так же y; PDG «plane»). Случайные удары (SCATTER elegant): scat_x,
     //   scat_xp, scat_y, scat_yp, scat_dp — СКО гауссовых добавок. Случайное — только при шуме (rng ≠ nullptr:
-    //   режим излучения quantum), средняя потеря — всегда. design_mev_ — опорная энергия (setRadiation).
-    bool   matter_on = false;
+    //   режим излучения quantum), средняя потеря — всегда. design_mev_ — опорная энергия (setRadiation). Флаг matter_on
+    //   — в голове.
     double matter_X0 = 0, matter_t = -1.0, scat_x = 0, scat_xp = 0, scat_y = 0, scat_yp = 0, scat_dp = 0;
     bool   matter_decay = true, matter_scatter = true;
     double design_mev_ = 0.0;
@@ -202,15 +289,14 @@ struct Element {
     double matter_dedx = 0.0;
     //   электростатический сепаратор (вид esep; MAD-X ELSEPARATOR): es_Ex, es_Ey — поле, МВ/м, в рамке элемента
     //   (наклон — креном элемента). Точное решение: p⊥ = p⊥0 + qE·t, p_s = const (цепная линия), края жёсткие
-    //   (потенциал φ = −E·r: на входе меняется только p_s, у выхода энергия возвращается — δ прежний).
-    bool   es_on = false;
+    //   (потенциал φ = −E·r: на входе меняется только p_s, у выхода энергия возвращается — δ прежний). Флаг es_on — в
+    //   голове.
     double es_Ex = 0.0, es_Ey = 0.0;
     //   6D встречный пучок (вид lens; Хирата, BBC): bb6_K — сила всего сгустка, м (> 0 — притяжение, как lens_K);
     //   bb6_sx/bb6_sy — σ сильного пучка в точке встречи; bb6_sz — его σz; bb6_n — равнозарядных срезов; bb6_phi —
     //   половина угла пересечения (в плоскости x элемента; наклон — креном), рад; bb6_bx/bb6_by — β* сильного (0 —
     //   без «песочных часов»), bb6_ax/bb6_ay — α*; bb6_x0/bb6_y0 — смещение сильного. Буст → удары по срезам (точка
-    //   встречи S = (z* − z_i*)/2, σ(S), удар по энергии из ∂W/∂S) → обратный буст. Симплектично.
-    bool   bb6_on = false;
+    //   встречи S = (z* − z_i*)/2, σ(S), удар по энергии из ∂W/∂S) → обратный буст. Симплектично. Флаг bb6_on — в голове.
     double bb6_K = 0, bb6_sx = 0, bb6_sy = 0, bb6_sz = 0, bb6_phi = 0, bb6_bx = 0, bb6_by = 0, bb6_ax = 0,
            bb6_ay = 0, bb6_x0 = 0, bb6_y0 = 0;
     int    bb6_n = 1;
@@ -218,17 +304,13 @@ struct Element {
     // опорная дуга входа элемента от плоскости старта (ставят построители пути: buildPath, placePlanes): внутри
     // пролёта t ядра = t0 + пройденный путь ⇒ запаздывание по пути у линзы τ = t − lens_s − (путь внутри элемента)
     double lens_s = 0.0;
-    double rho0 = 0, h = 0, b1 = 0, b2 = 0, b3 = 0;       // ПРЕКЭШ сектора: ρ, 1/ρ, bₙ=kₙ·ρ (не пересчитывать в цикле)
-    double s_slice = 0;                                   // длина среза Leff/nsl (сектор/кик)
-    std::vector<double> sinA, cosA;                       // ПРЕКЭШ sin/cos угла стадии dsh/ρ (замена asin/sin/cos в дрейфе)
     // МУЛЬТИПОЛИ ПРОИЗВОЛЬНОГО ПОРЯДКА (конвенция MAD-X): Δpx − iΔpy = −L·Σₙ (Kₙ + i·Jₙ)(x + iy)ⁿ/n!.
     // Нормальные 1–3 и скью-квадруполь у толстого элемента СКЛАДЫВАЮТСЯ в k1/k1v, k2, k3, ks (ks = −J₁) —
     // их видят аналитика, описание и живые DK/DK2/DK3/DSK; сюда идёт остальное (K₀, J₀, J₂, J₃, порядки ≥ 4;
     // у элемента нулевой длины — всё, коэффициенты интегральные: тонкий мультиполь). mpK/mpJ — Kₙ/Jₙ,
-    // mpB/mpA — ПРЕКЭШ Kₙ/n!, Jₙ/n! (PolynomB/A pyAT), mp_on — есть ненулевой член (иначе путь бит-в-бит прежний).
-    std::vector<double> mpK, mpJ, mpB, mpA;
-    bool mp_on = false;
-    Yoshida ys;
+    // mpB/mpA (в голове) — ПРЕКЭШ Kₙ/n!, Jₙ/n! (PolynomB/A pyAT), mp_on (в голове) — есть ненулевой член (иначе путь
+    // бит-в-бит прежний).
+    std::vector<double> mpK, mpJ;
 
     // Сборка из физкоэф. mat_* (B,G,Gv,S,O — суммы обмоток) + Leff + проектной энергии — как Magnet.__init__.
     // order — порядок схемы Йошиды (2/4/6), isr — квантовое возбуждение (только вместе с sr).
@@ -523,6 +605,17 @@ struct Element {
         if (sector) {
             rho0 = -Leff / theta0; h = 1.0 / rho0;                   // ρ>0 (конвенция elegant)
             b1 = k1 * rho0; b2 = k2 * rho0; b3 = k3 * rho0;
+            {                                                        // коэффициенты csbend_fields (b4 = 0) — дословно
+                const double b4 = 0.0, h2 = h * h, h3 = h2 * h;
+                cy2 = 0.5 * b2; cy3 = b3 / 6.0;
+                cy5 = -(h * b1) / 2.0 - b2 / 2.0;
+                cy6 = (h2 * b1) / 2.0 - (h * b2) / 2.0 - b3 / 2.0;
+                cy7 = -(h3 * b1) / 2.0 + (h2 * b2) / 2.0 - (h * b3) / 4.0 - b4 / 4.0;
+                cy8 = (h3 * b1) / 24.0 - (h2 * b2) / 24.0 + (h * b3) / 12.0 + b4 / 24.0;
+                cx3 = b3 / 2.0;
+                cx5 = (h2 * b1) / 6.0 - (h * b2) / 6.0 - b3 / 6.0;
+                cx6 = -(h3 * b1) / 3.0 + (h2 * b2) / 3.0 - (h * b3) / 6.0 - b4 / 6.0;
+            }
             sinA.assign(ys.d.size(), 0.0); cosA.assign(ys.d.size(), 0.0);
             for (size_t j = 0; j < ys.d.size(); ++j) {              // sin/cos угла стадии a=dsh/ρ=s·d[j]/ρ (постоянно)
                 double a = s_slice * ys.d[j] / rho0;
@@ -626,9 +719,25 @@ private:
         x = sg * xn; px = sg * (1.0 + d) * xpn / q; y = yn; py = (1.0 + d) * ypn / q;
     }
 
+    // Поле сектора = csbend_fields(x, y, b1, b2, b3, 0, h) с коэффициентами из прекэша (cy*/cx*): те же слагаемые, те
+    // же умножения в том же порядке (члены b4 — нулевые умножения, как прежде) ⇒ бит-в-бит.
+    void sectorFields(double x, double y, double& Fx, double& Fy) const {
+        const double b4 = 0.0;
+        const double x2 = x * x, y2 = y * y;
+        Fy = (1.0
+              + b1 * x + cy2 * x2 + cy3 * x2 * x + (b4 / 24.0) * x2 * x2
+              + cy5 * y2
+              + cy6 * x * y2
+              + cy7 * x2 * y2
+              + cy8 * y2 * y2);
+        Fx = (b1 * y + b2 * x * y + cx3 * x2 * y + (b4 / 6.0) * x2 * x * y
+              + cx5 * y2 * y
+              + cx6 * x * y2 * y);
+    }
+
     State body_sector(const State& st, IsrRng* rng) const {
         double x = st.x, px = st.px, y = st.y, py = st.py, t = st.t, d = st.delta;
-        const double b4 = 0.0;                     // rho0/h/b1..b3/s_slice — ПРЕКЭШ (Element::make), не пересчёт
+                                                   // rho0/h/b1..b3/s_slice/cy*/cx* — ПРЕКЭШ (precache), не пересчёт
         int N = nsl; double s = s_slice;
         const double fs = 1.0 + fse;               // FSE: поле (и краевые линзы — ∝ 1/ρ поля) ×(1+fse), геометрия та же
         if (fse != 0.0) {
@@ -645,12 +754,34 @@ private:
         double dist = 0.0;
         const int J = (int)ys.d.size();
         const double ds_isr = Leff / (N * std::max(1, J - 1));       // длина под-шага ISR (nSubsteps−1, как elegant)
+        // ШУМ ISR НА КИК ВПЕРЁД (2026-12-05): гауссово число следующего кика тянется в начале текущего шага — генератор от
+        // состояния частицы не зависит, и процессор считает его параллельно длинной цепочке sqrt/делений дрейфа и кика
+        // (раньше цепочка ждала генератор в конце каждого кика). Порядок и число выборок прежние: K = N·(киков на срез),
+        // i-й кик берёт i-ю ⇒ бит-в-бит. Лишние выборки бывают только у частицы, потерянной внутри тела, — её поток
+        // дальше не используется.
+        const bool isr_on = isr_coef != 0.0 && rng;
+        long isr_left = 0; double z_next = 0.0;
+        if (isr_on) {
+            int nk = 0; while (nk < J && ys.k[nk] != 0.0) ++nk;          // киков на срез (до первого нулевого)
+            isr_left = (long)N * nk;
+            if (isr_left > 0) z_next = (*rng)();
+        }
+        // f = √((1+DP)² − QY²) дрейфа зависит только от DP и QY, а их меняет лишь кик: у двух дрейфов подряд (стык срезов
+        // — последний дрейф среза и первый следующего) f тот же — берём посчитанный (2026-12-05; то же значение ⇒ бит-в-бит).
+        double f_last = 0.0; bool f_ok = false;
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j < J; ++j) {
+                double z = 0.0;                                       // шум этого кика (если он есть)
+                if (isr_on && ys.k[j] != 0.0) { z = z_next; if (--isr_left > 0) z_next = (*rng)(); }
                 // -- точный секторный ДРЕЙФ (по кругу); asin/sin/cos → sqrt + сложение углов (прекэш sinA/cosA[j])
-                double f = (1.0 + DP) * (1.0 + DP) - QY * QY;
-                if (f <= 0.0) throw ParticleLost("sector: p_perp>p (drift)");
-                f = std::sqrt(f);
+                double f;
+                if (f_ok) f = f_last;
+                else {
+                    f = (1.0 + DP) * (1.0 + DP) - QY * QY;
+                    if (f <= 0.0) throw ParticleLost("sector: p_perp>p (drift)");
+                    f = std::sqrt(f);
+                    f_last = f; f_ok = true;
+                }
                 double sin_phi = QX / f;                              // φ=asin(QX/f)∈[−π/2,π/2]
                 if (std::fabs(sin_phi) > 1.0) throw ParticleLost("sector: |QX/f|>1 (drift)");
                 double cos_phi = std::sqrt(1.0 - sin_phi * sin_phi);  // =cos(asin(QX/f))
@@ -664,8 +795,9 @@ private:
                 double fr = cos_phi / cosi;
                 X = rho0 * (fr - 1.0) + fr * X;
                 if (ys.k[j] == 0.0) break;
+                f_ok = false;                              // кик меняет QY (и DP при излучении)
                 double ds = s * ys.k[j];           // -- КИК поля с фактором кривизны (1+X/ρ) --
-                double Fx, Fy; csbend_fields(X, Y, b1, b2, b3, b4, h, Fx, Fy);
+                double Fx, Fy; sectorFields(X, Y, Fx, Fy);
                 if (ks != 0.0) { Fy += rho0 * ks * Y; Fx -= rho0 * ks * X; }   // скью-квадруполь (= кик-тело)
                 if (mp_on) {                                  // полином MAD-X (без поправок кривизны, как pyAT)
                     double re, im; mpoly(X, Y, re, im);
@@ -684,9 +816,9 @@ private:
                     double delta_factor = (1.0 + DP) * (1.0 + DP);
                     QX /= (1.0 + DP); QY /= (1.0 + DP);           // канонич. → наклон
                     if (rad_coef != 0.0) DP -= rad_coef * delta_factor * F2 * ds * ds_factor;
-                    if (isr_coef != 0.0 && rng)                   // квантовый скачок энергии (гауссов шум)
+                    if (isr_on)                                   // квантовый скачок энергии (гауссов шум z — выше)
                         DP -= isr_coef * delta_factor * pow_0p75(F2)
-                              * std::sqrt(ds_isr * ds_factor) * (*rng)();
+                              * std::sqrt(ds_isr * ds_factor) * z;
                     QX *= (1.0 + DP); QY *= (1.0 + DP);           // наклон → канонич. при новой энергии
                 }
             }

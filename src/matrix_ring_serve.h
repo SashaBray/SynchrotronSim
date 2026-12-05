@@ -94,8 +94,9 @@
 // серии без ISR, 2 — заданная клиентом). Поворот (cos, sin) строки — координаты в опорной рамке (проектный крен:
 // x' = c·x − s·y, y' = s·x + c·y) до вычитания. TbT — на каждом обороте у строк nt: N, Σdx, Σdy. Свёртка: частицы
 // разбиты на блоки по номеру (число блоков — от n и числа строк, не от потоков), у блока свои суммы, частицы блока
-// — по порядку, блоки сводятся по порядку ⇒ бит в бит при любом числе потоков. Обороты — внешний цикл, частицы
-// — параллельно (у каждой своё состояние, генератор ISR и часы — как LOSS: финал ≡ LOSS бит в бит).
+// — по порядку, блоки сводятся по порядку ⇒ бит в бит при любом числе потоков. Обороты между правками расписания —
+// один параллельный сегмент: блок проходит их подряд без барьера на каждом обороте, TbT блока — в буфер оборота, свод
+// по блокам после сегмента (у каждой частицы своё состояние, генератор ISR и часы — как LOSS: финал ≡ LOSS бит в бит).
 // РАСПИСАНИЕ (строки «имя j id len» + значения): на обороте k серии строка даёт значение min(k, len−1) (короче
 // серии — последнее держится). DK/DKV/DSK/DK2/DK3 j — ПРИРАЩЕНИЯ к значению на начало серии (как команды),
 // KICK/VKICK j — угол (задать), RF_VOLT/RF_PHASE — общие V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои V/φ
@@ -1023,6 +1024,14 @@ struct RingModel {
             }
             return false;
         }
+        // Меняет ли apply(k) что-нибудь — ровно те же условия, что в apply (иначе apply(k) пуст). Границы сегментов
+        // серии без барьеров (trackAccum).
+        bool anyChange(long k) const {
+            for (const auto& t : el) if (changed(t.rows, k)) return true;
+            if (!rf.empty() && changed(rf, k)) return true;
+            for (const auto& t : cav) if (changed(t.rows, k)) return true;
+            return false;
+        }
         void apply(long k) {
             applied = true;
             for (auto& t : el) {
@@ -1167,31 +1176,53 @@ struct RingModel {
                 turnR(c, nullptr, clockOn() ? &Tc : nullptr, nullptr, &rr);
             }
         }
-        for (int k = 0; k < turns; ++k) {
-            if (k > 0 && !S.empty()) run.apply(k);
-            long ph = (turn0 + k) % every; if (ph < 0) ph += every;
-            const bool on = (ph == 0) && nr > 0;
+        // СЕГМЕНТЫ БЕЗ БАРЬЕРОВ (2026-12-05): обороты, между которыми расписание кольцо не меняет (apply(k) пуст —
+        // SchedRun::anyChange), идут одним параллельным участком — блок частиц проходит все обороты сегмента подряд, без
+        // ожидания остальных блоков в конце каждого оборота (раньше — барьер на каждом обороте: простой потоков на
+        // самом медленном блоке и перенос сумм блока между ядрами). Порядок сложений тот же: у блока — обороты по
+        // порядку, внутри — частицы по порядку; TbT блока пишется в свой буфер оборота и сводится по блокам по порядку
+        // после сегмента; правка кольца — в начале сегмента, когда все блоки на одном обороте ⇒ бит в бит. Буфер TbT
+        // сегмента ≤ 2²¹ чисел (16 МБ) — длиннее сегмент режется. Место потери — в локальной копии Loss частицы (раньше
+        // L[p] писался на каждом элементе прямо в общий вектор — соседние частицы делили строку кэша).
+        const size_t TSEG = nt > 0 ? std::max<size_t>(1, ((size_t)1 << 21) / (NB * TW)) : (size_t)std::max(turns, 1);
+        if (nt > 0) tb.assign(std::min<size_t>(TSEG, (size_t)std::max(turns, 1)) * NB * TW, 0.0);
+        for (int k0 = 0; k0 < turns;) {
+            if (k0 > 0 && !S.empty()) run.apply(k0);
+            int k1 = k0 + 1;
+            while (k1 < turns && (size_t)(k1 - k0) < TSEG && (S.empty() || !run.anyChange(k1))) ++k1;
             #pragma omp parallel for schedule(dynamic) num_threads(nthreads())
             for (long b = 0; b < (long)NB; ++b) {
-                AccRec rec{ ai.data(), ti.data(), o.ref.data(), rp, &acc[(size_t)b * BW], &tb[(size_t)b * TW], W, on };
-                for (size_t p = lo[b]; p < lo[b + 1]; ++p) {
-                    if (!alive[p]) continue;
-                    IsrRng* r = cfg.isr ? &rng[p] : nullptr;
-                    double* Tp = clockOn() ? &T[p] : nullptr;
-                    State& s = st[p];
-                    if (!turnR(s, r, Tp, &L[p], &rec)) { alive[p] = 0; lost_at[p] = k; continue; }
-                    if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) {
-                        L[p].elem = (long)mags.size(); L[p].where = 4; L[p].x = s.x; L[p].y = s.y;
-                        alive[p] = 0; lost_at[p] = k;
+                for (int k = k0; k < k1; ++k) {
+                    long ph = (turn0 + k) % every; if (ph < 0) ph += every;
+                    const bool on = (ph == 0) && nr > 0;
+                    double* tbk = nt > 0 ? &tb[((size_t)(k - k0) * NB + (size_t)b) * TW] : nullptr;
+                    AccRec rec{ ai.data(), ti.data(), o.ref.data(), rp, &acc[(size_t)b * BW], tbk, W, on };
+                    for (size_t p = lo[b]; p < lo[b + 1]; ++p) {
+                        if (!alive[p]) continue;
+                        IsrRng* r = cfg.isr ? &rng[p] : nullptr;
+                        double* Tp = clockOn() ? &T[p] : nullptr;
+                        State& s = st[p];
+                        Loss Lp = L[p];
+                        const bool ok = turnR(s, r, Tp, &Lp, &rec);
+                        L[p] = Lp;
+                        if (!ok) { alive[p] = 0; lost_at[p] = k; continue; }
+                        if (limit > 0 && (std::fabs(s.x) > limit || std::fabs(s.y) > limit)) {
+                            L[p].elem = (long)mags.size(); L[p].where = 4; L[p].x = s.x; L[p].y = s.y;
+                            alive[p] = 0; lost_at[p] = k;
+                        }
                     }
                 }
             }
-            if (nt > 0) {                                        // TbT оборота: блоки по порядку
-                double* to = &o.tbt[(size_t)k * nt * 3];
+            if (nt > 0) {                                        // TbT оборотов сегмента: блоки по порядку
+                const long m3 = (long)(k1 - k0) * (long)(nt * 3);
                 #pragma omp parallel for schedule(static) num_threads(nthreads())
-                for (long i = 0; i < (long)(nt * 3); ++i)
-                    for (size_t b = 0; b < NB; ++b) { double& q = tb[b * TW + (size_t)i]; to[i] += q; q = 0.0; }
+                for (long q = 0; q < m3; ++q) {
+                    const size_t kk = (size_t)q / (nt * 3), i = (size_t)q % (nt * 3);
+                    double* to = &o.tbt[(size_t)(k0 + (int)kk) * nt * 3];
+                    for (size_t b = 0; b < NB; ++b) { double& x = tb[(kk * NB + b) * TW + i]; to[i] += x; x = 0.0; }
+                }
             }
+            k0 = k1;
         }
         run.finish();
         #pragma omp parallel for schedule(static) num_threads(nthreads())
