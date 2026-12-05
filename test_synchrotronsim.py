@@ -11117,7 +11117,7 @@ class TestRecordingForms(unittest.TestCase):
 
     def _fill(self, r):
         rng = np.random.default_rng(1)
-        for k in range(150):                                         # > CHUNK — несколько кусков на диске
+        for k in range(150):                                         # > CHUNK — несколько частей на диске
             r.put("rms", 1e-6 * k, step=k, t=1e-3 * k, turn=10 * k)
             r.put("bpm", np.arange(4) * k, step=k, labels=["B1", "B2", "B3", "B4"], unit="м")
             if k % 10 == 0:
@@ -17870,7 +17870,7 @@ class TestStaDrives(_StaReset):
             v, s = both.advance(both.rest([0.0]), [1.0], n, dt)
             tt = n * dt
             self.assertAlmostEqual(s.out[0], 0.05 * (tt - 0.01 * (1 - math.exp(-tt / 0.01))), delta=1e-13)
-        # куски — бит в бит как один интервал
+        # серии — бит в бит как один интервал
         P = lt.DriveBank(["a", "b", "c"], slew=[0.05, 1.0, math.inf], lag_tau=[0.01, 2e-4, 0.0], res=[0.0, 1e-5, 0.0])
         st = P.rest([0.0, 0.0, 0.0])
         v_all, s_all = P.advance(st, [1.0, 2e-3, -1.0], 1000, T0)
@@ -18108,7 +18108,7 @@ class TestStbAccumSums(_StbBase):
         np.testing.assert_allclose(acc["cov_xy"], cxy, rtol=1e-8, atol=1e-20)
 
     def test_no_live_particles_and_zero_turns(self):
-        """Нет живых на строке — N = 0, среднее NaN; кусок 0 оборотов — финал = вход, сумм нет."""
+        """Нет живых на строке — N = 0, среднее NaN; серия 0 оборотов — финал = вход, сумм нет."""
         r = self.ring(_stb_fac(cav=False), radiation="off")
         S = _stb_beam(4)
         z = r.track_accum(S, 0, rows="all")
@@ -18159,7 +18159,7 @@ class TestStbAccumBitwise(_StbBase):
         self.assertEqual(s.rf, e.rf)
         self.assertEqual(e.rf["phase_deg"], 164.0)
         self.assertTrue(_stb_bits(s.track_tbt(S[:3], 2), e.track_tbt(S[:3], 2)))
-        # аналитика видит то же кольцо (описание ядра после куска)
+        # аналитика видит то же кольцо (описание ядра после серии)
         self.assertTrue(_stb_bits(s.describe()["k1"], e.describe()["k1"]))
 
 
@@ -18176,8 +18176,8 @@ class TestStbSchedule(_StbBase):
             self.assertEqual(r._transient, [])
 
     def test_schedule_equals_per_turn_commands(self):
-        """Расписание ≡ командам перед каждым оборотом (куски по 1 обороту): приращения DK/DK2 к значению на начало
-        куска, угол KICK/VKICK, V ВЧ, свои V/φ резонатора — бит в бит, и состояние кольца после куска то же."""
+        """Расписание ≡ командам перед каждым оборотом (серии по 1 обороту): приращения DK/DK2 к значению на начало
+        серии, угол KICK/VKICK, V ВЧ, свои V/φ резонатора — бит в бит, и состояние кольца после серии то же."""
         f = _stb_fac()
         S = _stb_beam(20)
         n_t = 6
@@ -18193,7 +18193,7 @@ class TestStbSchedule(_StbBase):
         cur = S
         tb = []
         for k in range(n_t):
-            b.restore_state(st)                                        # исходное состояние на начало куска
+            b.restore_state(st)                                        # исходное состояние на начало серии
             b.push_perturb([("DK", q[1], at(dk, k))] if at(dk, k) else [])
             b.push_perturb([(c, j, at(v, k)) for c, j, v in (("DK2", sx[0], dk2), ("DK", sx[0], [1e-3])) if at(v, k)])
             b.push_perturb([("KICK", q[1], at(th, k)), ("VKICK", q[5], at(vk, k))])
@@ -18208,14 +18208,14 @@ class TestStbSchedule(_StbBase):
         ca = {c["id"]: c for c in a.cavities()}["RFA"]
         self.assertEqual((ca["volt_mv"], ca["phase_deg"], ca["own"]), (2.5, 150.0, True))
         P = _stb_beam(5, seed=7)
-        self.assertTrue(_stb_bits(a.track(P, 2), b.track(P, 2)))      # кольца после куска — одинаковы
+        self.assertTrue(_stb_bits(a.track(P, 2), b.track(P, 2)))      # кольца после серии — одинаковы
         # описание CppRing (транзитные, ВЧ, резонаторы) верно: откат к своему снимку — то же кольцо
         before = a.track(P, 2)
         a.restore_state(a.save_state())
         self.assertTrue(_stb_bits(a.track(P, 2), before))
 
     def test_step_equals_command_between_chunks(self):
-        """Ступенька в таблице ≡ команде между двумя кусками бит в бит (финал, TbT; суммы — до округления), кольцо
+        """Ступенька в таблице ≡ команде между двумя сериями бит в бит (финал, TbT; суммы — до округления), кольцо
         после — то же."""
         f = _stb_fac()
         S = _stb_beam(40)
@@ -18383,7 +18383,7 @@ class _StcBase(unittest.TestCase):
 # ============================================================================================ доска
 class TestStcBoard(_StcBase):
     def test_addresses_design_and_validation(self):
-        """Адреса параметров по видам, проект из решётки, ВЧ — после первого куска; ошибки адресов и аргументов."""
+        """Адреса параметров по видам, проект из решётки, ВЧ — после первой серии; ошибки адресов и аргументов."""
         f = _stc_fac(und=True)
         b = lt.Board(f)
         P = b.parameters()
@@ -18443,11 +18443,11 @@ class TestStcBoard(_StcBase):
         self.assertEqual(b.sources(a), {"request": {}, "disturb": {}, "waveform": {}})
 
 
-# ============================================================================================ куски и пучок
+# ============================================================================================ серии и пучок
 class TestStcChunks(_StcBase):
     def test_chunks_equal_single_chunk_bitwise(self):
-        """Кусками ≡ одним куском бит в бит (СИ mean + ВЧ; потери в камерах): финал, летопись потерь, время; нужды
-        доски (строки накопления) на трек не влияют; постоянная уставка до первого куска — тоже."""
+        """Сериями ≡ одной серией бит в бит (СИ mean + ВЧ; потери в камерах): финал, летопись потерь, время; нужды
+        доски (строки накопления) на трек не влияют; постоянная уставка до первой серии — тоже."""
         f = _stc_fac(aperture=True)
         S = _stc_beam(60, sx=1.6e-3, sy=1e-3, sd=1e-3)
         for pre in (False, True):
@@ -18504,7 +18504,7 @@ class TestStcChunks(_StcBase):
             self.sim(_stc_fac(cav=True), **_STC_OFF).run(lt.Board(_stc_fac(und=True)), st2.particles, 1)
 
     def test_quantum_seed_reproduces(self):
-        """Квантовое излучение: свежий симулятор, то же зерно и те же куски — бит в бит; другое зерно — иначе."""
+        """Квантовое излучение: свежий симулятор, то же зерно и те же серии — бит в бит; другое зерно — иначе."""
         f = _stc_fac()
         S = _stc_beam(30, sd=5e-4)
         out = []
@@ -18523,7 +18523,7 @@ class TestStcChunks(_StcBase):
 # ============================================================================================ приводы, источники
 class TestStcDrives(_StcBase):
     def test_setpoint_through_drive_follows_drivebank(self):
-        """Уставка корректора через привод: фактическое поле по оборотам ≡ DriveBank (кусками ≡ подряд), ядро ≡
+        """Уставка корректора через привод: фактическое поле по оборотам ≡ DriveBank (сериями ≡ подряд), ядро ≡
         расписанию KICK бит в бит; переходный процесс орбиты: центр на датчике растёт к замкнутой орбите с углом."""
         import ring_analysis as ra
         drv = lt.Drives({"kicker": {"slew": 1.0, "lag_tau": 5e-6}})
@@ -18566,7 +18566,7 @@ class TestStcDrives(_StcBase):
         S = _stc_beam(8)
         a, q = "SP02.CH.hkick", "SP03.QF.k1"
         b = lt.Board(f)
-        b.request(a, 1e-4)                                              # медленный привод: за кусок почти 0
+        b.request(a, 1e-4)                                              # медленный привод: за серию почти 0
         b.disturb(a, 1e-5, "vib1")
         b.disturb(a, -2.5e-6, "vib2")
         b.request(q, 1.21)
@@ -18585,8 +18585,8 @@ class TestStcDrives(_StcBase):
         self.assertTrue(_stc_bits(ref["final"], st.particles))
 
     def test_waveforms_noise_and_program_actors(self):
-        """Форма на кусок (массив — короче держится последнее, длиннее — ошибка; функция по модельному времени);
-        NoiseActor ≡ расписанию синусоиды бит в бит и снимается после куска; ProgramActor — уставки по обороту."""
+        """Форма на серию (массив — короче держится последнее, длиннее — ошибка; функция по модельному времени);
+        NoiseActor ≡ расписанию синусоиды бит в бит и снимается после серии; ProgramActor — уставки по обороту."""
         f = _stc_fac(cav=False)
         sim = self.sim(f, **_STC_OFF)
         S = _stc_beam(6)
@@ -18628,7 +18628,7 @@ class TestStcDrives(_StcBase):
         self.assertEqual(seen, [(1.21, 1.2), (1.21, 1.2), (1.22, 1.2), (1.22, 1.19)])
 
     def test_step_params_dx_gap_rf(self):
-        """Ступенькой на кусок: dx доски поверх неточности ≡ неточности-сумме бит в бит; зазор ≡ set_undulator_gaps;
+        """Ступенькой на серию: dx доски поверх неточности ≡ неточности-сумме бит в бит; зазор ≡ set_undulator_gaps;
         ВЧ: rf.volt и свой резонатор ≡ расписанию ядра."""
         e0 = lt.Errors({"SP03.QF": {"dx": 2.0 ** -17, "exact": True}})
         e1 = lt.Errors({"SP03.QF": {"dx": 2.0 ** -16, "exact": True}})
@@ -18706,7 +18706,7 @@ class TestStcResults(_StcBase):
         got = lt.bpm_reading(c0, pose)
         self.assertLess(abs(rd[1]["x"][i] - got[0]), 1e-9)              # среднее ≡ показанию по среднему (2-й порядок)
         self.assertLess(abs(rd[1]["y"][i] - got[2]), 1e-9)
-        z = []                                                         # одна частица, кусок в 1 оборот: точно
+        z = []                                                         # одна частица, серия в 1 оборот: точно
         for f in (f0, f1):
             b = lt.Board(f).compute("bpm")
             st, b = self.sim(f, **_STC_OFF).run(b, np.zeros((1, 6)), 1)
@@ -18720,7 +18720,7 @@ class TestStcResults(_StcBase):
         np.testing.assert_array_equal(rd[1]["sum"], np.full(len(rd[1]["sum"]), 20.0))
 
     def test_board_memory_bounded(self):
-        """Память доски не растёт за 100 кусков (уставки, формы, все результаты, TbT)."""
+        """Память доски не растёт за 100 серий (уставки, формы, все результаты, TbT)."""
         f = _stc_fac(cav=False, drives=lt.Drives({"quad": {"slew": 0.5, "lag_tau": 1e-6}}))
         sim = self.sim(f, **_STC_OFF)
         b = lt.Board(f).compute("bpm", "averages", "losses", "beam", "tbt:SP01.BPM.1")
@@ -18805,14 +18805,14 @@ class TestStcRecorder(_StcBase):
         return b, vals
 
     def test_stream_every_keep_on_change_read(self):
-        """Поток на диск кусками (чтение до закрытия видит записанные куски), every, keep (память), on_change,
+        """Поток на диск частями (чтение до закрытия видит записанные части), every, keep (память), on_change,
         чтение рядов и паспорт."""
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "run")
             rec = lt.Recorder(["bpm", "time", "field:SP02.QF.k1", "beam", "averages", "losses", "param:SP02.QF.k1",
                                "source:SP02.QF.k1"], path=p, every=2, keep=3, chunk=2, flush_s=1e9)
             b, vals = self._run_chunks(rec, 9)
-            R0 = lt.Recorder.read(p)                                   # прогон ещё пишется: куски уже на диске
+            R0 = lt.Recorder.read(p)                                   # прогон ещё пишется: части уже на диске
             self.assertEqual(R0.manifest["status"], "in_progress")
             self.assertEqual(R0.channel("time.turn")["value"].tolist(), [3.0, 9.0, 15.0, 21.0])
             self.assertEqual(rec.buffer("time.turn")["step"].tolist(), [5, 7, 9])   # keep=3: последние три
@@ -18872,7 +18872,7 @@ class TestStcRecorder(_StcBase):
             self.assertEqual(B.channel("time.turn")["step"].tolist(), [1, 4])
 
     def test_interruption_keeps_written(self):
-        """Прерывание: исключение (Ctrl+C) — всё записанное на диске, статус stopped; жёсткое убийство — целые куски
+        """Прерывание: исключение (Ctrl+C) — всё записанное на диске, статус stopped; жёсткое убийство — целые части
         на диске, прогон читается."""
         for mode, want, status in (("interrupt", [1, 2, 3, 4, 5], "stopped"), ("kill", [1, 2, 3, 4], "in_progress")):
             with tempfile.TemporaryDirectory() as d:

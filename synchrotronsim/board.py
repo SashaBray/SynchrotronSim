@@ -6,16 +6,16 @@
     board.request("SP05.QF1A.k1", 2.40, source="operator")      # уставка → привод доведёт оборот за оборотом
     board.request("SP05.QF1A.k1", delta=1e-3, source="orbit_fb")   # второй источник — свой слот, складываются
     board.disturb("SP05.QF1A.dx", 5e-6, source="vibration")     # возмущение — мимо привода, сразу
-    board.disturb_waveform("SP05.SH1A.hkick", values, source="mains50")   # форма на следующий кусок
-    board.compute("bpm", "averages", "losses", "beam", "tbt:SP05.BPM.1")  # что считать в куске
-    beam, board = sim.run(board, beam, turns=1000)              # симулятор: кусок → результаты на доску
+    board.disturb_waveform("SP05.SH1A.hkick", values, source="mains50")   # форма на следующую серию
+    board.compute("bpm", "averages", "losses", "beam", "tbt:SP05.BPM.1")  # что считать в серии
+    beam, board = sim.run(board, beam, turns=1000)              # симулятор: серия → результаты на доску
     board.bpm["x"], board.averages["sx"], board.losses["lost"], board.beam_end["std"]
     board.value("SP05.QF1A.k1"), board.setpoint("SP05.QF1A.k1"), board.sources("SP05.QF1A.k1")
     board.screen_map("SCR_U05")                                 # тепловая карта экрана по запросу
     other = board.copy()                                        # ветвление — явная копия
 
 ВРЕМЯ: turn — номер оборота (с начала опыта), t = turn·T0, T0 = C/(β0·c) — период оборота опорной частицы
-установки (C — периметр собранной решётки). chunk — сколько кусков посчитано.
+установки (C — периметр собранной решётки). chunk — сколько серий посчитано.
 
 ПАРАМЕТРЫ (адреса). Элемент — «<адрес элемента>.<параметр>» (адреса Lattice.addresses собранной решётки установки:
 SP05.QF1A, SP05.BPM.3, QF1A[12]):
@@ -28,30 +28,30 @@ SP05.QF1A, SP05.BPM.3, QF1A[12]):
 (первая уставка делает резонатор-долю «своим»: общий rf.* его больше не двигает). Ондулятор: undulator.<имя>.gap (мм).
 Проектное значение (design) — из решётки (k1, k2, k3, hkick, vkick), манифеста ондуляторов (зазор; не задан —
 опорный зазор типа), нули у положений и fse; у ВЧ — из кольца модели (синхронная фаза зависит от модели расчёта:
-доска узнаёт их при первом куске симулятора, до него design ВЧ — None).
+доска узнаёт их при первой серии симулятора, до неё design ВЧ — None).
 
 КАК МЕНЯЮТСЯ (п. 3 архитектуры):
   уставки по источникам — request(адрес, value | delta, source): слот источника хранит его ВКЛАД относительно
       проекта (value=V — «один этот источник дал бы V», вклад V − design; delta=d — прибавить d к вкладу);
       уставка = design + Σ вкладов источников; она идёт через ПРИВОД установки (Facility.drives, DriveBank:
       скорость, запаздывание, пределы, квант ЦАП — состояние приводов хранит доска); параметр без привода —
-      мгновенно (с первого оборота следующего куска);
+      мгновенно (с первого оборота следующей серии);
   возмущения по источникам — disturb(адрес, value, source): постоянная добавка мимо привода (действует, пока не
-      снята: release); disturb_waveform(адрес, values, source) — форма на СЛЕДУЮЩИЙ кусок: массив по оборотам куска
-      (короче куска — дальше держится последнее значение) или функция f(t) → массив (t — модельное время оборотов
-      куска, с; так объект шума не зависит от длины куска); после куска форма снимается;
+      снята: release); disturb_waveform(адрес, values, source) — форма на СЛЕДУЮЩУЮ серию: массив по оборотам серии
+      (короче серии — дальше держится последнее значение) или функция f(t) → массив (t — модельное время оборотов
+      серии, с; так объект шума не зависит от длины серии); после серии форма снимается;
   фактическое значение на обороте = отклик привода(уставка) + Σ возмущений + Σ форм.
-Каналы ядра по оборотам (поле меняется ВНУТРИ куска): k1, k2, k3, hkick, vkick, rf.*. СТУПЕНЬКОЙ НА КУСОК
-(значение на первом обороте куска — на весь кусок; короткие куски — точнее): положения dx…droll, fse изгибов, зазоры
+Каналы ядра по оборотам (поле меняется ВНУТРИ серии): k1, k2, k3, hkick, vkick, rf.*. СТУПЕНЬКОЙ НА СЕРИЮ
+(значение на первом обороте серии — на всю серию; короткие серии — точнее): положения dx…droll, fse изгибов, зазоры
 ондуляторов — у ядра для них нет расписания (вторая очередь архитектуры, п. 4).
 
-РЕЗУЛЬТАТЫ — только последнего куска и только выбранные (compute ∪ нужды подключённых ящиков): bpm (показания
-датчиков: центр пучка за кусок в СОБСТВЕННОЙ рамке датчика — строка ядра у сдвинутого датчика уже в его рамке; sum —
+РЕЗУЛЬТАТЫ — только последней серии и только выбранные (compute ∪ нужды подключённых ящиков): bpm (показания
+датчиков: центр пучка за серию в СОБСТВЕННОЙ рамке датчика — строка ядра у сдвинутого датчика уже в его рамке; sum —
 сколько частиц в среднем за оборот прошло датчик, «сумма сигнала»), averages (средние x, y, σx, σy, cov_xy на выходе
-каждого элемента и в плоскости старта, по живым частицам и оборотам куска), losses (alive — частиц на строке в
-среднем за оборот, lost — потери куска по элементам), beam (сводка пучка в начале и в конце куска), tbt:<адреса>
+каждого элемента и в плоскости старта, по живым частицам и оборотам серии), losses (alive — частиц на строке в
+среднем за оборот, lost — потери серии по элементам), beam (сводка пучка в начале и в конце серии), tbt:<адреса>
 (центры по оборотам выбранных строк). Экран — screen_map(имя) по запросу (по состоянию установки на доске).
-Истории доска не хранит: следующий кусок перезаписывает результаты, формы снимаются — память не растёт."""
+Истории доска не хранит: следующая серия перезаписывает результаты, формы снимаются — память не растёт."""
 from __future__ import annotations
 
 import fnmatch
@@ -65,8 +65,8 @@ POSE = ("dx", "dy", "dz", "dyaw", "dpitch", "droll")
 # параметры элемента по виду ядра (у прочих видов — только положение)
 ELEMENT_PARAMS = {"quad": ("k1",) + POSE, "dq": ("k1", "fse") + POSE, "dipole": ("fse",) + POSE,
                   "sext": ("k2",) + POSE, "oct": ("k3",) + POSE, "kicker": ("hkick", "vkick") + POSE}
-# канал ядра и способ: add — приращение к значению на начало куска по оборотам (DK…), kick — угол сверх проекта по
-# оборотам (KICK/VKICK), step — ступенькой на кусок транзитной командой (DX…, FSE: значение = неточность + доска)
+# канал ядра и способ: add — приращение к значению на начало серии по оборотам (DK…), kick — угол сверх проекта по
+# оборотам (KICK/VKICK), step — ступенькой на серию транзитной командой (DX…, FSE: значение = неточность + доска)
 CHANNEL = {"k1": ("DK", "add"), "k2": ("DK2", "add"), "k3": ("DK3", "add"), "hkick": ("KICK", "kick"),
            "vkick": ("VKICK", "kick"), "fse": ("FSE", "step"), "dx": ("DX", "step"), "dy": ("DY", "step"),
            "dz": ("DZ", "step"), "dyaw": ("DYAW", "step"), "dpitch": ("DPITCH", "step"), "droll": ("DROLL", "step")}
@@ -79,7 +79,7 @@ SOURCE_KINDS = ("request", "disturb", "waveform")
 # ================================================================================================ справочник
 class Param:
     """Параметр доски: адрес, имя (k1, dx, volt, gap…), способ (add | kick | step | rf | cav | gap), команда ядра,
-    цель (номер элемента ядра j, имя резонатора или ондулятора), проектное значение (None — ВЧ до первого куска),
+    цель (номер элемента ядра j, имя резонатора или ондулятора), проектное значение (None — ВЧ до первой серии),
     единицы, вид элемента."""
     __slots__ = ("addr", "name", "mode", "cmd", "target", "design", "unit", "kind")
 
@@ -237,15 +237,15 @@ class Board:
         self.chunk = 0
         self._req: Dict[str, Dict[str, tuple]] = {}        # адрес → {источник: ("abs"|"rel", число)}
         self._dist: Dict[str, Dict[str, float]] = {}       # адрес → {источник: добавка}
-        self._wave: Dict[str, Dict[str, object]] = {}      # адрес → {источник: массив | f(t)} — на следующий кусок
+        self._wave: Dict[str, Dict[str, object]] = {}      # адрес → {источник: массив | f(t)} — на следующую серию
         self._drv: Dict[str, tuple] = {}                   # адрес → (опорное r, поле y) привода
-        self._act: Dict[str, float] = {}                   # адрес → фактическое на последнем обороте куска
-        self._rf_design: Dict[str, float] = {}             # проект ВЧ — от кольца модели (первый кусок)
+        self._act: Dict[str, float] = {}                   # адрес → фактическое на последнем обороте серии
+        self._rf_design: Dict[str, float] = {}             # проект ВЧ — от кольца модели (первая серия)
         self._compute: set = set()
         self._attached: Dict[str, frozenset] = {}          # нужды подключённых ящиков
         self.every = 1
-        self.last: dict = {}                               # результаты последнего куска
-        self.context: dict = {}                            # модель, пучок, бэкенд последнего куска (паспорт ящика)
+        self.last: dict = {}                               # результаты последней серии
+        self.context: dict = {}                            # модель, пучок, бэкенд последней серии (паспорт ящика)
 
     # ---- установка и время
     @property
@@ -282,7 +282,7 @@ class Board:
         return b
 
     def __repr__(self):
-        return (f"Board({self._cat.name!r}: оборот {self.turn}, t = {self.t:.6g} с, кусков {self.chunk}; уставок "
+        return (f"Board({self._cat.name!r}: оборот {self.turn}, t = {self.t:.6g} с, серий {self.chunk}; уставок "
                 f"{len(self._req)}, возмущений {len(self._dist)}, приводов в движении "
                 f"{sum(1 for a, (r, y) in self._drv.items() if r != y)}; считать: {', '.join(sorted(self.needs)) or '—'})")
 
@@ -296,7 +296,7 @@ class Board:
         return self._cat.parameters(pattern)
 
     def design(self, addr: str) -> Optional[float]:
-        """Проектное значение (ВЧ — после первого куска симулятора; до него None)."""
+        """Проектное значение (ВЧ — после первой серии симулятора; до неё None)."""
         p = self._cat.param(addr)
         return p.design if p.design is not None else self._rf_design.get(p.addr)
 
@@ -319,14 +319,14 @@ class Board:
         return ab[0] + rest if rest else ab[0]
 
     def value(self, addr: str) -> Optional[float]:
-        """Фактическое значение на последнем обороте последнего куска (то, что видел пучок); до первого куска —
+        """Фактическое значение на последнем обороте последней серии (то, что видел пучок); до первой серии —
         проектное."""
         p = self._cat.param(addr)
         return self._act.get(p.addr, self.design(p.addr))
 
     def sources(self, addr: str) -> Dict[str, Dict[str, float]]:
         """Вклады источников: {"request": {источник: вклад относительно проекта}, "disturb": {источник: добавка},
-        "waveform": {источник: значение формы на последнем обороте последнего куска}}."""
+        "waveform": {источник: значение формы на последнем обороте последней серии}}."""
         p = self._cat.param(addr)
         D = self.design(p.addr)
         req = {}
@@ -362,15 +362,15 @@ class Board:
         return self
 
     def disturb(self, addr: str, value, source: str = "disturbance") -> "Board":
-        """Постоянное возмущение источника source — мимо привода, с первого оборота следующего куска (до release)."""
+        """Постоянное возмущение источника source — мимо привода, с первого оборота следующей серии (до release)."""
         p = self._cat.param(addr)
         self._dist.setdefault(p.addr, {})[str(source)] = _finite(value, f"{p.addr} возмущение")
         return self
 
     def disturb_waveform(self, addr: str, values, source: str = "waveform") -> "Board":
-        """Форма возмущения на СЛЕДУЮЩИЙ кусок: массив по оборотам (короче куска — держится последнее значение;
+        """Форма возмущения на СЛЕДУЮЩУЮ серию: массив по оборотам (короче серии — держится последнее значение;
         длиннее — ValueError при счёте) или функция f(t) → массив той же длины, что t (t — модельное время оборотов
-        куска, с). После куска снимается."""
+        серии, с). После серии снимается."""
         p = self._cat.param(addr)
         if callable(values):
             w = values
@@ -399,7 +399,7 @@ class Board:
 
     # ---- что считать
     def compute(self, *items: str, every: Optional[int] = None, replace: bool = False) -> "Board":
-        """Что считать в кусках (кроме нужд подключённых ящиков): "bpm", "averages", "losses", "beam",
+        """Что считать в сериях (кроме нужд подключённых ящиков): "bpm", "averages", "losses", "beam",
         "tbt:<адрес>[,<адрес>…]" (строки — адреса элементов или plane). every — копить каждый every-й оборот
         ((turn + k) mod every = 0). replace=True — заменить набор."""
         bad = [x for x in items if not (x in COMPUTE or (isinstance(x, str) and x.startswith("tbt:")))]
@@ -421,7 +421,7 @@ class Board:
 
     @property
     def needs(self) -> set:
-        """Что считать в следующем куске: compute ∪ нужды подключённых ящиков."""
+        """Что считать в следующей серии: compute ∪ нужды подключённых ящиков."""
         out = set(self._compute)
         for s in self._attached.values():
             out |= set(s)
@@ -437,7 +437,7 @@ class Board:
                     self._cat.row(a.strip())
         self._attached[str(token)] = items
 
-    # ---- результаты последнего куска
+    # ---- результаты последней серии
     @property
     def bpm(self) -> Optional[dict]:
         """Показания датчиков: {address, x, y (м, в рамке датчика), sum (частиц за оборот)} или None."""
@@ -450,18 +450,18 @@ class Board:
 
     @property
     def losses(self) -> Optional[dict]:
-        """Потери: {address, s, alive (частиц на строке за оборот), lost (потери куска по элементам ядра + плоскость),
+        """Потери: {address, s, alive (частиц на строке за оборот), lost (потери серии по элементам ядра + плоскость),
         n_lost} или None."""
         return self.last.get("losses")
 
     @property
     def beam_start(self) -> Optional[dict]:
-        """Сводка пучка в начале куска: {n, n_alive, mean (6), std (6)} или None."""
+        """Сводка пучка в начале серии: {n, n_alive, mean (6), std (6)} или None."""
         return self.last.get("beam_start")
 
     @property
     def beam_end(self) -> Optional[dict]:
-        """Сводка пучка в конце куска."""
+        """Сводка пучка в конце серии."""
         return self.last.get("beam_end")
 
     @property
@@ -491,16 +491,16 @@ class Board:
             raise ValueError(f"экран {name}: {fr.get('error') if isinstance(fr, dict) else 'нет кадра'}")
         return fr
 
-    # ---- план куска (симулятор) и запись результатов
+    # ---- план серии (симулятор) и запись результатов
     def _bind_rf(self, values: Dict[str, float]) -> None:
-        """Проект ВЧ от кольца модели (первый кусок): только то, чего ещё нет."""
+        """Проект ВЧ от кольца модели (первая серия): только то, чего ещё нет."""
         for a, v in values.items():
             self._rf_design.setdefault(a, float(v))
 
     def _plan(self, turns: int, extra=()):
-        """План куска: фактические значения параметров по оборотам. Возврат (plan, приводы после куска, последние
+        """План серии: фактические значения параметров по оборотам. Возврат (plan, приводы после серии, последние
         значения форм): plan — {адрес: (значение на первом обороте, массив (turns,) | None — постоянно)}. Доску не
-        меняет (запись — _commit после успешного куска)."""
+        меняет (запись — _commit после успешной серии)."""
         from .drives import DriveBank, DriveState
         cat = self._cat
         keys = sorted(set(self._req) | set(self._dist) | set(self._wave) | set(self._drv) | set(self._act)
@@ -567,7 +567,7 @@ class Board:
         else:
             arr = np.asarray(w, float)
             if arr.size > turns:
-                raise ValueError(f"доска: форма {a} [{src}] — {arr.size} значений на кусок {turns} оборотов")
+                raise ValueError(f"доска: форма {a} [{src}] — {arr.size} значений на серию {turns} оборотов")
             if arr.size < turns:
                 arr = np.concatenate([arr, np.full(turns - arr.size, arr[-1])])
         if not np.all(np.isfinite(arr)):
@@ -575,7 +575,7 @@ class Board:
         return arr
 
     def _commit(self, plan, drv_new, wave_last, turns: int, results: dict, context: dict) -> None:
-        """После успешного куска: фактические значения (последний оборот), приводы, время, результаты; формы сняты."""
+        """После успешной серии: фактические значения (последний оборот), приводы, время, результаты; формы сняты."""
         for a, (v0, arr) in plan.items():
             self._act[a] = float(arr[-1]) if arr is not None else v0
         self._drv.update(drv_new)

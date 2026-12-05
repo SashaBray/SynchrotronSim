@@ -293,7 +293,7 @@ struct Ring {
         { nb::gil_scoped_release nogil; std::lock_guard<std::mutex> g(mu); out = R.bpmMoments(st, turns, rows, turn0); }
         return to_numpy(std::move(out), { (size_t)turns, rows.size(), 28 });
     }
-    // Кусок с накоплением по строкам и расписанием (RingModel::trackAccum = команда ACCUM): (потери (n, 11), суммы
+    // Серия с накоплением по строкам и расписанием (RingModel::trackAccum = команда ACCUM): (потери (n, 11), суммы
     // (|rows|, W), опорная точка (n_mag+1, 2), TbT (turns, |tbt|, 3)). Расписание — плоско: имена, j, id, длины, значения.
     nb::tuple track_accum(const StatesIn& a, int turns, const std::vector<long>& rows, const std::vector<long>& tbt,
                           int what, long every, double limit, long turn0, int ref_mode, const Col& ref, const Col& rot,
@@ -575,7 +575,7 @@ NB_MODULE(_engine, m) {
         .def("track_accum", &Ring::track_accum, "states"_a, "turns"_a, "rows"_a, "tbt_rows"_a, "what"_a, "every"_a,
              "limit"_a, "turn0"_a, "ref_mode"_a, "ref"_a, "rot"_a, "sch_names"_a, "sch_j"_a, "sch_id"_a, "sch_len"_a,
              "sch_v"_a,
-             "кусок с накоплением сумм по строкам (живые·обороты) и расписанием параметров по оборотам (= команда ACCUM): "
+             "серия с накоплением сумм по строкам (живые·обороты) и расписанием параметров по оборотам (= команда ACCUM): "
              "(потери (n, 11), суммы (|rows|, W), опорная точка (n_mag+1, 2), TbT (turns, |tbt|, 3))")
         .def("track_bpm", &Ring::bpm_tbt, "states"_a, "turns"_a, "rows"_a, "turn0"_a = 0,
              "Пооборотные состояния в строках rows (возрастают; как строки track_elements): (n, turns, |rows|, 6), NaN после потери")

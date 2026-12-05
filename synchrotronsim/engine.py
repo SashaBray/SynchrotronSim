@@ -20,7 +20,7 @@
     track_tbt(states, n_turns, limit, turn0) → (n, n_turns+1, 6)
     track_elements(states, turn0)     → (n, n_mag+1, 6): строка j — выход магнита j, строка n_mag — плоскость
     track_bpm(states, n_turns, rows, turn0) → (n, n_turns, |rows|, 6): пооборотные состояния в строках (BPM)
-    track_accum(states, n_turns, rows, what, every, limit, turn0, ref, tbt_rows, schedule) → dict: кусок с накоплением
+    track_accum(states, n_turns, rows, what, every, limit, turn0, ref, tbt_rows, schedule) → dict: серия с накоплением
                                       средних (± σ, xy) по строкам и оборотам в ядре + расписание параметров по оборотам
     set_kickers(kickers)              — импульсные кикеры опыта (по абсолютному времени; turn0 — номер оборота)
     track_loss(states, n_turns, limit, turn0) → dict: финал, живые, оборот/элемент/место/координаты потери
@@ -337,9 +337,9 @@ class ExtRing:
 
     def track_accum(self, states, n_turns, rows="all", what="mean", every=1, limit=None, turn0=0, ref="auto",
                     tbt_rows=None, schedule=None):
-        """Кусок с накоплением средних по строкам и оборотам в ядре и расписанием параметров по оборотам — как
+        """Серия с накоплением средних по строкам и оборотам в ядре и расписанием параметров по оборотам — как
         ring_cpp.CppRing.track_accum (тот же разбор, ring_cpp.accum_result), строки в рамке элементов (без поворота
-        в опорную). После куска с расписанием ВЧ кольца (rf) — значения последнего оборота."""
+        в опорную). После серии с расписанием ВЧ кольца (rf) — значения последнего оборота."""
         from ring_cpp import (ACCUM_WHAT, SCHED_RF, SCHED_CAV, accum_rows, accum_ref, schedule_flat, schedule_last,
                               accum_result)
         if what not in ACCUM_WHAT:

@@ -8,7 +8,7 @@
                     Python/numpy, время начала/конца, статус (in_progress | done | stopped | failed), состав рядов
                     (signals) и каналов (channels: тип, единицы, подписи, оси, число отсчётов)
     signals.npz     лёгкие каналы (scalar, vector): для ряда i — s<i>_step, s<i>_t, s<i>_turn, s<i>_value; `names`
-    channels/<имя>/part_NNNNNN.npz   тяжёлые каналы (profile, map, spectrum, particles, histogram, matrix) кусками —
+    channels/<имя>/part_NNNNNN.npz   тяжёлые каналы (profile, map, spectrum, particles, histogram, matrix) частями —
                     дозапись по ходу опыта, падение процесса не теряет записанного (synchrotronsim.recording)
     events.jsonl    события (журнал: потери, команды программы, переключения контуров) — строка JSON на событие
     tables/signals.csv  скалярные ряды для человека (десятичная ЗАПЯТАЯ, «;» — открывается в Excel)
@@ -195,14 +195,14 @@ def _read_mixin():
 class Run(_read_mixin()):
     """Прогон: папка с паспортом, каналами и артефактами (+ строка в индексе runs.csv у прогонов рабочей папки)."""
 
-    CHUNK = 64                                           # отсчётов тяжёлого канала в одном куске на диске
+    CHUNK = 64                                           # отсчётов тяжёлого канала в одной части на диске
 
     def __init__(self, path: str, manifest: Dict[str, Any], writable: bool, root: Optional[str], index: bool = True):
         self.path, self.manifest, self.writable, self.root = path, manifest, writable, root
         self.index = bool(index)
         self._series: Dict[str, Dict[str, list]] = {}
         self._loaded = None
-        self._buf: Dict[str, Any] = {}                    # тяжёлые каналы: отсчёты до записи куском
+        self._buf: Dict[str, Any] = {}                    # тяжёлые каналы: отсчёты до записи частью
         self._keep: Dict[str, int] = {}                   # кольцевой буфер канала: держать последние N
 
     # ---- создание ---------------------------------------------------------------------------------
@@ -215,8 +215,8 @@ class Run(_read_mixin()):
         machine — synchrotronsim.model.Machine (берутся номер решётки, подпись, отпечаток) или None.
         path — своя папка (пустая или новая; индекс runs.csv не трогается, если index не True); иначе
         <рабочая папка root>/runs/<run_id> с индексом. stream=True — ПОТОКОВЫЙ прогон (чёрный ящик lt.Recorder):
-        лёгкие каналы (scalar, vector) тоже пишутся кусками channels/<имя>/part_NNNNNN.npz, а не держатся в памяти
-        до finish — память не растёт, прерывание не теряет записанных кусков (признак "stream" в manifest)."""
+        лёгкие каналы (scalar, vector) тоже пишутся частями channels/<имя>/part_NNNNNN.npz, а не держатся в памяти
+        до finish — память не растёт, прерывание не теряет записанных частей (признак "stream" в manifest)."""
         root = os.path.abspath(root or PROJECT_ROOT)
         man = new_manifest(kind, config, machine, seed, source, note, run_id, code, machine_ref, machine_edits, root)
         if stream:
@@ -305,7 +305,7 @@ class Run(_read_mixin()):
     def put(self, name: str, value, step: int = 0, t: Optional[float] = None, turn: Optional[int] = None,
             kind: str = "auto", unit: str = "", labels=None, axes=None, keep: Optional[int] = None, **extra) -> None:
         """Отсчёт канала любого типа (первый отсчёт объявляет канал; тип — по значению или kind). Лёгкие (scalar,
-        vector) — как record; тяжёлые копятся и пишутся на диск кусками по CHUNK отсчётов."""
+        vector) — как record; тяжёлые копятся и пишутся на диск частями по CHUNK отсчётов."""
         from .recording import ChannelBuffer, LIGHT, infer_kind, normalize
         self._check()
         name = AD.canonical(name) if AD.is_address(name) else str(name)   # псевдоним адреса (rf.phase, quad.…) —
@@ -313,7 +313,7 @@ class Run(_read_mixin()):
         k = ch["kind"] if ch else (infer_kind(value) if kind == "auto" else kind)
         if ch is None:
             self.declare(name, k, unit, labels, axes, keep=keep)
-        if k in LIGHT and not self.manifest.get("stream"):           # потоковый прогон — все типы кусками
+        if k in LIGHT and not self.manifest.get("stream"):           # потоковый прогон — все типы частями
             v = normalize(k, value)["value"]
             self.record(name, step, float(v) if k == "scalar" else v, t, turn)
             return
@@ -341,13 +341,13 @@ class Run(_read_mixin()):
         info["parts"].append([k, int(len(data["step"])), rel])
         keep = self._keep.get(name)
         while keep and len(info["parts"]) > 1 and sum(p[1] for p in info["parts"][1:]) >= keep:
-            _, n0, r0 = info["parts"].pop(0)                 # кольцевой буфер: старые куски — прочь
+            _, n0, r0 = info["parts"].pop(0)                 # кольцевой буфер: старые части — прочь
             try:
                 os.remove(os.path.join(self.path, r0))
             except OSError:
                 pass
         info["n"] = int(sum(p[1] for p in info["parts"]))
-        self._write_manifest()                               # кусок на диске виден чтению и после падения процесса
+        self._write_manifest()                               # часть на диске видна чтению и после падения процесса
 
     def event(self, name: str, step: Optional[int] = None, t: Optional[float] = None, **fields) -> None:
         """Событие (журнал): строка JSON в events.jsonl — пишется сразу."""
@@ -400,7 +400,7 @@ class Run(_read_mixin()):
     def flush(self) -> None:
         """Сохранить ряды и паспорт сейчас (контрольная точка; прогон остаётся in_progress)."""
         self._check()
-        for nm in list(self._buf):                           # тяжёлые каналы — остаток куском
+        for nm in list(self._buf):                           # тяжёлые каналы — остаток частью
             self._write_part(nm)
         names = sorted(self._series)
         out = {"names": np.array(names, dtype=str)}
@@ -466,7 +466,7 @@ class Run(_read_mixin()):
 
     def channel(self, name: str) -> Dict[str, np.ndarray]:
         """Отсчёты канала: step, t, turn, value (+ x у спектра/гистограммы, extent у карты, len_<поле> при разной
-        длине) — тяжёлые склеиваются из кусков с NaN-дополнением."""
+        длине) — тяжёлые склеиваются из частей с NaN-дополнением."""
         from .recording import LIGHT, _pad_cat
         info = self.channels().get(name)
         if info is None:
@@ -474,7 +474,7 @@ class Run(_read_mixin()):
             info, name = self.channels().get(key), key
         if info is None:
             raise KeyError(f"нет канала {name}")
-        if info["kind"] in LIGHT and not self.manifest.get("stream"):  # потоковый — куски, как тяжёлые
+        if info["kind"] in LIGHT and not self.manifest.get("stream"):  # потоковый — части, как тяжёлые
             if self.writable:
                 s = self._series[name]
                 return {"step": np.asarray(s["step"]), "t": np.asarray(s["t"]), "turn": np.asarray(s["turn"]),
@@ -496,10 +496,10 @@ class Run(_read_mixin()):
         for k in keys:
             if k.startswith("len_"):
                 continue
-            ref = next(p[k] for p in parts if k in p)        # поля нет в куске (extent задан не всегда) — NaN,
+            ref = next(p[k] for p in parts if k in p)        # поля нет в части (extent задан не всегда) — NaN,
             cols = [p[k] if k in p else np.full((len(p["step"]),) + ref.shape[1:], np.nan) for p in parts]   # не сдвиг
             out[k] = _pad_cat(cols)
-            ragged = len({c.shape[1] for c in cols if c.ndim > 1}) > 1   # длина менялась МЕЖДУ кусками
+            ragged = len({c.shape[1] for c in cols if c.ndim > 1}) > 1   # длина менялась МЕЖДУ частями
             if ragged or any(("len_" + k) in p for p in parts):
                 out["len_" + k] = np.concatenate([p["len_" + k] if ("len_" + k) in p
                                                   else np.full(len(p["step"]), (p[k].shape[1] if p[k].ndim > 1 else 1)
@@ -566,7 +566,7 @@ class Run(_read_mixin()):
             w = csv.writer(f, delimiter=";")
             w.writerow(["адрес", "величина", "единицы", "шаг", "время_с", "значение"])
             if self.manifest.get("stream") and self.manifest.get("status") != "in_progress":
-                # потоковый — при завершении: скалярные каналы из кусков на диске (промежуточный flush не перечитывает)
+                # потоковый — при завершении: скалярные каналы из частей на диске (промежуточный flush не перечитывает)
                 for nm, info in sorted((self.manifest.get("channels") or {}).items()):
                     if info.get("kind") != "scalar" or not info.get("parts"):
                         continue

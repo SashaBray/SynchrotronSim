@@ -2,35 +2,35 @@
 """Чёрный ящик (lt.Recorder) — история опыта по списку watch, потоком на диск (docs/SIMULATOR_ARCHITECTURE.md, п. 8).
 
     rec = lt.Recorder(["bpm", "averages", "field:SP05.QF1A.k1", "beam", "time"], path="workspace/runs/run_001")
-    rec.attach(board)                           # нужды ящика → доска (что считать в кусках)
+    rec.attach(board)                           # нужды ящика → доска (что считать в сериях)
     for i in range(100):
         beam, board = sim.run(board, beam, turns=1000)
-        rec.write(board)                        # забрать с доски выбранное (после каждого куска)
+        rec.write(board)                        # забрать с доски выбранное (после каждой серии)
     rec.close()                                 # или with lt.Recorder(...) as rec: …
     run = lt.Recorder.read("workspace/runs/run_001")        # чтение: run.series("bpm.x"), run.channel("time.t")
 
-ЧТО ПИШЕТСЯ (watch → каналы прогона; отсчёт — номер куска board.chunk, время t, оборот turn):
+ЧТО ПИШЕТСЯ (watch → каналы прогона; отсчёт — номер серии board.chunk, время t, оборот turn):
   "bpm"            bpm.x, bpm.y (м, в рамке датчика), bpm.sum (частиц за оборот) — векторы, подписи — адреса датчиков
   "averages"       averages.x, .y, .sx, .sy (м), .cxy (м²) — профили по строкам ядра (выход элемента j, плоскость);
                    адреса и s строк — в массиве прогона rows (run.load_artifact("rows"))
-  "losses"         losses.alive (частиц на строке за оборот), losses.lost (потери куска по элементам) — профили,
+  "losses"         losses.alive (частиц на строке за оборот), losses.lost (потери серии по элементам) — профили,
                    losses.n_lost — число
-  "beam"           beam.n_alive — число, beam.mean, beam.std — векторы (x, px, y, py, t, δ) пучка в конце куска
+  "beam"           beam.n_alive — число, beam.mean, beam.std — векторы (x, px, y, py, t, δ) пучка в конце серии
   "time"           time.turn, time.t (с)
-  "field:<адрес>"  фактическое значение параметра на последнем обороте куска (board.value)
+  "field:<адрес>"  фактическое значение параметра на последнем обороте серии (board.value)
   "param:<адрес>"  уставка (board.setpoint: проект + Σ вкладов источников)
   "source:<адрес>" вклады источников: source:<адрес>:request:<источник>, …:disturb:<…>, …:waveform:<…> (числа)
   "screen:<имя>"   тепловая карта экрана (board.screen_map; настройки — screen=dict(quantity, mesh, point))
-  "tbt:<адреса>"   tbt:<адреса>.x, .y — центры по оборотам куска (матрица оборот × строка)
+  "tbt:<адреса>"   tbt:<адреса>.x, .y — центры по оборотам серии (матрица оборот × строка)
 КОГДА: every — каждый every-й вызов write (прореживание); on_change — канал пишется, только если значение
 изменилось; trigger(board) → bool — на диск пишется, только пока триггер истинен, а в момент срабатывания — и
 предыстория из памяти (keep последних отсчётов: «чёрный ящик» перед событием); keep — кольцевой буфер последних N
 отсчётов каждого канала в памяти (rec.buffer(имя)); без path ящик живёт только в памяти (keep=None — растёт).
-ДИСК — папка прогона synchrotronsim.run.Run в потоковом режиме (stream): каждый канал — куски
+ДИСК — папка прогона synchrotronsim.run.Run в потоковом режиме (stream): каждый канал — части
 channels/<имя>/part_NNNNNN.npz по chunk отсчётов (и не реже раза в flush_s секунд), паспорт manifest.json
-переписывается атомарно после каждого куска. Прерывание: исключение / Ctrl+C / выход без close — остаток буфера
+переписывается атомарно после каждой части. Прерывание: исключение / Ctrl+C / выход без close — остаток буфера
 сбрасывается (atexit; статус stopped при необработанном исключении, иначе done); жёсткое убийство процесса теряет
-не больше последнего несброшенного куска, записанное читается. Паспорт (manifest config): установка (имя, отпечаток,
+не больше последней несброшенной части, записанное читается. Паспорт (manifest config): установка (имя, отпечаток,
 неточности, приводы, старт), модель, пучок, бэкенд, зёрна, период оборота; версия кода — provenance прогона (git,
 сборка ядра). Несколько ящиков — независимо (каждый — своя папка)."""
 from __future__ import annotations
@@ -115,13 +115,13 @@ class Recorder:
 
     # ---- доска
     def needs(self) -> set:
-        """Что доска должна считать в кусках для этого ящика."""
+        """Что доска должна считать в сериях для этого ящика."""
         out = {_NEED[w] for w in self.watch if w in _NEED}
         out |= {w for w in self.watch if w.startswith("tbt:")}
         return out
 
     def attach(self, board) -> "Recorder":
-        """Сообщить доске свои нужды (до куска)."""
+        """Сообщить доске свои нужды (до серии)."""
         board._attach(self._token, self.needs())
         scr = board.facility.screens
         names = [s.name for s in scr] if scr is not None else []
@@ -135,7 +135,7 @@ class Recorder:
 
     # ---- запись
     def write(self, board) -> int:
-        """Забрать с доски выбранное (после куска). Возврат — сколько отсчётов каналов принято."""
+        """Забрать с доски выбранное (после серии). Возврат — сколько отсчётов каналов принято."""
         if self._closed:
             raise RuntimeError("Recorder закрыт")
         self._calls += 1
@@ -197,7 +197,7 @@ class Recorder:
                 r = board.last.get("beam_end" if w == "beam" else w)
                 if r is None:
                     if done:
-                        raise ValueError(f"Recorder: на доске нет результата {w!r} — recorder.attach(board) до куска "
+                        raise ValueError(f"Recorder: на доске нет результата {w!r} — recorder.attach(board) до серии "
                                          f"(или board.compute({w!r}))")
                     continue
                 if w == "bpm":
@@ -238,7 +238,7 @@ class Recorder:
                 r = board.last.get("tbt")
                 if r is None:
                     if done:
-                        raise ValueError("Recorder: на доске нет TbT — recorder.attach(board) до куска")
+                        raise ValueError("Recorder: на доске нет TbT — recorder.attach(board) до серии")
                     continue
                 want = [a.strip() for a in arg.split(",")]
                 idx = [r["address"].index(a) for a in want]
@@ -256,7 +256,7 @@ class Recorder:
         self._rows_done = True
 
     def _open(self, board):
-        """Прогон на диске — при первой записи (паспорт — по доске: установка, модель, пучок последнего куска)."""
+        """Прогон на диске — при первой записи (паспорт — по доске: установка, модель, пучок последней серии)."""
         if self._run is None:
             from .run import Run
             cfg = self._passport(board)

@@ -151,9 +151,9 @@ def _width(shape) -> int:
 
 
 def _complete(data: Dict[str, np.ndarray], old_shapes: Dict[str, tuple]) -> Dict[str, np.ndarray]:
-    """Довести кусок data до набора полей прежних отсчётов канала (old_shapes: {поле: форма стека}): длина поля
-    сменилась между кусками — len_<поле> (как при разной длине внутри куска); поле было, а в куске его нет —
-    заполнитель (NaN; у len_<поле> — длина по стеку куска). Ряды полей остаются той же длины, что step."""
+    """Довести часть data до набора полей прежних отсчётов канала (old_shapes: {поле: форма стека}): длина поля
+    сменилась между частями — len_<поле> (как при разной длине внутри части); поле было, а в части его нет —
+    заполнитель (NaN; у len_<поле> — длина по стеку части). Ряды полей остаются той же длины, что step."""
     n1 = len(data["step"])
     for k in [k for k in data if k in old_shapes and not k.startswith("len_")]:
         if len(old_shapes[k]) > 1 and int(old_shapes[k][1]) != data[k].shape[1] \
@@ -167,7 +167,7 @@ def _complete(data: Dict[str, np.ndarray], old_shapes: Dict[str, tuple]) -> Dict
 
 
 def _front(k: str, v: np.ndarray, n0: int, old_shapes: Dict[str, tuple]) -> np.ndarray:
-    """Заполнитель поля k на n0 прежних отсчётов, где его не было (поле появилось не в первом куске)."""
+    """Заполнитель поля k на n0 прежних отсчётов, где его не было (поле появилось не в первой части)."""
     if k.startswith("len_"):
         return np.full(n0, _width(old_shapes[k[4:]]) if k[4:] in old_shapes else 0, np.int64)
     return np.full((n0,) + v.shape[1:], np.nan)
@@ -179,7 +179,7 @@ def safe_name(name: str) -> str:
 
 # ---------------------------------------------------------------------------------------------- буфер канала
 class ChannelBuffer:
-    """Отсчёты канала, ещё не записанные на носитель (поля стекаются при записи куском)."""
+    """Отсчёты канала, ещё не записанные на носитель (поля стекаются при записи частью)."""
 
     def __init__(self, info: Dict[str, Any]):
         self.info = info
@@ -397,7 +397,7 @@ class H5Run(ReadMixin):
             data = _complete(data, shapes)
         for k, v in data.items():
             if k not in g:
-                if n0:                                               # поле появилось не в первом куске
+                if n0:                                               # поле появилось не в первой части
                     v = np.concatenate([_front(k, v, n0, shapes), v])
                 fill = np.nan if v.dtype.kind == "f" else 0
                 kw = dict(compression="gzip", compression_opts=4) if v.ndim > 1 else {}
