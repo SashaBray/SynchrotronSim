@@ -427,6 +427,9 @@ struct Ring {
     void set_cavity(const std::string& id, double v, double ph, double hc) {
         std::lock_guard<std::mutex> g(mu); R.setCavity(id, v, ph, hc);
     }
+    void set_cavity_error(const std::string& id, double dz, double yaw, double pitch, double field) {
+        std::lock_guard<std::mutex> g(mu); R.setCavityError(id, dz, yaw, pitch, field);
+    }
     void set_param(int j, const std::string& key, double v) {
         std::lock_guard<std::mutex> g(mu); R.setParam(j, key, v);
     }
@@ -619,6 +622,9 @@ NB_MODULE(_engine, m) {
              "Параметр элемента j на ходу (Bs, fringe, C/R/T…); переживает RESET")
         .def("set_cavity", &Ring::set_cavity, "id"_a, "volt_mv"_a, "phase_deg"_a, "harmonic"_a,
              "свои параметры резонатора id (NaN — общие ВЧ); переживает RESET")
+        .def("set_cavity_error", &Ring::set_cavity_error, "id"_a, "dz"_a, "yaw"_a, "pitch"_a, "field"_a,
+             "неточности резонатора id (= CAVERR сервера): dz, м; рыскание, тангаж оси, рад; field — V·(1+field); "
+             "нули — снять; переживает RESET")
         .def("set_finish", &Ring::set_finish, "d"_a,
              "открытая линия: финиш в d м за выходом последнего магнита (nan — кольцо); переживает RESET")
         .def("set_edge_order", &Ring::set_edge_order, "k"_a,

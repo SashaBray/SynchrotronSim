@@ -47,7 +47,10 @@ def _pose_delta(row0, row1, ci):
 class MachineVariant:
     """Ошибки одной машины: элементы (instance_id первой обмотки), поза (n, 6) и ошибка поля (n,).
     addresses — необязательные адреса тех же строк в решётке конструктора (SP05.QF1A; Lattice.instance_addresses) —
-    для чтения человеком; их пишет розыгрыш установки (synchrotronsim.facility.Errors.realize)."""
+    для чтения человеком; их пишет розыгрыш установки (synchrotronsim.facility.Errors.realize).
+    cavities — неточности резонаторов {cavity_id: [dx, dy, dz, dyaw, dpitch, droll, field]} в рамке резонатора (точка
+    и нормаль rf_cavities; Errors.realize): в ядро идут dz, dyaw, dpitch, field (CppRing.set_cavity_error); dx, dy,
+    droll хранятся, но у тонкого резонатора не действуют."""
     lattice_id: int
     seed: Optional[int]
     instance_ids: List[str]
@@ -56,6 +59,7 @@ class MachineVariant:
     note: str = ""
     meta: dict = field(default_factory=dict)
     addresses: Optional[List[str]] = None
+    cavities: Optional[dict] = None
 
     # ---- розыгрыш ------------------------------------------------------------------------------------
     @classmethod
@@ -265,9 +269,12 @@ class MachineVariant:
         return out
 
     def apply(self, ring) -> "MachineVariant":
-        """Наложить на кольцо базовыми возмущениями (к уже имеющимся; переживают apply_perturb и RESET)."""
+        """Наложить на кольцо базовыми возмущениями (к уже имеющимся; переживают apply_perturb и RESET). Неточности
+        резонаторов — CppRing.set_cavity_error («задать»: dz, dyaw, dpitch, field; переживают RESET и копии)."""
         for cmd, j, v in self.commands(ring):
             ring.add_base(cmd, j, v)
+        for cid, v in (self.cavities or {}).items():
+            ring.set_cavity_error(cid, dz=float(v[2]), dyaw=float(v[3]), dpitch=float(v[4]), field=float(v[6]))
         return self
 
     def on(self, ring):
@@ -289,6 +296,8 @@ class MachineVariant:
              "note": self.note, "meta": dict(self.meta)}
         if self.addresses is not None:                     # необязательный ключ: прежние файлы читаются как были
             d["addresses"] = list(self.addresses)
+        if self.cavities:                                  # необязательный ключ: неточности резонаторов
+            d["cavities"] = {str(k): [float(x) for x in v] for k, v in self.cavities.items()}
         return d
 
     @classmethod
@@ -298,9 +307,13 @@ class MachineVariant:
         a = d.get("addresses")
         if a is not None and len(a) != len(d["instance_ids"]):
             raise ValueError("вариант: адресов и instance_id — разное число")
+        cav = d.get("cavities")
+        if cav is not None and any(len(v) != 7 for v in cav.values()):
+            raise ValueError("вариант: неточности резонатора — 7 чисел (dx, dy, dz, dyaw, dpitch, droll, field)")
         return cls(int(d["lattice_id"]), d.get("seed"), list(d["instance_ids"]),
                    np.asarray(d["pose"], float).reshape(-1, 6), np.asarray(d["field"], float),
-                   d.get("note", ""), dict(d.get("meta") or {}), None if a is None else [str(x) for x in a])
+                   d.get("note", ""), dict(d.get("meta") or {}), None if a is None else [str(x) for x in a],
+                   None if not cav else {str(k): [float(x) for x in v] for k, v in cav.items()})
 
     def save(self, path: str) -> str:
         with open(path, "w", encoding="utf-8") as f:

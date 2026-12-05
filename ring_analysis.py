@@ -43,6 +43,30 @@ from beam_injection import PlaneMagnet
 
 
 # ============================================================================ трекер SynchrotronSim
+def _sincos_series(x):
+    """sin и cos угла |x| ≤ π/2 рядом Тейлора — дословно C++ sinCosSeries (src/lens_field.h), те же биты."""
+    x2 = x * x
+    ts = tc = 1.0
+    for k in range(14, 0, -1):
+        ts = 1.0 - x2 / ((2.0 * k) * (2.0 * k + 1.0)) * ts
+        tc = 1.0 - x2 / ((2.0 * k - 1.0) * (2.0 * k)) * tc
+    return x * ts, tc
+
+
+def cavity_error_coeffs(dyaw, dpitch, field):
+    """Неточности резонатора → (tx, ty, scale): удар Δpx = Δδ·tx, Δpy = Δδ·ty, толчок энергии ×scale — дословно C++
+    CavitySpec::setErr (src/matrix_ring.h). Ось n = (cos θ·cos ψ)·a + (cos θ·sin ψ)·u − sin θ·v (рыскание ψ вокруг v,
+    затем тангаж θ вокруг повёрнутой u): tx = n_u/n_a, ty = n_v/n_a, scale = (1 + field)·n_a."""
+    if abs(dyaw) >= math.pi / 2 or abs(dpitch) >= math.pi / 2:
+        raise ValueError("неточности резонатора: рыскание и тангаж оси — по модулю меньше π/2")
+    if dyaw == 0.0 and dpitch == 0.0:
+        return 0.0, 0.0, 1.0 + field
+    sa, ca = _sincos_series(dyaw)
+    sb, cb = _sincos_series(dpitch)
+    na, nu, nv = cb * ca, cb * sa, -sb
+    return nu / na, nv / na, (1.0 + field) * na
+
+
 class _Clock:
     """Часы ВЧ одного пролёта: t0 — t на старте, raw — «сырой» путь на последнем резонаторе, acc — Σ Δt_raw/β."""
     __slots__ = ("t0", "raw", "acc", "fired")
@@ -60,7 +84,8 @@ class Ring:
     ВЧ (rf): резонаторы УСТАНОВКИ — rf_cavities.csv (beam_injection.load_cavities). Нет строк ⇒ ВЧ на плоскости
     наблюдения в конце оборота (как всегда). Есть ⇒ кик на каждом резонаторе в своём промежутке (часы: τ = t0 +
     Σ Δt_raw/β − (s_c/C)·C_RF), в конце оборота — только резонатор в плоскости наблюдения. Одиночный пролёт
-    (track_elements, срезы ISR) применяет резонаторы внутри пути. Как C++ RingModel (matrix_ring_serve.h)."""
+    (track_elements, срезы ISR) применяет резонаторы внутри пути. Как C++ RingModel (matrix_ring_serve.h).
+    Неточности резонаторов — set_cavity_error (эталон CAVERR ядра; идеального ВЧ у эталона нет)."""
 
     label = "SynchrotronSim"
     MC2_MEV = 0.51099895069
@@ -137,32 +162,88 @@ class Ring:
         return getattr(self, "finish", None) is not None and self.finish is not self.plane
 
     def _setup_cavities(self):
-        """Резонаторы установки на кольце — те же правила, что beam_injection.build_path (старт = плоскость)."""
+        """Резонаторы установки на кольце — те же правила, что beam_injection.build_path (старт = плоскость).
+        Неточности (set_cavity_error): сдвинутый dz резонатор — в точке центр + n̂·dz (как C++ buildPath)."""
         import beam_injection as bi
         cav = bi.load_cavities(self.lattice)
         if not cav:
             return
-        path = bi.build_path(self.mags, (self.plane.center, self.plane.axis), None, cav)
+        err = getattr(self, "_cav_err", {})
+        use = []
+        for c in cav:
+            e = err.get(c["cavity_id"])
+            if e is not None and e[0] != 0.0:                    # dz: узел дальше по ходу — арифметика C++ normalize
+                n = [float(v) for v in c["normal"]]
+                inv = 1.0 / math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+                c = dict(c, center=np.array([float(p) + (q * inv) * e[0] for p, q in zip(c["center"], n)]))
+            use.append(c)
+        path = bi.build_path(self.mags, (self.plane.center, self.plane.axis), None, use)
         j = 0
+        placed = set()
         for node in path["ordered"]:
             if node.is_cavity:
+                e = err.get(node.cavity_id)
+                if e is not None:                                # (dz, tx, ty, scale) — как узел C++ (cav_err)
+                    if node.crab_deg is not None:
+                        raise ValueError(f"резонатор {node.cavity_id}: краб-резонатор — неточности не поддержаны")
+                    node.err_dz = e[0]
+                    node.err_tx, node.err_ty, node.err_scale = cavity_error_coeffs(*e[1:])
+                placed.add(node.cavity_id)
                 (self._cav_before.setdefault(j, []) if j < len(self.mags) else self._cav_tail).append(node)
             else:
                 j += 1
+        if path["end_share"]:                                    # резонатор в плоскости наблюдения — без неточностей
+            bad = [c["cavity_id"] for c in cav if c["cavity_id"] in err and c["cavity_id"] not in placed
+                   and c["cavity_id"] not in path["skipped"]]
+            if bad:
+                raise ValueError(f"резонатор {bad[0]} с неточностями стоит в плоскости наблюдения — сдвиньте его с "
+                                 f"плоскости (или старт)")
         self._end_share = path["end_share"]
         self.rf_cavities = tuple((c["cavity_id"], tuple(map(float, c["center"])), tuple(map(float, c["normal"])),
                                   float(c["share"])) for c in cav)
 
+    def set_cavity_error(self, cavity_id, dz=0.0, dyaw=0.0, dpitch=0.0, field=0.0):
+        """Неточности резонатора (эталон C++ CppRing.set_cavity_error / CAVERR): dz — узел дальше по ходу, часы от
+        номинального места; dyaw, dpitch — ось повёрнута (энергия ×n_a, удар Δδ·n⊥/n_a); field — V·(1 + field).
+        «Задать», нули — снять. Возврат self."""
+        e = (float(dz), float(dyaw), float(dpitch), float(field))
+        cavity_error_coeffs(*e[1:])                              # проверка углов
+        d = dict(getattr(self, "_cav_err", {}))
+        if any(e):
+            d[str(cavity_id)] = e
+        else:
+            d.pop(str(cavity_id), None)
+        if self.rf_cavities and str(cavity_id) not in [c[0] for c in self.rf_cavities]:
+            raise ValueError(f"нет резонатора {cavity_id}")
+        self._cav_err = d
+        self._cav_before = {}; self._cav_tail = []; self._end_share = None
+        if self.rf is not None:
+            self._setup_cavities()
+        return self
+
     def _kick_at(self, c, st, clk):
-        """Резонатор внутри пролёта: отрезок до него → запаздывание τ, кик δ (t остаётся «сырым» путём)."""
+        """Резонатор внутри пролёта: отрезок до него → запаздывание τ, кик δ (t остаётся «сырым» путём).
+        Неточности узла (err_*): часы от номинального места s_c − dz, толчок ×scale, удар повёрнутой оси — как C++."""
         x, px, y, py, t, d = st
         clk.acc = clk.acc + (t - clk.raw) / self.beta(d); clk.raw = t; clk.fired = True
-        tau = clk.t0 + clk.acc - (c.s_c / self.circumference) * self.rf_circumference()
+        dz = getattr(c, "err_dz", 0.0)
+        s_ref = c.s_c - dz if dz != 0.0 else c.s_c
+        tau = clk.t0 + clk.acc - (s_ref / self.circumference) * self.rf_circumference()
         if getattr(c, "crab_deg", None) is not None:              # краб-резонатор — как C++ crabKick
             return self.rf_kick_crab(tau, (x, px, y, py, t, d), c)
+        scale = getattr(c, "err_scale", 1.0)
         if getattr(c, "own", False):                             # свои параметры резонатора — как C++ kickOwn
-            return (x, px, y, py, t, self.rf_kick_own(tau, d, c))
-        return (x, px, y, py, t, self.rf_kick(tau, d, c.share))
+            d1 = self.rf_kick_own(tau, d, c, scale)
+        else:
+            d1 = self.rf_kick(tau, d, c.share, scale)
+        tx, ty = getattr(c, "err_tx", 0.0), getattr(c, "err_ty", 0.0)
+        if tx != 0.0 or ty != 0.0:                              # повёрнутая ось: Δp⊥ = Δδ·n⊥/n_a (C++ cavTilt)
+            dd = d1 - d
+            if tx != 0.0:
+                px += dd * tx
+            if ty != 0.0:
+                py += dd * ty
+        return (x, px, y, py, t, d1)
 
     def rf_kick_crab(self, tau, st, c):
         """Краб-резонатор: θ = φ + 2πh·τ/C_RF, Δp⊥ = V/(p0c)·sin θ вдоль плоскости ψ, ΔE = −V·k·x_ψ·cos θ (Панофский–
@@ -185,13 +266,16 @@ class Ring:
         E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + (dE if self.QABS == 1.0 else self.QABS * dE)
         return (x, px + a * cs, y, py + a * sn, t, math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0)
 
-    def rf_kick_own(self, t, d, c):
-        """Резонатор со своими V (МВ), φ (°), h (None — общие V·доля, φ, h): ΔE = V·sin(φ + 2πh·t/C_RF); без RFH."""
+    def rf_kick_own(self, t, d, c, scale=1.0):
+        """Резонатор со своими V (МВ), φ (°), h (None — общие V·доля, φ, h): ΔE = V·sin(φ + 2πh·t/C_RF); без RFH.
+        scale — неточности резонатора (1 + field)·n_a."""
         rf = self.rf
         V = rf["volt_mv"] * c.share if c.volt_mv is None else float(c.volt_mv)
         ph = rf["phase_deg"] if c.phase_deg is None else float(c.phase_deg)
         h = rf["harmonic"] if c.harmonic is None else float(c.harmonic)
         dE = V * math.sin(math.radians(ph) + 2 * math.pi * h * t / self.rf_circumference())
+        if scale != 1.0:
+            dE *= scale
         pc = self.design_mev * (1.0 + d)
         E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + (dE if self.QABS == 1.0 else self.QABS * dE)
         return math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0
@@ -252,8 +336,9 @@ class Ring:
         self.rf = {**(self.rf or {}), **kw}
         return self
 
-    def rf_kick(self, t, d, share=1.0):
-        """RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются."""
+    def rf_kick(self, t, d, share=1.0, scale=1.0):
+        """RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются. scale —
+        неточности резонатора-узла (1 + field)·n_a: множитель всего толчка узла (как C++ rfKick)."""
         rf = self.rf
         crf = self.rf_circumference()
         dE = (rf["volt_mv"] * share) * math.sin(math.radians(rf["phase_deg"]) + 2 * math.pi * rf["harmonic"] * t / crf)
@@ -261,6 +346,8 @@ class Ring:
         if hn > 0 and rf.get("harm_volt_mv"):            # активный гармонический резонатор (двойная ВЧ), как C++
             dE += (rf["harm_volt_mv"] * share) * math.sin(math.radians(rf["harm_phase_deg"])
                                                           + 2 * math.pi * hn * rf["harmonic"] * t / crf)
+        if scale != 1.0:
+            dE *= scale
         pc = self.design_mev * (1.0 + d)
         E = math.sqrt(pc * pc + self.MC2_MEV ** 2) + (dE if self.QABS == 1.0 else self.QABS * dE)
         return math.sqrt(E * E - self.MC2_MEV ** 2) / self.design_mev - 1.0

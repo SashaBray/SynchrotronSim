@@ -33,6 +33,9 @@
 //   KMAP j nx ny nslice has1 + двоичные x[nx] y[ny] kx ky [kx1 ky1] (ny·nx, рад) → OK 0 (кик-карта ИД; nx = 0 — снять)
 //   EDGE k → OK 0 (порядок граней изгибов: 1 — линза elegant, 2 — + TRANSPORT 2-го порядка; переживает RESET)
 //   CAV id V φ h → OK 0 (свои напряжение МВ, фаза °, кратность резонатора id; nan — общие ВЧ; переживает RESET)
+//   CAVERR id dz yaw pitch field → OK 0 (неточности резонатора id: сдвиг вдоль пучка, м — узел дальше по ходу, фаза по
+//     номинальному месту; рыскание/тангаж оси, рад — энергия ×n_a, удар Δp⊥ = Δδ·n⊥/n_a; напряжение ×(1 + field);
+//     «задать», нули — снять; переживает RESET и CAV; краб — ошибка; см. CavitySpec::setErr в matrix_ring.h)
 //   FINISH d → OK 0 (ОТКРЫТАЯ ЛИНИЯ: финишная плоскость в d м за выходом последнего магнита; nan — кольцо; переживает
 //     RESET). Оборот линии = старт → магниты → финиш; финиш — портал: частица выходит из него и входит в старт с
 //     теми же локальными координатами (следующий «оборот» — снова линия). Замыкающего стыка нет.
@@ -52,7 +55,8 @@
 // плоскости наблюдения в конце оборота (как всегда). Есть ⇒ при включённом ВЧ кик на каждом резонаторе в своём
 // промежутке (часы: запаздывание τ = t0 + Σ Δt_raw/β − (s_c/C)·C_RF) и в конце оборота — только резонатор
 // в плоскости наблюдения. Одиночные пролёты ELEM/PIECES применяют резонаторы внутри пути (иначе 6D-орбита
-// после резонатора неверна), конец оборота — только turn().
+// после резонатора неверна), конец оборота — только turn(). Неточности резонатора (CAVERR) — только у узлов пути:
+// резонатор с неточностями в плоскости наблюдения — ошибка (как свой резонатор там).
 //
 // ИМПУЛЬСНЫЕ КИКЕРЫ (опыт: pulsed_kickers.csv + kicker_timing.csv, как трекер опытов --track; задаёт клиент —
 // команда PULSES / Ring.set_kickers). Удар px += θx·f(τ), py += θy·f(τ) по АБСОЛЮТНОМУ времени T (c·t, м) —
@@ -491,7 +495,9 @@ struct RingModel {
 
     // RFCA: ΔE = e·V·share·sin(φ + 2πh·t/C_RF); канонические поперечные импульсы не меняются — Ring.rf_kick.
     // Tabs — абсолютное время прохода (c·t, м): при модуляции φ ← φ + w_φ(Tabs/c), V ← V·(1 + w_a(Tabs/c)).
-    double rfKick(double t, double d, double share = 1.0, double Tabs = 0.0) const {
+    // scale — неточности резонатора-узла (1 + field)·n_a (CavitySpec::setErr): множитель всего толчка узла (с долей
+    // RFH, сидящей в том же узле); 1 — прежняя арифметика бит в бит.
+    double rfKick(double t, double d, double share = 1.0, double Tabs = 0.0, double scale = 1.0) const {
         if (cfg.rf_ideal) return cfg.ideal_delta;           // идеальный ВЧ: энергия после резонатора задана
         const double PI = 3.14159265358979323846;
         double dE;
@@ -506,6 +512,7 @@ struct RingModel {
         if (cfg.harm_n > 0 && cfg.harm_volt_mv != 0.0)           // гармонический резонатор (модуляция его не трогает)
             dE += (cfg.harm_volt_mv * share) * std::sin(cfg.harm_phase_deg * PI / 180.0
                                                         + 2.0 * PI * cfg.harm_n * cfg.harmonic * t / c_rf);
+        if (scale != 1.0) dE *= scale;
         double pc = cfg.design_mev * (1.0 + d);
         if (cfg.charge != -1.0 && cfg.charge != 1.0) dE *= std::fabs(cfg.charge);   // удар |q|·V
         double E = std::sqrt(pc * pc + cfg.mass_mev * cfg.mass_mev) + dE;
@@ -524,6 +531,7 @@ struct RingModel {
             V = rfmod.amp.empty() ? V : V * (1.0 + rfmod.amp(ts));
         }
         double dE = V * std::sin(ph * PI / 180.0 + 2.0 * PI * hc * t / c_rf);
+        if (c.cav_scale != 1.0) dE *= c.cav_scale;                // неточности резонатора: (1 + field)·n_a
         double pc = cfg.design_mev * (1.0 + d);
         if (cfg.charge != -1.0 && cfg.charge != 1.0) dE *= std::fabs(cfg.charge);   // удар |q|·V
         double E = std::sqrt(pc * pc + cfg.mass_mev * cfg.mass_mev) + dE;
@@ -539,6 +547,17 @@ struct RingModel {
         cav_spec = std::make_shared<const std::vector<CavitySpec>>(std::move(cav));
         try { setupEvents(); } catch (...) { cav_spec = old; setupEvents(); throw; }
     }
+    // CAVERR id dz yaw pitch field — неточности резонатора id (CavitySpec::setErr; «задать», нули — снять); живут в
+    // описании резонаторов ⇒ переживают RESET и CAV. Узлы пути — заново (сбой — прежние неточности и события).
+    void setCavityError(const std::string& id, double dz, double yaw, double pitch, double field) {
+        std::vector<CavitySpec> cav = cav_spec ? *cav_spec : (spec ? std::vector<CavitySpec>() : readCavities(ws, cfg.lattice));
+        bool hit = false;
+        for (auto& c : cav) if (c.id == id) { c.setErr(dz, yaw, pitch, field); hit = true; }
+        if (!hit) throw std::runtime_error("CAVERR: нет резонатора " + id);
+        auto old = cav_spec;
+        cav_spec = std::make_shared<const std::vector<CavitySpec>>(std::move(cav));
+        try { setupEvents(); } catch (...) { cav_spec = old; setupEvents(); throw; }
+    }
 
     static bool finite(const State& s) {
         return std::isfinite(s.x) && std::isfinite(s.px) && std::isfinite(s.y) && std::isfinite(s.py)
@@ -546,9 +565,11 @@ struct RingModel {
     }
 
     // Резонатор внутри пролёта: отрезок до него → запаздывание τ, кик δ (t остаётся «сырым» путём) — Ring._kick_at.
+    // Неточности (узел c.cav_err, CavitySpec::setErr): часы от номинального места (cavRefArc), толчок ×cav_scale,
+    // поперечный удар повёрнутой оси (cavTilt); у идеального δ ← ideal_delta, удар — от изменения δ в нём.
     void cavKick(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
-        double tau = k.t0 + k.acc - (c.s_c / circumference) * c_rf;
+        double tau = k.t0 + k.acc - (cavRefArc(c) / circumference) * c_rf;
         if (c.crab()) {                              // краб-резонатор: поперечный удар + Панофский–Венцель
             const double PI = 3.14159265358979323846;
             double V = std::isnan(c.cav_v) ? 0.0 : c.cav_v;
@@ -562,8 +583,14 @@ struct RingModel {
             crabKick(s, V, ph * PI / 180.0, hc, c_rf, cfg.design_mev, c.cav_crab, tau, cfg.mass_mev, std::fabs(cfg.charge));
             return;
         }
-        if (cfg.rf_ideal) { s.delta = cfg.ideal_delta; return; }   // идеальный ВЧ — и у резонаторов со своими V/φ/h
-        s.delta = c.cavOwn() ? rfKickOwn(tau, s.delta, c, Tabs) : rfKick(tau, s.delta, c.cav_share, Tabs);
+        double d0 = s.delta;
+        if (cfg.rf_ideal) {                                         // идеальный ВЧ — и у резонаторов со своими V/φ/h
+            s.delta = cfg.ideal_delta;
+            if (c.cav_err) cavTilt(s, c, d0);
+            return;
+        }
+        s.delta = c.cavOwn() ? rfKickOwn(tau, s.delta, c, Tabs) : rfKick(tau, s.delta, c.cav_share, Tabs, c.cav_scale);
+        if (c.cav_err) cavTilt(s, c, d0);
     }
     // Дрейф prev → события промежутка перед mags[j] (j = n — хвост до плоскости): резонаторы (при включённом ВЧ)
     // с киками и импульсные кикеры (kc ≠ nullptr) с ударами — порядок и часы как lineTurn трекера опытов.
@@ -1680,7 +1707,11 @@ inline int serveRing(RingModel& R) {
                 if (is.fail()) throw std::runtime_error("CAV: ожидается id V φ h (nan — общие ВЧ)");
                 auto num = [](const std::string& x) { return x == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(x); };
                 R.setCavity(id, num(a), num(b), num(c)); sendText({});
-            } else if (cmd == "PARAM") {                     // параметр элемента: j key v
+            } else if (cmd == "CAVERR") {                    // неточности резонатора: id dz yaw pitch field
+                std::string id; double dz, yaw, pitch, field; is >> id >> dz >> yaw >> pitch >> field;
+                if (is.fail()) throw std::runtime_error("CAVERR: ожидается id dz yaw pitch field (м, рад, рад, отн.)");
+                R.setCavityError(id, dz, yaw, pitch, field); sendText({});
+            } else if (cmd == "PARAM") {                   // параметр элемента: j key v
                 int j; std::string key; double v; is >> j >> key >> v;
                 if (is.fail()) throw std::runtime_error("PARAM: ожидается j key value");
                 R.setParam(j, key, v); sendText({});

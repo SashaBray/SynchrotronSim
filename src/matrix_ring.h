@@ -113,6 +113,10 @@ struct Node {
     bool cavOwn() const { return !(std::isnan(cav_v) && std::isnan(cav_ph) && std::isnan(cav_h)); }
     double cav_crab = std::numeric_limits<double>::quiet_NaN();   // краб: плоскость отклонения ψ, рад; NaN — ускоряющий
     bool crab() const { return !std::isnan(cav_crab); }
+    // неточности резонатора (CavitySpec::setErr): узел стоит в s_c = s_ном + cav_dz (фаза — по номинальному месту
+    // s_c − cav_dz), толчок энергии ×cav_scale = (1 + field)·n_a, поперечный удар Δpx = Δδ·cav_tx, Δpy = Δδ·cav_ty
+    bool   cav_err = false;
+    double cav_dz = 0, cav_tx = 0, cav_ty = 0, cav_scale = 1.0;
     bool   kicker = false; int kick_idx = -1;        // узел-импульсный кикер (индекс в Injection::kickers)
     Aperture ap;                                     // камера узла (форма 0 — нет)
     // Плоскость инжекции — тело=тождество; иначе физдвижок (Element::body сам даёт дрейф для не-sector/не-kick).
@@ -665,7 +669,47 @@ inline ExpPlanes readExpPlanes(const Table& ex, const std::vector<std::string>& 
 struct CavitySpec { std::string id; PlaneSpec pl; double share = 1.0;
                     double volt = std::numeric_limits<double>::quiet_NaN(), phase = std::numeric_limits<double>::quiet_NaN(), harm = std::numeric_limits<double>::quiet_NaN();   // свои V (МВ), φ (°), h; NaN — общие
                     double crab = std::numeric_limits<double>::quiet_NaN();   // краб (ВЧ-дефлектор): плоскость отклонения ψ, рад
-                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm)) || !std::isnan(crab); } };
+                    // неточности (CAVERR): сдвиг вдоль пучка dz (м), рыскание/тангаж оси (рад), ошибка напряжения field
+                    double dz = 0, yaw = 0, pitch = 0, field = 0;
+                    double tx = 0, ty = 0, scale = 1.0; bool err = false;     // производные — setErr
+                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm)) || !std::isnan(crab); }
+                    void setErr(double dz_, double yaw_, double pitch_, double field_); };
+
+// НЕТОЧНОСТИ РЕЗОНАТОРА (тонкий: в точке s_c частица получает ΔE = |q|·V·sin(φ + 2πh·τ/C_RF) вдоль оси резонатора n).
+// dz — резонатор стоит на dz дальше по ходу пучка (узел пути сдвинут вдоль номинальной нормали), а фаза выставлена по
+// номинальному месту: часы τ отсчитываются от s_c − dz ⇒ ошибка фазы 2πh·dz/C_RF (частица прилетает позже на dz).
+// yaw, pitch — ось n повёрнута в рамке узла (a — вдоль пучка, u — поперёк горизонтально, v = a × u; рыскание вокруг
+// v, затем тангаж вокруг повёрнутой u — порядок поз магнитов): n = (cos θ·cos ψ)·a + (cos θ·sin ψ)·u − sin θ·v;
+// энергия ×n_a, поперечный удар Δpx = Δδ·n_u/n_a, Δpy = Δδ·n_v/n_a (Δδ — изменение δ в этом резонаторе; ось к +u
+// ⇒ удар к +x, положительный тангаж опускает ось ⇒ удар вниз). field — V·(1 + field). Синус/косинус — рядом
+// (sinCosSeries: без x87, ext ≡ pipe), |ψ|, |θ| < π/2. Без неточностей — прежняя арифметика бит в бит.
+inline void CavitySpec::setErr(double dz_, double yaw_, double pitch_, double field_) {
+    const double v[4] = { dz_, yaw_, pitch_, field_ };
+    for (double x : v)
+        if (!std::isfinite(x)) throw std::runtime_error("CAVERR " + id + ": неточности — конечные числа");
+    const double HALF_PI = 1.57079632679489661923;
+    if (!(std::fabs(yaw_) < HALF_PI) || !(std::fabs(pitch_) < HALF_PI))
+        throw std::runtime_error("CAVERR " + id + ": рыскание и тангаж оси резонатора — по модулю меньше π/2");
+    if (!std::isnan(crab) && (dz_ != 0.0 || yaw_ != 0.0 || pitch_ != 0.0 || field_ != 0.0))
+        throw std::runtime_error("CAVERR " + id + ": краб-резонатор — неточности не поддержаны");
+    dz = dz_; yaw = yaw_; pitch = pitch_; field = field_;
+    err = dz != 0.0 || yaw != 0.0 || pitch != 0.0 || field != 0.0;
+    if (yaw == 0.0 && pitch == 0.0) { tx = 0.0; ty = 0.0; scale = 1.0 + field; return; }
+    double sa, ca, sb, cb;
+    sinCosSeries(yaw, sa, ca); sinCosSeries(pitch, sb, cb);
+    const double na = cb * ca, nu = cb * sa, nv = -sb;
+    tx = nu / na; ty = nv / na; scale = (1.0 + field) * na;
+}
+
+// Опорная дуга часов резонатора: номинальное место (у сдвинутого dz — s_c − dz; без сдвига — s_c как было).
+inline double cavRefArc(const Node& c) { return c.cav_dz != 0.0 ? c.s_c - c.cav_dz : c.s_c; }
+// Поперечный удар повёрнутой оси резонатора: d0 — δ до резонатора, s.delta — после.
+inline void cavTilt(State& s, const Node& c, double d0) {
+    if (c.cav_tx == 0.0 && c.cav_ty == 0.0) return;
+    const double dd = s.delta - d0;
+    if (c.cav_tx != 0.0) s.px += dd * c.cav_tx;
+    if (c.cav_ty != 0.0) s.py += dd * c.cav_ty;
+}
 
 // КРАБ-РЕЗОНАТОР (ВЧ-дефлектор, тонкий): θ = φ + 2πh·τ/C_RF; поперечный удар Δp⊥ = V/(p0c)·sin θ вдоль ψ
 // (x·cos ψ + y·sin ψ), продольный — по Панофскому–Венцелю ΔE = −V·k·x_ψ·cos θ, k = 2πh/C_RF; δ — из энергии точно
@@ -1133,18 +1177,24 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
     if (rf && cav.empty()) inj.end_share = 1.0;                        // прежнее правило: ВЧ в конце пролёта
     for (auto& cv : cav) {
         double ac = 0; long hit;
-        try { hit = place(cv.pl, ac); }
+        PlaneSpec pl = cv.pl;                                          // неточность dz — резонатор дальше по ходу
+        if (cv.dz != 0.0) pl.c = pl.c + normalize(pl.n) * cv.dz;
+        try { hit = place(pl, ac); }
         catch (const std::exception& e) { throw std::runtime_error("резонатор " + cv.id + ": " + e.what()); }
         if (hit == -2) {
             if (cv.own())
                 throw std::runtime_error("резонатор " + cv.id + " со своими параметрами стоит в плоскости наблюдения — "
                                          "сдвиньте его с плоскости (или старт)");
+            if (cv.err)
+                throw std::runtime_error("резонатор " + cv.id + " с неточностями стоит в плоскости наблюдения — "
+                                         "сдвиньте его с плоскости (или старт)");
             inj.end_share = (inj.end_share < 0 ? 0.0 : inj.end_share) + cv.share; continue;
         }
         if (hit < 0) { inj.skipped.push_back(cv.id); continue; }        // вне пути или в старте разомкнутой линии
-        Node nd = makePlane(cv.pl.c, cv.pl.n);
+        Node nd = makePlane(pl.c, pl.n);
         nd.cavity = true; nd.cav_share = cv.share; nd.dev = "RF_CAVITY_" + cv.id;
         nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm; nd.cav_crab = cv.crab;
+        if (cv.err) { nd.cav_err = true; nd.cav_dz = cv.dz; nd.cav_tx = cv.tx; nd.cav_ty = cv.ty; nd.cav_scale = cv.scale; }
         ins[hit].push_back({ ac, nd });
     }
     for (auto& kp : kick) {
@@ -1231,7 +1281,8 @@ struct RfSpec {
     bool modOn() const { return type == SINE && mod.on(); }
     void prepare(const Injection& inj, double freq_hz, bool phase_auto, double phase_deg);
     // Tabs — абсолютное время опыта (c·t, м) в момент прохода резонатора; нужно лишь при модуляции.
-    double kick(double d, double tau, double share, double Tabs = 0.0) const {
+    // scale — неточности резонатора (1 + field)·n_a (CavitySpec::setErr): множитель толчка узла; 1 — прежняя арифметика.
+    double kick(double d, double tau, double share, double Tabs = 0.0, double scale = 1.0) const {
         const double PI = 3.14159265358979323846;
         double dE;
         if (mod.on()) {
@@ -1243,6 +1294,7 @@ struct RfSpec {
             dE = (volt * share) * std::sin(phase + 2.0 * PI * h * tau / c_rf);
         }
         if (hn > 0 && hvolt != 0.0) dE += (hvolt * share) * std::sin(hphase + 2.0 * PI * hn * h * tau / c_rf);
+        if (scale != 1.0) dE *= scale;
         double pc = design * (1.0 + d);
         if (qabs != 1.0) dE *= qabs;
         double E = std::sqrt(pc * pc + mass * mass) + dE;
@@ -1261,18 +1313,23 @@ struct RfSpec {
             V = mod.amp.empty() ? V : V * (1.0 + mod.amp(ts));
         }
         double dE = V * std::sin(ph + 2.0 * PI * hc * tau / c_rf);
+        if (c.cav_scale != 1.0) dE *= c.cav_scale;                  // неточности резонатора: (1 + field)·n_a
         double pc = design * (1.0 + d);
         if (qabs != 1.0) dE *= qabs;
         double E = std::sqrt(pc * pc + mass * mass) + dE;
         return std::sqrt(E * E - mass * mass) / design - 1.0;
     }
+    // Неточности резонатора (узел c.cav_err): часы от номинального места (cavRefArc), толчок ×cav_scale, удар
+    // повёрнутой оси cavTilt; у идеального δ ← ideal_delta, удар — от изменения δ в нём (dz, field на δ не влияют).
     void atCavity(State& s, const Node& c, RfClock& k, double Tabs = 0.0) const {
-        if (type == IDEAL) { s.delta = ideal_delta; return; }
+        if (type == IDEAL) { double d0 = s.delta; s.delta = ideal_delta; if (c.cav_err) cavTilt(s, c, d0); return; }
         if (type != SINE) return;
         k.acc = k.acc + (s.t - k.raw) / beta(s.delta); k.raw = s.t; k.fired = true;
-        double tau = k.t0 + k.acc - (c.s_c / L) * c_rf;
+        double tau = k.t0 + k.acc - (cavRefArc(c) / L) * c_rf;
         if (c.crab()) { kickCrab(s, tau, c, Tabs); return; }
-        s.delta = c.cavOwn() ? kickOwn(s.delta, tau, c, Tabs) : kick(s.delta, tau, c.cav_share, Tabs);
+        double d0 = s.delta;
+        s.delta = c.cavOwn() ? kickOwn(s.delta, tau, c, Tabs) : kick(s.delta, tau, c.cav_share, Tabs, c.cav_scale);
+        if (c.cav_err) cavTilt(s, c, d0);
     }
     void kickCrab(State& s, double tau, const Node& c, double Tabs = 0.0) const {
         const double PI = 3.14159265358979323846;

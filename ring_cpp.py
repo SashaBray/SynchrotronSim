@@ -21,6 +21,8 @@ Ring.describe_flat: рамки, силы, флаги тела — текущее
     apply_perturb(kicks, …, dk3s)     → транзитные возмущения на том же сервере (RESET + набор)
     set_rf(volt_mv=…, freq_hz=…)      → параметры ВЧ на лету (частота ВЧ — актуатор энергии), переживает RESET
     set_rf_mod(phase, amp)            → модуляция фазы (град) и амплитуды ВЧ по абсолютному времени (waveforms.Wave)
+    set_cavity_error(id, dz, dyaw, dpitch, field) → неточности резонатора (CAVERR ядра: сдвиг вдоль пучка, поворот
+                                        оси, ошибка напряжения); переживают RESET, копии наследуют
     track_accum(states, n_turns, rows, what, every, limit, turn0, ref, tbt_rows, schedule)
                                       → кусок с накоплением средних (± σ, xy) по строкам и оборотам в ядре и
                                         расписанием параметров по оборотам (см. ниже «НАКОПЛЕНИЕ»)
@@ -456,6 +458,9 @@ class _PipeBackend:
         f = lambda x: "nan" if x is None else repr(float(x))
         self._text(f"CAV {cid} {f(v)} {f(ph)} {f(h)}")
 
+    def cavity_error(self, cid, dz, yaw, pitch, field):
+        self._text(f"CAVERR {cid} {float(dz)!r} {float(yaw)!r} {float(pitch)!r} {float(field)!r}")
+
     def param(self, j, key, v):
         self._text(f"PARAM {int(j)} {key} {float(v)!r}")
 
@@ -675,6 +680,9 @@ class _ExtBackend:
         nan = float("nan")
         self.x._r.set_cavity(str(cid), nan if v is None else float(v), nan if ph is None else float(ph),
                              nan if h is None else float(h))
+
+    def cavity_error(self, cid, dz, yaw, pitch, field):
+        self.x._r.set_cavity_error(str(cid), float(dz), float(yaw), float(pitch), float(field))
 
     def param(self, j, key, v):
         self.x._r.set_param(int(j), str(key), float(v))
@@ -917,6 +925,8 @@ class CppRing:
             self._send_kickers()
         for cid, (v, ph, h) in dict(getattr(self, "_cav_over", {})).items():   # свои параметры резонаторов
             self._be.cavity(cid, v, ph, h)
+        for cid, e in dict(getattr(self, "_cav_err", {})).items():           # неточности резонаторов
+            self._be.cavity_error(cid, *e)
         for (j, key), v in dict(getattr(self, "_param_over", {})).items():   # параметры элементов на ходу
             self._be.param(j, key, v)
         if any(w is not None for w in self.rf_mod):
@@ -978,6 +988,38 @@ class CppRing:
         self._cav_over = dict(getattr(self, "_cav_over", {}), **{str(cavity_id): new})
         self._py = None
         return self
+
+    def set_cavity_error(self, cavity_id, dz=0.0, dyaw=0.0, dpitch=0.0, field=0.0):
+        """Неточности резонатора cavity_id (команда ядра CAVERR; «задать», все нули — снять): dz — резонатор стоит
+        на dz м дальше по ходу пучка (узел пути сдвинут, фаза выставлена по номинальному месту ⇒ ошибка фазы
+        360°·h·dz/C_RF); dyaw, dpitch — поворот оси резонатора в его рамке (рыскание вокруг вертикали — ось к +x при
+        dyaw > 0, тангаж вокруг поперечной — положительный опускает ось; порядок поз магнитов), рад: энергия ×n_a,
+        удар Δpx = Δδ·n_x/n_a, Δpy = Δδ·n_y/n_a (Δδ — изменение δ в резонаторе; у идеального — delta − δ_до);
+        field — напряжение V·(1 + field). Тонкий резонатор: сдвиги поперёк и крен не действуют (их здесь нет).
+        Краб-резонатор и резонатор в плоскости наблюдения — ошибка. Действует при включённом ВЧ; переживает RESET
+        и копии. Возврат self."""
+        cid = str(cavity_id)
+        cs = {c.cavity_id: c for c in getattr(self.machine, "cavities", ())}
+        if cid not in cs:
+            raise ValueError(f"нет резонатора {cavity_id} (есть: {', '.join(cs) or 'нет'})")
+        e = (float(dz), float(dyaw), float(dpitch), float(field))
+        if not all(math.isfinite(v) for v in e):
+            raise ValueError(f"set_cavity_error {cid}: неточности — конечные числа, а не {e}")
+        if any(e) and getattr(cs[cid], "crab_deg", None) is not None:
+            raise ValueError(f"set_cavity_error {cid}: краб-резонатор — неточности не поддержаны")
+        self._be.cavity_error(cid, *e)
+        d = dict(getattr(self, "_cav_err", {}))
+        if any(e):
+            d[cid] = e
+        else:
+            d.pop(cid, None)
+        self._cav_err = d
+        self._py = None
+        return self
+
+    def cavity_errors(self):
+        """Заданные неточности резонаторов: {id: (dz, dyaw, dpitch, field)} (set_cavity_error)."""
+        return dict(getattr(self, "_cav_err", {}))
 
     def set_param(self, j, key, value):
         """Параметр элемента j на ходу — ключи ядра (src/matrix_core.h Element::setParam): Bs — поле соленоида, Тл;
@@ -1792,6 +1834,9 @@ class CppRing:
         cav = getattr(self, "_cav_over", {})            # свои параметры резонаторов (set_cavity)
         if cav:
             h.update(b"CAV" + repr(sorted(cav.items())).encode())
+        cer = getattr(self, "_cav_err", {})             # неточности резонаторов (set_cavity_error)
+        if cer:
+            h.update(b"CAVERR" + repr(sorted(cer.items())).encode())
         if self._kmaps:                                 # содержимое кик-карт ИД, не только номера магнитов
             h.update(b"KMAPS")
             for j in sorted(self._kmaps):

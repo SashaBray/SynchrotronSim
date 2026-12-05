@@ -19252,5 +19252,377 @@ class TestUndulatorCollinear(unittest.TestCase):
         self.assertTrue(any("коллинеарна" in str(x.message) for x in w))
 
 
+import shutil                                               # noqa: E402
+# ─── Неточности резонаторов (Errors: селекторы, ключи; ядро CAVERR; эталон) ───
+_CE_HC = lt.CavityType("HC", 0.2, order=3)
+_CE_MODEL = lt.Model(nsl=8, radiation="mean")
+
+
+def _ce_set(rows=None, types=None):
+    """Резонаторы в промежутках (не на s = 0): RF1, RF2 — доли общего ВЧ, H1 — свой (третья гармоника)."""
+    rows = rows if rows is not None else [dict(name="RF1", type="RF500", at="S03", offset=1.0),
+                                          dict(name="RF2", type="RF500", at="S05", offset=1.0),
+                                          dict(name="H1", type="HC", at="S06", offset=1.0, volt=0.4, phase=10.0)]
+    return lt.CavitySet(types or [_FAC_RF500, _CE_HC], rows)
+
+
+def _ce_fac(errors=None, cav=None):
+    return lt.Facility(_fac_base(), cavities=cav if cav is not None else _ce_set(), errors=errors)
+
+
+def _ce_one(errors=None, offset=1.0):
+    """Один резонатор RF1 (доля = весь общий ВЧ) в S03."""
+    return _ce_fac(errors, lt.CavitySet(_FAC_RF500, [dict(name="RF1", type="RF500", at="S03", offset=offset)]))
+
+
+def _ce_kicker(f, name="RF1", th_x=0.0, th_y=0.0):
+    """Постоянный «корректор» в плоскости резонатора: импульсный кикер-трапеция, включённый на всё время трека."""
+    c = {c.cavity_id: c for c in f.machine().cavities}[name]
+    return [dict(kicker_id="KREF", center=[float(v) for v in c.point], normal=[float(v) for v in c.normal],
+                 shape="trapezoid", duration=1.0, rise=0.0, theta_x=th_x, theta_y=th_y, delay=-0.5)]
+
+
+def _ce_rows_around(ring, f, name="RF1"):
+    """Строки track_elements до и после резонатора (выходы магнитов вокруг его точки)."""
+    s_c = {c["name"]: c["s"] for c in f.build().cavities}[name]
+    j = int(np.searchsorted(ring.s_in, s_c))
+    return j - 1, j
+
+
+_CE_Z = np.array([[1e-4, 0, 2e-5, 0, 0.01, 1e-4], [0, 1e-5, 0, -1e-5, -0.02, -2e-4], [3e-4, 0, 0, 1e-5, 0.0, 5e-4]])
+
+
+class TestCavityErrorsSelectors(_FacReset):
+    """Селекторы резонаторов: имя → тип → шаблон → вид "cavity"; «*» резонаторы не задевает; σ с зерном зависит только
+    от зерна и имени; global → рамка резонатора; table/save/load/геодезия; нет резонаторов — предупреждение; dx/dy/droll
+    — хранятся, предупреждение, трек бит в бит; краб — не цель."""
+
+    def test_levels_and_star(self):
+        X = lt.CavityType("X", 0.2, harmonic=336)
+        cav = _ce_set([dict(name="RF1", type="RF500", at="S03", offset=1.0),
+                       dict(name="RF2", type="RF500", at="S05", offset=1.0),
+                       dict(name="H1", type="HC", at="S06", offset=1.0, volt=0.4, phase=10.0),
+                       dict(name="X1", type="X", at="S07", offset=1.0, volt=0.1, phase=0.0)], [_FAC_RF500, _CE_HC, X])
+        tol = {"*": {"dx": 1e-5}, "cavity": {"dpitch": 2e-4}, "RF500": {"field": 1e-3}, "H*": {"dz": 3e-4},
+               "RF1": {"dyaw": 1e-3, "exact": True}}
+        f = _ce_fac(lt.Errors(tol, seed=5), cav)
+        v = f.variant()
+        C = v.cavities
+        self.assertEqual(C["RF1"], [0.0, 0.0, 0.0, 1e-3, 0.0, 0.0, 0.0])          # имя: точно и целиком
+        self.assertTrue(C["RF2"][6] != 0.0 and not any(C["RF2"][:6]))          # тип RF500
+        self.assertTrue(C["H1"][2] != 0.0 and C["H1"][:2] == [0.0, 0.0] and not any(C["H1"][3:]))   # шаблон H*
+        self.assertTrue(C["X1"][4] != 0.0 and sum(map(bool, C["X1"])) == 1)    # вид cavity
+        self.assertFalse(any(C[n][0] for n in C))                              # «*» резонаторы не задевает
+        self.assertTrue(any(p[0] for p in v.pose))                             # а магниты — да
+        self.assertNotIn("RF1", v.addresses)                                   # резонаторы — не строки магнитов
+        tb = f.errors.table(f.build())
+        self.assertEqual(tb["RF1"], {"dyaw": 1e-3})
+        r = f.ring(_CE_MODEL)
+        self.addCleanup(r.close)
+        got = r.cavity_errors()
+        self.assertEqual(got["RF1"], (0.0, 1e-3, 0.0, 0.0))
+        self.assertEqual(set(got), {"RF1", "RF2", "H1", "X1"})
+        self.assertEqual(got["H1"][0], C["H1"][2]); self.assertEqual(got["X1"][2], C["X1"][4])
+
+    def test_seed_reproducible_and_by_name(self):
+        tol = {"cavity": {"dz": 1e-4, "dyaw": 1e-4, "dpitch": 1e-4, "field": 1e-3}}
+        a = _ce_fac(lt.Errors(tol, seed=11)).variant().cavities
+        b = _ce_fac(lt.Errors(tol, seed=11)).variant().cavities
+        self.assertEqual(a, b)
+        c = _ce_fac(lt.Errors(tol, seed=12)).variant().cavities
+        self.assertNotEqual(a["RF1"], c["RF1"])
+        # без RF2 и H1, RF1 в другом месте — значение RF1 то же (генератор [seed, crc32(имя)])
+        only = _ce_one(lt.Errors(tol, seed=11), offset=1.7).variant().cavities
+        self.assertEqual(only, {"RF1": a["RF1"]})
+        cut = lt.Errors(tol, seed=11).cutoff
+        self.assertTrue(all(abs(x) <= cut * s for x, s in zip(a["RF1"][2:], (1e-4, 1e-4, 1e-4))))
+
+    def test_no_cavities_warning(self):
+        f = lt.Facility(_fac_base(), errors=lt.Errors({"cavity": {"dz": 1e-4}, "RF1": {"dyaw": 1e-3, "exact": True},
+                                                       "quad": {"dx": 1e-5}}, seed=3))
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            v = f.variant()
+        msg = " ".join(str(x.message) for x in w)
+        self.assertIn("'cavity' не задел", msg); self.assertIn("'RF1' не задел", msg)
+        self.assertIsNone(v.cavities)
+        r = f.ring(_CE_MODEL)                                                  # без ВЧ, без резонаторов — кольцо есть
+        self.addCleanup(r.close)
+        self.assertEqual(r.cavity_errors(), {})
+
+    def test_inert_keys_warn_and_track_bitwise(self):
+        e = lt.Errors({"RF1": {"dx": 1e-4, "dy": -2e-4, "droll": 1e-3, "exact": True}})
+        f0, f1 = _ce_fac(), _ce_fac(e)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            tb = e.table(f1.build())
+            r1 = f1.ring(_CE_MODEL)
+        self.addCleanup(r1.close)
+        self.assertTrue(any("не действуют" in str(x.message) and "RF1" in str(x.message) for x in w))
+        self.assertEqual(tb["RF1"], {"dx": 1e-4, "dy": -2e-4, "droll": 1e-3})   # хранятся и видны
+        self.assertEqual(r1.cavity_errors(), {})                               # в ядро — ничего
+        r0 = f0.ring(_CE_MODEL)
+        self.addCleanup(r0.close)
+        np.testing.assert_array_equal(r1.track(_CE_Z, 20), r0.track(_CE_Z, 20))
+
+    def test_global_to_cavity_frame(self):
+        f0 = _ce_fac()
+        c = {c.cavity_id: c for c in f0.machine().cavities}["RF2"]
+        a = np.asarray(c.normal, float); a /= np.linalg.norm(a)
+        u = np.array([-a[1], a[0], 0.0]); u /= np.linalg.norm(u)
+        self.assertGreater(abs(a[1]), 0.1)                                     # RF2 стоит не вдоль X зала
+        g = dict(frame="global", dX=2e-4, dY=-1e-4, dZ=3e-5, rX=0.0, rY=0.0, rZ=1e-3, exact=True)
+        f = f0.replace(errors=lt.Errors({"RF2": g}))
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            loc = f.errors.table(f.build())["RF2"]
+            r = f.ring(_CE_MODEL)
+        self.addCleanup(r.close)
+        D = np.array([2e-4, -1e-4, 3e-5])
+        self.assertAlmostEqual(loc["dz"], float(D @ a), delta=1e-18)
+        self.assertAlmostEqual(loc["dx"], float(D @ u), delta=1e-18)
+        self.assertAlmostEqual(loc["dy"], 3e-5, delta=1e-18)                   # V = A × U — вверх
+        self.assertAlmostEqual(loc["dyaw"], 1e-3, delta=1e-15)                 # rZ ≡ рыскание (ось горизонтальна)
+        self.assertLess(abs(loc.get("dpitch", 0.0)) + abs(loc.get("droll", 0.0)), 1e-15)
+        dz, yaw, pitch, fld = r.cavity_errors()["RF2"]
+        self.assertEqual((dz, yaw), (loc["dz"], loc["dyaw"]))
+
+    def test_table_save_load_and_survey(self):
+        e = lt.Errors({"cavity": {"dz": 1e-4, "field": 1e-3}, "RF1": {"dyaw": 5e-4, "dpitch": -3e-4, "exact": True},
+                       "quad": {"dx": 1e-5}}, seed=21)
+        f = _ce_fac(e)
+        tb = e.table(f.build())
+        self.assertEqual(tb["RF1"], {"dyaw": 5e-4, "dpitch": -3e-4})
+        self.assertEqual(set(tb["RF2"]), {"dz", "field"})
+        with tempfile.TemporaryDirectory() as d:
+            p = e.save(os.path.join(d, "e.json"), lattice=f.build())
+            import json
+            with open(p, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["realized"]["RF1"], {"dyaw": 5e-4, "dpitch": -3e-4})
+            e2 = lt.Errors.load(p)
+            self.assertEqual(e2._key(), e._key())
+            self.assertEqual(e2.table(f.build()), tb)
+            ps = e.save_survey(os.path.join(d, "geo.csv"))                 # точная запись резонатора — по имени
+            with open(ps, encoding="utf-8") as fh:
+                self.assertIn("RF1;", fh.read())
+            s = lt.Errors.load_survey(ps, tolerances={"cavity": {"dz": 1e-4, "field": 1e-3}, "quad": {"dx": 1e-5}},
+                                      seed=21)
+        self.assertEqual(s.table(f.build()), tb)
+        v = f.variant()
+        from synchrotronsim.variant import MachineVariant
+        v2 = MachineVariant.from_dict(v.to_dict())                            # файл варианта — с резонаторами
+        self.assertEqual(v2.cavities, v.cavities)
+        d0 = v.to_dict(); d0.pop("cavities")
+        self.assertIsNone(MachineVariant.from_dict(d0).cavities)              # прежний файл — без них
+
+    def test_crab_not_a_target(self):
+        lat = _toy_cells(E=1000.0)
+        lat.elements.insert(1, lt.CrabCavity("CR", volt_mv=0.5, harmonic=20, plane="y"))
+        cid = [c.cavity_id for c in lat.machine(900).cavities][0]
+        with self.assertRaises(ValueError):
+            lt.Errors({cid: {"dyaw": 1e-3, "exact": True}}).realize(lat)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            v = lt.Errors({"cavity": {"dz": 1e-4}}, seed=1).realize(lat)
+        self.assertIsNone(v.cavities)
+        self.assertTrue(any("не задел" in str(x.message) for x in w))
+
+
+class TestCavityErrorsPhysics(_FacReset):
+    """Физика неточностей резонатора: рыскание ≡ корректору Δδ·tg ψ в его плоскости (и знак — как у поз магнитов),
+    тангаж — по y; dz ≡ переносу в манифесте + фаза 360°·h·dz/C (замкнутая орбита сдвигается по t на −dz); field ≡
+    V·(1 + field); идеальный — удар от delta − δ_до, δ после = delta; RESET и копии; ext ≡ pipe; Python ≡ C++."""
+
+    def _orbit_shift_vs_kicker(self, key, angle):
+        import ring_analysis as ra
+        f0 = _ce_one()
+        f1 = f0.replace(errors=lt.Errors({"RF1": {key: angle, "exact": True}}))
+        r0, r1 = f0.ring(_CE_MODEL), f1.ring(_CE_MODEL)
+        self.addCleanup(r0.close); self.addCleanup(r1.close)
+        o0, o1 = ra.closed_orbit(r0, dims=6), ra.closed_orbit(r1, dims=6)
+        jb, ja = _ce_rows_around(r1, f1)
+        E1 = r1.track_elements(o1[None, :])[0]
+        dd = float(E1[ja, 5] - E1[jb, 5])                                     # Δδ в резонаторе (U0/p0c)
+        self.assertGreater(dd, 0.0)
+        tx, ty = (math.tan(angle), 0.0) if key == "dyaw" else (0.0, -math.tan(angle))
+        # удар в самом резонаторе: px/py после него (строка ja — нулевой датчик) − до него (стыки рамок дрейфа через
+        # плоскость резонатора — ~1e-16 и без неточностей)
+        np.testing.assert_allclose([E1[ja, 1] - E1[jb, 1], E1[ja, 3] - E1[jb, 3]], [dd * tx, dd * ty],
+                                   rtol=1e-9, atol=1e-15)
+        rk = f0.ring(_CE_MODEL, kickers=_ce_kicker(f0, th_x=dd * tx, th_y=dd * ty))
+        self.addCleanup(rk.close)
+        ok = ra.closed_orbit(rk, dims=6)
+        sh, ref = (o1 - o0)[:4], (ok - o0)[:4]
+        self.assertGreater(float(np.max(np.abs(ref))), 1e-8)                   # орбиту сдвинуло заметно
+        self.assertLess(float(np.max(np.abs(sh - ref))), 1e-3 * float(np.max(np.abs(ref))))
+        return dd, sh, ref
+
+    def test_yaw_equals_corrector_and_sign(self):
+        dd, sh, ref = self._orbit_shift_vs_kicker("dyaw", 1e-3)
+        self.assertEqual(float(np.max(np.abs(sh[2:]))), 0.0)                   # рыскание — только x
+        # знак — соглашение поз магнитов: DYAW > 0 поворачивает ось элемента к +u (= +x ядра) — как ось резонатора
+        f0 = _ce_one()
+        r = f0.ring(_CE_MODEL)
+        self.addCleanup(r.close)
+        j = r.kinds.index("quad")
+        D0 = r.describe()
+        r.set_misalign(dyaws=[(j, 1e-3)])
+        D1 = r.describe()
+        self.assertGreater(float(D1["axis"][j] @ D0["uhat"][j]), 0.0)
+        self.result = (dd, float(np.max(np.abs(sh))))
+
+    def test_pitch_vertical(self):
+        dd, sh, ref = self._orbit_shift_vs_kicker("dpitch", 1e-3)
+        self.assertGreater(float(np.max(np.abs(sh[2:]))), 1e-8)
+        # тангаж > 0 опускает ось ⇒ удар вниз (−y): как DPITCH магнита — ось к −v
+        f0 = _ce_one()
+        r = f0.ring(_CE_MODEL)
+        self.addCleanup(r.close)
+        j = r.kinds.index("quad")
+        D0 = r.describe()
+        r.set_misalign(dpitches=[(j, 1e-3)])
+        self.assertLess(float(r.describe()["axis"][j] @ D0["vhat"][j]), 0.0)
+
+    def test_dz_equals_manifest_shift_and_phase(self):
+        import ring_analysis as ra
+        dz = 1e-3
+        fe = _ce_one(lt.Errors({"RF1": {"dz": dz, "exact": True}}))
+        fm = _ce_one(offset=1.0 + dz)                                          # перенос в манифесте — фаза «по месту»
+        f0 = _ce_one()
+        re_, rm_, r0 = fe.ring(_CE_MODEL), fm.ring(_CE_MODEL), f0.ring(_CE_MODEL)
+        for r in (re_, rm_, r0):
+            self.addCleanup(r.close)
+        h, crf = rm_.rf["harmonic"], rm_.rf_circumference()
+        dphi = 360.0 * h * dz / crf
+        rm_.set_rf(phase_deg=rm_.rf["phase_deg"] + dphi)                       # фаза, выставленная по старому месту
+        np.testing.assert_allclose(re_.track(_CE_Z, 20), rm_.track(_CE_Z, 20), rtol=0, atol=1e-12)
+        oe, o0 = ra.closed_orbit(re_, dims=6), ra.closed_orbit(r0, dims=6)
+        self.assertAlmostEqual(float(oe[4] - o0[4]), -dz, delta=1e-9)          # пучок приходит раньше на dz
+        self.result = dphi
+
+    def test_field_equals_voltage(self):
+        fld = 2e-3
+        fe = _ce_fac(lt.Errors({"RF1": {"field": fld, "exact": True}, "H1": {"field": -fld, "exact": True}}))
+        f0 = _ce_fac()
+        re_, r0 = fe.ring(_CE_MODEL), f0.ring(_CE_MODEL)
+        self.addCleanup(re_.close); self.addCleanup(r0.close)
+        cav = {c["id"]: c for c in r0.cavities()}
+        r0.set_cavity("RF1", volt_mv=cav["RF1"]["volt_mv"] * (1.0 + fld))     # доля общего ВЧ → своё V
+        r0.set_cavity("H1", volt_mv=0.4 * (1.0 - fld))
+        np.testing.assert_allclose(re_.track(_CE_Z, 20), r0.track(_CE_Z, 20), rtol=0, atol=1e-13)
+
+    def test_ideal_yaw_kick_and_delta(self):
+        ideal = lt.CavityType("COMP", 0.5, kind="ideal", delta=2e-4)
+        cav = lt.CavitySet(ideal, [dict(name="RF1", type="COMP", at="S03", offset=1.0)])
+        psi = 2e-3
+        off = lt.Model(nsl=8)                                                  # без излучения: δ до = δ старта
+        f0 = lt.Facility(_fac_base(), cavities=cav)
+        f1 = f0.replace(errors=lt.Errors({"RF1": {"dyaw": psi, "exact": True}}))
+        d0 = 1e-3
+        Z = np.array([[0.0, 0.0, 0.0, 0.0, 0.0, d0]])
+        r1 = f1.ring(off)
+        self.addCleanup(r1.close)
+        self.assertEqual(float(r1.track(Z, 1)[0, 5]), 2e-4)                   # δ после = delta
+        rk = f0.ring(off, kickers=_ce_kicker(f0, th_x=(2e-4 - d0) * math.tan(psi)))   # Δδ = delta − δ_до
+        self.addCleanup(rk.close)
+        jb, ja = _ce_rows_around(r1, f1)
+        E1, Ek = r1.track_elements(Z)[0], rk.track_elements(Z)[0]
+        self.assertAlmostEqual(float(E1[ja, 1] - E1[jb, 1]), (2e-4 - d0) * math.tan(psi), delta=1e-15)
+        self.assertLess(float(E1[ja, 1] - E1[jb, 1]), 0.0)                    # δ уменьшился ⇒ удар к −x
+        np.testing.assert_allclose(E1[:, :4], Ek[:, :4], rtol=0, atol=1e-15)   # ≡ корректору в плоскости
+        np.testing.assert_array_equal(E1[:, 5], Ek[:, 5])
+        # dz и field у идеального на δ не влияют: δ после — delta
+        f2 = f0.replace(errors=lt.Errors({"RF1": {"dyaw": psi, "dz": 1e-3, "field": 0.1, "exact": True}}))
+        r2 = f2.ring(off)
+        self.addCleanup(r2.close)
+        self.assertEqual(float(r2.track(Z, 1)[0, 5]), 2e-4)
+        self.assertEqual(float(r2.track_elements(Z)[0, ja, 5]), 2e-4)
+
+    def test_persist_reset_and_clone(self):
+        e = lt.Errors({"cavity": {"dz": 2e-4, "dyaw": 1e-3, "dpitch": 1e-3, "field": 1e-2}}, seed=4)
+        f = _ce_fac(e)
+        r = f.ring(_CE_MODEL)
+        self.addCleanup(r.close)
+        t1 = r.track(_CE_Z, 10)
+        r.apply_perturb()                                                      # RESET
+        np.testing.assert_array_equal(r.track(_CE_Z, 10), t1)
+        c = r.clone()
+        self.addCleanup(c.close)
+        np.testing.assert_array_equal(c.track(_CE_Z, 10), t1)
+        r0 = _ce_fac().ring(_CE_MODEL)
+        self.addCleanup(r0.close)
+        self.assertGreater(float(np.max(np.abs(r0.track(_CE_Z, 10) - t1))), 1e-9)   # неточности действуют
+        for cid in ("RF1", "RF2", "H1"):                                       # нули — снять: прежний трек бит в бит
+            r.set_cavity_error(cid)
+        np.testing.assert_array_equal(r.track(_CE_Z, 10), r0.track(_CE_Z, 10))
+        with self.assertRaises(ValueError):
+            r.set_cavity_error("NOPE", dz=1e-3)
+
+    def test_observation_plane_rejected(self):
+        t0 = lt.CavityType("T0", 0.0, freq_mhz=499.654, volt_mv=4.0)            # нулевой длины на s = 0 — в плоскости
+        f = lt.Facility(_fac_base(), cavities=lt.CavitySet(t0, [dict(name="R0", type="T0", at="start", offset=0.0)]),
+                        errors=lt.Errors({"R0": {"dyaw": 1e-3, "exact": True}}))
+        with self.assertRaises(Exception) as cm:
+            f.ring(_CE_MODEL)
+        self.assertIn("плоскости наблюдения", str(cm.exception))
+
+    def _own_lat(self):
+        """Кольцо _toy_cells с резонаторами элементами решётки (сервер pipe и эталон читают таблицы): в середине
+        первого дрейфа ячеек 1, 3, 5 — сдвигу dz есть место (резонатор у самого магнита сдвинуть внутрь нельзя)."""
+        ang = 2 * math.pi / 16
+        lat = lt.Lattice("toy", energy_mev=1000.0, rf=(0.5, 20))
+        cav = {0: lt.Cavity("A", volt_mv=0.3), 2: lt.Cavity("H", volt_mv=0.1, phase_deg=10.0, harmonic=60),
+               4: lt.Cavity("B", volt_mv=0.2)}
+        for i in range(8):
+            head = [lt.Drift(0.25), cav[i], lt.Drift(0.25)] if i in cav else [lt.Drift(0.5)]
+            lat.extend(head + [lt.Quad("QF", 0.2, 2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                               lt.Quad("QD", 0.2, -2.5), lt.Drift(0.3), lt.Bend("B", 1.0, ang), lt.Drift(0.3),
+                               lt.Monitor("BPM"), lt.Drift(0.05), lt.Kicker("HC"), lt.Drift(0.15)])
+        return lat
+
+    _ERRS = {"A_1": (1e-3, 2e-3, -1e-3, 2e-3), "H_2": (-5e-4, 0.0, 3e-3, 0.05), "B_3": (0.0, -1.5e-3, 0.0, -1e-2)}
+    _RF = dict(volt_mv=0.5, harmonic=20, phase_deg=150.0)
+
+    def test_ext_equals_pipe(self):
+        import ring_cpp as rc
+        lat = self._own_lat()
+        tmp = tempfile.mkdtemp(prefix="ss_caverr_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(tmp, lattice_id=1961)
+        kw = dict(design_mev=1000.0, nsl=8, radiation="mean", rf=self._RF, apertures=None)
+        x = rc.CppRing(machine=lat.machine(1961), backend="ext", **kw)
+        p = rc.CppRing(lattice=1961, ws=tmp + os.sep, backend="pipe", **kw)
+        self.addCleanup(x.close); self.addCleanup(p.close)
+        self.assertEqual(sorted(c["id"] for c in x.cavities()), sorted(self._ERRS))
+        t0 = x.track(_CE_Z, 5)
+        for r in (x, p):
+            for cid, e in self._ERRS.items():
+                r.set_cavity_error(cid, *e)
+        tx, tp = x.track(_CE_Z, 20), p.track(_CE_Z, 20)
+        np.testing.assert_array_equal(tx, tp)
+        np.testing.assert_array_equal(x.track_elements(_CE_Z), p.track_elements(_CE_Z))
+        self.assertGreater(float(np.max(np.abs(x.track(_CE_Z, 5) - t0))), 1e-9)
+        for r in (x, p):
+            r.apply_perturb()
+        np.testing.assert_array_equal(x.track(_CE_Z, 20), tx)                 # переживает RESET — оба бэкенда
+        np.testing.assert_array_equal(p.track(_CE_Z, 20), tx)
+
+    def test_python_reference_parity(self):
+        import ring_cpp as rc, ring_analysis as ra
+        lat = self._own_lat()
+        cx = rc.CppRing(machine=lat.machine(1962), design_mev=1000.0, nsl=5, backend="ext", apertures=None,
+                        rf=self._RF)
+        self.addCleanup(cx.close)
+        tmp = tempfile.mkdtemp(prefix="ss_caverr_py_"); self.addCleanup(shutil.rmtree, tmp, True)
+        lat.write_tables(os.path.join(tmp, "workspace"), lattice_id=1962)
+        cwd = os.getcwd(); self.addCleanup(os.chdir, cwd)
+        os.chdir(tmp)                                                          # эталон читает workspace/tables
+        py = ra.Ring(lattice=1962, rf=self._RF, design_mev=1000.0)
+        for r in (cx, py):
+            for cid, e in self._ERRS.items():
+                r.set_cavity_error(cid, *e)
+        np.testing.assert_allclose(py.track(_CE_Z, 3), cx.track(_CE_Z, 3), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(py.track_elements(_CE_Z), cx.track_elements(_CE_Z), rtol=0, atol=1e-12)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

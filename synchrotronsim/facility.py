@@ -45,6 +45,15 @@ droll = ω·A. СКО global разыгрываются в системе зал
 Таблица измерений (геодезия) — Errors.load_survey / save_survey: точные значения по адресам (CSV «;»).
 ДАТЧИКИ: вид "monitor" (СКО) и адрес "SP05.BPM.3" (exact) задают сдвиг/крен датчика, «*» их не трогает;
 Facility.monitor_poses() — позы, bpm_reading(центр, поза) — показание в рамке датчика.
+РЕЗОНАТОРЫ (тонкие: толчок в точке резонатора вдоль его оси): селекторы — имя из манифеста (RF1; уровень адреса) →
+тип (RF350) → шаблон (RF*: по имени и типу) → вид "cavity" (все резонаторы); «*» резонаторы НЕ задевает (как
+датчики). Рамка резонатора — точка и нормаль rf_cavities (A — нормаль, U, V — как у плоскости ядра: U горизонтальна,
+V = A × U; global переводится в неё). Действуют: dz — резонатор на dz дальше по ходу (фаза выставлена по номинальному
+месту ⇒ ошибка фазы 360°·h·dz/C), dyaw/dpitch — ось повёрнута (энергия ×n_a, удар Δp⊥ = Δδ·n⊥/n_a), field —
+V·(1 + field); dx, dy, droll хранятся (table, файл), но у тонкого резонатора не действуют (предупреждение).
+Идеальный резонатор (δ ← delta): поворот оси — удар от Δδ = delta − δ_до, dz и field на δ не влияют. Краб-резонатор
+— не цель неточностей (имя краба селектором — ValueError, тип/шаблон/вид его пропускают). Резонаторов в решётке нет —
+селекторы не задевают ничего (предупреждение). В ядро — CppRing.set_cavity_error (MachineVariant.cavities).
 
 ПЛОСКОСТЬ СТАРТА — StartPlane (s = 0 кольца; места — по чистой решётке; см. класс), ПРИВОДЫ — synchrotronsim.drives
 (Drives, DriveBank), ПУЧОК — synchrotronsim.beam.Beam; всё — в паспорте установки (start, drives.json, beams/).
@@ -309,7 +318,9 @@ class Errors:
     """Неточности установки: допуски {селектор: {dx, dy, dz (м), dyaw, dpitch, droll (рад), field (отн.)
     [, "exact": True]}} + зерно seed + обрезка cutoff (в σ). Запись с "frame": "global" — dX, dY, dZ (м), rX, rY, rZ
     (рад) в системе зала (шапка модуля). Селекторы и порядок — в шапке модуля; "girder": {"dx": σ, "dy": σ} — опоры.
-    Разыгрываются на собранной решётке установки (realize) при Facility.ring. Геодезия — load_survey/save_survey."""
+    Резонаторы — по имени из манифеста (RF1), типу (RF350), шаблону или виду "cavity"; «*» их не задевает (шапка
+    модуля: действуют dz, dyaw, dpitch, field). Разыгрываются на собранной решётке установки (realize) при
+    Facility.ring. Геодезия — load_survey/save_survey (адрес резонатора — его имя)."""
 
     def __init__(self, tolerances: dict, seed: Optional[int] = None, cutoff: float = 2.5, note: str = ""):
         tol = {}
@@ -477,7 +488,8 @@ class Errors:
 
     def _resolve(self, addr: str, dev: str, kind: str, names: Sequence[str] = ()):
         """Спецификация элемента по уровням: адрес → тип → шаблон (длиннейший) → вид → «*». names — имена для
-        шаблонов (адрес, тип; у ондулятора — имя и тип). Возврат (селектор, спец) или (None, None)."""
+        шаблонов (адрес, тип; у ондулятора — имя и тип). «*» не задевает датчики, метки и резонаторы. Возврат
+        (селектор, спец) или (None, None)."""
         T = self.tolerances
         if addr in T:
             return addr, T[addr]
@@ -490,18 +502,19 @@ class Errors:
             return p, T[p]
         if kind in T:
             return kind, T[kind]
-        if "*" in T and kind not in ("monitor", "marker"):
+        if "*" in T and kind not in ("monitor", "marker", "cavity"):
             return "*", T["*"]
         return None, None
 
     def realize(self, lattice: Lattice, lattice_id: int = 900, machine=None):
         """Розыгрыш на собранной решётке установки → MachineVariant (instance_id машины lattice.machine(), адреса —
-        для чтения; поза — в номинальной рамке элемента, записи global уже переведены); его apply(ring) кладёт
-        ошибки в ядро. Селектор-адрес, которого нет, — ValueError."""
+        для чтения; поза — в номинальной рамке элемента, записи global уже переведены; резонаторы — .cavities по
+        имени, в рамке резонатора); его apply(ring) кладёт ошибки в ядро. Селектор-адрес, которого нет, — ValueError."""
         return self._realize(lattice, lattice_id, machine)[0]
 
     def _realize(self, lattice: Lattice, lattice_id: int = 900, machine=None):
         """(MachineVariant, {ондулятор: поза устройства в его рамке (6) + field}) — realize и table."""
+        import warnings
         import errors as _er
         import matrix_tracker as mt
         from .machines import girders_of
@@ -512,7 +525,8 @@ class Errors:
         ks = [k for k, e in enumerate(lattice.elements) if e.kind not in ("drift", "cavity", "srot")]
         el_of = {str(i): lattice.elements[k] for i, k in enumerate(ks, 1)}
         unds = {u["name"]: u for u in getattr(lattice, "undulators", []) or []}
-        A_all = set(amap.values())
+        cavs = list(getattr(M, "cavities", ()) or ())
+        A_all = set(amap.values()) | {str(c.cavity_id) for c in cavs}
         for sel in self.tolerances:                                 # адрес-опечатка не должна пропасть молча
             if "." in sel and not any(ch in sel for ch in "*?[") and sel not in A_all:
                 raise ValueError(f"неточности: адреса {sel!r} в решётке {lattice.name} нет (пример: SP05.QF1A)")
@@ -563,17 +577,43 @@ class Errors:
             dev[name] = v
             for j, p in zip(js, _rigid_poses(E, js, v[:6], mt, _er)):
                 put(j, p, v[6], name)
+        # резонаторы: по имени из манифеста (cavity_id машины), тип — из описи решётки или note «type=…»
+        ctype = {str(c["name"]): str(c["type"]) for c in getattr(lattice, "cavities", []) or [] if c.get("type")}
+        cerr, inert = {}, []
+        for c in cavs:
+            name = str(c.cavity_id)
+            sel, spec = self._resolve(name, ctype.get(name) or _note_type(getattr(c, "note", "")), "cavity")
+            if not spec:
+                continue
+            v = self._value(spec, name)
+            if getattr(c, "crab_deg", None) is not None:            # краб: поза вне модели — не цель неточностей
+                if sel == name and any(v):
+                    raise ValueError(f"неточности {name}: краб-резонатор — неточности резонатора только у ускоряющих "
+                                     f"(sine/ideal)")
+                continue
+            used.add(sel)
+            if spec.get("frame") == "global" and any(v[:6]):        # зал → рамка резонатора (точка, нормаль)
+                v[:6] = _global_to_local(v[:6], *_cavity_frame(c))
+            if any(v):
+                cerr[name] = [float(x) for x in v]
+                if v[0] or v[1] or v[5]:
+                    inert.append(name)
+        if inert:
+            warnings.warn(f"неточности резонаторов {', '.join(inert)}: dx, dy, droll у тонкого резонатора не действуют "
+                          f"(поле поперёк однородно, ВЧ-фокусировка не учтена) — хранятся и видны в table(), в ядро "
+                          f"идут dz, dyaw, dpitch, field", stacklevel=2)
         for sel in self.tolerances:
             if sel not in used and sel not in ("girder", "*") and not (sel in unds):
-                import warnings
                 warnings.warn(f"неточности: селектор {sel!r} не задел ни одного элемента решётки {lattice.name}",
                               stacklevel=2)
         meta = {"tolerances": self.tolerances, "cutoff": self.cutoff, "source": "facility.Errors"}
         return MachineVariant(int(M.lattice_id), self.seed, ids, np.asarray(pose, float).reshape(-1, 6),
-                              np.asarray(fld, float), note=self.note, meta=meta, addresses=adr), dev
+                              np.asarray(fld, float), note=self.note, meta=meta, addresses=adr,
+                              cavities=cerr or None), dev
 
     def table(self, lattice: Lattice, lattice_id: int = 900) -> Dict[str, dict]:
-        """Разыгранные значения по адресам (первая обмотка магнита; ондулятор — по имени, поза центра, field):
+        """Разыгранные значения по адресам (первая обмотка магнита; ондулятор — по имени, поза центра, field;
+        резонатор — по имени, в его рамке, и dx, dy, droll тоже — хранятся, хоть и не действуют):
         {адрес: {dx…field}} только ненулевые, в рамке элемента (записи global — переведённые)."""
         v, dev = self._realize(lattice, lattice_id)
         unds = getattr(lattice, "undulators", []) or []
@@ -592,7 +632,31 @@ class Errors:
             d = {k: float(x) for k, x in zip(_ERR_KEYS, dev.get(u["name"], ())) if x}
             if d:
                 out[u["name"]] = d
+        for name, vals in (v.cavities or {}).items():               # резонаторы — по имени
+            d = {k: float(x) for k, x in zip(_ERR_KEYS, vals) if x}
+            if d:
+                out[name] = d
         return out
+
+
+def _note_type(note) -> str:
+    """Тип резонатора из note таблицы rf_cavities («type=RF350;L=0.5» — CavitySet); иначе ""."""
+    for part in str(note or "").split(";"):
+        k, _, val = part.partition("=")
+        if k.strip() == "type" and val.strip():
+            return val.strip()
+    return ""
+
+
+def _cavity_frame(c):
+    """Тройка (A, U, V) резонатора — как у плоскости ядра (makePlane): A — нормаль rf_cavities, U = (−A_y, A_x, 0)
+    нормированная (горизонтальная поперечная, +x ядра), V = A × U."""
+    a = np.asarray(c.normal, float)
+    a = a / np.linalg.norm(a)
+    u = np.array([-a[1], a[0], 0.0])
+    nu = float(np.linalg.norm(u))
+    u = u / nu if nu > 1e-9 else np.array([0.0, 1.0, 0.0])
+    return a, u, np.cross(a, u)
 
 
 def _global_to_local(g, a, u, v) -> List[float]:
