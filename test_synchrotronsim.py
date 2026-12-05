@@ -19023,74 +19023,52 @@ def _ctl_flat(extra=()):
 
 
 class TestCellLayout(unittest.TestCase):
-    """lt.CellLayout — инструкция «супериоды решётки»: нарезка (n | start) и имена (rename), save/load, apply."""
+    """lt.CellLayout({имя: [первый, последний]}) — инструкция супериодов; lattice.with_cells — новая решётка;
+    lt.suggest_cells — предложение разбиения на периодические структуры (шаблонные имена)."""
 
-    def test_equal_length_and_rename(self):
+    _RANGES = {"SP01": [0, 7], "SP02": [8, 15], "SP03": [16, 23], "INJ": [24, 31], "SP04": [32, 39], "SP05": [40, 47]}
+
+    def test_dict_and_with_cells(self):
         flat = _ctl_flat()
-        self.assertEqual(flat.cells(), [])
-        out = flat.with_cells(lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}))
-        self.assertIsNot(out, flat)                                # новая решётка, исходная не меняется
-        self.assertEqual(flat.cells(), [])
-        self.assertEqual([c["name"] for c in out.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
+        lay = lt.CellLayout(dict(reversed(list(self._RANGES.items()))))   # порядок записей не важен
+        self.assertEqual(list(lay.cells), list(self._RANGES))              # хранится по номерам
+        out = flat.with_cells(lay)
+        self.assertIsNot(out, flat)
+        self.assertEqual(flat.cells(), [])                                 # исходная не меняется
         self.assertEqual(out.addresses(), _ctl_ref().addresses())
-        out.add(lt.Drift(0.1, "DX"))                               # свои списки: правка копии исходную не трогает
+        out.add(lt.Drift(0.1, "DX"))                                       # свои списки у копии
         self.assertEqual(len(flat.elements) + 1, len(out.elements))
+        part = flat.with_cells(lt.CellLayout({"A": [8, 15]}))              # остальные — вне супериодов
+        self.assertEqual(part.addresses()[8], "A.DH.1")
+        self.assertEqual(part.addresses()[0], "DH[1]")
+
+    def test_validation(self):
+        for bad in ({}, {"A": [5, 3]}, {"A": [-1, 3]}, {"A": [0, 2.5]}, {"A": [0]}, {"1bad": [0, 3]},
+                    {"A": [0, 7], "B": [7, 9]}, {"A": "0-7"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                lt.CellLayout(bad)
+        flat = _ctl_flat()
+        with self.assertRaises(ValueError):                                # номер за пределами решётки
+            flat.with_cells(lt.CellLayout({"A": [40, 48]}))
+        self.assertEqual(flat.cells(), [])
         with self.assertRaises(TypeError):
-            flat.with_cells({"name": "SP", "n": 6})
-
-    def test_boundary_inside_element(self):
-        sp, _ = _ctl_parts()
-        flat = lt.Lattice("f", 2 * sp + [lt.Drift(0.5, "DX")], energy_mev=1000.0)
-        with self.assertRaises(ValueError) as cm:
-            flat.with_cells(lt.CellLayout(name="SP", n=2))
-        self.assertIn("внутри элемента", str(cm.exception))
-        self.assertEqual(flat.cells(), [])                         # решётка прежняя
-
-    def test_start_every_and_list(self):
-        flat = _ctl_flat([lt.Drift(0.1, "DS")])
-        flat = flat.with_cells(lt.CellLayout(name="C", start="DH", every=2))   # DH в начале и в конце куска — каждый второй
-        cells = flat.cells()
-        self.assertEqual([c["name"] for c in cells], ["C01", "C02", "C03", "C04", "C05", "C06"])
-        self.assertEqual((cells[0]["i_first"], cells[0]["i_last"]), (1, 8))
-        self.assertEqual(flat.addresses()[:3], ["DS", "C01.DH.1", "C01.BPM"])   # до первого начала — вне
-        flat = flat.with_cells(lt.CellLayout(name="C", start=["DH[1]", "DH[5]"]))   # список адресов; прежние заменены
-        self.assertEqual([(c["i_first"], c["i_last"]) for c in flat.cells()], [(1, 16), (17, 48)])
-
-    def test_rename_only_templates_and_instances(self):
-        sp, inj = _ctl_parts()
-        lat = lt.Lattice("r", 2 * lt.Cell("A", sp) + [lt.Cell("B", inj)] + 2 * lt.Cell("A", sp), energy_mev=1000.0)
-        lat = lat.with_cells(lt.CellLayout(rename={"A": "SP", "A02": "K"}))   # шаблон + вхождение (имена — до переименования)
-        self.assertEqual([c["name"] for c in lat.cells()], ["SP01", "K", "B", "SP02", "SP03"])
-        lat = lat.with_cells(lt.CellLayout(rename={"B": "SP"}))         # два шаблона в одно имя — общая нумерация
-        self.assertEqual([c["name"] for c in lat.cells()], ["SP01", "K", "SP02", "SP03", "SP04"])
-        before = [list(c) for c in lat._cells]
-        for bad in ({"NOPE": "X"}, {"SP01": "X", "SP02": "X"}):  # нет имени; совпали имена
-            with self.assertRaises(ValueError):
-                lat.with_cells(lt.CellLayout(rename=bad))
-            self.assertEqual(lat._cells, before)                   # решётка не изменилась
-        with self.assertRaises(ValueError):
-            lt.Lattice("f", sp, energy_mev=1000.0).with_cells(lt.CellLayout(rename={"SP01": "X"}))   # супериодов нет
-
-    def test_bad_layouts(self):
-        for kw in (dict(), dict(name="SP"), dict(n=4), dict(name="SP", n=4, start="DH"), dict(name="SP", n=0),
-                   dict(name="SP", n=4, every=2), dict(rename={"A": "1bad"}), dict(name="1bad", n=4)):
-            with self.assertRaises(ValueError, msg=str(kw)):
-                lt.CellLayout(**kw)
+            flat.with_cells({"A": [0, 7]})
+        with self.assertRaises(AttributeError):
+            lt.CellLayout({"A": [0, 7]}).cells = {}
 
     def test_save_load(self):
-        for lay in (lt.CellLayout(name="SP", n=40, rename={"SP20": "INJ1", "SP21": "INJ2"}, note="СИЛА-26"),
-                    lt.CellLayout(name="C", start=["DH[1]", "DH[5]"]), lt.CellLayout(name="C", start="DH", every=2),
-                    lt.CellLayout(rename={"CELL": "SP"})):
-            with tempfile.TemporaryDirectory() as d:
-                p = lay.save(os.path.join(d, "sub", "cells.json"))
-                back = lt.CellLayout.load(p)
-            self.assertEqual(back, lay)
+        lay = lt.CellLayout(self._RANGES, note="проба")
         with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "x.json")
-            with open(p, "w", encoding="utf-8") as fh:
-                fh.write('{"format": "other/1"}')
-            with self.assertRaises(ValueError):
-                lt.CellLayout.load(p)
+            p = lay.save(os.path.join(d, "sub", "cells.json"))
+            self.assertEqual(lt.CellLayout.load(p), lay)
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn('"SP01": [0, 7]', fh.read())                 # строка на супериод — читается глазами
+            old = os.path.join(d, "old.json")
+            with open(old, "w", encoding="utf-8") as fh:
+                fh.write('{"format": "synchrotronsim.cells/1", "name": "SP", "n": 40}')
+            with self.assertRaises(ValueError) as cm:
+                lt.CellLayout.load(old)
+            self.assertIn("suggest_cells", str(cm.exception))
 
     def test_after_ssmachine(self):
         sp, inj = _ctl_parts()
@@ -19099,24 +19077,46 @@ class TestCellLayout(unittest.TestCase):
             p = os.path.join(d, "r.ssmachine")
             lat.save(p)
             back = lt.Lattice.load(p)
-        back = back.with_cells(lt.CellLayout(rename={"SP02": "K"}))     # в документе шаблон = имя вхождения
-        self.assertEqual([c["name"] for c in back.cells()], ["SP01", "K", "INJ"])
-        self.assertIn("K.QF", back.addresses())
+        cells = {c["name"]: [c["i_first"], c["i_last"]] for c in back.cells()}
+        cells["K"] = cells.pop("SP02")                                     # своё имя второму
+        out = back.with_cells(lt.CellLayout(cells))
+        self.assertEqual([c["name"] for c in out.cells()], ["SP01", "K", "INJ"])
 
-    def test_foreign_flat_lte_to_ssmachine(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = _ctl_flat().to_lte(os.path.join(d, "f.lte"))
-            with open(p, encoding="utf-8") as fh:
-                self.assertIn("RING: LINE=(DH,BPM,QF", fh.read())             # плоская линия
-            lay = lt.CellLayout.load(lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}).save(
-                os.path.join(d, "cells.json")))
-            lat = lt.Lattice.load(p, energy_mev=1000.0).with_cells(lay)
-            q = os.path.join(d, "f.ssmachine")
-            lat.save(q)
-            back = lt.Lattice.load(q)
-        ref = _ctl_ref()
-        self.assertEqual(lat.addresses(), ref.addresses())
-        self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
+    def test_suggest_flat_shifted_merged(self):
+        flat = _ctl_flat()
+        with _ctx.redirect_stdout(io.StringIO()) as buf:
+            prop = lt.suggest_cells(flat)
+        self.assertEqual(list(prop.values()), list(self._RANGES.values()))
+        self.assertEqual(list(prop), [f"structure_{k:02d}" for k in range(1, 7)])
+        self.assertIn("отличаются: structure_04", buf.getvalue())         # инжекционный — другая линза
+        named = dict(zip(self._RANGES, prop.values()))                     # свои имена → инструкция
+        self.assertEqual(flat.with_cells(lt.CellLayout(named)).addresses(), _ctl_ref().addresses())
+        els = list(flat.elements)
+        shifted = lt.Lattice("s", els[3:] + els[:3], energy_mev=1000.0)    # начало внутри структуры
+        with _ctx.redirect_stdout(io.StringIO()) as buf:
+            p2 = lt.suggest_cells(shifted)
+        self.assertEqual(len(p2), 5)
+        self.assertIn("вне структур", buf.getvalue())
+        merged, i = [], 0                                                  # склеенные полупромежутки DH + DH
+        while i < len(els):
+            if i + 1 < len(els) and els[i].kind == els[i + 1].kind == "drift":
+                merged.append(lt.Drift(els[i].L + els[i + 1].L, "DD"))
+                i += 2
+            else:
+                merged.append(els[i])
+                i += 1
+        p3 = lt.suggest_cells(lt.Lattice("m", merged, energy_mev=1000.0), report=False)
+        self.assertEqual(len(p3), 6)                                       # граница — в начало промежутка
+        self.assertTrue(all(merged[a].name in ("DH", "DD") for a, _ in p3.values()))
+        self.assertEqual(lt.suggest_cells(flat, prefix="cell", report=False)["cell_01"], [0, 7])
+
+    def test_suggest_no_periodicity(self):
+        els = []
+        for k in range(1, 11):
+            els += [lt.Drift(0.1 * k + 0.05, f"D{k}"), lt.Quad(f"Q{k}", 0.2 + 0.01 * k, 0.1 * k)]
+        with self.assertRaises(ValueError) as cm:
+            lt.suggest_cells(lt.Lattice("x", els, energy_mev=1000.0), report=False)
+        self.assertIn("вручную", str(cm.exception))
 
 
 # ─── ВЧ — свойство резонаторов установки (CavityType kind, инструменты CavitySet), без Model.rf ───

@@ -186,71 +186,52 @@ class Cell:
         return f"Cell({self.name!r}, {len(self.elements)} элементов, L = {self.length:.6f} м)"
 
 
-CELLS_FORMAT = "synchrotronsim.cells/1"
+CELLS_FORMAT = "synchrotronsim.cells/2"
 
 
 class CellLayout:
-    """Инструкция «супериоды решётки»: как нарезать решётку на супериоды и как их назвать. Отдельный объект — его
-    сохраняют в файл (save/load, JSON) и применяют к решётке, прочитанной из .lte, в т. ч. чужого (плоского — без
-    вложенных линий — или с чужими именами линий):
-      name, n | start, every — нарезка (прежние супериоды заменяются), все куски — шаблон name (name01, name02…):
-          n=40 — n равных по длине кусков (граница должна совпасть с началом элемента, иначе ValueError с адресом
-          элемента); start="MSP" — кусок начинается с каждого every-го элемента по адресу (тип или имя, «QF1A[3]»,
-          шаблон «SP*.QF1A» или список адресов — как Lattice.find); элементы до первого начала — вне супериодов;
-          маркеры границ from_lte по умолчанию выбрасывает — читайте .lte с keep_markers=True;
-          ни n, ни start — супериоды решётки остаются (например, из вложенных линий .lte), только rename;
-      rename={старое: новое} — после нарезки: имя шаблона ({"CELL": "SP"} → SP01…; два шаблона в одно имя — общая
-          нумерация по ходу пучка) или имя вхождения ({"SP20": "INJ1"} — явное имя; остальные вхождения шаблона
-          нумеруются без него: SP01…SP19, INJ1, SP20…); имена старых — до переименования;
-      note — пояснение.
-    Решётка по инструкции: lat.with_cells(layout) — НОВАЯ решётка (исходная не меняется); ошибка (нет такого
-    имени, совпали имена, граница внутри элемента) — ValueError. Решётку со сдвинутым стартом (Facility(start=…)) не
-    режет — ValueError.
+    """Инструкция «супериоды решётки»: {имя супериода: [номер первого элемента, номер последнего]}. Номера — как у
+    lattice.find() и lattice.cells(): с 0, по всем элементам решётки, дрейфы включительно; оба конца входят. Куски не
+    перекрываются; элементы между кусками — вне супериодов (адреса вида QF1A[12]). Порядок записей не важен.
+    Номера считает человек сам или берёт предложение lt.suggest_cells(решётка) (шаблонные имена structure_01… —
+    переименуйте). Решётка по инструкции — lattice.with_cells(layout): НОВАЯ решётка, исходная не меняется; номер за
+    пределами решётки — ValueError. save/load — JSON (format synchrotronsim.cells/2); note — пояснение.
 
-        layout = lt.CellLayout(name="SP", n=40, rename={"SP20": "INJ1", "SP21": "INJ2"})
+        layout = lt.CellLayout({"SP01": [0, 111], "SP02": [112, 223]})
         layout.save("workspace/lte/sila26_cells.json")
         lat = lt.Lattice.load("x.lte", energy_mev=6000).with_cells(lt.CellLayout.load("workspace/lte/sila26_cells.json"))"""
-    __slots__ = ("name", "n", "start", "every", "rename", "note")
+    __slots__ = ("cells", "note")
 
-    def __init__(self, name: Optional[str] = None, n: Optional[int] = None, start=None, every: int = 1,
-                 rename: Optional[Dict[str, str]] = None, note: str = ""):
-        put = lambda k, v: object.__setattr__(self, k, v)
-        if n is not None and start is not None:
-            raise ValueError("CellLayout: границы — n (равные по длине куски) или start (элемент начала), одно из двух")
-        if n is not None and (isinstance(n, bool) or int(n) != n or int(n) < 1):
-            raise ValueError(f"CellLayout: n — целое ≥ 1, а не {n!r}")
-        if isinstance(every, bool) or int(every) != every or int(every) < 1:
-            raise ValueError(f"CellLayout: every — целое ≥ 1, а не {every!r}")
-        if start is not None:
-            st = [start] if isinstance(start, str) else list(start)
-            if not st or not all(isinstance(a, str) and a.strip() for a in st):
-                raise ValueError(f"CellLayout: start — адрес или список адресов, а не {start!r}")
-            start = st[0].strip() if isinstance(start, str) else [a.strip() for a in st]
-        split = n is not None or start is not None
-        if split and name is None:
-            raise ValueError("CellLayout: для нарезки нужно имя шаблона name (куски — name01, name02…)")
-        if name is not None and not split:
-            raise ValueError("CellLayout: name — шаблон нарезки; без n или start не нужен (переименование — rename)")
-        if every != 1 and start is None:
-            raise ValueError("CellLayout: every — только вместе со start")
-        ren = {}
-        for old, new in dict(rename or {}).items():
-            ren[str(old)] = Cell(new, []).name
-        if not split and not ren:
-            raise ValueError("CellLayout: пустая инструкция — задайте n или start (нарезка) и/или rename")
-        put("name", None if name is None else Cell(name, []).name)
-        put("n", None if n is None else int(n))
-        put("start", start)
-        put("every", int(every))
-        put("rename", ren)
-        put("note", str(note))
+    def __init__(self, cells: Dict[str, Sequence[int]], note: str = ""):
+        if not isinstance(cells, dict) or not cells:
+            raise ValueError("CellLayout: супериоды — непустой словарь {имя: [первый, последний]}")
+        out = {}
+        for name, rng in cells.items():
+            nm = Cell(name, []).name
+            try:
+                first, last = (int(v) for v in rng)
+                bad = any(isinstance(v, bool) or int(v) != v for v in rng)
+            except (TypeError, ValueError):
+                raise ValueError(f"CellLayout: {nm} — [номер первого, номер последнего], а не {rng!r}") from None
+            if bad or first < 0 or last < first:
+                raise ValueError(f"CellLayout: {nm} — целые номера 0 ≤ первый ≤ последний, а не {list(rng)!r}")
+            out[nm] = [first, last]
+        order = sorted(out.items(), key=lambda kv: kv[1][0])
+        for (n1, (f1, l1)), (n2, (f2, l2)) in zip(order, order[1:]):
+            if f2 <= l1:
+                raise ValueError(f"CellLayout: супериоды {n1} [{f1}, {l1}] и {n2} [{f2}, {l2}] перекрываются")
+        object.__setattr__(self, "cells", dict(order))
+        object.__setattr__(self, "note", str(note))
 
     def __setattr__(self, k, v):
         raise AttributeError("CellLayout неизменяем — создайте новый")
 
+    def __getattribute__(self, k):
+        v = object.__getattribute__(self, k)
+        return {n: list(r) for n, r in v.items()} if k == "cells" else v
+
     def to_dict(self) -> dict:
-        return {"name": self.name, "n": self.n, "start": self.start, "every": self.every,
-                "rename": dict(self.rename), "note": self.note}
+        return {"cells": self.cells, "note": self.note}
 
     def __eq__(self, other):
         return isinstance(other, CellLayout) and self.to_dict() == other.to_dict()
@@ -258,40 +239,34 @@ class CellLayout:
     def __hash__(self):
         return hash(repr(self.to_dict()))
 
+    def __len__(self):
+        return len(self.cells)
+
     def __repr__(self):
-        bits = []
-        if self.n is not None:
-            bits.append(f"{self.name}: {self.n} равных кусков")
-        elif self.start is not None:
-            bits.append(f"{self.name}: начало у {self.start!r}" + (f", каждый {self.every}-й" if self.every > 1 else ""))
-        if self.rename:
-            bits.append("переименование " + ", ".join(f"{a}→{b}" for a, b in self.rename.items()))
-        return "CellLayout(" + "; ".join(bits) + ")"
+        c = list(self.cells.items())
+        show = ", ".join(f"{n} {r}" for n, r in c[:3]) + (f", …, {c[-1][0]} {c[-1][1]}" if len(c) > 3 else "")
+        return f"CellLayout({len(c)} супериодов: {show})"
 
     def _apply_to(self, lattice: "Lattice") -> None:
-        """Нарезка, затем переименование — на месте (Lattice.with_cells вызывает на копии). Ошибка — ValueError, супериоды
-        решётки прежние."""
+        """Супериоды решётки — по инструкции (на месте; Lattice.with_cells вызывает на копии)."""
         if getattr(lattice, "_addr_fixed", None) is not None:
             raise ValueError("CellLayout: решётка со сдвинутым стартом (Facility(start=…)) — применяйте к чистой")
-        saved = [list(c) for c in lattice._cells]
-        try:
-            if self.n is not None or self.start is not None:
-                lattice._split_cells(self.name, n=self.n, start=self.start, every=self.every)
-            if self.rename:
-                lattice._rename_cells(self.rename)
-            lattice.cells()                                # совпадение имён — ValueError
-        except Exception:
-            lattice._cells = saved
-            raise
+        n = len(lattice.elements)
+        over = [f"{nm} [{f}, {l}]" for nm, (f, l) in self.cells.items() if l >= n]
+        if over:
+            raise ValueError(f"CellLayout: номера за пределами решётки (элементов {n}, последний номер {n - 1}): "
+                             f"{', '.join(over[:5])}{'…' if len(over) > 5 else ''}")
+        lattice._cells = [[nm, nm, f, l] for nm, (f, l) in self.cells.items()]
 
     def save(self, path: str) -> str:
-        """JSON (format synchrotronsim.cells/1). Возврат пути."""
+        """JSON (format synchrotronsim.cells/2). Возврат пути."""
         import json
         path = os.fspath(path)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump({"format": CELLS_FORMAT, **self.to_dict()}, fh, ensure_ascii=False, indent=1)
-            fh.write("\n")
+            fh.write('{"format": "%s", "note": %s,\n "cells": {\n' % (CELLS_FORMAT, json.dumps(self.note, ensure_ascii=False)))
+            rows = [f'  {json.dumps(nm, ensure_ascii=False)}: [{f}, {l}]' for nm, (f, l) in self.cells.items()]
+            fh.write(",\n".join(rows) + "\n }\n}\n")
         return path
 
     @classmethod
@@ -299,12 +274,136 @@ class CellLayout:
         import json
         with io.open(os.fspath(path), encoding="utf-8") as fh:
             d = json.load(fh)
-        if not str(d.pop("format", "")).startswith("synchrotronsim.cells/"):
+        fmt = str(d.pop("format", ""))
+        if fmt.startswith("synchrotronsim.cells/1"):
+            raise ValueError(f"{path}: инструкция прежнего вида (name, n, rename) — теперь {{имя: [первый, последний]}}; "
+                             f"предложение — lt.suggest_cells(решётка)")
+        if not fmt.startswith("synchrotronsim.cells/"):
             raise ValueError(f"{path}: не инструкция супериодов SynchrotronSim (format {CELLS_FORMAT})")
-        bad = sorted(set(d) - {"name", "n", "start", "every", "rename", "note"})
+        bad = sorted(set(d) - {"cells", "note"})
         if bad:
             raise ValueError(f"{path}: неизвестные поля {bad}")
-        return cls(**d)
+        return cls(d.get("cells") or {}, note=d.get("note", ""))
+
+
+def suggest_cells(lattice: "Lattice", prefix: str = "structure", report: bool = True) -> Dict[str, List[int]]:
+    """Предложение разбиения решётки на периодические структуры — словарь {"structure_01": [первый, последний], …}
+    для lt.CellLayout (номера элементов с 0, дрейфы включительно, оба конца входят). Имена шаблонные: замените на свои
+    и передайте в lt.CellLayout(…). Как ищется: наибольшее N ≥ 2 кусков равной длины C/N, у которого границы не
+    попадают внутрь магнитов (граница внутри дрейфа переносится в начало его прямого промежутка — склеенные дрейфы не
+    мешают), больше половины кусков одинаковы по составу (тип, вид, длина, угол, силы элементов; дрейфы на краях куска
+    не сравниваются — это прямой промежуток между структурами) и не меньше половины пар
+    соседних кусков совпадают (чередование половинок ячейки — не период); нет такого N — то же
+    по одной геометрии (вид, длина, угол; в отчёте сказано). Положение границ — в самых широких промежутках без
+    магнитов (середина прямого промежутка). Кольцо начинается внутри структуры — её обрывки в начале и в конце
+    остаются вне структур (отчёт). Периодичности нет — ValueError: задайте номера вручную. report — печать: N, длина
+    куска, какие куски отличаются от основного состава."""
+    import bisect
+    import numpy as np
+    els = list(lattice.elements)
+    n_el = len(els)
+    if n_el < 2:
+        raise ValueError("suggest_cells: в решётке меньше двух элементов")
+    s_in = [0.0]
+    for e in els:
+        s_in.append(s_in[-1] + e.L)
+    C, tol = float(s_in[-1]), 1e-6
+    if not C > 0:
+        raise ValueError("suggest_cells: длина решётки 0")
+    r = lambda v, d: round(float(v or 0.0), d)
+    sig_full = [(e.dev, e.kind, r(e.L, 9), r(e.angle, 12), r(e.k1, 9), r(e.k2, 7), r(e.k3, 5)) for e in els]
+    sig_geo = [(e.kind, r(e.L, 9), r(e.angle, 12)) for e in els]
+    mag = [(s_in[i], s_in[i] + e.L) for i, e in enumerate(els) if e.kind != "drift" and e.L > tol]
+    A = np.array([p for p, _ in mag], float)
+    W = np.array([q - p for p, q in mag], float)
+    lmax = float(W.max()) if len(W) else 0.0
+    n_max = n_el // 2 if lmax <= 0 else min(n_el // 2, int(C / lmax))
+
+    def allowed_gaps(Lp):
+        """Фазы [0, Lp), куда граница может попасть (не внутрь магнита): [(середина, ширина)], шире — раньше."""
+        if not len(A):
+            return [(0.0, Lp)]
+        x = A % Lp + tol                                   # внутренности магнитов по модулю Lp (векторно)
+        y = x + W - 2 * tol
+        keep = y > x
+        x, y = x[keep], y[keep]
+        wrap = y > Lp
+        xs = np.concatenate([x, np.zeros(int(wrap.sum()))])
+        ys = np.concatenate([np.minimum(y, Lp), y[wrap] - Lp])
+        o = np.argsort(xs, kind="stable")
+        xs, ys = xs[o], ys[o]
+        ce = np.maximum.accumulate(ys)
+        gs, ge = np.concatenate([[0.0], ce]), np.concatenate([xs, [Lp]])
+        m = ge > gs
+        free = [[float(p), float(q)] for p, q in zip(gs[m], ge[m])]
+        if not free:
+            return []
+        if len(free) > 1 and free[0][0] <= 0.0 and free[-1][1] >= Lp:      # промежуток через 0 фазы — один
+            last = free.pop()
+            free[0] = [last[0] - Lp, free[0][1]]
+        return sorted(((((x + y) / 2.0) % Lp, y - x) for x, y in free), key=lambda t: -t[1])
+
+    def boundary(sv):
+        """Номер элемента, с которого начинается структура, для границы в точке sv (внутри магнита — None)."""
+        if sv >= C - tol:
+            return n_el
+        j = bisect.bisect_left(s_in, sv - tol)
+        if j < n_el and abs(s_in[j] - sv) <= tol:
+            return j                                       # стык элементов (нулевой длины — первый из них)
+        i = bisect.bisect_right(s_in, sv) - 1
+        if not (0 <= i < n_el) or els[i].kind != "drift":
+            return None
+        while i > 0 and els[i - 1].kind == "drift":       # граница внутри прямого промежутка — в его начало
+            i -= 1
+        return i
+
+    found = None
+    for tier, sig in (("состав", sig_full), ("геометрия", sig_geo)):
+        for N in range(n_max, 1, -1):
+            Lp = C / N
+            for s0, width in allowed_gaps(Lp)[:3]:
+                idx = []
+                for k in range(N + 1):
+                    sv = s0 + k * Lp
+                    if sv > C + tol:
+                        break
+                    j = boundary(min(sv, C))
+                    if j is None or (idx and j <= idx[-1]):
+                        idx = None
+                        break
+                    idx.append(j)
+                if not idx or len(idx) < 3:
+                    continue
+                pieces = []                                # состав куска без дрейфов по краям (промежуток —
+                for x, y in zip(idx[:-1], idx[1:]):        # граница между структурами, а не их содержимое)
+                    while x < y and els[x].kind == "drift":
+                        x += 1
+                    while y > x and els[y - 1].kind == "drift":
+                        y -= 1
+                    pieces.append(tuple(sig[x:y]))
+                common = max(set(pieces), key=pieces.count)
+                same_next = sum(p == q for p, q in zip(pieces, pieces[1:]))   # соседи совпадают — не чередование
+                if pieces.count(common) * 2 > len(pieces) and same_next * 2 >= len(pieces) - 1:
+                    found = (tier, N, idx, pieces, common)
+                    break
+            if found:
+                break
+        if found:
+            break
+    if found is None:
+        raise ValueError("suggest_cells: периодичности не нашёл (нет N равных кусков с границами вне магнитов и "
+                         "одинаковым составом) — задайте номера вручную: lt.CellLayout({имя: [первый, последний]})")
+    tier, N, idx, pieces, common = found
+    width_n = max(2, len(str(len(pieces))))
+    out = {f"{prefix}_{k + 1:0{width_n}d}": [x, y - 1] for k, (x, y) in enumerate(zip(idx[:-1], idx[1:]))}
+    if report:
+        odd = [nm for nm, p in zip(out, pieces) if p != common]
+        head, tail = idx[0], n_el - idx[-1]
+        print(f"suggest_cells: {len(out)} структур (кольцо {C:.6g} м = {N} × {C / N:.6g} м); сравнение — {tier}; "
+              f"одинаковых {len(out) - len(odd)}" + (f", отличаются: {', '.join(odd)}" if odd else ""))
+        if head or tail:
+            print(f"  решётка начинается внутри структуры: вне структур {head} элементов в начале и {tail} в конце")
+    return out
 
 
 def Drift(L: float, name: str = "D") -> Element:
@@ -1648,8 +1747,9 @@ class Lattice:
         return ks
 
     def with_cells(self, layout: "CellLayout") -> "Lattice":
-        """Новая решётка с супериодами по инструкции lt.CellLayout (нарезка и имена); эта решётка не меняется (как
-        with_devices). lattice_clean = lattice_flat.with_cells(cell_layout). Ошибка инструкции — ValueError."""
+        """Новая решётка с супериодами по инструкции lt.CellLayout ({имя: [первый, последний]}); эта решётка не
+        меняется (как with_devices); прежние супериоды заменяются. lattice_clean = lattice_flat.with_cells(cell_layout).
+        Номер за пределами решётки — ValueError."""
         if not isinstance(layout, CellLayout):
             raise TypeError(f"Lattice.with_cells: инструкция lt.CellLayout, а не {type(layout).__name__}")
         out = self._copy()
@@ -1664,59 +1764,6 @@ class Lattice:
                 setattr(out, k, _copy.copy(v))
         out._cells = [list(c) for c in self._cells]
         return out
-
-    def _split_cells(self, name: str, n: Optional[int] = None, start=None, every: int = 1) -> None:
-        """Нарезка на супериоды (Lattice.with_cells): прежние заменяются; все куски — шаблон name. n — равные по
-        длине куски (граница k на s = k·C/n — начало элемента с точностью 1 мкм; несколько элементов нулевой длины на
-        границе — кусок начинается с первого; граница внутри элемента — ValueError с его адресом); start — кусок
-        начинается с каждого every-го элемента по адресу (как find; список адресов — объединение), элементы до
-        первого начала — вне супериодов."""
-        N = len(self.elements)
-        s_in, s = [], 0.0
-        for e in self.elements:                            # начало каждого элемента вдоль решётки, м
-            s_in.append(s)
-            s += e.L
-        if n is not None:
-            C, tol = s, 1e-6
-            starts = []
-            for k in range(int(n)):
-                target = k * C / int(n)
-                hit = next((i for i in range(N) if abs(s_in[i] - target) <= tol), None)
-                if hit is None:
-                    inside = next(i for i in range(N) if s_in[i] < target < s_in[i] + self.elements[i].L)
-                    raise ValueError(f"CellLayout: граница супериода {k + 1} на s = {target:.6f} м — внутри элемента "
-                                     f"{self.address(inside)} (s = {s_in[inside]:.6f}…"
-                                     f"{s_in[inside] + self.elements[inside].L:.6f} м): равных по длине кусков нет — "
-                                     f"задайте start")
-                starts.append(hit)
-        else:
-            found = sorted({i for a in ([start] if isinstance(start, str) else list(start)) for i in self.find(a)})
-            starts = found[::int(every)]
-        bounds = starts + [N]
-        self._cells = [[name, None, a, b - 1] for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
-
-    def _rename_cells(self, names: Dict[str, str]) -> None:
-        """Переименование супериодов (Lattice.with_cells): старое — имя шаблона (все вхождения — по новому шаблону)
-        или имя вхождения (явное имя); имена старых — до переименования. Нет такого — ValueError."""
-        if not self._cells:
-            raise ValueError("CellLayout: у решётки нет супериодов — переименовывать нечего (задайте n или start)")
-        info = self.cells()
-        templates = {c[0] for c in self._cells}
-        inst = {c["name"]: k for k, c in enumerate(info)}
-        for old, new in names.items():
-            if old in templates:
-                for c in self._cells:
-                    if c[0] == old:
-                        c[0] = new
-                        if c[1] == old:                    # из документа .ssmachine: шаблон = явное имя вхождения
-                            c[1] = new
-            elif old in inst:
-                self._cells[inst[old]][1] = new
-            else:
-                tl = sorted(templates)
-                raise ValueError(f"CellLayout: нет шаблона или супериода {old!r}; шаблоны: "
-                                 f"{', '.join(tl[:8])}{'…' if len(tl) > 8 else ''}; супериоды: "
-                                 f"{info[0]['name']}…{info[-1]['name']}")
 
     @property
     def particle(self):
