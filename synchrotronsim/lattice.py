@@ -826,6 +826,26 @@ def undulator_lattice_params(poles: Sequence[Element], energy_mev: float, name: 
     return period, M // 2, th * math.pi * brho / period
 
 
+def _undulator_orbit(poles: Sequence[Element]) -> Dict[str, Tuple[float, float, float]]:
+    """Опорная траектория через решётку ондулятора (вход — по оси): {плоскость: (излом на выходе, рад; сдвиг выхода от
+    входной прямой, м; размах траектории внутри, м)}. Дуги изгибов — точно (хорда 2R·sin(θ/2) под углом φ + θ/2, без
+    вычитания близких косинусов); плоскость изгиба — по крену: горизонталь θ·cos(tilt), вертикаль θ·sin(tilt)."""
+    out = {}
+    for plane, proj in (("x", math.cos), ("y", math.sin)):
+        x = phi = amp = 0.0
+        for e in poles:
+            Lx = float(e.L)
+            th = float(e.angle) * proj(float(e.tilt or 0.0)) if e.kind == "dipole" else 0.0
+            if th != 0.0:
+                x += 2.0 * (Lx / th) * math.sin(0.5 * th) * math.sin(phi + 0.5 * th)
+                phi += th
+            else:
+                x += Lx * math.sin(phi)
+            amp = max(amp, abs(x))
+        out[plane] = (phi, x, amp)
+    return out
+
+
 @dataclasses.dataclass
 class UndulatorType:
     """Тип ондулятора — устройство, которое хранится ОТДЕЛЬНО от решётки и вставляется в её пустые промежутки
@@ -883,6 +903,20 @@ class UndulatorType:
                 self.n_periods = N
             elif int(self.n_periods) != N:
                 raise ValueError(f"{self.name}: n_periods = {self.n_periods}, а в решётке {2 * N} полюсов (N = {N})")
+            # выходная опорная орбита должна лежать на входной прямой: излом Σθ = 0 и сдвиг 0. Порог — округления:
+            # миллионная доля угла сильнейшего полюса и размаха траектории внутри ондулятора
+            import warnings
+            th_max = max(abs(float(e.angle)) for e in self.poles if e.kind == "dipole")
+            msg = []
+            for plane, (phi, off, amp) in _undulator_orbit(self.poles).items():
+                if abs(phi) > 1e-6 * th_max:
+                    msg.append(f"излом по {plane} {phi:.3g} рад ({abs(phi) / th_max:.3g} угла полюса)")
+                if abs(off) > 1e-6 * amp + 1e-15:
+                    msg.append(f"сдвиг по {plane} {off * 1e6:.4g} мкм ({abs(off) / amp:.3g} размаха траектории внутри "
+                               f"{amp * 1e6:.4g} мкм)")
+            if msg:
+                warnings.warn(f"{self.name}: выходная опорная орбита не коллинеарна входной — {'; '.join(msg)}; "
+                              f"проверьте концевые полюса", stacklevel=3)
         else:
             if self.period is None or self.n_periods is None:
                 raise ValueError(f"{self.name}: модель «жёсткий край» — задайте period и n_periods (или poles=)")

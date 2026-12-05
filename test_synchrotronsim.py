@@ -19204,5 +19204,53 @@ class TestCavityRfMode(unittest.TestCase):
             lt.Facility(_mdl_lat()).rf_settings(lt.Model(nsl=4))
 
 
+# ─── Ондулятор: выходная опорная орбита коллинеарна входной (предупреждение при чтении решётки) ───
+
+class TestUndulatorCollinear(unittest.TestCase):
+    """UndulatorType с явной решёткой: излом Σθ ≠ 0 или сдвиг выхода от входной прямой — предупреждение (порог —
+    миллионная доля угла полюса и размаха траектории: округления не срабатывают)."""
+    TH, LP = 0.0003149087805096383, 0.007295125222248319
+    DH, DG = 0.0008524373888758401, 0.0017048747777516802
+
+    def poles(self, e0, e1, tilt=0.0, digits=None):
+        r = (lambda v: float(f"{v:.{digits}g}")) if digits else (lambda v: v)
+        mk = lambda n, a: lt.Bend(n, r(self.LP), r(a), e1=r(a / 2), e2=r(a / 2), tilt=tilt)
+        return ([lt.Drift(r(self.DH), "UDH"), mk("UE0", e0), lt.Drift(r(self.DG), "UDG")]
+                + 29 * [mk("UPM", -self.TH), lt.Drift(r(self.DG), "UDG"), mk("UPP", self.TH), lt.Drift(r(self.DG), "UDG")]
+                + [mk("UE1", e1), lt.Drift(r(self.DH), "UDH")])
+
+    def build(self, poles):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            lt.UndulatorType("U", gap_ref=5.0, poles=poles, energy_mev=6000.0)
+        return [str(x.message) for x in w if "коллинеарна" in str(x.message)]
+
+    def test_hard_edge_and_rounded_are_quiet(self):
+        e0 = 0.00015478567177592393                                     # концевой полюс модели «жёсткий край»
+        self.assertEqual(self.build(self.poles(e0, -e0)), [])
+        self.assertEqual(self.build(self.poles(e0, -e0, digits=8)), [])  # числа файла с 8 знаками — не срабатывает
+        model = lt.UndulatorType.hard_edge("HE", 0.018, 30, B0=1.1).elements(6000.0)
+        self.assertEqual(self.build([e for e in model if e.kind in ("dipole", "drift")]), [])
+
+    def test_offset_and_kink_warn(self):
+        w = self.build(self.poles(self.TH / 2, -self.TH / 2))           # концевые ровно θ/2 — сдвиг ≈ 1,4 мкм
+        self.assertEqual(len(w), 1)
+        self.assertIn("сдвиг по x", w[0])
+        self.assertNotIn("излом", w[0])
+        w = self.build(self.poles(0.00015478567177592393, -0.00014))   # Σθ ≠ 0 — излом
+        self.assertTrue(w and "излом по x" in w[0])
+        w = self.build(self.poles(self.TH / 2, -self.TH / 2, tilt=math.pi / 2))   # вертикальный ондулятор
+        self.assertTrue(w and "сдвиг по y" in w[0] and "по x" not in w[0])
+
+    def test_from_lte_warns(self):
+        t = lt.UndulatorType("BAD", gap_ref=5.0, poles=self.poles(self.TH / 2, -self.TH / 2), energy_mev=6000.0)
+        with tempfile.TemporaryDirectory() as d:
+            p = t.to_lte(os.path.join(d, "bad.lte"))
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                lt.UndulatorType.from_lte(p)
+        self.assertTrue(any("коллинеарна" in str(x.message) for x in w))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
