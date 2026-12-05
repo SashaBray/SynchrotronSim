@@ -185,6 +185,128 @@ class Cell:
         return f"Cell({self.name!r}, {len(self.elements)} элементов, L = {self.length:.6f} м)"
 
 
+CELLS_FORMAT = "synchrotronsim.cells/1"
+
+
+class CellLayout:
+    """Инструкция «супериоды решётки»: как нарезать решётку на супериоды и как их назвать. Отдельный объект — его
+    сохраняют в файл (save/load, JSON) и применяют к решётке, прочитанной из .lte, в т. ч. чужого (плоского — без
+    вложенных линий — или с чужими именами линий):
+      name, n | start, every — нарезка (прежние супериоды заменяются), все куски — шаблон name (name01, name02…):
+          n=40 — n равных по длине кусков (граница должна совпасть с началом элемента, иначе ValueError с адресом
+          элемента); start="MSP" — кусок начинается с каждого every-го элемента по адресу (тип или имя, «QF1A[3]»,
+          шаблон «SP*.QF1A» или список адресов — как Lattice.find); элементы до первого начала — вне супериодов;
+          маркеры границ from_lte по умолчанию выбрасывает — читайте .lte с keep_markers=True;
+          ни n, ни start — супериоды решётки остаются (например, из вложенных линий .lte), только rename;
+      rename={старое: новое} — после нарезки: имя шаблона ({"CELL": "SP"} → SP01…; два шаблона в одно имя — общая
+          нумерация по ходу пучка) или имя вхождения ({"SP20": "INJ1"} — явное имя; остальные вхождения шаблона
+          нумеруются без него: SP01…SP19, INJ1, SP20…); имена старых — до переименования;
+      note — пояснение.
+    layout.apply(lat) — на месте, возврат lat; ошибка (нет такого имени, совпали имена, граница внутри элемента) —
+    ValueError, решётка не меняется. Решётку со сдвинутым стартом (Facility(start=…)) не трогает — ValueError.
+
+        layout = lt.CellLayout(name="SP", n=40, rename={"SP20": "INJ1", "SP21": "INJ2"})
+        layout.save("workspace/lte/sila26_cells.json")
+        lat = lt.CellLayout.load("workspace/lte/sila26_cells.json").apply(lt.Lattice.load("x.lte", energy_mev=6000))"""
+    __slots__ = ("name", "n", "start", "every", "rename", "note")
+
+    def __init__(self, name: Optional[str] = None, n: Optional[int] = None, start=None, every: int = 1,
+                 rename: Optional[Dict[str, str]] = None, note: str = ""):
+        put = lambda k, v: object.__setattr__(self, k, v)
+        if n is not None and start is not None:
+            raise ValueError("CellLayout: границы — n (равные по длине куски) или start (элемент начала), одно из двух")
+        if n is not None and (isinstance(n, bool) or int(n) != n or int(n) < 1):
+            raise ValueError(f"CellLayout: n — целое ≥ 1, а не {n!r}")
+        if isinstance(every, bool) or int(every) != every or int(every) < 1:
+            raise ValueError(f"CellLayout: every — целое ≥ 1, а не {every!r}")
+        if start is not None:
+            st = [start] if isinstance(start, str) else list(start)
+            if not st or not all(isinstance(a, str) and a.strip() for a in st):
+                raise ValueError(f"CellLayout: start — адрес или список адресов, а не {start!r}")
+            start = st[0].strip() if isinstance(start, str) else [a.strip() for a in st]
+        split = n is not None or start is not None
+        if split and name is None:
+            raise ValueError("CellLayout: для нарезки нужно имя шаблона name (куски — name01, name02…)")
+        if name is not None and not split:
+            raise ValueError("CellLayout: name — шаблон нарезки; без n или start не нужен (переименование — rename)")
+        if every != 1 and start is None:
+            raise ValueError("CellLayout: every — только вместе со start")
+        ren = {}
+        for old, new in dict(rename or {}).items():
+            ren[str(old)] = Cell(new, []).name
+        if not split and not ren:
+            raise ValueError("CellLayout: пустая инструкция — задайте n или start (нарезка) и/или rename")
+        put("name", None if name is None else Cell(name, []).name)
+        put("n", None if n is None else int(n))
+        put("start", start)
+        put("every", int(every))
+        put("rename", ren)
+        put("note", str(note))
+
+    def __setattr__(self, k, v):
+        raise AttributeError("CellLayout неизменяем — создайте новый")
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "n": self.n, "start": self.start, "every": self.every,
+                "rename": dict(self.rename), "note": self.note}
+
+    def __eq__(self, other):
+        return isinstance(other, CellLayout) and self.to_dict() == other.to_dict()
+
+    def __hash__(self):
+        return hash(repr(self.to_dict()))
+
+    def __repr__(self):
+        bits = []
+        if self.n is not None:
+            bits.append(f"{self.name}: {self.n} равных кусков")
+        elif self.start is not None:
+            bits.append(f"{self.name}: начало у {self.start!r}" + (f", каждый {self.every}-й" if self.every > 1 else ""))
+        if self.rename:
+            bits.append("переименование " + ", ".join(f"{a}→{b}" for a, b in self.rename.items()))
+        return "CellLayout(" + "; ".join(bits) + ")"
+
+    def apply(self, lattice: "Lattice") -> "Lattice":
+        """Применить к решётке (на месте): нарезка, затем переименование. Ошибка — ValueError, решётка прежняя."""
+        if not isinstance(lattice, Lattice):
+            raise TypeError(f"CellLayout.apply: решётка lt.Lattice, а не {type(lattice).__name__}")
+        if getattr(lattice, "_addr_fixed", None) is not None:
+            raise ValueError("CellLayout: решётка со сдвинутым стартом (Facility(start=…)) — применяйте к чистой")
+        saved = [list(c) for c in lattice._cells]
+        try:
+            if self.n is not None or self.start is not None:
+                lattice._split_cells(self.name, n=self.n, start=self.start, every=self.every)
+            if self.rename:
+                lattice._rename_cells(self.rename)
+            lattice.cells()                                # совпадение имён — ValueError
+        except Exception:
+            lattice._cells = saved
+            raise
+        return lattice
+
+    def save(self, path: str) -> str:
+        """JSON (format synchrotronsim.cells/1). Возврат пути."""
+        import json
+        path = os.fspath(path)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"format": CELLS_FORMAT, **self.to_dict()}, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+        return path
+
+    @classmethod
+    def load(cls, path: str) -> "CellLayout":
+        import json
+        with io.open(os.fspath(path), encoding="utf-8") as fh:
+            d = json.load(fh)
+        if not str(d.pop("format", "")).startswith("synchrotronsim.cells/"):
+            raise ValueError(f"{path}: не инструкция супериодов SynchrotronSim (format {CELLS_FORMAT})")
+        bad = sorted(set(d) - {"name", "n", "start", "every", "rename", "note"})
+        if bad:
+            raise ValueError(f"{path}: неизвестные поля {bad}")
+        return cls(**d)
+
+
 def Drift(L: float, name: str = "D") -> Element:
     return Element(name, "drift", L)
 
@@ -1468,6 +1590,59 @@ class Lattice:
             raise ValueError(f"адрес {s!r}: элементов нет (SP05.QF1A, SP05.BPM.3, SP05, QF1A, QF1A[12], SP*.QF1A)")
         return ks
 
+    def _split_cells(self, name: str, n: Optional[int] = None, start=None, every: int = 1) -> None:
+        """Нарезка на супериоды (CellLayout.apply): прежние заменяются; все куски — шаблон name. n — равные по
+        длине куски (граница k на s = k·C/n — начало элемента с точностью 1 мкм; несколько элементов нулевой длины на
+        границе — кусок начинается с первого; граница внутри элемента — ValueError с его адресом); start — кусок
+        начинается с каждого every-го элемента по адресу (как find; список адресов — объединение), элементы до
+        первого начала — вне супериодов."""
+        N = len(self.elements)
+        s_in, s = [], 0.0
+        for e in self.elements:                            # начало каждого элемента вдоль решётки, м
+            s_in.append(s)
+            s += e.L
+        if n is not None:
+            C, tol = s, 1e-6
+            starts = []
+            for k in range(int(n)):
+                target = k * C / int(n)
+                hit = next((i for i in range(N) if abs(s_in[i] - target) <= tol), None)
+                if hit is None:
+                    inside = next(i for i in range(N) if s_in[i] < target < s_in[i] + self.elements[i].L)
+                    raise ValueError(f"CellLayout: граница супериода {k + 1} на s = {target:.6f} м — внутри элемента "
+                                     f"{self.address(inside)} (s = {s_in[inside]:.6f}…"
+                                     f"{s_in[inside] + self.elements[inside].L:.6f} м): равных по длине кусков нет — "
+                                     f"задайте start")
+                starts.append(hit)
+        else:
+            found = sorted({i for a in ([start] if isinstance(start, str) else list(start)) for i in self.find(a)})
+            starts = found[::int(every)]
+        bounds = starts + [N]
+        self._cells = [[name, None, a, b - 1] for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
+
+    def _rename_cells(self, names: Dict[str, str]) -> None:
+        """Переименование супериодов (CellLayout.apply): старое — имя шаблона (все вхождения — по новому шаблону)
+        или имя вхождения (явное имя); имена старых — до переименования. Нет такого — ValueError."""
+        if not self._cells:
+            raise ValueError("CellLayout: у решётки нет супериодов — переименовывать нечего (задайте n или start)")
+        info = self.cells()
+        templates = {c[0] for c in self._cells}
+        inst = {c["name"]: k for k, c in enumerate(info)}
+        for old, new in names.items():
+            if old in templates:
+                for c in self._cells:
+                    if c[0] == old:
+                        c[0] = new
+                        if c[1] == old:                    # из документа .ssmachine: шаблон = явное имя вхождения
+                            c[1] = new
+            elif old in inst:
+                self._cells[inst[old]][1] = new
+            else:
+                tl = sorted(templates)
+                raise ValueError(f"CellLayout: нет шаблона или супериода {old!r}; шаблоны: "
+                                 f"{', '.join(tl[:8])}{'…' if len(tl) > 8 else ''}; супериоды: "
+                                 f"{info[0]['name']}…{info[-1]['name']}")
+
     @property
     def particle(self):
         """Частица пучка — объект synchrotronsim.particles.Particle (не задана — электрон)."""
@@ -2128,7 +2303,9 @@ class Lattice:
         """Решётка из файла — единственный загрузчик: .ssmachine (документ машины; ячейки, опоры, экраны, устройства
         сохраняются; energy_mev/particle — необязательная сверка с паспортом документа, расхождение — ValueError)
         или .lte elegant (энергия и частица в формат не входят — energy_mev обязателен, particle — по умолчанию
-        электрон; ячеек нет — адреса вида QF1A[12]; прочие аргументы from_lte — в kw: line, rf, superperiods…).
+        электрон; их можно хранить файлом particles.Reference: energy_mev=ref.p0c_mev, particle=ref.particle;
+        супериоды — вложенные линии верхнего уровня главной линии: адреса SP05.QF1A, плоская линия — QF1A[12];
+        прочие аргументы from_lte — в kw: line, rf, superperiods, name…).
         Решётка из документа помнит его: пока она не изменена, Facility.save пишет тот же документ (бит в бит —
         повторная разборка таблиц сдвигает длины дрейфов на ~1e-13)."""
         p = os.fspath(path)
@@ -2150,7 +2327,7 @@ class Lattice:
         if ext == ".lte":
             if energy_mev is None:
                 raise ValueError(f"{p}: в .lte нет энергии — задайте energy_mev (p0c, МэВ/c) и, если не электрон, "
-                                 f"particle")
+                                 f"particle (хранить их можно файлом particles.Reference)")
             return from_lte(p, energy_mev=float(energy_mev), particle=particle, **kw)
         raise ValueError(f"{p}: решётка — .ssmachine или .lte, а не {ext or 'файл без расширения'}")
 
@@ -2709,12 +2886,17 @@ class Lattice:
         return set_undulator_gaps(ring, self.undulator_gaps if gaps is None else gaps, names=names)
 
     def to_lte(self, path: str, line: str = "RING", header: Sequence[str] = ()) -> str:
-        """Решётка → файл .lte elegant (обратное from_lte: from_lte(to_lte(lat)) даёт ту же решётку). Определения —
-        по одному на различный элемент (одинаковые по параметрам — одно имя; разные с одним именем — имя_2, имя_3…),
-        затем линия line плоским списком. Типы: DRIF, KQUAD, KSEXT, KOCT, MULT, CSBEND (грани, градиенты, фриндж
-        HGAP/FINT1/FINT2), KICKER, MONI, MARK, SOLE, ROTATE. Энергия, частица и ВЧ в .lte elegant не входят — они
-        в комментарии шапки (from_lte(energy_mev=…, particle=…, rf=…)). Непредставимое в elegant (резонаторы,
-        скью-компоненты, k1v, кики на изгибе и прочие виды) — ValueError с именем элемента. Возврат пути."""
+        """Решётка → файл .lte elegant (обратное from_lte: Lattice.load(to_lte(lat), energy_mev=…, particle=…) даёт
+        ту же решётку, с супериодами). Определения — по одному на различный элемент (одинаковые по параметрам —
+        одно имя; разные с одним именем — имя_2, имя_3…), затем супериоды (lt.Cell) — вложенными LINE: вхождения
+        шаблона с одинаковым содержимым — одна линия по имени шаблона (в главной — «19*SP»), явное имя named() или
+        разошедшиеся после правок вхождения — линия по имени вхождения; затем линия line. Имена — в верхнем
+        регистре (elegant регистр не различает). Решётка со сдвинутым стартом (Facility(start=…)) — плоской линией.
+        Типы: DRIF, KQUAD, KSEXT, KOCT, MULT, CSBEND (грани, градиенты, фриндж HGAP/FINT1/FINT2), KICKER, MONI, MARK,
+        SOLE, ROTATE. Энергия, частица и ВЧ в .lte elegant не входят — они в комментарии шапки, при чтении их задают
+        явно; сохранить частицу и энергию в файл — particles.Reference (save/load). Непредставимое в elegant
+        (резонаторы, скью-компоненты, k1v, кики на изгибе и прочие виды) — ValueError с именем элемента. Возврат
+        пути."""
         r = lambda v: repr(float(v))                         # repr — 17 знаков: чтение вернёт то же число
 
         def body(e: Element) -> str:
@@ -2782,14 +2964,26 @@ class Lattice:
                 slot.append((d, hit))
                 defs.append(f"{hit}: {d}")
             seq.append(hit)
-        out, row = [], f"{line.upper()}: LINE=("
-        for k, nm in enumerate(seq):
-            tok = nm + (")" if k == len(seq) - 1 else ",")
-            if len(row) + len(tok) > 110:
-                out.append(row + "&")
-                row = "    "
-            row += tok
-        out.append(row if seq else row + ")")
+        def emit(nm: str, toks: List[str]) -> List[str]:   # LINE с переносом строк «&» по ~110 знаков
+            res, row = [], f"{nm}: LINE=("
+            for k, tk in enumerate(toks):
+                tok = tk + (")" if k == len(toks) - 1 else ",")
+                if len(row) + len(tok) > 110:
+                    res.append(row + "&")
+                    row = "    "
+                row += tok
+            res.append(row if toks else row + ")")
+            return res
+
+        main = line.upper()
+        cell_lines, top, inst = self._lte_cells(seq, main)  # супериоды → вложенные LINE (нет ячеек — плоско)
+        out = []
+        for nm, toks in cell_lines:
+            out += emit(nm, toks)
+        out += emit(main, top)
+        sup = collections.Counter(inst)
+        sup_txt = (f"{len(inst)} — " + ", ".join(f"{nm} ×{k}" if k > 1 else nm for nm, k in sup.items())
+                   if inst else "нет (плоская линия)")
         import datetime
         from . import energy as _en
         try:
@@ -2812,14 +3006,75 @@ class Lattice:
                 f"γ = {_en.gamma(pc, P):.9g}; Bρ = {_en.brho(pc, P):.9g} Тл·м",
                 f"! тип: {kind}; длина C = {self.length:.9f} м; сумма углов изгиба {ang:.12f} рад",
                 f"! элементов в линии {len(seq)}, различных определений {len(defs)}; ВЧ: {rf}",
+                f"! супериоды: {sup_txt}",
                 f"! энергия, частица и ВЧ в формат .lte не входят — при чтении задайте их явно:",
-                f"!   synchrotronsim.lattice.from_lte(path, energy_mev={pc:g}, particle=\"{P.name}\""
+                f"!   synchrotronsim.lattice.Lattice.load(path, energy_mev={pc:g}, particle=\"{P.name}\""
                 + (f", rf={tuple(self.rf)})" if self.rf else ")")]
         head += [h if h.startswith("!") else "! " + h for h in header]
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(head + defs + out) + "\n")
         return path
+
+    def _lte_cells(self, seq: List[str], main: str):
+        """Супериоды для to_lte: ([(имя линии, имена определений)], токены главной линии, имя линии каждого
+        вхождения). Имена линий выбраны так, чтобы from_lte, дав вхождениям имена по правилу lt.Cell (линия
+        несколько раз — имя+номер, один раз — имя), получил те же имена, что cells() (в верхнем регистре). Решётка
+        без ячеек или со сдвинутым стартом (Facility(start=…): ячейка, разрезанная плоскостью старта) — ([], seq,
+        [])."""
+        if not self._cells or getattr(self, "_addr_fixed", None) is not None or \
+                any(a > b for _, _, a, b in self._cells):
+            return [], list(seq), []
+        info = self.cells()
+        content = [tuple(seq[a:b + 1]) for _, _, a, b in self._cells]
+        variants = collections.defaultdict(set)
+        for (t, fx, _, _), c in zip(self._cells, content):
+            if fx is None:
+                variants[t].add(c)
+        want = [c["name"].upper() for c in info]
+
+        def read_back(lnames: List[str]) -> List[str]:     # имена вхождений, которые даст from_lte
+            cnt, seen, res = collections.Counter(lnames), collections.Counter(), []
+            for t in lnames:
+                if cnt[t] == 1:
+                    res.append(t)
+                else:
+                    seen[t] += 1
+                    res.append(f"{t}{seen[t]:0{max(2, len(str(cnt[t])))}d}")
+            return res
+
+        for per_instance in (False, True):                 # сначала по шаблонам (19*SP), иначе — по вхождениям
+            lnames = [ci["name"].upper() if (per_instance or fx is not None or len(variants[t]) > 1) else t.upper()
+                      for (t, fx, _, _), ci in zip(self._cells, info)]
+            body, ok = {}, read_back(lnames) == want
+            for nm, c in zip(lnames, content):
+                ok = ok and body.setdefault(nm, c) == c
+            if ok:
+                break
+        else:
+            raise ValueError(f"{self.name}: имена супериодов не восстановить из .lte — совпадают без учёта регистра?")
+        clash = sorted(nm for nm in body if nm in set(seq) or nm == main)
+        if clash:
+            raise ValueError(f"{self.name}: имя супериода {', '.join(clash)} совпадает с именем элемента или главной "
+                             f"линии {main} — в .lte имена общие; переименуйте ячейку")
+        start = {a: (nm, b) for (_, _, a, b), nm in zip(self._cells, lnames)}
+        top, i = [], 0
+        while i < len(seq):
+            if i in start:
+                nm, b = start[i]
+                if top and top[-1][0] == nm:                # подряд одинаковые супериоды — «k*ИМЯ», как в elegant
+                    top[-1][1] += 1
+                else:
+                    top.append([nm, 1])
+                i = b + 1
+            else:
+                top.append([seq[i], 0])                     # элемент вне супериодов
+                i += 1
+        toks = [t if k <= 1 else f"{k}*{t}" for t, k in top]
+        lines_out = []
+        for nm in dict.fromkeys(lnames):
+            lines_out.append((nm, list(body[nm])))
+        return lines_out, toks, lnames
 
 
 # ---------------------------------------------------------------------------------------------- машина → решётка
@@ -3205,6 +3460,38 @@ def expand_line(name: str, lines: Dict[str, list], depth: int = 0, signed: bool 
     return out
 
 
+def _lte_top_cells(name: str, lines: Dict[str, list]) -> List[Tuple[Optional[str], List[str]]]:
+    """Верхний уровень линии name для супериодов: [(имя вложенной линии | None, развёрнутые токены со знаком, как
+    expand_line(signed=True))]. Вхождение вложенной линии (n*ИМЯ — n вхождений, -ИМЯ — обращённое) — супериод с
+    шаблоном по имени линии; элемент — вне супериодов. Линия из одной вложенной без множителя (обёртка) — спуск в
+    неё."""
+    nm = name
+    for _ in range(50):
+        toks = lines[nm]
+        t = toks[0].strip().strip('"').upper() if len(toks) == 1 else ""
+        if t in lines and t != nm:
+            nm = t
+            continue
+        break
+    out = []
+    for tok in lines[nm]:
+        t, rev = tok.strip(), False
+        if t.startswith("-"):
+            t, rev = t[1:].strip(), True
+        k = 1
+        m = re.match(r"(\d+)\s*\*\s*(.+)", t)
+        if m:
+            k, t = int(m.group(1)), m.group(2).strip()
+        t = t.strip("()").strip('"').upper()
+        sub = t in lines
+        piece = expand_line(t, lines, depth=1, signed=True) if sub else [t]
+        if rev:
+            piece = [s[1:] if s.startswith("-") else "-" + s for s in piece[::-1]]
+        for _ in range(k):
+            out.append((t if sub else None, list(piece)))
+    return out
+
+
 def element_from_lte(name: str, p: dict, report: collections.Counter, keep_markers: bool = False,
                      energy_mev: Optional[float] = None):
     """Элемент .lte (параметры p — ключи в верхнем регистре) → Element или None (выброшен). Непереносимое —
@@ -3388,10 +3675,15 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
         raise ValueError(f"линия {line!r} не найдена; есть: {', '.join(sorted(lines)) or '—'}")
     signed = expand_line(line.upper(), lines, signed=True)
     seq = [t[1:] if t.startswith("-") else t for t in signed]
+    tops = _lte_top_cells(line.upper(), lines)            # супериоды: вложенные линии верхнего уровня
+    if [s for _, piece in tops for s in piece] != signed:  # необычный синтаксис — без супериодов, как прежде
+        tops = [(None, signed)]
+    grp = [g for g, (_, piece) in enumerate(tops) for _ in piece]
+    owner = []                                            # супериод (номер в tops) каждого элемента решётки
     report = collections.Counter()
     out = []
     amp = None                                            # MAXAMP: камера всем следующим элементам-строкам
-    for t, ts in zip(seq, signed):
+    for t, ts, g in zip(seq, signed, grp):
         p = elems.get(t)
         if p is None:
             raise ValueError(f"элемент {t} встречается в линии, но не объявлен")
@@ -3410,8 +3702,18 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
             if amp is not None and e.aperture is None and e.kind not in NOT_MAGNETS:
                 e.aperture = amp
             out.append(e)
+            owner.append(g)
     lat = Lattice(name or f"{os.path.basename(path)}:{line}", out, energy_mev=energy_mev, rf=rf,
                   superperiods=superperiods, report=dict(report), particle=particle)
+    span = {}
+    for i, g in enumerate(owner):
+        if tops[g][0] is not None:
+            span.setdefault(g, [i, i])[1] = i
+    lat._cells = [[tops[g][0], None, a, b] for g, (a, b) in sorted(span.items())]
+    try:
+        lat.cells()
+    except ValueError:                                    # имена вхождений совпали (линия SP ×38 и линия SP05) —
+        lat._cells = []                                   # без супериодов, адреса ИМЯ[k]
     c_light = 299792458.0
     # путь света за оборот опорной частицы c·T0: у электрона — периметр (соглашение β = 1, прежняя арифметика),
     # у прочих частиц — C/β0 (частота ВЧ f = h·β0c/C, как ядро и elegant)

@@ -18865,5 +18865,249 @@ class TestStcRecorder(_StcBase):
                 self.assertEqual(R.channel("bpm.x")["value"].shape, (len(want), 16))
 
 
+# ─── Супериоды в .lte и опорная частица одним файлом (particles.Reference) ───
+from synchrotronsim import particles as _ltc_pt               # noqa: E402
+
+def _ltc_lat(particle=None, energy=3000.0):
+    """Решётка с супериодами: шаблон SP ×4 (два — вокруг именованного SP_KICK и одного вхождения INJ), элемент
+    вне ячеек в начале."""
+    d1, d2 = lt.Drift(0.5, "D1"), lt.Drift(0.25, "D2")
+    qf, qd = lt.Quad("QF", 0.2, 1.1), lt.Quad("QD", 0.2, -1.1)
+    b = lt.Bend("B", 1.0, 0.05, e1=0.025, e2=0.025)
+    bpm, sk = lt.Monitor("BPM"), lt.Kicker("SK", 0.1)
+    sp = lt.Cell("SP", [d1, qf, d2, b, d2, qd, d2, bpm, d1])
+    inj = lt.Cell("INJ", [d1, qf, d2, sk, d2, qd, d1])
+    seq = [lt.Drift(0.1, "DS")] + 2 * sp + [sp.named("SP_KICK"), inj] + 2 * sp
+    return lt.Lattice("toy", seq, energy_mev=energy, particle=particle)
+
+
+class TestLteCells(unittest.TestCase):
+    """Супериоды в .lte: to_lte пишет вложенные LINE (k*ШАБЛОН), from_lte/Lattice.load восстанавливает их и имена."""
+
+    def test_round_trip_cells_addresses(self):
+        lat = _ltc_lat()
+        with tempfile.TemporaryDirectory() as d:
+            p = lat.to_lte(os.path.join(d, "toy.lte"))
+            txt = open(p, encoding="utf-8").read()
+            self.assertIn("SP: LINE=(", txt)
+            self.assertIn("SP_KICK: LINE=(", txt)
+            self.assertIn("RING: LINE=(DS,2*SP,SP_KICK,INJ,2*SP)", txt)
+            self.assertFalse(os.path.exists(p + ".json"))          # сопроводительного файла нет
+            back = lt.Lattice.load(p, energy_mev=3000.0)
+        self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP_KICK", "INJ", "SP03", "SP04"])
+        self.assertEqual(back.addresses(), lat.addresses())
+        self.assertEqual([repr(e) for e in back.elements], [repr(e) for e in lat.elements])
+        self.assertEqual(back.find("SP03.QF"), lat.find("SP03.QF"))
+
+    def test_diverged_instances_keep_names(self):
+        # вхождения одного шаблона с разным содержимым — линия на вхождение, имена те же
+        d1 = lt.Drift(0.5, "D1")
+        a = lt.Cell("SP", [d1, lt.Quad("QF", 0.2, 1.0), d1])
+        b = lt.Cell("SP", [d1, lt.Quad("QX", 0.2, 1.2), d1])
+        lat = lt.Lattice("dv", [a, b, a], energy_mev=1000.0)
+        with tempfile.TemporaryDirectory() as d:
+            p = lat.to_lte(os.path.join(d, "dv.lte"))
+            txt = open(p, encoding="utf-8").read()
+            back = lt.Lattice.load(p, energy_mev=1000.0)
+        self.assertIn("RING: LINE=(SP01,SP02,SP03)", txt)
+        self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP03"])
+        self.assertEqual(back.addresses(), lat.addresses())
+
+    def test_name_clash_raises(self):
+        q = lt.Quad("QF", 0.2, 1.0)
+        lat = lt.Lattice("cl", [lt.Cell("QF", [lt.Drift(0.5, "D1"), q])] * 2, energy_mev=1000.0)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                lat.to_lte(os.path.join(d, "cl.lte"))
+
+    def test_foreign_nested_lines(self):
+        txt = ("D1: DRIF, L=0.5\nQF: KQUAD, L=0.2, K1=1.0\nQD: KQUAD, L=0.2, K1=-1.0\n"
+               "B: CSBEND, L=1.0, ANGLE=0.1, E1=0.05\nHALF: LINE=(D1, QF, D1, B)\nCELL: LINE=(HALF, QD)\n"
+               "RING: LINE=(D1, 3*CELL, -CELL)\nUSE: LINE=(RING)\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f.lte")
+            open(p, "w", encoding="utf-8").write(txt)
+            lat = lt.Lattice.load(p, energy_mev=1000.0, line="USE")     # обёртка USE → RING
+            flat = lt.from_lte(p, energy_mev=1000.0, line="HALF")
+        cells = lat.cells()
+        self.assertEqual([c["name"] for c in cells], ["CELL01", "CELL02", "CELL03", "CELL04"])
+        self.assertEqual(cells[0]["i_first"], 1)                   # D1 в начале — вне супериодов
+        self.assertEqual(lat.addresses()[0], "D1[1]")
+        self.assertEqual(lat.addresses()[1:6], ["CELL01.D1.1", "CELL01.QF", "CELL01.D1.2", "CELL01.B", "CELL01.QD"])
+        last = [lat.elements[i] for i in cells[3]["members"]]      # -CELL — обращённое вхождение, грани местами
+        self.assertEqual([e.name for e in last], ["QD", "B", "D1", "QF", "D1"])
+        self.assertEqual((last[1].e1, last[1].e2), (0.0, 0.05))
+        self.assertEqual(flat.cells(), [])                         # линия без вложенных — без супериодов
+        self.assertEqual(flat.addresses()[0], "D1[1]")
+
+    def test_load_lte_needs_energy(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = _ltc_lat().to_lte(os.path.join(d, "toy.lte"))
+            with self.assertRaises(ValueError):
+                lt.Lattice.load(p)
+
+
+class TestReference(unittest.TestCase):
+    """particles.Reference — опорная частица (вид + p0c) одним файлом: save/load, своя частица, производные."""
+
+    def test_save_load_preset_and_custom(self):
+        own = _ltc_pt.Particle("my_ion", 11177.93, 6.0, 0.0, spin=0.0)
+        for part, pc in ((_ltc_pt.ELECTRON, 6000.0), ("proton", 450e3), (own, 2.0e5), (_ltc_pt.ion(A=12, Z=6), 1.0e5)):
+            ref = _ltc_pt.Reference(part, pc)
+            with tempfile.TemporaryDirectory() as d:
+                p = ref.save(os.path.join(d, "sub", "ref.json"))
+                back = _ltc_pt.Reference.load(p)
+            self.assertEqual(back, ref)
+            self.assertEqual(back.particle, _ltc_pt.get(part))
+            self.assertEqual(back.p0c_mev, pc)
+
+    def test_derived_quantities(self):
+        ref = _ltc_pt.Reference(None, 6000.0)
+        self.assertEqual(ref.particle, _ltc_pt.ELECTRON)
+        m = _ltc_pt.M_E_MEV
+        self.assertAlmostEqual(ref.total_energy_mev, (6000.0 ** 2 + m * m) ** 0.5, delta=1e-9)
+        self.assertAlmostEqual(ref.kinetic_energy_mev, ref.total_energy_mev - m, delta=1e-9)
+        self.assertAlmostEqual(ref.gamma, ref.total_energy_mev / m, delta=1e-6)
+        self.assertAlmostEqual(ref.beta, 6000.0 / ref.total_energy_mev, delta=1e-15)
+        self.assertAlmostEqual(ref.brho, 6000.0e6 / 299792458.0, delta=1e-12)
+        alpha = _ltc_pt.Reference("alpha", 1000.0)
+        self.assertAlmostEqual(alpha.brho, 1000.0e6 / (299792458.0 * 2.0), delta=1e-12)   # |q| = 2
+
+    def test_lattice_from_reference(self):
+        ref = _ltc_pt.Reference(_ltc_pt.ion(A=12, Z=6), 1.0e5)
+        lat = _ltc_lat(particle=ref.particle, energy=ref.p0c_mev)
+        with tempfile.TemporaryDirectory() as d:
+            p = lat.to_lte(os.path.join(d, "toy.lte"))
+            rp = ref.save(os.path.join(d, "ref.json"))
+            r2 = _ltc_pt.Reference.load(rp)
+            back = lt.Lattice.load(p, energy_mev=r2.p0c_mev, particle=r2.particle)
+        self.assertEqual(back.particle, ref.particle)
+        self.assertEqual(back.energy_mev, ref.p0c_mev)
+        self.assertEqual(back.addresses(), lat.addresses())
+
+    def test_bad_input(self):
+        with self.assertRaises(ValueError):
+            _ltc_pt.Reference(_ltc_pt.ELECTRON, -1.0)
+        with self.assertRaises(ValueError):
+            _ltc_pt.Reference("unobtainium", 1.0)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.json")
+            open(p, "w", encoding="utf-8").write('{"format": "other/1"}')
+            with self.assertRaises(ValueError):
+                _ltc_pt.Reference.load(p)
+
+
+# ─── Нарезка и переименование супериодов (чужие .lte) ───
+
+def _ctl_parts():
+    """Кусок с полупромежутками DH по краям (как у СИЛА), инжекционный — той же длины, другая линза."""
+    dh, d = lt.Drift(1.0, "DH"), lt.Drift(0.3, "D")
+    qf, qd, qj = lt.Quad("QF", 0.2, 1.1), lt.Quad("QD", 0.2, -1.1), lt.Quad("QJ", 0.2, 0.9)
+    b, bpm = lt.Bend("B", 1.0, 0.05, e1=0.025, e2=0.025), lt.Monitor("BPM")
+    return [dh, bpm, qf, d, b, d, qd, dh], [dh, bpm, qj, d, b, d, qd, dh]
+
+
+def _ctl_ref():
+    sp, inj = _ctl_parts()
+    return lt.Lattice("r", 3 * lt.Cell("SP", sp) + [lt.Cell("INJ", inj)] + 2 * lt.Cell("SP", sp), energy_mev=1000.0)
+
+
+def _ctl_flat(extra=()):
+    sp, inj = _ctl_parts()
+    return lt.Lattice("f", list(extra) + 3 * sp + inj + 2 * sp, energy_mev=1000.0)
+
+
+class TestCellLayout(unittest.TestCase):
+    """lt.CellLayout — инструкция «супериоды решётки»: нарезка (n | start) и имена (rename), save/load, apply."""
+
+    def test_equal_length_and_rename(self):
+        flat = _ctl_flat()
+        self.assertEqual(flat.cells(), [])
+        out = lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}).apply(flat)
+        self.assertIs(out, flat)                                   # на месте
+        self.assertEqual([c["name"] for c in flat.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
+        self.assertEqual(flat.addresses(), _ctl_ref().addresses())
+
+    def test_boundary_inside_element(self):
+        sp, _ = _ctl_parts()
+        flat = lt.Lattice("f", 2 * sp + [lt.Drift(0.5, "DX")], energy_mev=1000.0)
+        with self.assertRaises(ValueError) as cm:
+            lt.CellLayout(name="SP", n=2).apply(flat)
+        self.assertIn("внутри элемента", str(cm.exception))
+        self.assertEqual(flat.cells(), [])                         # решётка прежняя
+
+    def test_start_every_and_list(self):
+        flat = _ctl_flat([lt.Drift(0.1, "DS")])
+        lt.CellLayout(name="C", start="DH", every=2).apply(flat)   # DH в начале и в конце куска — каждый второй
+        cells = flat.cells()
+        self.assertEqual([c["name"] for c in cells], ["C01", "C02", "C03", "C04", "C05", "C06"])
+        self.assertEqual((cells[0]["i_first"], cells[0]["i_last"]), (1, 8))
+        self.assertEqual(flat.addresses()[:3], ["DS", "C01.DH.1", "C01.BPM"])   # до первого начала — вне
+        lt.CellLayout(name="C", start=["DH[1]", "DH[5]"]).apply(flat)   # список адресов; прежние заменены
+        self.assertEqual([(c["i_first"], c["i_last"]) for c in flat.cells()], [(1, 16), (17, 48)])
+
+    def test_rename_only_templates_and_instances(self):
+        sp, inj = _ctl_parts()
+        lat = lt.Lattice("r", 2 * lt.Cell("A", sp) + [lt.Cell("B", inj)] + 2 * lt.Cell("A", sp), energy_mev=1000.0)
+        lt.CellLayout(rename={"A": "SP", "A02": "K"}).apply(lat)   # шаблон + вхождение (имена — до переименования)
+        self.assertEqual([c["name"] for c in lat.cells()], ["SP01", "K", "B", "SP02", "SP03"])
+        lt.CellLayout(rename={"B": "SP"}).apply(lat)               # два шаблона в одно имя — общая нумерация
+        self.assertEqual([c["name"] for c in lat.cells()], ["SP01", "K", "SP02", "SP03", "SP04"])
+        before = [list(c) for c in lat._cells]
+        for bad in ({"NOPE": "X"}, {"SP01": "X", "SP02": "X"}):  # нет имени; совпали имена
+            with self.assertRaises(ValueError):
+                lt.CellLayout(rename=bad).apply(lat)
+            self.assertEqual(lat._cells, before)                   # решётка не изменилась
+        with self.assertRaises(ValueError):
+            lt.CellLayout(rename={"SP01": "X"}).apply(lt.Lattice("f", sp, energy_mev=1000.0))   # супериодов нет
+
+    def test_bad_layouts(self):
+        for kw in (dict(), dict(name="SP"), dict(n=4), dict(name="SP", n=4, start="DH"), dict(name="SP", n=0),
+                   dict(name="SP", n=4, every=2), dict(rename={"A": "1bad"}), dict(name="1bad", n=4)):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                lt.CellLayout(**kw)
+
+    def test_save_load(self):
+        for lay in (lt.CellLayout(name="SP", n=40, rename={"SP20": "INJ1", "SP21": "INJ2"}, note="СИЛА-26"),
+                    lt.CellLayout(name="C", start=["DH[1]", "DH[5]"]), lt.CellLayout(name="C", start="DH", every=2),
+                    lt.CellLayout(rename={"CELL": "SP"})):
+            with tempfile.TemporaryDirectory() as d:
+                p = lay.save(os.path.join(d, "sub", "cells.json"))
+                back = lt.CellLayout.load(p)
+            self.assertEqual(back, lay)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write('{"format": "other/1"}')
+            with self.assertRaises(ValueError):
+                lt.CellLayout.load(p)
+
+    def test_after_ssmachine(self):
+        sp, inj = _ctl_parts()
+        lat = lt.Lattice("r", 2 * lt.Cell("SP", sp) + [lt.Cell("INJ", inj)], energy_mev=1000.0)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "r.ssmachine")
+            lat.save(p)
+            back = lt.Lattice.load(p)
+        lt.CellLayout(rename={"SP02": "K"}).apply(back)            # в документе шаблон = имя вхождения
+        self.assertEqual([c["name"] for c in back.cells()], ["SP01", "K", "INJ"])
+        self.assertIn("K.QF", back.addresses())
+
+    def test_foreign_flat_lte_to_ssmachine(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = _ctl_flat().to_lte(os.path.join(d, "f.lte"))
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn("RING: LINE=(DH,BPM,QF", fh.read())             # плоская линия
+            lay = lt.CellLayout.load(lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}).save(
+                os.path.join(d, "cells.json")))
+            lat = lay.apply(lt.Lattice.load(p, energy_mev=1000.0))
+            q = os.path.join(d, "f.ssmachine")
+            lat.save(q)
+            back = lt.Lattice.load(q)
+        ref = _ctl_ref()
+        self.assertEqual(lat.addresses(), ref.addresses())
+        self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
