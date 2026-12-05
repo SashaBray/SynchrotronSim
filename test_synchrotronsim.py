@@ -16461,13 +16461,33 @@ def _fac_base():
     return lt.Lattice("ring", [lt.Cell("SP", els)] * 8, energy_mev=3000.0)
 
 
+def _dev_set(set_cls, group_cls, types, rows):
+    """Набор из типов и общего списка мест (прежний вид «набор(типы, места)» в тестах): места делятся по типам на
+    группы; место неизвестного типа — ValueError, как раньше."""
+    types = list(types) if isinstance(types, (list, tuple)) else [types]
+    names = [tp.name for tp in types]
+    rows = [dict(r) for r in rows]
+    bad = sorted({str(r.get("type")) for r in rows if r.get("type") not in names})
+    if bad:
+        raise ValueError(f"типы {', '.join(bad)} не заданы (есть: {', '.join(names)})")
+    return set_cls([group_cls(tp, [r for r in rows if r["type"] == tp.name]) for tp in types])
+
+
+def _und_set(types, rows):
+    return _dev_set(lt.UndulatorSet, lt.UndulatorGroup, types, rows)
+
+
+def _cav_set(types, rows):
+    return _dev_set(lt.CavitySet, lt.CavityGroup, types, rows)
+
+
 def _fac_und_set(where=("S02", "S04", "S06")):
     rows = [dict(name=f"U{k + 1}", type="CPMU18", straight=s, offset="center", gap=5.0) for k, s in enumerate(where)]
-    return lt.UndulatorSet([_FAC_CPMU, U30], rows)
+    return _und_set([_FAC_CPMU, U30], rows)
 
 
 def _fac_cav_set():
-    return lt.CavitySet(_FAC_RF500, [dict(name="RFA", type="RF500", at="start")])
+    return _cav_set(_FAC_RF500, [dict(name="RFA", type="RF500", at="start")])
 
 
 def _fac_scr_set():
@@ -16487,14 +16507,14 @@ class _FacReset(unittest.TestCase):
 
 class TestFacilityParts(_FacReset):
     def test_undulator_set_roundtrip_and_edit(self):
-        s = lt.UndulatorSet([_FAC_CPMU, U30], [dict(name="UA", type="CPMU18", straight="S02", offset_m=0.0, gap_mm=7.0),
+        s = _und_set([_FAC_CPMU, U30], [dict(name="UA", type="CPMU18", straight="S02", offset_m=0.0, gap_mm=7.0),
                                           dict(name="UB", type="U30", straight="S05", offset="center")])
         self.assertEqual(s.placements[0]["offset"], 0.0)                     # 0 не превращается в center
         self.assertIsNone(s.placements[1]["gap"])
         with tempfile.TemporaryDirectory() as d:
-            ps = s.save(os.path.join(d, "u", "placements.csv"))
-            self.assertEqual(len(ps), 3)                                    # манифест + 2 типа
-            s2 = lt.UndulatorSet.load(ps[0], ps[1:])
+            ps = s.save(os.path.join(d, "u"))
+            self.assertEqual(len(ps), 2)                                    # 2 группы: (тип, манифест мест)
+            s2 = lt.UndulatorSet([lt.UndulatorGroup(tp, mp) for tp, mp in ps])
         self.assertEqual(s2.placements, s.placements)
         for n in ("CPMU18", "U30"):
             a, b = s.types[n], s2.types[n]
@@ -16504,21 +16524,21 @@ class TestFacilityParts(_FacReset):
         self.assertEqual(s.placements[0]["gap"], 7.0)                       # исходный не меняется
         self.assertEqual((s3.placements[0]["gap"], s3.placements[0]["on"], len(s3), len(s)), (9.0, False, 1, 2))
         with self.assertRaises(ValueError):
-            lt.UndulatorSet(_FAC_CPMU, [dict(name="X", type="NOPE", straight="S01")])
+            _und_set(_FAC_CPMU, [dict(name="X", type="NOPE", straight="S01")])
         with self.assertRaises(ValueError):
-            lt.UndulatorSet(_FAC_CPMU, [dict(name="X", type="CPMU18", straight="S01", gapp=1.0)])   # опечатка ключа
+            _und_set(_FAC_CPMU, [dict(name="X", type="CPMU18", straight="S01", gapp=1.0)])   # опечатка ключа
         with self.assertRaises(ValueError):
             s.edit("NOPE", gap=1.0)
         self.assertIn("CPMU18 ×1", repr(s))
 
     def test_cavity_and_screen_sets(self):
         hc = lt.CavityType("HC", 0.2, order=3)
-        c = lt.CavitySet([_FAC_RF500, hc], [dict(name="RFA", type="RF500", at="start"),
+        c = _cav_set([_FAC_RF500, hc], [dict(name="RFA", type="RF500", at="start"),
                                        dict(name="HC1", type="HC", at="S04", offset=1.0, volt=0.4, phase=10.0)])
         sc = _fac_scr_set()
         with tempfile.TemporaryDirectory() as d:
-            ps = c.save(os.path.join(d, "c", "cavities.csv"))
-            c2 = lt.CavitySet.load(ps[0], ps[1:])
+            ps = c.save(os.path.join(d, "c"))
+            c2 = lt.CavitySet([lt.CavityGroup(tp, mp) for tp, mp in ps])
             p = sc.save(os.path.join(d, "screens.csv"))
             sc2 = lt.ScreenSet.load(p)
         self.assertEqual(c2.placements, c.placements)
@@ -16611,7 +16631,7 @@ class TestFacilityRing(_FacReset):
         with self.assertRaises(ValueError):
             fac(cavities=None).ring(nsl=8, rf=True)                         # ВЧ нет
         with self.assertRaises(ValueError):                                 # напряжения не хватает
-            fac(cavities=lt.CavitySet(_FAC_RF500, [dict(name="RFA", type="RF500", at="start", volt=0.1)])).rf_settings(8)
+            fac(cavities=_cav_set(_FAC_RF500, [dict(name="RFA", type="RF500", at="start", volt=0.1)])).rf_settings(8)
         self.result = st
 
     def test_gaps_enter_ring_and_u0(self):
@@ -16778,7 +16798,7 @@ class TestFacilityPassport(_FacReset):
             # полюсов (элементы те же, в таблице типа появляется энергия файла) — см. test_hard_edge_type_file
             tps = [lt.UndulatorType.from_lte(t.to_lte(os.path.join(d, t.name + ".lte"), energy_mev=3000.0))
                    for t in (_FAC_CPMU, U30)]
-            U = lt.UndulatorSet(tps, _fac_und_set().placements)
+            U = _und_set(tps, _fac_und_set().placements)
             f = lt.Facility(lat, undulators=U, cavities=_fac_cav_set(), screens=_fac_scr_set(), errors=e, name="Проба")
             p = f.save(os.path.join(d, "pass"))
             self.assertTrue(p.endswith("facility.json"))
@@ -17130,9 +17150,9 @@ def _mdl_lat():
 
 def _mdl_fac(lat=None, errors=True, und=True):
     return lt.Facility(lat or _mdl_lat(),
-                       undulators=lt.UndulatorSet([_MDL_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
+                       undulators=_und_set([_MDL_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
                                                                      offset="center", gap=6.0)]) if und else None,
-                       cavities=lt.CavitySet(_MDL_RF, [dict(name="RFA", type="RF500", at="start")]),
+                       cavities=_cav_set(_MDL_RF, [dict(name="RFA", type="RF500", at="start")]),
                        errors=lt.Errors({"quad": {"dx": 10e-6, "dy": 5e-6, "field": 1e-4},
                                          "SP04.QD": {"droll": 1e-4, "exact": True}}, seed=11) if errors else None)
 
@@ -17391,7 +17411,7 @@ class TestModelRing(_MdlBase):
     def test_rf_ideal(self):
         comp = lt.CavityType("COMP", kind="ideal", delta=1e-3)             # идеальный резонатор — тип установки
         f = _mdl_fac(errors=False, und=False)
-        f = f.replace(cavities=lt.CavitySet([comp], [dict(name="C1", type="COMP", at="start")]))
+        f = f.replace(cavities=_cav_set([comp], [dict(name="C1", type="COMP", at="start")]))
         self.assertEqual(f.rf_mode, {"kind": "ideal", "delta": 1e-3})
         r = self.ring(f, lt.Model(nsl=4))
         tbt = np.asarray(r.track_tbt(np.array([[0, 0, 0, 0, 0, -2e-3]], float), 200, 0.05))
@@ -17430,12 +17450,12 @@ def _sta_base():
 
 def _sta_und():
     """Три ондулятора с РАЗНЫМИ зазорами: перепутанный порядок und_NN при сдвиге старта изменил бы тюны."""
-    return lt.UndulatorSet([_STA_CPMU], [dict(name=f"U{k + 1}", type="CPMU18", straight=s, offset="center", gap=g)
+    return _und_set([_STA_CPMU], [dict(name=f"U{k + 1}", type="CPMU18", straight=s, offset="center", gap=g)
                                          for k, (s, g) in enumerate((("S02", 5.0), ("S04", 12.0), ("S06", 7.0)))])
 
 
 def _sta_cav():
-    return lt.CavitySet(_STA_RF500, [dict(name="RFA", type="RF500", at="start")])
+    return _cav_set(_STA_RF500, [dict(name="RFA", type="RF500", at="start")])
 
 
 def _sta_scr():
@@ -17754,7 +17774,7 @@ class TestStaBeam(_StaReset):
         Zm = m.particles(f, model)
         self.assertAlmostEqual(Zm[:, 5].std() / sd, 1.0, delta=0.1)
         with self.assertRaises(ValueError):
-            lt.Beam.equilibrium(f.replace(cavities=lt.CavitySet(
+            lt.Beam.equilibrium(f.replace(cavities=_cav_set(
                 [lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])), model, n=10)
         with self.assertRaises(ValueError):
             lt.Beam.equilibrium(f.replace(cavities=None), model, n=10)        # ВЧ нет
@@ -17949,7 +17969,7 @@ def _stb_lat():
 
 def _stb_fac(cav=True):
     """Малое кольцо установки; резонаторы — в промежутках S03 и S06 (не в плоскости наблюдения: свои V/φ)."""
-    c = lt.CavitySet(_STB_RF, [dict(name="RFA", type="RF500", at="S03"), dict(name="RFB", type="RF500", at="S06")])
+    c = _cav_set(_STB_RF, [dict(name="RFA", type="RF500", at="S03"), dict(name="RFB", type="RF500", at="S06")])
     return lt.Facility(_stb_lat(), cavities=c if cav else None)
 
 
@@ -18314,9 +18334,9 @@ def _stc_lat(aperture=False):
 
 
 def _stc_fac(und=False, cav=True, aperture=False, **kw):
-    d = dict(cavities=lt.CavitySet(_STC_RF, [dict(name="RFA", type="RF500", at="S03")]) if cav else None)
+    d = dict(cavities=_cav_set(_STC_RF, [dict(name="RFA", type="RF500", at="S03")]) if cav else None)
     if und:
-        d["undulators"] = lt.UndulatorSet([_STC_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
+        d["undulators"] = _und_set([_STC_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
                                                               offset="center", gap=6.0)])
         d["screens"] = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0)])
     d.update(kw)
@@ -19147,7 +19167,7 @@ class TestCavityRfMode(unittest.TestCase):
 
     def test_cavityset_tools(self):
         rf3 = lt.CavityType("RF1500", 0.0, order=3, volt_mv=1.0)
-        c = lt.CavitySet(_MDL_RF, [dict(name="RFA", type="RF500", at="start"),
+        c = _cav_set(_MDL_RF, [dict(name="RFA", type="RF500", at="start"),
                                    dict(name="RFB", type="RF500", at="S04", offset="center")])
         self.assertEqual(c.mode, {"kind": "sine", "delta": 0.0})
         c2 = c.edit("RFB", volt_mv=2.5)
@@ -19155,26 +19175,27 @@ class TestCavityRfMode(unittest.TestCase):
         self.assertEqual([p["volt"] for p in c.placements], [None, None])     # исходный набор не меняется
         off = c.edit("*", on=False)                                   # шаблон: все сняты, записи остались
         self.assertEqual((len(off), off.names, off.mode["kind"]), (0, ["RFA", "RFB"], None))
-        c3 = c.with_types(rf3).add(name="HC1", type="RF1500", at="S06", offset="center", phase_deg=90.0)
+        c3 = c.add(lt.CavityGroup(rf3, [dict(name="HC1", at="S06", offset="center", phase_deg=90.0)]))
         self.assertEqual(c3.names, ["RFA", "RFB", "HC1"])
         self.assertEqual(c3.remove("RF*").names, ["HC1"])
         with self.assertRaises(ValueError):
             c.edit("NOPE", on=False)
         with self.assertRaises(ValueError):
-            c.edit("RFA", type="RF1500")                              # типа нет в наборе
+            c.edit("RFA", type="RF1500")                              # тип у группы один — не меняется
         with self.assertRaises(ValueError):                           # настоящие и идеальные вместе — ядро не умеет
-            c.with_types(lt.CavityType("COMP", kind="ideal")).add(name="C1", type="COMP", at="S02")
-        ideal = lt.CavitySet([lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])
+            c.add(lt.CavityGroup(lt.CavityType("COMP", kind="ideal"), [dict(name="C1", at="S02")]))
+        ideal = _cav_set([lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])
         with self.assertRaises(ValueError):                           # у идеального нет напряжения
             ideal.edit("C1", volt_mv=1.0)
 
     def test_two_cavities_and_own_only(self):
         f = _mdl_fac(errors=False, und=False)
-        two = f.replace(cavities=f.cavities.add(name="RFB", type="RF500", at="S04", offset="center"))
+        rf_group = f.cavities.group("RF500").add(name="RFB", at="S04", offset="center")   # ещё один RF500
+        two = f.replace(cavities=lt.CavitySet([rf_group]))
         r2 = self.ring(two)
         self.assertEqual(r2.rf["volt_mv"], 8.0)                       # две доли общего ВЧ по 4 МВ
         self.assertEqual(len(r2.cavities()), 2)
-        own = f.replace(cavities=lt.CavitySet(_MDL_RF, [                # оба со своими V и φ — общего ВЧ нет
+        own = f.replace(cavities=_cav_set(_MDL_RF, [                # оба со своими V и φ — общего ВЧ нет
             dict(name="RFA", type="RF500", at="start", volt_mv=3.0, phase_deg=170.0),
             dict(name="RFB", type="RF500", at="S04", offset="center", volt_mv=2.0, phase_deg=175.0)]))
         ro = self.ring(own)
@@ -19195,7 +19216,7 @@ class TestCavityRfMode(unittest.TestCase):
             lt.Facility(lat).ring(lt.Model(nsl=4))
         self.assertIn("CavitySet", str(cm.exception))
         with self.assertRaises(ValueError):                           # и вместе с резонаторами — ВЧ задан дважды
-            lt.Facility(lat, cavities=lt.CavitySet(_MDL_RF, [dict(name="RFA", type="RF500", at="start")])).ring(
+            lt.Facility(lat, cavities=_cav_set(_MDL_RF, [dict(name="RFA", type="RF500", at="start")])).ring(
                 lt.Model(nsl=4))
         r = lt.Facility(_mdl_lat()).ring(lt.Model(nsl=4))             # без резонаторов — без ВЧ, честно
         self.addCleanup(r.close)
@@ -19263,7 +19284,7 @@ def _ce_set(rows=None, types=None):
     rows = rows if rows is not None else [dict(name="RF1", type="RF500", at="S03", offset=1.0),
                                           dict(name="RF2", type="RF500", at="S05", offset=1.0),
                                           dict(name="H1", type="HC", at="S06", offset=1.0, volt=0.4, phase=10.0)]
-    return lt.CavitySet(types or [_FAC_RF500, _CE_HC], rows)
+    return _cav_set(types or [_FAC_RF500, _CE_HC], rows)
 
 
 def _ce_fac(errors=None, cav=None):
@@ -19272,7 +19293,7 @@ def _ce_fac(errors=None, cav=None):
 
 def _ce_one(errors=None, offset=1.0):
     """Один резонатор RF1 (доля = весь общий ВЧ) в S03."""
-    return _ce_fac(errors, lt.CavitySet(_FAC_RF500, [dict(name="RF1", type="RF500", at="S03", offset=offset)]))
+    return _ce_fac(errors, _cav_set(_FAC_RF500, [dict(name="RF1", type="RF500", at="S03", offset=offset)]))
 
 
 def _ce_kicker(f, name="RF1", th_x=0.0, th_y=0.0):
@@ -19513,7 +19534,7 @@ class TestCavityErrorsPhysics(_FacReset):
 
     def test_ideal_yaw_kick_and_delta(self):
         ideal = lt.CavityType("COMP", 0.5, kind="ideal", delta=2e-4)
-        cav = lt.CavitySet(ideal, [dict(name="RF1", type="COMP", at="S03", offset=1.0)])
+        cav = _cav_set(ideal, [dict(name="RF1", type="COMP", at="S03", offset=1.0)])
         psi = 2e-3
         off = lt.Model(nsl=8)                                                  # без излучения: δ до = δ старта
         f0 = lt.Facility(_fac_base(), cavities=cav)
@@ -19560,7 +19581,7 @@ class TestCavityErrorsPhysics(_FacReset):
 
     def test_observation_plane_rejected(self):
         t0 = lt.CavityType("T0", 0.0, freq_mhz=499.654, volt_mv=4.0)            # нулевой длины на s = 0 — в плоскости
-        f = lt.Facility(_fac_base(), cavities=lt.CavitySet(t0, [dict(name="R0", type="T0", at="start", offset=0.0)]),
+        f = lt.Facility(_fac_base(), cavities=_cav_set(t0, [dict(name="R0", type="T0", at="start", offset=0.0)]),
                         errors=lt.Errors({"R0": {"dyaw": 1e-3, "exact": True}}))
         with self.assertRaises(Exception) as cm:
             f.ring(_CE_MODEL)
@@ -19622,6 +19643,80 @@ class TestCavityErrorsPhysics(_FacReset):
                 r.set_cavity_error(cid, *e)
         np.testing.assert_allclose(py.track(_CE_Z, 3), cx.track(_CE_Z, 3), rtol=0, atol=1e-12)
         np.testing.assert_allclose(py.track_elements(_CE_Z), cx.track_elements(_CE_Z), rtol=0, atol=1e-12)
+
+
+# ─── Группы устройств: UndulatorGroup/CavityGroup (тип + места) → UndulatorSet/CavitySet (список групп) ───
+
+class TestDeviceGroups(_FacReset):
+    """Группа — устройства одного типа (тип + места, манифест без колонки type); набор — список групп."""
+
+    def test_undulator_groups_and_set(self):
+        g1 = lt.UndulatorGroup(_FAC_CPMU, [dict(name="UA", straight="S02", offset_m=0.0, gap_mm=7.0)])
+        g2 = lt.UndulatorGroup(U30, [dict(name="UB", type="U30", straight="S05", offset="center")])   # type можно
+        s = lt.UndulatorSet([g1]).add(g2)
+        self.assertEqual(list(s.types), ["CPMU18", "U30"])
+        self.assertEqual([(p["name"], p["type"]) for p in s.placements], [("UA", "CPMU18"), ("UB", "U30")])
+        self.assertIs(s.group("U30"), g2)
+        s2 = s.edit("UB", gap_mm=9.0)                                   # правка по имени — в нужной группе
+        self.assertEqual((s2.group("U30").placements[0]["gap"], g2.placements[0]["gap"]), (9.0, None))
+        self.assertEqual(s.remove("U*").names, [])
+        with tempfile.TemporaryDirectory() as d:
+            p = g1.save(os.path.join(d, "pl.csv"))
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn("name;straight;offset_m;gap_mm;on", fh.read())   # без колонки type
+            self.assertEqual(lt.UndulatorGroup(_FAC_CPMU, p).placements, g1.placements)
+            tpath = U30.to_lte(os.path.join(d, "u30.lte"), energy_mev=3000.0)
+            self.assertEqual(lt.UndulatorGroup(tpath, [dict(name="U9", straight="S03")]).type.name, "U30")
+        for bad in (lambda: lt.UndulatorGroup(_FAC_CPMU, [dict(name="X", type="U30", straight="S01")]),   # чужой тип
+                    lambda: lt.UndulatorGroup(_FAC_CPMU, [dict(name="X", straight="S01")] * 2),         # повтор имени
+                    lambda: lt.UndulatorSet([g1, lt.UndulatorGroup(_FAC_CPMU, [])]),                    # тип дважды
+                    lambda: lt.UndulatorSet([g1, lt.UndulatorGroup(U30, [dict(name="UA", straight="S05")])]),  # имя
+                    lambda: g1.edit("UA", type="U30"), lambda: s.edit("NOPE", gap_mm=1.0)):
+            with self.assertRaises(ValueError):
+                bad()
+        with self.assertRaises(TypeError):                              # прежний вид — с подсказкой
+            lt.UndulatorSet([_FAC_CPMU], [dict(name="UA", type="CPMU18", straight="S02")])
+        with self.assertRaises(TypeError):
+            lt.UndulatorSet([_FAC_CPMU])
+
+    def test_cavity_groups_mode(self):
+        hc = lt.CavityType("HC", 0.2, order=3)
+        main = lt.CavityGroup(_FAC_RF500, [dict(name="RFA", at="start")])
+        harm = lt.CavityGroup(hc, [dict(name="HC1", at="S04", offset=1.0, volt_mv=0.4, phase_deg=10.0)])
+        c = lt.CavitySet([main, harm])
+        self.assertEqual(c.mode, {"kind": "sine", "delta": 0.0})
+        self.assertEqual(c.edit("*", on=False).mode["kind"], None)
+        b = fac(cavities=c).build()
+        self.assertEqual(sorted(x["name"] for x in b.cavities), ["HC1", "RFA"])
+        comp = lt.CavityGroup(lt.CavityType("COMP", kind="ideal"), [dict(name="C1", at="S02")])
+        with self.assertRaises(ValueError):                             # настоящие и идеальные — один режим на кольцо
+            c.add(comp)
+        with tempfile.TemporaryDirectory() as d:
+            ps = c.save(os.path.join(d, "cav"))
+            c2 = lt.CavitySet([lt.CavityGroup(tp, mp) for tp, mp in ps])
+        self.assertEqual(c2.placements, c.placements)
+
+    def test_passport_groups_and_legacy(self):
+        f = fac()
+        with tempfile.TemporaryDirectory() as d:
+            p = f.save(os.path.join(d, "pass"))
+            with open(p, encoding="utf-8") as fh:
+                toc = json.load(fh)
+            self.assertIsInstance(toc["undulators"], list)              # группы: [{type, placements}]
+            self.assertEqual(sorted(g["type"] for g in toc["undulators"]), ["undulators/CPMU18.lte",
+                                                                            "undulators/U30.lte"])
+            g = lt.Facility.load(os.path.join(d, "pass"))
+            self.assertEqual(g.undulators.placements, f.undulators.placements)
+            self.assertEqual(g.cavities.placements, f.cavities.placements)
+            # прежний паспорт: общий манифест с колонкой type + список типов
+            old_m = lt.write_placements(os.path.join(d, "pass", "undulators", "placements.csv"), f.undulators.placements)
+            toc["undulators"] = {"placements": "undulators/placements.csv",
+                                 "types": ["undulators/CPMU18.lte", "undulators/U30.lte"]}
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(toc, fh, ensure_ascii=False)
+            self.assertTrue(os.path.exists(old_m))
+            h = lt.Facility.load(os.path.join(d, "pass"))
+            self.assertEqual(h.undulators.placements, f.undulators.placements)
 
 
 if __name__ == "__main__":

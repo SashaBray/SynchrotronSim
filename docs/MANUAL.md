@@ -511,8 +511,10 @@ E) — ОБЩИЕ на процесс; `Undulator(…, set_model=True)` став
 
 ```python
 lat = lt.Lattice.load("workspace/lte/sila26.ssmachine")                          # чистая решётка (.ssmachine | .lte)
-und = lt.UndulatorSet.load("workspace/lte/placements.csv", "workspace/lte/cpmu18.lte")   # ондуляторы: расстановка + типы
-cav = lt.CavitySet.load("workspace/lte/cavities.csv", "workspace/lte/rf350.lte")         # резонаторы
+cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")                    # тип ондулятора
+und = lt.UndulatorSet([lt.UndulatorGroup(cpmu, "workspace/lte/placements_cpmu18.csv")])   # ондуляторы: группы
+rf = lt.CavityType.from_lte("workspace/lte/rf350.lte")                           # тип резонатора
+cav = lt.CavitySet([lt.CavityGroup(rf, "workspace/lte/cavities_rf350.csv")])     # резонаторы: группы
 scr = lt.ScreenSet.load("workspace/lte/screens.csv")                             # экраны
 err = lt.Errors({"*": {"dx": 10e-6, "dy": 10e-6}, "quad": {"field": 2e-4},      # неточности установки
                  "SP05.QF1A": {"dx": 50e-6, "exact": True}, "U05": {"dy": 30e-6}}, seed=7)
@@ -525,7 +527,17 @@ fac = lt.Facility.load("workspace/facility_sila26"); model = lt.Model.load("work
 ```
 
 - **Части — объекты.** Каждую часть можно загрузить, сохранить и отредактировать отдельно; `edit` возвращает новый
-  набор. Порядок частей неважен: места устройств ищутся по чистой решётке. `fac.build()` — решётка с устройствами и
+  набор.
+- **Ондуляторы и резонаторы — группы (2026-12-05).** Группа — устройства ОДНОГО типа: `lt.UndulatorGroup(тип, места)`,
+  `lt.CavityGroup(тип, места)`; тип — объект или путь к его `.lte`, места — манифест CSV (колонки `type` нет: тип у
+  группы один; `name;straight;offset_m;gap_mm;on` / `name;at;offset_m;volt_mv;phase_deg;on`) или список записей.
+  Набор установки — список групп: `lt.UndulatorSet([группа, …])`, `lt.CavitySet([группа, …])`; тип — одна группа,
+  имена устройств не повторяются во всём наборе. Инструменты — новый объект: у группы `add(name=…, место…)`,
+  `remove(имя)`, `edit(имя | шаблон, поля)` (тип не меняется — устройство другого типа переносится в его группу),
+  `save(манифест)`; у набора `add(группа)`, `edit(имя, поля)` (по всем группам), `remove(имя)`, `group(тип)`,
+  `types`/`placements` (по всем группам), `save(папка)` — `<тип>.lte` + `<тип>.csv` каждой группы. Прежние
+  `UndulatorSet(типы, места)`, `.load(манифест, типы)` убраны (TypeError с подсказкой); паспорт установки — список
+  групп, прежний паспорт (общий манифест + типы) читается. Тесты — `TestDeviceGroups`. Порядок частей неважен: места устройств ищутся по чистой решётке. `fac.build()` — решётка с устройствами и
   экранами, `fac.machine()` — машина.
 - **Модель расчёта `lt.Model` — КАК считать** (установка `Facility` — ЧТО считать; установка модель не хранит).
   Неизменяемый объект; `model.replace(radiation="mean")` — другая модель, `model.save(json)` / `lt.Model.load(json)`.
@@ -552,11 +564,11 @@ fac = lt.Facility.load("workspace/facility_sila26"); model = lt.Model.load("work
   Прежние аргументы `fac.ring(nsl=…, order=…, radiation=…, seed=…, nsl_dev=…, rf=True|False|dict)` работают
   (устаревшие), смешивать их с моделью нельзя (TypeError). ВЧ в самой решётке (паспорт `Lattice.rf` или резонаторы
   из .lte) у установки с моделью — ValueError: резонаторы задаются только `CavitySet` (иначе ВЧ задан дважды).
-- **Резонаторы — всё о ВЧ (2026-12-05).** `cav = lt.CavitySet.load("cavities.csv", "rf350.lte")`. Инструменты —
-  новый набор, исходный не меняется: `cav.edit("RF1", volt_mv=9.0)`, перенос — `cav.edit("RF1", at="S21",
-  offset="center")`, другой тип — `cav.edit("RF1", type="RF350B")`, снять — `cav.edit("RF1", on=False)` (имя или шаблон:
-  `cav.edit("*", on=False)` — без ВЧ, записи остаются), `cav.add(name=…, type=…, at=…)`, `cav.remove("RF2")`,
-  `cav.with_types(тип…)` (добавить/заменить тип). Режим — `cav.mode`/`fac.rf_mode` = {kind: None | "sine" | "ideal",
+- **Резонаторы — всё о ВЧ (2026-12-05).** `cav = lt.CavitySet([lt.CavityGroup("rf350.lte", "cavities_rf350.csv")])`.
+  Инструменты — новый набор, исходный не меняется: `cav.edit("RF1", volt_mv=9.0)`, перенос — `cav.edit("RF1",
+  at="S21", offset="center")`, снять — `cav.edit("RF1", on=False)` (имя или шаблон: `cav.edit("*", on=False)` — без ВЧ,
+  записи остаются), ещё резонатор того же типа — `cav.group("RF350").add(name=…, at=…)`, другого типа — новая группа
+  `cav.add(lt.CavityGroup(тип, места))`, убрать — `cav.remove("RF2")`. Режим — `cav.mode`/`fac.rf_mode` = {kind: None | "sine" | "ideal",
   delta}. Тип: `lt.CavityType(..., kind="sine")` — настоящий (по умолчанию), `lt.CavityType("COMP", kind="ideal",
   delta=0.0)` — идеальный компенсатор: после него δ = delta, синхротронных колебаний нет; у идеального нет V и частоты
   (и в манифесте — ни V, ни φ). Несколько резонаторов и типов — можно (доли общего ВЧ, свои V/φ/h, гармонический

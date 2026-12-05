@@ -3,8 +3,8 @@
 
     from synchrotronsim import lattice as lt
     fac = lt.Facility(lt.Lattice.load("sila26.ssmachine"),
-                      undulators=lt.UndulatorSet.load("placements.csv", "cpmu18.lte"),
-                      cavities=lt.CavitySet.load("cavities.csv", "rf350.lte"),
+                      undulators=lt.UndulatorSet([lt.UndulatorGroup("cpmu18.lte", "placements_cpmu18.csv")]),
+                      cavities=lt.CavitySet([lt.CavityGroup("rf350.lte", "cavities_rf350.csv")]),
                       screens=lt.ScreenSet.load("screens.csv"),
                       errors=lt.Errors({"quad": {"dx": 10e-6}, "SP05.QF1A": {"dx": 50e-6, "exact": True}}, seed=7),
                       name="СИЛА-26")
@@ -67,7 +67,7 @@ import math
 import os
 import re
 import zlib
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -118,21 +118,34 @@ def _num_or_center(v, who):
 
 
 # ================================================================================================ части установки
-class _DeviceSet:
+class _DeviceGroup:
+    """Устройства ОДНОГО типа: тип + места (записи манифеста; колонки type нет — тип у группы один)."""
     _keys: dict = {}
     _what = ""
+    _one = ""
     _type_cls = object
 
-    def __init__(self, types, placements=()):
-        self.types = _types_dict(types, self._type_cls, self._what)
-        self.placements = [self._row(p) for p in placements]
-        names = [p["name"] for p in self.placements]
+    def __init__(self, device_type, placements=()):
+        t = _types_dict(device_type, self._type_cls, self._what)
+        if len(t) != 1:
+            raise ValueError(f"{self._what}: у группы один тип (UndulatorGroup/CavityGroup(тип, места)), а задано {len(t)}")
+        self.type = next(iter(t.values()))
+        if isinstance(placements, (str, os.PathLike)):
+            placements = self._read(os.fspath(placements))
+        rows = []
+        for p in placements:
+            p = dict(p)
+            tp = p.get("type")
+            if tp not in (None, "") and str(tp).strip() != self.type.name:
+                raise ValueError(f"{self._what} {self.type.name}: у записи {p.get('name', '?')} тип {tp!r} — в группе "
+                                 f"один тип ({self.type.name}); устройства другого типа — своя группа")
+            p["type"] = self.type.name
+            rows.append(self._row(p))
+        names = [p["name"] for p in rows]
         dup = sorted({n for n in names if names.count(n) > 1})
         if dup:
-            raise ValueError(f"{self._what}: имена повторяются: {', '.join(dup)}")
-        miss = sorted({p["type"] for p in self.placements} - set(self.types))
-        if miss:
-            raise ValueError(f"{self._what}: типы {', '.join(miss)} не заданы (есть: {', '.join(self.types) or '—'})")
+            raise ValueError(f"{self._what} {self.type.name}: имена повторяются: {', '.join(dup)}")
+        self.placements = rows
 
     def _row(self, p) -> dict:
         raise NotImplementedError
@@ -148,45 +161,138 @@ class _DeviceSet:
     def __len__(self):
         return len(self.active())
 
+    def _rows_without_type(self) -> List[dict]:
+        return [{k: v for k, v in p.items() if k != "type"} for p in self.placements]
+
     def _hits(self, name: str) -> List[int]:
-        hit = [k for k, p in enumerate(self.placements) if fnmatch.fnmatchcase(p["name"], str(name))]
-        if not hit:
-            raise ValueError(f"{self._what}: нет записи {name!r} (есть: {', '.join(self.names) or '—'})")
-        return hit
+        return [k for k, p in enumerate(self.placements) if fnmatch.fnmatchcase(p["name"], str(name))]
 
     def edit(self, name: str, **fields):
-        """Новый набор, где у записей name поля заменены (имя или шаблон fnmatch: "*" — все; имена колонок манифеста
-        тоже: gap_mm, offset_m, volt_mv, phase_deg…; type — другой тип из набора); on=False — снять устройство (запись
-        остаётся). Тот же набор не меняется."""
-        rows = [dict(p) for p in self.placements]
+        """Новая группа, где у записей name (имя или шаблон fnmatch: "*" — все) поля заменены (имена колонок манифеста
+        тоже: gap_mm, offset_m, volt_mv, phase_deg…); on=False — снять устройство (запись остаётся). Тип не меняется:
+        устройство другого типа — remove здесь и add в группу того типа."""
         fixed = _norm_row(dict(fields), self._keys, self._what)
-        for k in self._hits(name):
-            rows[k].update(fixed)
-        return type(self)(self.types, rows)
+        if "type" in fixed and fixed["type"] != self.type.name:
+            raise ValueError(f"{self._what}: тип у группы один ({self.type.name}) — устройство другого типа переносится "
+                             f"в его группу (remove здесь, add там)")
+        hit = self._hits(name)
+        if not hit:
+            raise ValueError(f"{self._what} {self.type.name}: нет записи {name!r} (есть: {', '.join(self.names) or '—'})")
+        rows = self._rows_without_type()
+        for k in hit:
+            rows[k].update({k2: v for k2, v in fixed.items() if k2 != "type"})
+        return type(self)(self.type, rows)
 
     def add(self, **row):
-        """Новый набор с ещё одной записью (поля — как у манифеста: name, type, место, …)."""
-        return type(self)(self.types, [dict(p) for p in self.placements] + [row])
+        """Новая группа с ещё одним устройством этого типа (поля — как у манифеста: name, место, …)."""
+        return type(self)(self.type, self._rows_without_type() + [row])
 
     def remove(self, name: str):
-        """Новый набор без записей name (имя или шаблон fnmatch)."""
+        """Новая группа без устройств name (имя или шаблон fnmatch)."""
         drop = set(self._hits(name))
-        return type(self)(self.types, [dict(p) for k, p in enumerate(self.placements) if k not in drop])
+        if not drop:
+            raise ValueError(f"{self._what} {self.type.name}: нет записи {name!r}")
+        return type(self)(self.type, [p for k, p in enumerate(self._rows_without_type()) if k not in drop])
 
-    def with_types(self, *types):
-        """Новый набор с добавленными или заменёнными (по имени) типами."""
-        new = dict(self.types)
-        for t in types:
-            new.update(_types_dict(t, self._type_cls, self._what))
-        return type(self)(new, [dict(p) for p in self.placements])
+    def save(self, manifest: str) -> str:
+        """Манифест мест группы (CSV «;», десятичная запятая, без колонки type). Тип — своим файлом (type.to_lte).
+        Возврат пути."""
+        return self._write(os.fspath(manifest), self._rows_without_type(),
+                           header=[f"{self._what} типа {self.type.name} — места ({type(self).__name__})"])
 
-    def _save_types(self, folder: str, energy_mev: Optional[float] = None) -> List[str]:
+    def __repr__(self):
+        off = sum(1 for p in self.placements if not p["on"])
+        return (f"{type(self).__name__}({self.type.name}: {len(self)} — {', '.join(p['name'] for p in self.active()[:4])}"
+                f"{'…' if len(self) > 4 else ''}" + (f"; снято {off}" if off else "") + ")")
+
+    def _key(self):
+        return (type(self).__name__, repr(self.placements), repr(self.type))
+
+
+class _DeviceSet:
+    """Все устройства установки одного рода — список групп (группа = тип + места)."""
+    _group_cls = _DeviceGroup
+    _what = ""
+
+    def __init__(self, groups=(), *legacy):
+        if legacy or isinstance(groups, (dict, self._group_cls._type_cls, str, os.PathLike)):
+            raise TypeError(f"{type(self).__name__}: набор собирается из групп — {type(self).__name__}([{self._group_cls.__name__}"
+                            f"(тип, места), …]); прежний вид ({type(self).__name__}(типы, места), .load(манифест, "
+                            f"типы)) убран")
+        if isinstance(groups, _DeviceGroup):
+            groups = [groups]
+        groups = list(groups)
+        for g in groups:
+            if not isinstance(g, self._group_cls):
+                raise TypeError(f"{type(self).__name__}: элементы — {self._group_cls.__name__}(тип, места), а не "
+                                f"{type(g).__name__}")
+        tnames = [g.type.name for g in groups]
+        dup_t = sorted({n for n in tnames if tnames.count(n) > 1})
+        if dup_t:
+            raise ValueError(f"{self._what}: тип {', '.join(dup_t)} в нескольких группах — места одного типа — одна группа")
+        names = [n for g in groups for n in g.names]
+        dup = sorted({n for n in names if names.count(n) > 1})
+        if dup:
+            raise ValueError(f"{self._what}: имена повторяются в разных группах: {', '.join(dup)}")
+        self.groups = groups
+
+    @property
+    def types(self) -> dict:
+        """{имя типа: тип} — по группам."""
+        return {g.type.name: g.type for g in self.groups}
+
+    @property
+    def placements(self) -> List[dict]:
+        """Записи всех групп (с именем типа) по порядку групп."""
+        return [dict(p) for g in self.groups for p in g.placements]
+
+    @property
+    def names(self) -> List[str]:
+        return [p["name"] for p in self.placements]
+
+    def active(self) -> List[dict]:
+        """Записи с on = 1 (то, что ставится в решётку)."""
+        return [p for p in self.placements if p["on"]]
+
+    def __len__(self):
+        return len(self.active())
+
+    def group(self, type_name: str):
+        """Группа типа type_name."""
+        for g in self.groups:
+            if g.type.name == type_name:
+                return g
+        raise ValueError(f"{self._what}: нет группы типа {type_name!r} (есть: {', '.join(self.types) or '—'})")
+
+    def add(self, group):
+        """Новый набор с ещё одной группой (тип + места)."""
+        return type(self)(self.groups + [group])
+
+    def edit(self, name: str, **fields):
+        """Новый набор, где у устройств name (имя или шаблон fnmatch, по всем группам) поля заменены; on=False — снять."""
+        hit = [g for g in self.groups if g._hits(name)]
+        if not hit:
+            raise ValueError(f"{self._what}: нет записи {name!r} (есть: {', '.join(self.names) or '—'})")
+        return type(self)([g.edit(name, **fields) if g in hit else g for g in self.groups])
+
+    def remove(self, name: str):
+        """Новый набор без устройств name (имя или шаблон fnmatch, по всем группам)."""
+        hit = [g for g in self.groups if g._hits(name)]
+        if not hit:
+            raise ValueError(f"{self._what}: нет записи {name!r}")
+        return type(self)([g.remove(name) if g in hit else g for g in self.groups])
+
+    def save(self, folder: str, energy_mev: Optional[float] = None) -> List[Tuple[str, str]]:
+        """Каждая группа — файл типа <тип>.lte и манифест мест <тип>.csv в папке folder. energy_mev — энергия, при
+        которой записать полюса ондулятора «жёсткий край» (энергия решётки). Возврат [(тип, манифест)…]."""
         out = []
-        for t in self.types.values():
+        for g in self.groups:
             kw = {}
-            if energy_mev is not None and getattr(t, "poles", 0) is None:   # «жёсткий край»: полюса — при энергии
-                kw["energy_mev"] = float(energy_mev)                         # решётки (вставка без пересчёта углов)
-            out.append(t.to_lte(os.path.join(folder, _safe(t.name) + ".lte"), **kw))
+            if energy_mev is not None and getattr(g.type, "poles", 0) is None:
+                kw["energy_mev"] = float(energy_mev)
+            tp = g.type.to_lte(os.path.join(os.fspath(folder), _safe(g.type.name) + ".lte"), **kw)
+            mp = g.save(os.path.join(os.fspath(folder), _safe(g.type.name) + ".csv"))
+            out.append((tp, mp))
         return out
 
     def __repr__(self):
@@ -197,19 +303,25 @@ class _DeviceSet:
                 or "нет") + (f"; снято {off}" if off else "") + f"; типы {', '.join(self.types) or '—'})")
 
     def _key(self):
-        return (type(self).__name__, repr(self.placements), sorted((k, repr(v)) for k, v in self.types.items()))
+        return (type(self).__name__, tuple(g._key() for g in self.groups))
 
 
-class UndulatorSet(_DeviceSet):
-    """Ондуляторы установки: типы (UndulatorType; {имя: тип}) + расстановка — записи манифеста
-    {name, type, straight, offset ("center" | м от входа промежутка), gap (мм; None — опорный зазор типа), on}
-    (read_placements; принимаются и имена колонок offset_m, gap_mm). Места — по чистой решётке (Lattice.straights,
-    адрес дрейфа, start)."""
+class UndulatorGroup(_DeviceGroup):
+    """Ондуляторы ОДНОГО типа: тип (UndulatorType или путь к его .lte) + места — манифест CSV (read_placements:
+    name;straight;offset_m;gap_mm;on, колонка type не нужна) или список записей {name, straight, offset ("center" | м
+    от входа промежутка), gap (мм; None — опорный зазор типа), on}. Места — по чистой решётке (Lattice.straights,
+    адрес дрейфа, start). Инструменты (новая группа): add(запись), remove(имя), edit(имя, gap_mm=…); save(манифест).
+
+        cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")
+        cpmu_group = lt.UndulatorGroup(cpmu, "workspace/lte/placements_cpmu18.csv")
+        undulators = lt.UndulatorSet([cpmu_group])"""
     _keys, _what, _type_cls = _UND_KEYS, "ондуляторы", UndulatorType
+    _read = staticmethod(read_placements)
+    _write = staticmethod(write_placements)
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _UND_KEYS, "ондулятор")
-        for k in ("name", "type", "straight"):
+        for k in ("name", "straight"):
             if not str(r.get(k, "")).strip():
                 raise ValueError(f"ондулятор {r.get('name', '?')}: не задано {k}")
         off = _num_or_center(r.get("offset", "center"), r["name"])
@@ -217,46 +329,32 @@ class UndulatorSet(_DeviceSet):
                     offset="center" if off is None else off,
                     gap=None if r.get("gap") is None else float(r["gap"]), on=bool(r.get("on", True)))
 
-    @classmethod
-    def load(cls, manifest: str, types) -> "UndulatorSet":
-        """Из манифеста CSV (read_placements) и типов (UndulatorType, путь к .lte, список)."""
-        return cls(types, read_placements(os.fspath(manifest)))
 
-    def save(self, manifest: str, with_types: bool = True, energy_mev: Optional[float] = None) -> List[str]:
-        """Манифест CSV (write_placements; «;», десятичная запятая) и, при with_types, файлы типов <имя>.lte рядом.
-        energy_mev — энергия, при которой записать полюса типа «жёсткий край» (энергия решётки: после файла тип —
-        явная решётка полюсов, и при той же энергии элементы бит в бит); явные решётки — при своей. Возврат путей
-        [манифест, типы…]."""
-        out = [write_placements(os.fspath(manifest), self.placements, header=["ондуляторы установки (UndulatorSet)"])]
-        if with_types:
-            out += self._save_types(os.path.dirname(os.path.abspath(os.fspath(manifest))), energy_mev)
-        return out
+class UndulatorSet(_DeviceSet):
+    """Ондуляторы установки — список групп UndulatorGroup (группа = тип + места; типов сколько угодно, тип — одна
+    группа; имена ондуляторов не повторяются во всём наборе). types / placements — по всем группам; group(тип);
+    инструменты (новый набор): add(группа), edit(имя, gap_mm=… | on=False), remove(имя); save(папка) — тип и
+    манифест каждой группы.
+
+        undulators = lt.UndulatorSet([cpmu_group])
+        undulators = undulators.add(ivu_group)               # ещё один тип"""
+    _group_cls, _what = UndulatorGroup, "ондуляторы"
 
 
-class CavitySet(_DeviceSet):
-    """Резонаторы установки — ВСЁ о ВЧ: типы (CavityType: длина, частота, напряжение, kind — настоящий "sine" или
-    идеальный "ideal" с delta) + расстановка — записи манифеста {name, type, at (start | id промежутка | адрес
-    дрейфа), offset (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase (° — свои параметры;
-    None — доля общего ВЧ), on} (read_cavity_placements). Инструменты (новый набор; этот не меняется): edit(имя |
-    шаблон, поля) — настройки, type, on=False — снять; add(запись), remove(имя), with_types(тип…). mode — режим ВЧ
-    {kind: None | "sine" | "ideal", delta}: нет включённых резонаторов — ВЧ нет."""
+class CavityGroup(_DeviceGroup):
+    """Резонаторы ОДНОГО типа: тип (CavityType: длина, частота, напряжение, kind — настоящий "sine" или идеальный
+    "ideal" с delta; или путь к его .lte) + места — манифест CSV (read_cavity_placements: name;at;offset_m;volt_mv;
+    phase_deg;on, колонка type не нужна) или список записей {name, at (start | id промежутка | адрес дрейфа), offset
+    (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase (° — свои параметры; None — доля
+    общего ВЧ), on}. Инструменты (новая группа): add, remove, edit(имя, volt_mv=…); save(манифест)."""
     _keys, _what, _type_cls = _CAV_KEYS, "резонаторы", CavityType
-
-    def __init__(self, types, placements=()):
-        super().__init__(types, placements)
-        cavity_mode(self.placements, self.types)        # один режим ВЧ на кольцо; идеальный — без V и φ
-
-    @property
-    def mode(self) -> dict:
-        """Режим ВЧ по включённым резонаторам: {"kind": None | "sine" | "ideal", "delta": δ после идеального}."""
-        k, d = cavity_mode(self.placements, self.types)
-        return {"kind": k, "delta": d}
+    _read = staticmethod(read_cavity_placements)
+    _write = staticmethod(write_cavity_placements)
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _CAV_KEYS, "резонатор")
-        for k in ("name", "type"):
-            if not str(r.get(k, "")).strip():
-                raise ValueError(f"резонатор {r.get('name', '?')}: не задано {k}")
+        if not str(r.get("name", "")).strip():
+            raise ValueError(f"резонатор {r.get('name', '?')}: не задано name")
         at = r.get("at")
         return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(),
                     at="start" if at is None or str(at).strip() == "" else str(at).strip(),
@@ -264,18 +362,25 @@ class CavitySet(_DeviceSet):
                     volt=None if r.get("volt") is None else float(r["volt"]),
                     phase=None if r.get("phase") is None else float(r["phase"]), on=bool(r.get("on", True)))
 
-    @classmethod
-    def load(cls, manifest: str, types) -> "CavitySet":
-        """Из манифеста CSV (read_cavity_placements) и типов (CavityType, путь к .lte, список)."""
-        return cls(types, read_cavity_placements(os.fspath(manifest)))
 
-    def save(self, manifest: str, with_types: bool = True) -> List[str]:
-        """Манифест CSV (write_cavity_placements) и, при with_types, файлы типов <имя>.lte рядом."""
-        out = [write_cavity_placements(os.fspath(manifest), self.placements,
-                                       header=["резонаторы установки (CavitySet)"])]
-        if with_types:
-            out += self._save_types(os.path.dirname(os.path.abspath(os.fspath(manifest))))
-        return out
+class CavitySet(_DeviceSet):
+    """Резонаторы установки — ВСЁ о ВЧ: список групп CavityGroup (группа = тип + места). Инструменты (новый набор):
+    add(группа), edit(имя | шаблон, поля) — настройки, on=False — снять; remove(имя); save(папка). mode — режим ВЧ
+    {kind: None | "sine" | "ideal", delta}: нет включённых резонаторов — ВЧ нет; ядро — один режим на кольцо.
+
+        rf_group = lt.CavityGroup(lt.CavityType("RF350", harmonic=1296, volt_mv=8.0), [dict(name="RF1", at="start")])
+        cavities = lt.CavitySet([rf_group])"""
+    _group_cls, _what = CavityGroup, "резонаторы"
+
+    def __init__(self, groups=(), *legacy):
+        super().__init__(groups, *legacy)
+        cavity_mode(self.placements, self.types)        # один режим ВЧ на кольцо; идеальный — без V и φ
+
+    @property
+    def mode(self) -> dict:
+        """Режим ВЧ по включённым резонаторам: {"kind": None | "sine" | "ideal", "delta": δ после идеального}."""
+        k, d = cavity_mode(self.placements, self.types)
+        return {"kind": k, "delta": d}
 
 
 class ScreenSet:
@@ -721,6 +826,17 @@ def _rigid_poses(E, js, p, mt, er):
     return out
 
 
+def _set_from_toc(set_cls, rec, at):
+    """Набор устройств из паспорта: список групп [{type, placements}] или прежний вид {placements, types} (общий
+    манифест с колонкой type — делится на группы по типам)."""
+    G = set_cls._group_cls
+    if isinstance(rec, list):
+        return set_cls([G(at(g["type"]), at(g["placements"])) for g in rec])
+    types = _types_dict([at(t) for t in rec["types"]], G._type_cls, set_cls._what)
+    rows = G._read(at(rec["placements"]))
+    return set_cls([G(t, [r for r in rows if r.get("type") == name]) for name, t in types.items()])
+
+
 # ================================================================================================ модель расчёта
 MODEL_FORMAT = "synchrotronsim.model/1"
 _MODEL_FIELDS = ("nsl", "order", "slices", "radiation", "seed", "edge_order", "apertures")
@@ -1124,8 +1240,8 @@ class Facility:
                              (cavities, CavitySet, "cavities"), (screens, ScreenSet, "screens"),
                              (errors, Errors, "errors"), (start, StartPlane, "start"), (drives, Drives, "drives")):
             if v is not None and not isinstance(v, cls):
-                hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet.load(манифест, типы)",
-                        "cavities": "CavitySet.load(манифест, типы)", "screens": "ScreenSet.load(csv)",
+                hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet([UndulatorGroup(тип, места)])",
+                        "cavities": "CavitySet([CavityGroup(тип, места)])", "screens": "ScreenSet.load(csv)",
                         "errors": "Errors(допуски, seed)", "start": "StartPlane('S05', 'center')",
                         "drives": "Drives({вид: {slew, lag_tau, …}}) или Drives.default()"}[what]
                 raise TypeError(f"Facility: {what} — {cls.__name__} ({hint}), а не {type(v).__name__}")
@@ -1386,12 +1502,12 @@ class Facility:
                "particle": particle_json(lat._particle) or "electron", "min_length": self.min_length,
                "lattice": "lattice.ssmachine"}
         rel = lambda p: os.path.relpath(p, folder).replace(os.sep, "/")
-        if self.undulators is not None:
-            ps = self.undulators.save(os.path.join(folder, "undulators", "placements.csv"), energy_mev=lat.energy_mev)
-            toc["undulators"] = {"placements": rel(ps[0]), "types": [rel(p) for p in ps[1:]]}
+        if self.undulators is not None:                             # группа — файл типа и манифест мест
+            ps = self.undulators.save(os.path.join(folder, "undulators"), energy_mev=lat.energy_mev)
+            toc["undulators"] = [{"type": rel(t), "placements": rel(m)} for t, m in ps]
         if self.cavities is not None:
-            ps = self.cavities.save(os.path.join(folder, "cavities", "cavities.csv"))
-            toc["cavities"] = {"placements": rel(ps[0]), "types": [rel(p) for p in ps[1:]]}
+            ps = self.cavities.save(os.path.join(folder, "cavities"))
+            toc["cavities"] = [{"type": rel(t), "placements": rel(m)} for t, m in ps]
         if self.screens is not None:
             toc["screens"] = rel(self.screens.save(os.path.join(folder, "screens.csv")))
         if self.errors is not None:
@@ -1438,8 +1554,8 @@ class Facility:
         u = toc.get("undulators")
         c = toc.get("cavities")
         return cls(lat,
-                   undulators=UndulatorSet.load(at(u["placements"]), [at(t) for t in u["types"]]) if u else None,
-                   cavities=CavitySet.load(at(c["placements"]), [at(t) for t in c["types"]]) if c else None,
+                   undulators=_set_from_toc(UndulatorSet, u, at) if u else None,
+                   cavities=_set_from_toc(CavitySet, c, at) if c else None,
                    screens=ScreenSet.load(at(toc["screens"])) if toc.get("screens") else None,
                    errors=Errors.load(at(toc["errors"])) if toc.get("errors") else None,
                    start=StartPlane.from_dict(toc["start"]) if toc.get("start") else None,

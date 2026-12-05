@@ -1086,10 +1086,10 @@ class UndulatorType:
 
 def read_placements(path: str) -> List[dict]:
     """Манифест ондуляторов (CSV «;», десятичная запятая или точка; строки с «#» — комментарии):
-    name;type;straight;offset_m;gap_mm[;on]
+    name;[type;]straight;offset_m;gap_mm[;on]
       name     — имя ондулятора (в машине ондуляторы нумеруются по порядку вдоль кольца: und_01, und_02…;
                  Lattice.with_undulators хранит соответствие имя → номер);
-      type     — имя типа (UndulatorType.name);
+      type     — имя типа (UndulatorType.name); у манифеста группы (UndulatorGroup) колонки нет — тип у группы;
       straight — пустой промежуток решётки: id из Lattice.straights() (S01…);
       offset_m — сдвиг центра устройства от входа промежутка по ходу пучка, м, или center;
       gap_mm   — зазор, мм (пусто — опорный зазор типа);
@@ -1100,15 +1100,15 @@ def read_placements(path: str) -> List[dict]:
     if not rows:
         return []
     head = [h.strip().lower() for h in rows[0]]
-    need = ("name", "type", "straight", "offset_m")
+    need = ("name", "straight", "offset_m")
     miss = [h for h in need if h not in head]
     if miss:
-        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;type;straight;offset_m;gap_mm[;on])")
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;[type;]straight;offset_m;gap_mm[;on])")
     out = []
     for r in rows[1:]:
         d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
         num = lambda v: float(v.replace(",", "."))
-        out.append(dict(name=d["name"], type=d["type"], straight=d["straight"],
+        out.append(dict(name=d["name"], type=d.get("type") or None, straight=d["straight"],
                         offset=("center" if d["offset_m"].lower() in ("", "center", "центр") else num(d["offset_m"])),
                         gap=(num(d["gap_mm"]) if d.get("gap_mm") else None),
                         on=(d.get("on", "1") or "1").strip() not in ("0", "нет", "no", "false")))
@@ -1116,17 +1116,19 @@ def read_placements(path: str) -> List[dict]:
 
 
 def write_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
-    """Манифест ондуляторов в CSV (обратное read_placements): name;type;straight;offset_m;gap_mm;on, разделитель «;»,
+    """Манифест ондуляторов в CSV (обратное read_placements): name;[type;]straight;offset_m;gap_mm;on (type — если
+    задан у записей; манифест группы — без него), разделитель «;»,
     десятичная запятая (открывается в Excel; read_placements читает и запятую, и точку). header — строки-комментарии
     в начало файла («# …»). Возврат пути."""
     num = lambda v: repr(float(v)).replace(".", ",")
     lines = [h if h.startswith("#") else "# " + h for h in header]
-    lines.append("name;type;straight;offset_m;gap_mm;on")
-    for p in placements:
-        p = _norm_row(p, _UND_KEYS, "ондулятор")
+    rows = [_norm_row(p, _UND_KEYS, "ондулятор") for p in placements]
+    typed = any(p.get("type") for p in rows)            # манифест группы (UndulatorGroup.save) — без колонки type
+    lines.append("name;type;straight;offset_m;gap_mm;on" if typed else "name;straight;offset_m;gap_mm;on")
+    for p in rows:
         off = p.get("offset", "center")
         gap = p.get("gap")
-        lines.append(";".join([str(p["name"]), str(p["type"]), str(p["straight"]),
+        lines.append(";".join([str(p["name"])] + ([str(p["type"])] if typed else []) + [str(p["straight"]),
                                "center" if off == "center" else num(off),
                                "" if gap is None else num(gap), "1" if p.get("on", True) else "0"]))
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -1317,15 +1319,15 @@ def read_cavity_placements(path: str) -> List[dict]:
     if not rows:
         return []
     head = [h.strip().lower() for h in rows[0]]
-    miss = [h for h in ("name", "type") if h not in head]
+    miss = [h for h in ("name",) if h not in head]
     if miss:
-        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;type;at;offset_m;volt_mv;phase_deg;on)")
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;[type;]at;offset_m;volt_mv;phase_deg;on)")
     num = lambda v: float(v.replace(",", "."))
     out = []
     for r in rows[1:]:
         d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
         off = d.get("offset_m", "")
-        out.append(dict(name=d["name"], type=d["type"], at=(d.get("at", "") or "start"),
+        out.append(dict(name=d["name"], type=d.get("type") or None, at=(d.get("at", "") or "start"),
                         offset=(None if off == "" else "center" if off.lower() in ("center", "центр") else num(off)),
                         volt=(num(d["volt_mv"]) if d.get("volt_mv") else None),
                         phase=(num(d["phase_deg"]) if d.get("phase_deg") else None),
@@ -1389,11 +1391,12 @@ def write_cavity_placements(path: str, placements: Sequence[dict], header: Seque
     «;», десятичная запятая. header — строки-комментарии в начало файла. Возврат пути."""
     num = lambda v: repr(float(v)).replace(".", ",")
     lines = [h if h.startswith("#") else "# " + h for h in header]
-    lines.append("name;type;at;offset_m;volt_mv;phase_deg;on")
-    for p in placements:
-        p = _norm_row(p, _CAV_KEYS, "резонатор")
+    rows = [_norm_row(p, _CAV_KEYS, "резонатор") for p in placements]
+    typed = any(p.get("type") for p in rows)            # манифест группы (CavityGroup.save) — без колонки type
+    lines.append("name;type;at;offset_m;volt_mv;phase_deg;on" if typed else "name;at;offset_m;volt_mv;phase_deg;on")
+    for p in rows:
         off, v, ph = p.get("offset"), p.get("volt"), p.get("phase")
-        lines.append(";".join([str(p["name"]), str(p["type"]), str(p.get("at") or "start"),
+        lines.append(";".join([str(p["name"])] + ([str(p["type"])] if typed else []) + [str(p.get("at") or "start"),
                                "" if off is None else "center" if off == "center" else num(off),
                                "" if v is None else num(v), "" if ph is None else num(ph),
                                "1" if p.get("on", True) else "0"]))
@@ -2649,7 +2652,7 @@ class Lattice:
         один; при нескольких типах она не меняется. Частный случай with_devices(undulators=…).
 
         Устаревшее (работает как прежде): установку собирайте объектами — Facility(lattice,
-        undulators=UndulatorSet.load(манифест, типы), …).build() / .ring()."""
+        undulators=UndulatorSet([UndulatorGroup(тип, места)]), …).build() / .ring()."""
         return self.with_devices(undulators=placements, types=types, min_length=min_length)
 
     def _place(self, at, min_length: float, st: Dict[str, dict]) -> dict:
@@ -3911,9 +3914,11 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
 
 
 # Установка из независимых объектов (решётка + ондуляторы + резонаторы + экраны + неточности) — synchrotronsim.facility;
-# реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorSet, lt.CavitySet, lt.ScreenSet,
+# реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorGroup/UndulatorSet,
+# lt.CavityGroup/CavitySet, lt.ScreenSet,
 # lt.Errors, lt.Model (модель расчёта)
-from .facility import (CavitySet, Errors, Facility, Model, ScreenSet, StartPlane, UndulatorSet,  # noqa: E402,F401
+from .facility import (CavityGroup, CavitySet, Errors, Facility, Model, ScreenSet, StartPlane,  # noqa: E402,F401
+                       UndulatorGroup, UndulatorSet,
                        bpm_reading)
 from .drives import DriveBank, Drives, DriveState  # noqa: E402,F401
 from .beam import Beam  # noqa: E402,F401
