@@ -37,6 +37,7 @@ element_transforms, rf_cavities, multipoles) и разбирает их `MemoryR
 from __future__ import annotations
 
 import collections
+import copy as _copy
 import dataclasses
 import hashlib
 import io
@@ -202,12 +203,13 @@ class CellLayout:
           нумерация по ходу пучка) или имя вхождения ({"SP20": "INJ1"} — явное имя; остальные вхождения шаблона
           нумеруются без него: SP01…SP19, INJ1, SP20…); имена старых — до переименования;
       note — пояснение.
-    layout.apply(lat) — на месте, возврат lat; ошибка (нет такого имени, совпали имена, граница внутри элемента) —
-    ValueError, решётка не меняется. Решётку со сдвинутым стартом (Facility(start=…)) не трогает — ValueError.
+    Решётка по инструкции: lat.with_cells(layout) — НОВАЯ решётка (исходная не меняется); ошибка (нет такого
+    имени, совпали имена, граница внутри элемента) — ValueError. Решётку со сдвинутым стартом (Facility(start=…)) не
+    режет — ValueError.
 
         layout = lt.CellLayout(name="SP", n=40, rename={"SP20": "INJ1", "SP21": "INJ2"})
         layout.save("workspace/lte/sila26_cells.json")
-        lat = lt.CellLayout.load("workspace/lte/sila26_cells.json").apply(lt.Lattice.load("x.lte", energy_mev=6000))"""
+        lat = lt.Lattice.load("x.lte", energy_mev=6000).with_cells(lt.CellLayout.load("workspace/lte/sila26_cells.json"))"""
     __slots__ = ("name", "n", "start", "every", "rename", "note")
 
     def __init__(self, name: Optional[str] = None, n: Optional[int] = None, start=None, every: int = 1,
@@ -266,10 +268,9 @@ class CellLayout:
             bits.append("переименование " + ", ".join(f"{a}→{b}" for a, b in self.rename.items()))
         return "CellLayout(" + "; ".join(bits) + ")"
 
-    def apply(self, lattice: "Lattice") -> "Lattice":
-        """Применить к решётке (на месте): нарезка, затем переименование. Ошибка — ValueError, решётка прежняя."""
-        if not isinstance(lattice, Lattice):
-            raise TypeError(f"CellLayout.apply: решётка lt.Lattice, а не {type(lattice).__name__}")
+    def _apply_to(self, lattice: "Lattice") -> None:
+        """Нарезка, затем переименование — на месте (Lattice.with_cells вызывает на копии). Ошибка — ValueError, супериоды
+        решётки прежние."""
         if getattr(lattice, "_addr_fixed", None) is not None:
             raise ValueError("CellLayout: решётка со сдвинутым стартом (Facility(start=…)) — применяйте к чистой")
         saved = [list(c) for c in lattice._cells]
@@ -282,7 +283,6 @@ class CellLayout:
         except Exception:
             lattice._cells = saved
             raise
-        return lattice
 
     def save(self, path: str) -> str:
         """JSON (format synchrotronsim.cells/1). Возврат пути."""
@@ -1647,8 +1647,26 @@ class Lattice:
             raise ValueError(f"адрес {s!r}: элементов нет (SP05.QF1A, SP05.BPM.3, SP05, QF1A, QF1A[12], SP*.QF1A)")
         return ks
 
+    def with_cells(self, layout: "CellLayout") -> "Lattice":
+        """Новая решётка с супериодами по инструкции lt.CellLayout (нарезка и имена); эта решётка не меняется (как
+        with_devices). lattice_clean = lattice_flat.with_cells(cell_layout). Ошибка инструкции — ValueError."""
+        if not isinstance(layout, CellLayout):
+            raise TypeError(f"Lattice.with_cells: инструкция lt.CellLayout, а не {type(layout).__name__}")
+        out = self._copy()
+        layout._apply_to(out)
+        return out
+
+    def _copy(self) -> "Lattice":
+        """Копия решётки: свои списки и словари (элементы — те же объекты, как у ячеек и списков)."""
+        out = _copy.copy(self)
+        for k, v in vars(self).items():
+            if isinstance(v, (list, dict, set)):
+                setattr(out, k, _copy.copy(v))
+        out._cells = [list(c) for c in self._cells]
+        return out
+
     def _split_cells(self, name: str, n: Optional[int] = None, start=None, every: int = 1) -> None:
-        """Нарезка на супериоды (CellLayout.apply): прежние заменяются; все куски — шаблон name. n — равные по
+        """Нарезка на супериоды (Lattice.with_cells): прежние заменяются; все куски — шаблон name. n — равные по
         длине куски (граница k на s = k·C/n — начало элемента с точностью 1 мкм; несколько элементов нулевой длины на
         границе — кусок начинается с первого; граница внутри элемента — ValueError с его адресом); start — кусок
         начинается с каждого every-го элемента по адресу (как find; список адресов — объединение), элементы до
@@ -1678,7 +1696,7 @@ class Lattice:
         self._cells = [[name, None, a, b - 1] for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
 
     def _rename_cells(self, names: Dict[str, str]) -> None:
-        """Переименование супериодов (CellLayout.apply): старое — имя шаблона (все вхождения — по новому шаблону)
+        """Переименование супериодов (Lattice.with_cells): старое — имя шаблона (все вхождения — по новому шаблону)
         или имя вхождения (явное имя); имена старых — до переименования. Нет такого — ValueError."""
         if not self._cells:
             raise ValueError("CellLayout: у решётки нет супериодов — переименовывать нечего (задайте n или start)")

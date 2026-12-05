@@ -224,8 +224,9 @@ ring.knob("element.SP05.QF1A.k1").add(0.01)          # одна линза в к
   ValueError. Решётка со сдвинутым стартом пишется плоско.
 - **Супериоды чужой решётки — инструкция `lt.CellLayout` (2026-12-05).** Как нарезать решётку на супериоды и как их
   назвать — отдельный объект: `lt.CellLayout(name="SP", n=40, rename={"SP20": "INJ1", "SP21": "INJ2"})`;
-  `layout.save(путь)` / `lt.CellLayout.load(путь)` — JSON (`synchrotronsim.cells/1`); `layout.apply(lat)` — на месте,
-  возврат решётки; ошибка — ValueError, решётка прежняя.
+  `layout.save(путь)` / `lt.CellLayout.load(путь)` — JSON (`synchrotronsim.cells/1`); решётка по инструкции —
+  `lattice_clean = lattice_flat.with_cells(layout)`: НОВАЯ решётка, исходная не меняется (как `with_devices`);
+  ошибка — ValueError.
   - Нарезка (прежние супериоды заменяются; все куски — шаблон `name`: SP01, SP02…): `n` — равные по длине куски
     (граница должна совпасть с началом элемента, иначе ValueError с адресом элемента); `start` — кусок начинается с
     каждого `every`-го элемента по адресу (тип, `QF1A[3]`, шаблон или список адресов, как `find`); элементы до первого

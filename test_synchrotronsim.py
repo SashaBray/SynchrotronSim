@@ -19028,43 +19028,48 @@ class TestCellLayout(unittest.TestCase):
     def test_equal_length_and_rename(self):
         flat = _ctl_flat()
         self.assertEqual(flat.cells(), [])
-        out = lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}).apply(flat)
-        self.assertIs(out, flat)                                   # на месте
-        self.assertEqual([c["name"] for c in flat.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
-        self.assertEqual(flat.addresses(), _ctl_ref().addresses())
+        out = flat.with_cells(lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}))
+        self.assertIsNot(out, flat)                                # новая решётка, исходная не меняется
+        self.assertEqual(flat.cells(), [])
+        self.assertEqual([c["name"] for c in out.cells()], ["SP01", "SP02", "SP03", "INJ", "SP04", "SP05"])
+        self.assertEqual(out.addresses(), _ctl_ref().addresses())
+        out.add(lt.Drift(0.1, "DX"))                               # свои списки: правка копии исходную не трогает
+        self.assertEqual(len(flat.elements) + 1, len(out.elements))
+        with self.assertRaises(TypeError):
+            flat.with_cells({"name": "SP", "n": 6})
 
     def test_boundary_inside_element(self):
         sp, _ = _ctl_parts()
         flat = lt.Lattice("f", 2 * sp + [lt.Drift(0.5, "DX")], energy_mev=1000.0)
         with self.assertRaises(ValueError) as cm:
-            lt.CellLayout(name="SP", n=2).apply(flat)
+            flat.with_cells(lt.CellLayout(name="SP", n=2))
         self.assertIn("внутри элемента", str(cm.exception))
         self.assertEqual(flat.cells(), [])                         # решётка прежняя
 
     def test_start_every_and_list(self):
         flat = _ctl_flat([lt.Drift(0.1, "DS")])
-        lt.CellLayout(name="C", start="DH", every=2).apply(flat)   # DH в начале и в конце куска — каждый второй
+        flat = flat.with_cells(lt.CellLayout(name="C", start="DH", every=2))   # DH в начале и в конце куска — каждый второй
         cells = flat.cells()
         self.assertEqual([c["name"] for c in cells], ["C01", "C02", "C03", "C04", "C05", "C06"])
         self.assertEqual((cells[0]["i_first"], cells[0]["i_last"]), (1, 8))
         self.assertEqual(flat.addresses()[:3], ["DS", "C01.DH.1", "C01.BPM"])   # до первого начала — вне
-        lt.CellLayout(name="C", start=["DH[1]", "DH[5]"]).apply(flat)   # список адресов; прежние заменены
+        flat = flat.with_cells(lt.CellLayout(name="C", start=["DH[1]", "DH[5]"]))   # список адресов; прежние заменены
         self.assertEqual([(c["i_first"], c["i_last"]) for c in flat.cells()], [(1, 16), (17, 48)])
 
     def test_rename_only_templates_and_instances(self):
         sp, inj = _ctl_parts()
         lat = lt.Lattice("r", 2 * lt.Cell("A", sp) + [lt.Cell("B", inj)] + 2 * lt.Cell("A", sp), energy_mev=1000.0)
-        lt.CellLayout(rename={"A": "SP", "A02": "K"}).apply(lat)   # шаблон + вхождение (имена — до переименования)
+        lat = lat.with_cells(lt.CellLayout(rename={"A": "SP", "A02": "K"}))   # шаблон + вхождение (имена — до переименования)
         self.assertEqual([c["name"] for c in lat.cells()], ["SP01", "K", "B", "SP02", "SP03"])
-        lt.CellLayout(rename={"B": "SP"}).apply(lat)               # два шаблона в одно имя — общая нумерация
+        lat = lat.with_cells(lt.CellLayout(rename={"B": "SP"}))         # два шаблона в одно имя — общая нумерация
         self.assertEqual([c["name"] for c in lat.cells()], ["SP01", "K", "SP02", "SP03", "SP04"])
         before = [list(c) for c in lat._cells]
         for bad in ({"NOPE": "X"}, {"SP01": "X", "SP02": "X"}):  # нет имени; совпали имена
             with self.assertRaises(ValueError):
-                lt.CellLayout(rename=bad).apply(lat)
+                lat.with_cells(lt.CellLayout(rename=bad))
             self.assertEqual(lat._cells, before)                   # решётка не изменилась
         with self.assertRaises(ValueError):
-            lt.CellLayout(rename={"SP01": "X"}).apply(lt.Lattice("f", sp, energy_mev=1000.0))   # супериодов нет
+            lt.Lattice("f", sp, energy_mev=1000.0).with_cells(lt.CellLayout(rename={"SP01": "X"}))   # супериодов нет
 
     def test_bad_layouts(self):
         for kw in (dict(), dict(name="SP"), dict(n=4), dict(name="SP", n=4, start="DH"), dict(name="SP", n=0),
@@ -19094,7 +19099,7 @@ class TestCellLayout(unittest.TestCase):
             p = os.path.join(d, "r.ssmachine")
             lat.save(p)
             back = lt.Lattice.load(p)
-        lt.CellLayout(rename={"SP02": "K"}).apply(back)            # в документе шаблон = имя вхождения
+        back = back.with_cells(lt.CellLayout(rename={"SP02": "K"}))     # в документе шаблон = имя вхождения
         self.assertEqual([c["name"] for c in back.cells()], ["SP01", "K", "INJ"])
         self.assertIn("K.QF", back.addresses())
 
@@ -19105,7 +19110,7 @@ class TestCellLayout(unittest.TestCase):
                 self.assertIn("RING: LINE=(DH,BPM,QF", fh.read())             # плоская линия
             lay = lt.CellLayout.load(lt.CellLayout(name="SP", n=6, rename={"SP04": "INJ"}).save(
                 os.path.join(d, "cells.json")))
-            lat = lay.apply(lt.Lattice.load(p, energy_mev=1000.0))
+            lat = lt.Lattice.load(p, energy_mev=1000.0).with_cells(lay)
             q = os.path.join(d, "f.ssmachine")
             lat.save(q)
             back = lt.Lattice.load(q)
