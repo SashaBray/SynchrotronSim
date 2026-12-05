@@ -146,6 +146,7 @@ class Simulator:
         self._base = {}               # (команда, j) → значение «задающей» команды после сборки (неточности)
         self._rf0 = {}                # проект ВЧ кольца модели: rf.volt, rf.phase, rf.<резонатор>.volt|phase
         self._gap_knobs = {}
+        self._fac_fp = None           # отпечаток установки — один раз (установка в симуляторе не меняется)
 
     @property
     def ring(self):
@@ -223,7 +224,9 @@ class Simulator:
         self._applied.update(newapp)
         new = self._beam_out(prev, out, turns)
         res = self._results(need, out, rows, mon, tbt_addr, prev, new, board.turn, turns, board.every)
-        ctx = {"model": self.model.to_dict(), "backend": self.backend, "facility": facility_fingerprint(self.facility),
+        if self._fac_fp is None:                         # строковый отпечаток 10⁴ элементов — ~0,1 с: не на каждой серии
+            self._fac_fp = facility_fingerprint(self.facility)
+        ctx = {"model": self.model.to_dict(), "backend": self.backend, "facility": self._fac_fp,
                "beam": prev.source}
         board._commit(plan, drv_new, wave_last, turns, res, ctx)
         return new, board
