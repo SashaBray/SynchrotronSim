@@ -442,6 +442,17 @@ class ScreenSet:
     def __iter__(self):
         return iter(self.screens)
 
+    @property
+    def names(self) -> List[str]:
+        return [s.name for s in self.screens]
+
+    def remove(self, name: str) -> "ScreenSet":
+        """Новый набор без экранов name (имя или шаблон fnmatch: "SCR_U05", "SCR_SP01_*"); исходный не меняется."""
+        drop = [s.name for s in self.screens if fnmatch.fnmatchcase(s.name, str(name))]
+        if not drop:
+            raise ValueError(f"экраны: нет экрана {name!r}")
+        return ScreenSet([s for s in self.screens if s.name not in drop])
+
     def __repr__(self):
         from collections import Counter
         c = Counter(s.mode for s in self.screens)

@@ -19467,6 +19467,15 @@ class TestDeviceType(unittest.TestCase):
             lt.Board(lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(
                 name="L1", at="SP03.DS.1")])]))).param("L1.field")  # без изгибов — ручки поля нет
 
+    def test_screenset_remove(self):
+        s = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend"),
+                          lt.Screen("SC3", "B[6]", 5.0, mode="bend")])
+        self.assertEqual(s.remove("SC1").names, ["SC2", "SC3"])
+        self.assertEqual(s.remove("SC[23]").names, ["SC1"])         # шаблон
+        self.assertEqual(s.names, ["SC1", "SC2", "SC3"])            # исходный не меняется
+        with self.assertRaises(ValueError):
+            s.remove("NOPE")
+
     def test_manifest(self):
         with tempfile.TemporaryDirectory() as d:
             p = lt.write_device_placements(os.path.join(d, "d.csv"), [dict(name="L1", at="SP03.DS.1", offset=0.75)])

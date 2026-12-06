@@ -522,7 +522,7 @@ cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")                    
 und = lt.UndulatorSet([lt.UndulatorGroup(cpmu, "workspace/lte/placements_cpmu18.csv")])   # ондуляторы: группы
 rf = lt.CavityType.from_lte("workspace/lte/rf350.lte")                           # тип резонатора
 cav = lt.CavitySet([lt.CavityGroup(rf, "workspace/lte/cavities_rf350.csv")])     # резонаторы: группы
-scr = lt.ScreenSet.load("workspace/lte/screens.csv")                             # экраны
+scr = lt.ScreenSet.load("workspace/lte/screens.csv")                             # экраны; scr.remove("SCR_U05") — без экрана
 err = lt.Errors({"*": {"dx": 10e-6, "dy": 10e-6}, "quad": {"field": 2e-4},      # неточности установки
                  "SP05.QF1A": {"dx": 50e-6, "exact": True}, "U05": {"dy": 30e-6}}, seed=7)
 fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err, name="СИЛА-26")
