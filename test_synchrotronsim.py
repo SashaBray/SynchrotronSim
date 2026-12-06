@@ -17778,6 +17778,11 @@ class TestStaBeam(_StaReset):
                 [lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])), model, n=10)
         with self.assertRaises(ValueError):
             lt.Beam.equilibrium(f.replace(cavities=None), model, n=10)        # ВЧ нет
+        with self.assertRaisesRegex(ValueError, "no stable closed orbit"):   # кольцо неустойчиво — орбиты нет
+            lt.Beam.equilibrium(f.replace(errors=lt.Errors({"quad": {"field": 1.0}}, seed=3)), model, n=10)
+        from synchrotronsim import beam as _bm
+        with self.assertRaisesRegex(ValueError, "NaN"):                      # матрица из NaN — понятная ошибка
+            _bm.eigenmodes(np.full((6, 6), np.nan))
 
     def test_center_orbit_and_openpmd(self):
         import ring_analysis as ra

@@ -52,6 +52,10 @@ def eigenmodes(M):
     n = M.shape[0]
     if n not in (4, 6) or M.shape != (n, n):
         raise ValueError("матрица оборота 4×4 или 6×6")
+    if not np.all(np.isfinite(M)):                         # частица потеряна за оборот — матрицы нет
+        raise ValueError("one-turn matrix contains NaN/inf: a particle is lost within one turn (the ring is unstable "
+                         "with this model, e.g. too few slices per magnet, or the orbit hits the apertures) — "
+                         "no matched beam")
     J = symplectic_form(M)
     lam, vec = np.linalg.eig(M)
     up = [k for k in range(n) if lam[k].imag > 0]
@@ -474,6 +478,14 @@ class Beam:
         ring = facility.ring(mm)
         try:
             co = np.asarray(ra.closed_orbit(ring, dims=6), float).reshape(6)
+            if not np.all(np.isfinite(co)):                 # поиск орбиты вернул NaN — частица теряется за оборот
+                raise ValueError(
+                    f"Beam.equilibrium: no stable closed orbit — with this model (nsl={model.nsl}, "
+                    f"order={model.order}) a particle is lost within one turn. Most often the cause is too few "
+                    f"slices per magnet: strong lenses are integrated too coarsely and the optics becomes unstable "
+                    f"(a strong-focusing lattice can be unstable at nsl=1–3). Increase nsl (or slices of the "
+                    f"strongest lenses), use order=4 and check convergence against a larger nsl. Other causes: "
+                    f"errors too large, or the closed orbit outside the apertures.")
             M = np.asarray(ra.one_turn_matrix(ring, orbit=co)[1], float)
             tw = ra.twiss(ring, orbit=co)
             C = float(ring.circumference)
