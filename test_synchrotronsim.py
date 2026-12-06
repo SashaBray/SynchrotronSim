@@ -19358,6 +19358,89 @@ class TestDriftLandmarks(unittest.TestCase):
             self.assertEqual(lt.read_placements(q)[0]["at"], "S01")   # устаревшая колонка — читается
 
 
+# ─── Устройство из произвольных элементов (DeviceType): вставка в дрейф, адреса экземпляра, файлы ───
+
+class TestDeviceType(unittest.TestCase):
+    """DeviceType: любые элементы (кроме резонаторов), выходная опорная орбита коллинеарна входной (иначе ValueError);
+    .lte туда-обратно (и чужой .lte); DeviceGroup/DeviceSet в Facility: адреса <экземпляр>.<элемент>, тип в машине
+    <тип>_<элемент>, доска, .ssmachine собранной решётки, паспорт установки."""
+
+    def setUp(self):
+        self.lat = _mdl_lat()
+        self.lens = lt.DeviceType("LENS", [lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt.Monitor("BPMX"),
+                                           lt.Drift(0.05, "DL")])
+
+    def test_type_files_and_axis(self):
+        t = self.lens
+        self.assertAlmostEqual(t.length, 0.3, places=15)
+        sig = lambda tt: [(e.name, e.kind, e.L, e.k1) for e in tt.elements]
+        with tempfile.TemporaryDirectory() as d:
+            back = lt.DeviceType.from_lte(t.to_lte(os.path.join(d, "lens.lte")))
+            self.assertEqual((back.name, sig(back)), ("LENS", sig(t)))
+            q = os.path.join(d, "foreign.lte")
+            with open(q, "w", encoding="utf-8") as fh:
+                fh.write("Q: KQUAD, L=0.2, K1=0.8\nD: DRIF, L=0.1\nLN: LINE=(D,Q,D)\n")
+            f = lt.DeviceType.from_lte(q)
+            self.assertEqual((f.name, [e.kind for e in f.elements]), ("LN", ["drift", "quad", "drift"]))
+        chic = [lt.Bend("C1", 0.2, 0.01), lt.Drift(0.3), lt.Bend("C2", 0.2, -0.01), lt.Drift(0.2),
+                lt.Bend("C3", 0.2, -0.01), lt.Drift(0.3), lt.Bend("C4", 0.2, 0.01)]
+        lt.DeviceType("CHIC", chic)                                   # шикана: выход на оси
+        for bad in ([lt.Bend("B1", 0.3, 0.01), lt.Drift(0.5), lt.Bend("B2", 0.3, -0.01)],   # доглег: сдвиг
+                    [lt.Bend("B1", 0.3, 0.01), lt.Drift(0.5)]):                            # поворот
+            with self.assertRaises(ValueError) as cm:
+                lt.DeviceType("BAD", bad)
+            self.assertIn("не коллинеарна", str(cm.exception))
+        with self.assertRaises(ValueError):
+            lt.DeviceType("RFD", [lt.Cavity("RF", volt_mv=1.0)])        # резонатор — CavityType
+        with self.assertRaises(ValueError):
+            lt.DeviceType("L-1", [lt.Drift(0.1)])
+
+    def test_insert_addresses_board_and_files(self):
+        import ring_analysis as ra
+        lat = self.lat
+        grp = lt.DeviceGroup(self.lens, [dict(name="L1", at="SP03.DS.1", offset=0.75), dict(name="L2", at="SP06.DS.2")])
+        fac = lt.Facility(lat, devices=lt.DeviceSet([grp]))
+        b = fac.build()
+        A = b.addresses()
+        self.assertEqual([A[k] for k in b.find("L1")], ["L1.DL.1", "L1.QX", "L1.BPMX", "L1.DL.2"])
+        self.assertEqual([(d["name"], d["at"], d["offset"]) for d in b.devices],
+                         [("L1", "SP03.DS.1", 0.75), ("L2", "SP06.DS.2", 0.75)])   # center — числом
+        self.assertEqual(sorted({e.dev for e in b.elements if e.kind == "quad" and getattr(e, "_device", None)}),
+                         ["LENS_QX"])
+        self.assertIn("SP03.DS.2", A)                                 # адреса решётки не съехали
+        self.assertIn("L1.QX.k1", lt.Board(fac).parameters("L1.*"))
+        r0, r1 = lt.Facility(lat).ring(lt.Model(nsl=4)), fac.ring(lt.Model(nsl=4))
+        self.addCleanup(r0.close)
+        self.addCleanup(r1.close)
+        M0 = ra.one_turn_matrix(r0)[1]
+        self.assertGreater(np.abs(ra.one_turn_matrix(r1)[1] - M0).max(), 1e-3)   # линзы действуют
+        r1.knob("element.LENS_QX.k1").set(0.0)                        # семейство: k1 = 0 — голое кольцо
+        np.testing.assert_allclose(ra.one_turn_matrix(r1)[1], M0, atol=1e-9)
+        with tempfile.TemporaryDirectory() as d:
+            bb = lt.Lattice.load(b.save(os.path.join(d, "b.ssmachine")))
+            self.assertEqual(bb.addresses(), A)                       # .ssmachine собранной решётки
+            fac.save(os.path.join(d, "fac"))
+            g = lt.Facility.load(os.path.join(d, "fac"))
+            self.assertEqual([e.name for e in g.build().elements], [e.name for e in b.elements])
+            self.assertEqual(g.devices.names, ["L1", "L2"])
+        for rows, msg in (([dict(name="SP03", at="SP03.DS.1")], "супериод"),
+                          ([dict(name="L1", at="SP03.DS.1"), dict(name="L1", at="SP04.DS.1")], "повторя"),
+                          ([dict(name="L1", at="SP03.D1.1", offset=0.0)], "не помещается")):
+            with self.assertRaises(ValueError) as cm:
+                lt.Facility(lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, rows)])).build()
+            self.assertIn(msg, str(cm.exception))
+
+    def test_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = lt.write_device_placements(os.path.join(d, "d.csv"), [dict(name="L1", at="SP03.DS.1", offset=0.75)])
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn("name;at;offset_m;on", fh.read())
+            self.assertEqual(lt.read_device_placements(p)[0],
+                             dict(name="L1", type=None, at="SP03.DS.1", offset=0.75, on=True))
+            g = lt.DeviceGroup(self.lens, p)
+            self.assertEqual(g.edit("L1", offset="center").placements[0]["offset"], "center")
+
+
 # ─── Ондулятор: выходная опорная орбита коллинеарна входной (предупреждение при чтении решётки) ───
 
 class TestUndulatorCollinear(unittest.TestCase):

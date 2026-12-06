@@ -71,10 +71,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .lattice import (_CAV_KEYS, _UND_KEYS, CavityType, Lattice, Screen, UndulatorType, _norm_row, _orthonormal,
-                      cavity_mode,
-                      read_cavity_placements, read_placements, read_screens, write_cavity_placements, write_placements,
-                      write_screens)
+from .lattice import (_CAV_KEYS, _DEV_KEYS, _UND_KEYS, CavityType, DeviceType, Lattice, Screen, UndulatorType,
+                      _norm_row, _orthonormal, cavity_mode, read_cavity_placements, read_device_placements,
+                      read_placements, read_screens, write_cavity_placements, write_device_placements,
+                      write_placements, write_screens)
 
 FORMAT = "synchrotronsim.facility/1"
 ERR_FORMAT = "synchrotronsim.errors/1"
@@ -382,6 +382,38 @@ class CavitySet(_DeviceSet):
         """Режим ВЧ по включённым резонаторам: {"kind": None | "sine" | "ideal", "delta": δ после идеального}."""
         k, d = cavity_mode(self.placements, self.types)
         return {"kind": k, "delta": d}
+
+
+class DeviceGroup(_DeviceGroup):
+    """Устройства ОДНОГО типа из произвольных элементов: тип (DeviceType или путь к его .lte) + места — манифест CSV
+    (read_device_placements: name;at;offset_m;on, колонка type не нужна) или список записей {name (имя экземпляра —
+    начало адресов его элементов: L1.QX), at (адрес дрейфа-ориентира чистой решётки | start), offset (центр
+    устройства в м от входа ориентира | "center" — середина дрейфа; по умолчанию center), on}; устройство может
+    заходить в соседние дрейфы того же пустого участка (Lattice.with_devices). Инструменты (новая группа):
+    add(запись), remove(имя), edit(имя, offset=…); save(манифест).
+
+        lens = lt.DeviceType.from_lte("workspace/lte/lens_q.lte")
+        lens_group = lt.DeviceGroup(lens, [dict(name="L1", at="SP05.DR_03.1", offset=0.2)])
+        devices = lt.DeviceSet([lens_group])"""
+    _keys, _what, _type_cls = _DEV_KEYS, "устройства", DeviceType
+    _read = staticmethod(read_device_placements)
+    _write = staticmethod(write_device_placements)
+
+    def _row(self, p) -> dict:
+        r = _norm_row(p, _DEV_KEYS, "устройство")
+        for k in ("name", "at"):
+            if not str(r.get(k, "")).strip():
+                raise ValueError(f"устройство {r.get('name', '?')}: не задано {k}")
+        off = _num_or_center(r.get("offset", "center"), r["name"])
+        return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(), at=str(r["at"]).strip(),
+                    offset="center" if off is None else off, on=bool(r.get("on", True)))
+
+
+class DeviceSet(_DeviceSet):
+    """Устройства установки из произвольных элементов — список групп DeviceGroup (группа = тип + места; типов сколько
+    угодно). Инструменты (новый набор): add(группа), edit(имя | шаблон, поля) — on=False снять; remove(имя);
+    save(папка)."""
+    _group_cls, _what = DeviceGroup, "устройства"
 
 
 class ScreenSet:
@@ -1239,20 +1271,23 @@ class Facility:
     def __init__(self, lattice: Lattice, undulators: Optional[UndulatorSet] = None,
                  cavities: Optional[CavitySet] = None, screens: Optional[ScreenSet] = None,
                  errors: Optional[Errors] = None, name: str = "", min_length: float = 1.0,
-                 start: Optional[StartPlane] = None, drives=None):
+                 start: Optional[StartPlane] = None, drives=None, devices: Optional["DeviceSet"] = None):
         from .drives import Drives
         for v, cls, what in ((lattice, Lattice, "lattice"), (undulators, UndulatorSet, "undulators"),
                              (cavities, CavitySet, "cavities"), (screens, ScreenSet, "screens"),
+                             (devices, DeviceSet, "devices"),
                              (errors, Errors, "errors"), (start, StartPlane, "start"), (drives, Drives, "drives")):
             if v is not None and not isinstance(v, cls):
                 hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet([UndulatorGroup(тип, места)])",
                         "cavities": "CavitySet([CavityGroup(тип, места)])", "screens": "ScreenSet.load(csv)",
+                        "devices": "DeviceSet([DeviceGroup(тип, места)])",
                         "errors": "Errors(допуски, seed)", "start": "StartPlane('SP05.DR_01.1', offset='center')",
                         "drives": "Drives({вид: {slew, lag_tau, …}}) или Drives.default()"}[what]
                 raise TypeError(f"Facility: {what} — {cls.__name__} ({hint}), а не {type(v).__name__}")
         if lattice is None:
             raise TypeError("Facility: нужна решётка (Lattice.load(путь))")
         self.lattice, self.undulators, self.cavities = lattice, undulators, cavities
+        self.devices = devices
         self.screens, self.errors = screens, errors
         self.start, self.drives = start, drives
         self.name = str(name or lattice.name)
@@ -1264,7 +1299,7 @@ class Facility:
         name, min_length); None — убрать часть. Исходная не меняется."""
         cur = dict(lattice=self.lattice, undulators=self.undulators, cavities=self.cavities, screens=self.screens,
                    errors=self.errors, start=self.start, drives=self.drives, name=self.name,
-                   min_length=self.min_length)
+                   min_length=self.min_length, devices=self.devices)
         bad = sorted(set(parts) - set(cur))
         if bad:
             raise TypeError(f"Facility.replace: нет частей {bad}; есть {sorted(cur)}")
@@ -1274,6 +1309,8 @@ class Facility:
     def _key(self):
         k = (self.lattice._signature(), self.min_length,
              *(p._key() if p is not None else None for p in (self.undulators, self.cavities, self.screens)))
+        if self.devices is not None:                                # без устройств — ключ прежний
+            k = k + (self.devices._key(),)
         return k if self.start is None else k + (self.start._key(),)    # без старта — ключ прежний
 
     def build(self) -> Lattice:
@@ -1288,9 +1325,12 @@ class Facility:
                 types += list(self.undulators.types.values())
             if self.cavities is not None:
                 types += list(self.cavities.types.values())
+            if self.devices is not None:
+                types += list(self.devices.types.values())
             lat = self.lattice.with_devices(
                 undulators=self.undulators.active() if self.undulators is not None else None,
                 cavities=self.cavities.active() if self.cavities is not None else None,
+                devices=self.devices.active() if self.devices is not None else None,
                 types=types, min_length=self.min_length)
             if self.screens is not None and len(self.screens):
                 lat.add_screens(list(self.screens.screens))
@@ -1513,6 +1553,9 @@ class Facility:
         if self.cavities is not None:
             ps = self.cavities.save(os.path.join(folder, "cavities"))
             toc["cavities"] = [{"type": rel(t), "placements": rel(m)} for t, m in ps]
+        if self.devices is not None:
+            ps = self.devices.save(os.path.join(folder, "devices"))
+            toc["devices"] = [{"type": rel(t), "placements": rel(m)} for t, m in ps]
         if self.screens is not None:
             toc["screens"] = rel(self.screens.save(os.path.join(folder, "screens.csv")))
         if self.errors is not None:
@@ -1558,7 +1601,8 @@ class Facility:
                            particle=None if part in (None, "electron") else part)
         u = toc.get("undulators")
         c = toc.get("cavities")
-        return cls(lat,
+        d = toc.get("devices")
+        return cls(lat, devices=_set_from_toc(DeviceSet, d, at) if d else None,
                    undulators=_set_from_toc(UndulatorSet, u, at) if u else None,
                    cavities=_set_from_toc(CavitySet, c, at) if c else None,
                    screens=ScreenSet.load(at(toc["screens"])) if toc.get("screens") else None,
@@ -1572,7 +1616,8 @@ class Facility:
         bits = [f"решётка {lat.name} ({len(lat.elements)} эл., C = {lat.length:.6g} м)"]
         if self.start is not None:
             bits.append(f"старт: {self.start!r}")
-        for what, p in (("ондуляторы", self.undulators), ("резонаторы", self.cavities), ("экраны", self.screens),
+        for what, p in (("ондуляторы", self.undulators), ("резонаторы", self.cavities), ("устройства", self.devices),
+                        ("экраны", self.screens),
                         ("неточности", self.errors), ("приводы", self.drives)):
             if p is not None:
                 bits.append(f"{what}: {p!r}")

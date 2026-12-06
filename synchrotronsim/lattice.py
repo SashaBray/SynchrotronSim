@@ -1405,6 +1405,160 @@ def write_cavity_placements(path: str, placements: Sequence[dict], header: Seque
     return path
 
 
+_DTYPE_TAG = "! DEVICE_TYPE"
+_DEV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _device_axis_check(elements: Sequence[Element], name: str) -> None:
+    """Опорная орбита на выходе устройства коллинеарна входной: выход — на продолжении входной оси, направление то
+    же, рамка без крена. Допуск — округления: миллионная доля сильнейшего угла (изгиб, поворот рамки) и размаха
+    опорной траектории внутри устройства. Нарушение — ValueError с числами."""
+    import numpy as np
+    lat = Lattice(name, list(elements), energy_mev=6000.0, line=True)
+    poses, P, (a, _u, up) = lat._walk()
+    th = max([abs(float(e.angle)) for e in elements if e.kind == "dipole"]
+             + [abs(float(e.tilt)) for e in elements if e.kind == "srot"] + [0.0])
+    amp = max([math.hypot(float(p.center[1]), float(p.center[2])) for p in poses] + [0.0])
+    tol_a, tol_x = 1e-6 * th + 1e-14, 1e-6 * amp + 1e-14
+    a, up, P = np.asarray(a, float), np.asarray(up, float), np.asarray(P, float)
+    turn = math.atan2(float(np.linalg.norm(np.cross(a, [1.0, 0.0, 0.0]))), float(a[0]))
+    roll = math.atan2(math.hypot(float(up[0]), float(up[1])), float(up[2]))
+    off = math.hypot(float(P[1]), float(P[2]))
+    bad = []
+    if turn > tol_a:
+        bad.append(f"выход повёрнут на {turn:.3e} рад")
+    if roll > tol_a:
+        bad.append(f"рамка выхода с креном {roll:.3e} рад")
+    if off > tol_x:
+        bad.append(f"выход смещён от входной оси на {off:.3e} м")
+    if bad:
+        raise ValueError(f"устройство {name}: выходная опорная орбита не коллинеарна входной — {'; '.join(bad)} "
+                         f"(размах траектории внутри {amp:.3e} м, сильнейший угол {th:.3e} рад); устройство ставится "
+                         f"в прямой дрейф и обязано вернуть орбиту на его ось")
+
+
+@dataclasses.dataclass
+class DeviceType:
+    """Устройство из произвольных элементов — тип, который хранится ОТДЕЛЬНО от решётки и вставляется в её дрейфы
+    (Lattice.with_devices; установка — Facility(devices=DeviceSet([DeviceGroup(тип, места)]))): линзы, секступоли,
+    корректоры, датчики, изгибы (шикана) и дрейфы между ними — что угодно, кроме резонаторов (они — CavityType).
+    Условие одно: выходная опорная орбита коллинеарна входной (на продолжении входной оси, то же направление, без
+    крена рамки; допуск — округления), иначе ValueError. Силы — нормированные (k1 = G/Bρ…), как у решётки, куда
+    вставляется: при другой энергии решётки не пересчитываются.
+    В решётке у каждого экземпляра свои копии элементов: тип в машине — <тип>_<имя элемента> (семейство всех
+    экземпляров), адрес — <экземпляр>.<имя элемента> (повтор имени — .<k>): ручки, неточности, find — по нему
+    (L1.QX.k1). Файл типа — .lte (to_lte/from_lte; годится и чужой .lte: берётся его линия)."""
+    name: str
+    elements: List[Element]
+
+    def __post_init__(self):
+        self.name = str(self.name).strip()
+        if not _DEV_NAME.fullmatch(self.name):
+            raise ValueError(f"DeviceType: имя {self.name!r} — буквы, цифры, _ (с буквы)")
+        self.elements = list(self.elements)
+        if not self.elements:
+            raise ValueError(f"DeviceType {self.name}: нет элементов")
+        for e in self.elements:
+            if not isinstance(e, Element):
+                raise TypeError(f"DeviceType {self.name}: элемент — lt.Element, а не {type(e).__name__}")
+        cav = [e.name for e in self.elements if e.kind == "cavity"]
+        if cav:
+            raise ValueError(f"DeviceType {self.name}: резонаторы {cav} — отдельным типом CavityType (CavityGroup)")
+        _device_axis_check(self.elements, self.name)
+
+    @property
+    def length(self) -> float:
+        return float(sum(float(e.L) for e in self.elements))
+
+    def instance_elements(self, instance: str) -> List[Element]:
+        """Элементы экземпляра instance — свои копии: тип <тип>_<имя> (у дрейфов — имя), метка экземпляра."""
+        out = []
+        for e in self.elements:
+            c = _copy.deepcopy(e)
+            if c.kind != "drift":
+                c.device = f"{self.name}_{e.dev}"
+            c._device, c._device_type = str(instance), self.name
+            out.append(c)
+        return out
+
+    def to_lte(self, path: str) -> str:
+        """Файл устройства .lte: строка «! DEVICE_TYPE name=…» в шапке и линия <ИМЯ> из элементов (годна для
+        elegant, где элементы представимы). Возврат пути."""
+        tag = f"{_DTYPE_TAG} name={self.name} line={self.name.upper()} length={self.length!r}"
+        info = (f"! устройство {self.name}: {len(self.elements)} элементов, L = {self.length:g} м; вставка в дрейф — "
+                f"DeviceGroup(тип, места); силы нормированные (как у решётки, куда вставляется)")
+        lat = Lattice(self.name, [_copy.deepcopy(e) for e in self.elements], energy_mev=6000.0, line=True)
+        return lat.to_lte(os.fspath(path), line=self.name.upper(), header=[tag, info])
+
+    @classmethod
+    def from_lte(cls, path: str, line: Optional[str] = None, name: Optional[str] = None) -> "DeviceType":
+        """Тип устройства из .lte: файл DeviceType.to_lte (имя и линия — из строки «! DEVICE_TYPE») или любой .lte
+        (line — его линия; по умолчанию — последняя объявленная; имя — name или имя линии)."""
+        kv = {}
+        with io.open(os.fspath(path), encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith(_DTYPE_TAG):
+                    kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_DTYPE_TAG):]))
+                    break
+        _, lines, order = read_lte(os.fspath(path))
+        ln_name = line or kv.get("line") or (order[-1] if order else None)
+        if ln_name is None:
+            raise ValueError(f"{path}: в файле нет линии (LINE) — элементы устройства не заданы")
+        lat = from_lte(os.fspath(path), line=ln_name, energy_mev=6000.0)
+        nm = name or kv.get("name") or re.sub(r"[^A-Za-z0-9_]", "_", str(ln_name))
+        return cls(nm, list(lat.elements))
+
+    def __repr__(self):
+        kinds = collections.Counter(e.kind for e in self.elements)
+        return (f"DeviceType({self.name}: {len(self.elements)} эл., L = {self.length:.6g} м — "
+                + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) + ")")
+
+
+_DEV_KEYS = {"name": "name", "type": "type", "at": "at", "offset": "offset", "offset_m": "offset", "on": "on"}
+
+
+def read_device_placements(path: str) -> List[dict]:
+    """Манифест устройств DeviceType (CSV «;», десятичная запятая или точка; «#» — комментарий): name;[type;]at;
+    offset_m;on — имя экземпляра, тип (у манифеста группы колонки нет), ориентир (адрес дрейфа чистой решётки или
+    start), центр устройства от входа ориентира, м (или center — середина дрейфа; пусто — center), 1/0."""
+    import csv
+    with io.open(path, encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
+    if not rows:
+        return []
+    head = [h.strip().lower() for h in rows[0]]
+    miss = [h for h in ("name", "at") if h not in head]
+    if miss:
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;[type;]at;offset_m;on)")
+    num = lambda v: float(v.replace(",", "."))
+    out = []
+    for r in rows[1:]:
+        d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
+        off = d.get("offset_m", "")
+        out.append(dict(name=d["name"], type=d.get("type") or None, at=d["at"] or "start",
+                        offset=("center" if off.lower() in ("", "center", "центр") else num(off)),
+                        on=(d.get("on", "1") or "1").strip() not in ("0", "нет", "no", "false")))
+    return out
+
+
+def write_device_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
+    """Манифест устройств в CSV (обратное read_device_placements): name;[type;]at;offset_m;on, «;», десятичная
+    запятая. header — строки-комментарии в начало файла. Возврат пути."""
+    num = lambda v: repr(float(v)).replace(".", ",")
+    lines = [h if h.startswith("#") else "# " + h for h in header]
+    rows = [_norm_row(p, _DEV_KEYS, "устройство") for p in placements]
+    typed = any(p.get("type") for p in rows)
+    lines.append("name;type;at;offset_m;on" if typed else "name;at;offset_m;on")
+    for p in rows:
+        off = p.get("offset", "center")
+        lines.append(";".join([str(p["name"])] + ([str(p["type"])] if typed else []) + [str(p.get("at") or "start"),
+                               "center" if off in (None, "center") else num(off), "1" if p.get("on", True) else "0"]))
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
 _SCREEN_COLS = ("screen_id", "source", "mode", "dist_m", "los_h_mrad", "los_v_mrad", "tilt_h_mrad", "tilt_v_mrad",
                 "roll_mrad", "width_mm", "height_mm", "gx", "gy", "gz", "extract_mrad")
 
@@ -1667,6 +1821,9 @@ class Lattice:
         # резонаторы-устройства (with_devices, from_machine): {имя типа: CavityType}, опись [{name, type, …}]
         self.cavity_types: Dict[str, "CavityType"] = {}
         self.cavities: List[dict] = []
+        # устройства DeviceType (with_devices): {имя типа: DeviceType}, опись [{name, type, at, offset, s}]
+        self.device_types: Dict[str, "DeviceType"] = {}
+        self.devices: List[dict] = []
         self.energy_mev = float(energy_mev)
         self.rf = rf
         self.superperiods = int(superperiods)
@@ -1739,6 +1896,10 @@ class Lattice:
                 if par is not None:
                     seen_par.add(par)
         cnt = lambda e: getattr(e, "_parent_dev", None) or e.dev
+        inst = lambda e: getattr(e, "_device", None)       # элемент устройства DeviceType — адрес по экземпляру,
+        firsts = {k for k in firsts if inst(self.elements[k]) is None}   # в счёт ячеек и решётки не входит
+        per_dev = Counter((inst(e), e.name) for e in self.elements if inst(e) is not None)
+        seen_dev = defaultdict(int)
         per_cell = Counter((cell_of[k], cnt(self.elements[k])) for k in firsts if cell_of[k] is not None)
         total = Counter(cnt(self.elements[k]) for k in firsts)
         seen_cell, seen_all = defaultdict(int), defaultdict(int)
@@ -1750,7 +1911,11 @@ class Lattice:
                 seen_all[d] += 1
                 if c is not None:
                     seen_cell[(c, d)] += 1
-            if getattr(e, "parent", None) is not None:
+            if inst(e) is not None:
+                key = (inst(e), e.name)
+                seen_dev[key] += 1
+                out.append(f"{key[0]}.{e.name}" if per_dev[key] == 1 else f"{key[0]}.{e.name}.{seen_dev[key]}")
+            elif getattr(e, "parent", None) is not None:
                 out.append(f"{c}.{e.dev}" if c is not None else e.dev)
             elif c is not None:
                 out.append(f"{c}.{d}" if per_cell[(c, d)] == 1 else f"{c}.{d}.{seen_cell[(c, d)]}")
@@ -1781,6 +1946,9 @@ class Lattice:
         cells = {c["name"]: c for c in self.cells()}
         if s in cells:
             return list(cells[s]["members"])
+        dev = [k for k, e in enumerate(self.elements) if getattr(e, "_device", None) == s]
+        if dev:                                            # экземпляр устройства DeviceType — все его элементы
+            return dev
         m = re.fullmatch(r"(.+?)\[(\d+)\]", s)
         if m:                                              # k-е вдоль ЧИСТОЙ решётки (от её s = 0)
             ks = [k for k in self._clean_order()
@@ -2203,6 +2371,12 @@ class Lattice:
         if self._cells:                                    # супериоды (lt.Cell) — группы вида cell: адреса SP05.QF1A
             grows += self._girder_rows(iid_of, geo, lid, kind="cell", chains=[
                 (c["name"], c["members"]) for c in self.cells()])
+        dch: Dict[Tuple[str, str], List[int]] = {}         # устройства DeviceType — группы вида device:<тип>
+        for k, e in enumerate(self.elements):
+            if getattr(e, "_device", None) is not None:
+                dch.setdefault((e._device, getattr(e, "_device_type", "") or ""), []).append(k)
+        for (nm, tn), ks in dch.items():
+            grows += self._girder_rows(iid_of, geo, lid, kind=f"device:{tn}", chains=[(nm, ks)])
         if grows:
             out["element_groups"] = {"header": ["group_id", "lattice_id", "kind", "pivot_x", "pivot_y", "pivot_z", "yaw",
                                                 "pitch", "roll", "instance_ids"],
@@ -2514,7 +2688,8 @@ class Lattice:
                  self._cells, self.girders, [repr(s) for s in self.screens], sorted(self.aperture_rules.items()),
                  sorted(self._und_type_of.items()), sorted((k, repr(v)) for k, v in self.undulator_types.items()),
                  sorted((k, repr(v)) for k, v in self.cavity_types.items()), repr(self.cavities),
-                 repr(getattr(self, "undulators", None)))
+                 repr(getattr(self, "undulators", None)),
+                 [(getattr(e, "_device", None)) for e in self.elements], repr(getattr(self, "devices", [])))
         if getattr(self, "_addr_fixed", None) is not None:  # сдвинутый старт: адреса, поза начала, плоскость ядра
             org = self._origin
             parts = parts + (self._addr_fixed, self._start_lead, self._clean_first,
@@ -2588,7 +2763,8 @@ class Lattice:
                                  yaw=float(ps.yaw), pitch=float(ps.pitch),
                                  prev=A[k - 1] if k > 0 else "", next=A[k + 1] if k + 1 < n else "",
                                  parent=str(getattr(e, "parent", "") or ""),
-                                 parent_dev=str(getattr(e, "_parent_dev", "") or "")))
+                                 parent_dev=str(getattr(e, "_parent_dev", "") or ""),
+                                 device=str(getattr(e, "_device", "") or "")))
         return tuple(out)
 
     def apply_match(self, result, deltas: Optional[Dict[str, float]] = None) -> "Lattice":
@@ -2771,11 +2947,13 @@ class Lattice:
         return dict(label=s, kind="drift", center=float(els[k].L) / 2.0,
                     parts=[dict(ks=ks, ent=ent, length=L, off=-ent[i])])
 
-    def with_devices(self, undulators=None, cavities=None, types=(), min_length: float = 1.0) -> "Lattice":
+    def with_devices(self, undulators=None, cavities=None, types=(), min_length: float = 1.0,
+                     devices=None) -> "Lattice":
         """Новая решётка с устройствами (сама решётка не меняется): ондуляторы (манифест read_placements или
-        список {name, type, at, offset, gap[, on]}) и резонаторы (манифест read_cavity_placements или список
-        {name, type, at, offset, volt, phase[, on]}). types — UndulatorType и CavityType (один, список или
-        {имя: тип}). ВСЕ места разрешаются по ИСХОДНОЙ решётке (адреса не съезжают от соседних вставок).
+        список {name, type, at, offset, gap[, on]}), резонаторы (манифест read_cavity_placements или список
+        {name, type, at, offset, volt, phase[, on]}) и устройства из произвольных элементов (манифест
+        read_device_placements или список {name, type, at, offset[, on]}). types — UndulatorType, CavityType и
+        DeviceType (один, список или {имя: тип}). ВСЕ места разрешаются по ИСХОДНОЙ решётке (адреса не съезжают от соседних вставок).
         Место at — ориентир:
           адрес дрейфа (SP05.DR_03.1, DR_20[3] — Lattice.find, ровно один дрейф): offset — центр устройства от ВХОДА
             этого дрейфа по ходу пучка, м (может быть отрицательным), "center" (по умолчанию) — середина дрейфа;
@@ -2791,6 +2969,8 @@ class Lattice:
         Lattice.rf = (Σ V долей, h), h — из типа (частота → кратность по длине и частице; тип без частоты — h
         прежнего rf), разные h у долей — ValueError; фаза задана — свои V, φ, h (h типа; нет — общая).
         Результат .cavities — [{name, type, at, offset, volt, phase, harmonic, own, s}] по положению, .cavity_types.
+        Устройства DeviceType: у экземпляра свои копии элементов, адрес — <экземпляр>.<имя элемента>; результат
+        .devices — [{name, type, at, offset, s}] (s — центр по пути), .device_types.
         Ячейки, опоры, экраны и камеры переносятся.
 
         Устаревшее как путь пользователя (работает как прежде; Facility.build вызывает его сам): установку
@@ -2798,12 +2978,23 @@ class Lattice:
         if getattr(self, "_addr_fixed", None) is not None:
             raise ValueError(f"{self.name}: устройства ставятся на ЧИСТУЮ решётку (места S01…, адреса — по ней), а "
                              f"эта — со сдвинутым стартом; Facility(lattice, …, start=…) делает это сам")
-        if isinstance(types, (UndulatorType, CavityType)):
+        if isinstance(types, (UndulatorType, CavityType, DeviceType)):
             types = [types]
         if isinstance(types, dict):
             types = list(types.values())
         u_types = {t.name: t for t in types if isinstance(t, UndulatorType)}
         c_types = {t.name: t for t in types if isinstance(t, CavityType)}
+        d_types = {t.name: t for t in types if isinstance(t, DeviceType)}
+        if isinstance(devices, (str, os.PathLike)):
+            devices = read_device_placements(str(devices))
+        drows = [r for r in (_norm_row(p, _DEV_KEYS, "устройство") for p in (devices or ())) if r.get("on", True)]
+        for p in drows:
+            if p.get("type") not in d_types:
+                raise ValueError(f"{p.get('name')}: тип устройства {p.get('type')!r} не задан (есть: "
+                                 f"{', '.join(d_types) or '—'})")
+            if not _DEV_NAME.fullmatch(str(p["name"])):
+                raise ValueError(f"устройство {p['name']!r}: имя — буквы, цифры, _ (с буквы): оно — начало адресов "
+                                 f"его элементов")
         if isinstance(undulators, (str, os.PathLike)):
             undulators = read_placements(str(undulators))
         if isinstance(cavities, (str, os.PathLike)):
@@ -2832,6 +3023,16 @@ class Lattice:
         both = sorted(set(names) & set(cnames))
         if both:
             raise ValueError(f"имена ондуляторов и резонаторов совпадают: {', '.join(both)}")
+        dnames = [p["name"] for p in drows]
+        dup = sorted({n for n in dnames if dnames.count(n) > 1} | (set(dnames) & (set(names) | set(cnames)))
+                     | (set(dnames) & {getattr(e, "_device", None) for e in self.elements}))
+        if dup:
+            raise ValueError(f"имена устройств повторяются (между собой, с ондуляторами, резонаторами или уже "
+                             f"вставленными): {', '.join(dup)}")
+        cells_now = {c["name"] for c in self.cells()} if self._cells else set()
+        clash = sorted(set(dnames) & cells_now)
+        if clash:
+            raise ValueError(f"имена устройств совпадают с супериодами: {', '.join(clash)} — адреса были бы двусмысленны")
         old_cav = {getattr(e, "_cav_id", None) or e.name for e in self.elements if e.kind == "cavity"}
         dup = sorted(old_cav & set(cnames))
         if dup:
@@ -2880,10 +3081,13 @@ class Lattice:
         order_t = list(dict.fromkeys(list(self._und_type_of.values()) + [p["type"] for p in rows]))
         suffix = {tn: ("" if k == 0 else f"_{k + 1}") for k, tn in enumerate(order_t)}
         devs = []                                          # {name, run, lo, c, Ld, home, els}
-        for kind, src in (("und", rows), ("cav", crows)):
+        for kind, src in (("und", rows), ("cav", crows), ("dev", drows)):
             for p in src:
                 pl = self._place(p.get("at"), min_length, st)
-                if kind == "und":
+                if kind == "dev":
+                    t = d_types[p["type"]]
+                    dev = t.instance_elements(p["name"])
+                elif kind == "und":
                     t = u_types[p["type"]]
                     dev = t.elements(self.energy_mev, group=p["name"], set_model=one_type,
                                      dev_suffix=suffix[p["type"]])
@@ -2898,7 +3102,7 @@ class Lattice:
                 Ld = t.length
                 off = p.get("offset")
                 if off is None:
-                    off = "center" if (kind == "und" or pl["kind"] != "start") else Ld / 2.0
+                    off = "center" if (kind in ("und", "dev") or pl["kind"] != "start") else Ld / 2.0
                 c = pl["center"] if off == "center" else float(off)
                 parts = pl["parts"]
                 L_all = sum(q["length"] for q in parts)
@@ -2996,6 +3200,22 @@ class Lattice:
         out.undulator_types = dict(self.undulator_types)
         out._und_type_of = dict(self._und_type_of)
         out.cavity_types = dict(getattr(self, "cavity_types", {}))
+        out.device_types = dict(getattr(self, "device_types", {}))
+        dev_rec = [dict(d) for d in getattr(self, "devices", []) or []]
+        if drows:                                          # устройства DeviceType: опись по положению (центр по пути)
+            s_lo, s_ = {}, 0.0
+            for e in new:
+                nm = getattr(e, "_device", None)
+                if nm is not None and nm not in s_lo:
+                    s_lo[nm] = s_
+                s_ += e.L
+            for p in drows:
+                t = d_types[p["type"]]
+                dev_rec.append(dict(name=p["name"], type=t.name, at=p["_place"]["label"], offset=p["_c"],
+                                    s=s_lo[p["name"]] + t.length / 2.0))
+                out.device_types[t.name] = t
+            dev_rec.sort(key=lambda d: d["s"])
+        out.devices = dev_rec
         if rows:
             # номер вдоль кольца: порядок вставленных устройств по положению
             pos = {}
@@ -3118,6 +3338,17 @@ class Lattice:
             s_ += e.L
         cav = [dict(c, s=s_of.get(c["name"], c.get("s"))) for c in getattr(self, "cavities", []) or []]
         out.cavities = sorted(cav, key=lambda c: c["s"] if c["s"] is not None else 0.0)
+        out.device_types = dict(getattr(self, "device_types", {}))
+        d_lo, s_ = {}, 0.0                                 # устройства DeviceType: центр — от плоскости старта
+        for e in new:
+            nm = getattr(e, "_device", None)
+            if nm is not None and nm not in d_lo:
+                d_lo[nm] = s_
+            s_ += e.L
+        dv = [dict(d, s=(d_lo[d["name"]] + out.device_types[d["type"]].length / 2.0 if d["name"] in d_lo
+                         and d["type"] in out.device_types else d.get("s")))
+              for d in getattr(self, "devices", []) or []]
+        out.devices = sorted(dv, key=lambda d: d["s"] if d["s"] is not None else 0.0)
         # экраны: источники, зависящие от порядка, — в устойчивую запись
         iid_old = {}
         cnt = 0
@@ -3542,6 +3773,8 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                     if x.parent:
                         out[-1].parent = str(x.parent)
                         out[-1]._parent_dev = str(x.parent_dev or x.name)
+                    if getattr(x, "device", ""):
+                        out[-1]._device = str(x.device)
                     if x.cell:
                         drift_cell[len(out) - 1] = str(x.cell)
             if jumps is not None and g < n and jumps[g]:   # поворот рамки — перед элементом g (как в ядре)
@@ -3686,6 +3919,15 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             elif gk == "undulator" and ks:                 # ондулятор — group у его полюсов (und_NN, как прежде)
                 for k in ks:
                     out[k].group = str(g.group_id)
+            elif gk.startswith("device:") and ks:          # экземпляр устройства DeviceType: метка и имя элемента
+                tn = gk[len("device:"):]
+                for k in ks:
+                    out[k]._device, out[k]._device_type = str(g.group_id), tn
+                    if tn and out[k].dev.startswith(tn + "_"):
+                        out[k].name = out[k].dev[len(tn) + 1:]
+                for k, e in enumerate(out):                # дрейфы экземпляра — тип из его группы
+                    if e.kind == "drift" and getattr(e, "_device", None) == str(g.group_id):
+                        e._device_type = tn
             elif gk == "cell" and ks:                      # супериод (lt.Cell): от первого до последнего магнита,
                 kd = [k for k, c in drift_cell.items() if c == str(g.group_id)]   # с дрейфами документа — по ним
                 lo, hi = min(ks + kd), max(ks + kd)
@@ -4117,8 +4359,8 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
 # реэкспорт, чтобы всё конструирование было под lt.*: lt.Facility, lt.UndulatorGroup/UndulatorSet,
 # lt.CavityGroup/CavitySet, lt.ScreenSet,
 # lt.Errors, lt.Model (модель расчёта)
-from .facility import (CavityGroup, CavitySet, Errors, Facility, Model, ScreenSet, StartPlane,  # noqa: E402,F401
-                       UndulatorGroup, UndulatorSet,
+from .facility import (CavityGroup, CavitySet, DeviceGroup, DeviceSet, Errors, Facility, Model,  # noqa: E402,F401
+                       ScreenSet, StartPlane, UndulatorGroup, UndulatorSet,
                        bpm_reading)
 from .drives import DriveBank, Drives, DriveState  # noqa: E402,F401
 from .beam import Beam  # noqa: E402,F401
