@@ -26,6 +26,12 @@ SP05.QF1A, SP05.BPM.3, QF1A[12]):
   элемента, ОТ НОМИНАЛА: неточности установки (Errors) — сверху, в ядре (значение доски их не включает).
 ВЧ: rf.volt (МВ), rf.phase (°) — общий ВЧ кольца; rf.<имя резонатора>.volt|phase — свои параметры резонатора
 (первая уставка делает резонатор-долю «своим»: общий rf.* его больше не двигает). Ондулятор: undulator.<имя>.gap (мм).
+Устройство DeviceType с изгибами: <экземпляр>.field — множитель поля всех его изгибов (1 — как собрано), тем же
+способом, что зазор ондулятора (BSCALE): поле и углы граней ×field — грани неподвижны в пространстве, траектория
+пересекает их под углом ∝ полю, поэтому собственная вертикальная фокусировка ондулятора ∝ field² (как в природе).
+Магниты не двигаются, ось за устройством та же (суммарный угол устройства — ноль); внутри полюса опорная дуга идёт
+за полем. Ондулятор-вставка: field = GapLaw.scale(зазор) — тот же расчёт, что у UndulatorType (бит в бит). fse —
+другое: ошибка поля ОДНОГО изгиба при неподвижной опорной дуге (малые ошибки, основные диполи: FSE elegant).
 Проектное значение (design) — из решётки (k1, k2, k3, hkick, vkick), манифеста ондуляторов (зазор; не задан —
 опорный зазор типа), нули у положений и fse; у ВЧ — из кольца модели (синхронная фаза зависит от модели расчёта:
 доска узнаёт их при первой серии симулятора, до неё design ВЧ — None).
@@ -71,7 +77,8 @@ CHANNEL = {"k1": ("DK", "add"), "k2": ("DK2", "add"), "k3": ("DK3", "add"), "hki
            "vkick": ("VKICK", "kick"), "fse": ("FSE", "step"), "dx": ("DX", "step"), "dy": ("DY", "step"),
            "dz": ("DZ", "step"), "dyaw": ("DYAW", "step"), "dpitch": ("DPITCH", "step"), "droll": ("DROLL", "step")}
 UNITS = {"k1": "1/м²", "k2": "1/м³", "k3": "1/м⁴", "hkick": "рад", "vkick": "рад", "fse": "", "dx": "м", "dy": "м",
-         "dz": "м", "dyaw": "рад", "dpitch": "рад", "droll": "рад", "volt": "МВ", "phase": "°", "gap": "мм"}
+         "dz": "м", "dyaw": "рад", "dpitch": "рад", "droll": "рад", "volt": "МВ", "phase": "°", "gap": "мм",
+         "field": ""}
 COMPUTE = ("bpm", "averages", "losses", "beam")              # + "tbt:<адрес>[,<адрес>…]"
 SOURCE_KINDS = ("request", "disturb", "waveform")
 
@@ -112,6 +119,7 @@ class Catalog:
         self.kind_of: List[str] = []
         self.j_of: Dict[str, int] = {}
         self.elem_of: Dict[str, object] = {}
+        self.dev_bends: Dict[str, List[int]] = {}           # экземпляр DeviceType → изгибы (ручка <экз>.field)
         first_pole: Dict[str, int] = {}
         for j in range(n):
             iids = [str(i) for i in M.instances.instance_id[E.members(j)]]
@@ -126,6 +134,9 @@ class Catalog:
             for a, e in zip(addrs, els):
                 self.j_of[a] = j
                 self.elem_of[a] = e
+            inst = getattr(els[0], "_device", None) if els else None
+            if inst is not None and self.kind_of[j] in ("dipole", "dq"):
+                self.dev_bends.setdefault(inst, []).append(j)
         self.addr_of.append("plane")
         self.monitors = [j for j, k in enumerate(self.kind_of) if k == "monitor"]
         order = sorted(first_pole, key=first_pole.get)     # und_NN ядра — порядок прогонов полюсов вдоль кольца
@@ -172,6 +183,8 @@ class Catalog:
             raise ValueError(f"доска: {s!r} — ондулятор: undulator.<имя>.gap (ондуляторы: "
                              f"{', '.join(self.und_gid) or 'нет'})")
         obj, _, p = s.rpartition(".")
+        if p == "field" and obj in self.dev_bends:          # множитель поля изгибов устройства (BSCALE)
+            return Param(s, "field", "dfield", "BSCALE", tuple(self.dev_bends[obj]), 1.0, UNITS["field"], "device")
         j = self.j_of.get(obj)
         if j is None:
             raise ValueError(f"доска: {s!r} — нет элемента {obj!r} (адрес параметра — «<адрес элемента>.<параметр>»: "
@@ -195,6 +208,7 @@ class Catalog:
             out += ["rf.volt", "rf.phase"]
         out += [f"rf.{c}.{p}" for c in self.cavities for p in ("volt", "phase")]
         out += [f"undulator.{u}.gap" for u in self.und_gid]
+        out += [f"{d}.field" for d in self.dev_bends]
         return out if pattern is None else [a for a in out if fnmatch.fnmatchcase(a, pattern)]
 
     def row(self, addr: str) -> int:

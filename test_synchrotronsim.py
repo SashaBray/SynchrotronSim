@@ -19430,6 +19430,43 @@ class TestDeviceType(unittest.TestCase):
                 lt.Facility(lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, rows)])).build()
             self.assertIn(msg, str(cm.exception))
 
+    def test_undulator_as_insertion(self):
+        """Ондулятор двумя способами: UndulatorType (ручка undulator.U1.gap) и вставка DeviceType из тех же полюсов
+        (ручка U1D.field = GapLaw.scale(зазор)) — один расчёт бит в бит; срезы — по имени экземпляра."""
+        lt.undulator_model(reset=True)
+        self.addCleanup(lambda: lt.undulator_model(reset=True))
+        t = _MDL_CPMU
+        law = lt.GapLaw.of(t)
+        self.assertEqual(law.scale(8.0), t.scale(8.0))
+        self.assertEqual(law(5.0), 1.0)
+        self.assertAlmostEqual(law.gap(law.scale(8.0)), 8.0, places=9)
+        tab = lt.GapLaw(0.018, 1.1, 5.0, table=((4.0, 5.0, 8.0, 12.0), (1.25, 1.1, 0.8, 0.5)))
+        self.assertAlmostEqual(tab.B0(8.0), 0.8, places=12)
+        with self.assertRaises(ValueError):
+            tab.scale(20.0)                                         # вне таблицы
+        ud = lt.DeviceType("UD", t.elements(self.lat.energy_mev, group="", set_model=False))
+        f_und = lt.Facility(self.lat, undulators=_und_set([t], [dict(name="U1", type="CPMU18", at="SP03.DS.1",
+                                                                      offset=0.0, gap=5.0)]))
+        f_dev = lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP03.DS.1",
+                                                                                      offset=0.0)])]))
+        self.assertIn("U1D.field", lt.Board(f_dev).parameters("U1D.*"))
+        model = lt.Model(nsl=4, radiation="mean")
+        out = {}
+        for key, fac, addr, val in (("und", f_und, "undulator.U1.gap", 8.0), ("dev", f_dev, "U1D.field",
+                                                                              law.scale(8.0))):
+            sim = lt.Simulator(fac, model)
+            self.addCleanup(sim.close)
+            b = lt.Board(fac)
+            b.request(addr, val, source="t")
+            st, b = sim.run(b, _MDL_X.copy(), 30)
+            out[key] = np.asarray(st.particles)
+        np.testing.assert_array_equal(out["und"], out["dev"])
+        sl = lt.Model(nsl=4, slices={"U1D": 1}).resolve_slices(f_dev.build(), f_dev.machine())["nsl_el"]
+        self.assertEqual(len(sl), 60)                               # все 60 полюсов экземпляра
+        with self.assertRaises(ValueError):
+            lt.Board(lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(
+                name="L1", at="SP03.DS.1")])]))).param("L1.field")  # без изгибов — ручки поля нет
+
     def test_manifest(self):
         with tempfile.TemporaryDirectory() as d:
             p = lt.write_device_placements(os.path.join(d, "d.csv"), [dict(name="L1", at="SP03.DS.1", offset=0.75)])

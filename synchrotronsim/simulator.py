@@ -277,7 +277,7 @@ class Simulator:
             app = self._applied.get(a)
             if app is None:
                 app = self._design0(p)
-            if p.mode in ("step", "gap"):
+            if p.mode in ("step", "gap", "dfield"):
                 if v0 != app:
                     steps.append((p, v0))
                 continue
@@ -304,6 +304,8 @@ class Simulator:
                 if k is None:
                     k = self._gap_knobs[gid] = self.ring.knob(f"undulator.{gid}.gap")
                 k.set(float(v))
+            elif p.mode == "dfield":                        # множитель поля изгибов устройства — как зазор ИД (BSCALE)
+                cmds += [("BSCALE", int(j), float(v)) for j in p.target]
             else:
                 cmds.append((p.cmd, int(p.target), float(self._base.get((p.cmd, int(p.target)), 0.0)) + float(v)))
             self._applied[p.addr] = float(v)

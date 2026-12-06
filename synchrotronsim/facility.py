@@ -894,7 +894,7 @@ class Model:
       nsl        — срезов сектор/кик-тела у каждого магнита (больше — точнее и медленнее);
       order      — порядок симплектической схемы Йошиды: 2, 4, 6;
       slices     — свои срезы {ключ: n}; ключ — адрес экземпляра (SP05.QF1A; ондулятор — по имени, U05: все его
-                   полюса), тип (QF1A), шаблон fnmatch по адресам и типам (Q*, SP05.*), вид (quad, dipole, dq, sext,
+                   полюса; устройство DeviceType — по имени экземпляра, L1: все его элементы), тип (QF1A), шаблон fnmatch по адресам и типам (Q*, SP05.*), вид (quad, dipole, dq, sext,
                    oct, kicker, …). Приоритет — адрес → тип → шаблон (длиннейший) → вид, как у Errors; остальным — nsl.
                    Решётку не правит: тип — срезы ядра по типу (nsl_dev), адрес/шаблон/вид — срезы отдельных
                    элементов кольца (CppRing nsl_el). Адреса (ключ с «.» без шаблона), которого нет, — ValueError;
@@ -1025,6 +1025,9 @@ class Model:
             hit = next((a for a in addrs if a in S), None)
             if hit is None and grp in unds and grp in S:
                 hit = grp
+            inst = getattr(el_of.get(iids[0]), "_device", None)
+            if hit is None and inst is not None and inst in S:   # экземпляр устройства DeviceType — все его элементы
+                hit = inst
             if hit is None and dev in S:                            # тип — срезами ядра по типу (nsl_dev)
                 dev_n[dev] = S[dev]
                 used.add(dev)

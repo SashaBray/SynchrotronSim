@@ -1405,6 +1405,61 @@ def write_cavity_placements(path: str, placements: Sequence[dict], header: Seque
     return path
 
 
+class GapLaw:
+    """Закон зазора ондулятора отдельным объектом: пиковое поле B0(g), Т, по зазору g, мм, и множитель поля полюсов
+    scale(g) = K(g)/K(gap_ref) — то, что ставит ручка зазора UndulatorType (undulator.<имя>.gap). Для ондулятора-вставки
+    (DeviceType из полюсов) зазор — это ручка доски <экземпляр>.field = law.scale(зазор):
+        law = lt.GapLaw(period=0.018, B0_ref=1.1, gap_ref=5.0)              # экспонента B0_ref·exp(−π(g−g_ref)/λu)
+        law = lt.GapLaw(0.018, 1.1, 5.0, table=((4, 5, 8, 12), (1.25, 1.1, 0.8, 0.5)))   # таблица (PCHIP)
+        law = lt.GapLaw.of(cpmu)                                           # тот же закон, что у UndulatorType
+        board.request("U05.field", law.scale(8.0), source="operator")       # зазор 8 мм
+    law(g) ≡ law.scale(g); law.gap(f) — обратное (бисекция по области закона). Свой закон — любая функция зазор →
+    множитель: board.request("U05.field", my_law(g))."""
+
+    def __init__(self, period: float, B0_ref: float, gap_ref: float, table=None):
+        from .model import check_gap_table
+        self.period, self.B0_ref, self.gap_ref = float(period), float(B0_ref), float(gap_ref)
+        if not (self.period > 0 and self.B0_ref > 0 and self.gap_ref > 0):
+            raise ValueError("GapLaw: period, B0_ref, gap_ref > 0")
+        self.table = None
+        if table is not None:
+            gs, bs = check_gap_table(table, "GapLaw: ")
+            if not gs[0] <= self.gap_ref <= gs[-1]:
+                raise ValueError(f"GapLaw: опорный зазор {self.gap_ref:g} мм вне таблицы закона зазора")
+            self.table = (gs, bs)
+
+    @classmethod
+    def of(cls, undulator_type) -> "GapLaw":
+        """Закон зазора типа ондулятора (UndulatorType): тот же B0(g) и множитель поля."""
+        t = undulator_type
+        if callable(t.gap_law):
+            raise ValueError(f"{t.name}: закон зазора-функция — снимите таблицей (UndulatorType.tabulated(зазоры)) "
+                             f"или передайте свою функцию на доску сами")
+        return cls(t.period, t.B0_ref, t.gap_ref, t.table)
+
+    def B0(self, gap_mm) -> float:
+        """Пиковое поле, Т, при зазоре gap_mm, мм."""
+        from .model import gap_law_B0
+        return gap_law_B0(gap_mm, self.period, self.B0_ref, self.gap_ref, self.table)
+
+    def scale(self, gap_mm) -> float:
+        """Множитель поля полюсов при зазоре gap_mm: K(g)/K(gap_ref) (как UndulatorType.scale)."""
+        K = lambda b: 0.0934 * b * (self.period * 1e3)
+        return K(self.B0(gap_mm)) / K(self.B0(self.gap_ref))
+
+    __call__ = scale
+
+    def gap(self, f: float) -> float:
+        """Зазор, мм, при множителе поля f (обратное scale)."""
+        from .response import _gap_from_scale
+        lo, hi = (self.table[0][0], self.table[0][-1]) if self.table else (1.0, 200.0)
+        return _gap_from_scale(float(f), self.scale, lo, hi, ref=self.gap_ref)
+
+    def __repr__(self):
+        law = f"таблица {len(self.table[0])} точек" if self.table else "экспонента"
+        return f"GapLaw(λu = {self.period * 1e3:g} мм, B0 = {self.B0_ref:g} Т при {self.gap_ref:g} мм; {law})"
+
+
 _DTYPE_TAG = "! DEVICE_TYPE"
 _DEV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -1478,6 +1533,7 @@ class DeviceType:
             if c.kind != "drift":
                 c.device = f"{self.name}_{e.dev}"
             c._device, c._device_type = str(instance), self.name
+            c.group = ""                                   # метка ондулятора (UndulatorType) вставке не нужна
             out.append(c)
         return out
 
