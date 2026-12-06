@@ -1086,12 +1086,15 @@ class UndulatorType:
 
 def read_placements(path: str) -> List[dict]:
     """Манифест ондуляторов (CSV «;», десятичная запятая или точка; строки с «#» — комментарии):
-    name;[type;]straight;offset_m;gap_mm[;on]
+    name;[type;]at;offset_m;gap_mm[;on]
       name     — имя ондулятора (в машине ондуляторы нумеруются по порядку вдоль кольца: und_01, und_02…;
                  Lattice.with_undulators хранит соответствие имя → номер);
       type     — имя типа (UndulatorType.name); у манифеста группы (UndulatorGroup) колонки нет — тип у группы;
-      straight — пустой промежуток решётки: id из Lattice.straights() (S01…);
-      offset_m — сдвиг центра устройства от входа промежутка по ходу пучка, м, или center;
+      at       — ориентир: адрес дрейфа чистой решётки (SP02.DR_01.1; устройство может заходить в соседние дрейфы
+                 того же пустого участка) или start; устаревшая колонка straight (id S01… из Lattice.straights())
+                 тоже читается;
+      offset_m — центр устройства от входа дрейфа-ориентира по ходу пучка, м (может быть отрицательным), или
+                 center — середина этого дрейфа (пусто — тоже center);
       gap_mm   — зазор, мм (пусто — опорный зазор типа);
       on       — 1 установлен / 0 нет (по умолчанию 1)."""
     import csv
@@ -1100,15 +1103,15 @@ def read_placements(path: str) -> List[dict]:
     if not rows:
         return []
     head = [h.strip().lower() for h in rows[0]]
-    need = ("name", "straight", "offset_m")
-    miss = [h for h in need if h not in head]
+    col = "at" if "at" in head else "straight"           # straight — устаревшее имя колонки (номер промежутка)
+    miss = [h for h in ("name", col, "offset_m") if h not in head]
     if miss:
-        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;[type;]straight;offset_m;gap_mm[;on])")
+        raise ValueError(f"{path}: нет колонок {', '.join(miss)} (нужны name;[type;]at;offset_m;gap_mm[;on])")
     out = []
     for r in rows[1:]:
         d = {h: (r[i].strip() if i < len(r) else "") for i, h in enumerate(head)}
         num = lambda v: float(v.replace(",", "."))
-        out.append(dict(name=d["name"], type=d.get("type") or None, straight=d["straight"],
+        out.append(dict(name=d["name"], type=d.get("type") or None, at=d[col],
                         offset=("center" if d["offset_m"].lower() in ("", "center", "центр") else num(d["offset_m"])),
                         gap=(num(d["gap_mm"]) if d.get("gap_mm") else None),
                         on=(d.get("on", "1") or "1").strip() not in ("0", "нет", "no", "false")))
@@ -1116,7 +1119,7 @@ def read_placements(path: str) -> List[dict]:
 
 
 def write_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
-    """Манифест ондуляторов в CSV (обратное read_placements): name;[type;]straight;offset_m;gap_mm;on (type — если
+    """Манифест ондуляторов в CSV (обратное read_placements): name;[type;]at;offset_m;gap_mm;on (type — если
     задан у записей; манифест группы — без него), разделитель «;»,
     десятичная запятая (открывается в Excel; read_placements читает и запятую, и точку). header — строки-комментарии
     в начало файла («# …»). Возврат пути."""
@@ -1124,11 +1127,11 @@ def write_placements(path: str, placements: Sequence[dict], header: Sequence[str
     lines = [h if h.startswith("#") else "# " + h for h in header]
     rows = [_norm_row(p, _UND_KEYS, "ондулятор") for p in placements]
     typed = any(p.get("type") for p in rows)            # манифест группы (UndulatorGroup.save) — без колонки type
-    lines.append("name;type;straight;offset_m;gap_mm;on" if typed else "name;straight;offset_m;gap_mm;on")
+    lines.append("name;type;at;offset_m;gap_mm;on" if typed else "name;at;offset_m;gap_mm;on")
     for p in rows:
         off = p.get("offset", "center")
         gap = p.get("gap")
-        lines.append(";".join([str(p["name"])] + ([str(p["type"])] if typed else []) + [str(p["straight"]),
+        lines.append(";".join([str(p["name"])] + ([str(p["type"])] if typed else []) + [str(p["at"]),
                                "center" if off == "center" else num(off),
                                "" if gap is None else num(gap), "1" if p.get("on", True) else "0"]))
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -1303,10 +1306,11 @@ def read_cavity_placements(path: str) -> List[dict]:
     name;type;at;offset_m;volt_mv;phase_deg;on
       name      — имя резонатора = его id в машине (ручки rf.<name>.volt|phase|harmonic);
       type      — имя типа (CavityType.name);
-      at        — место: start (пусто — тоже) — вход резонатора ровно в s = 0 (первый дрейф решётки); адрес дрейфа
-                  (SP05.DR_20, DR_20[3] — Lattice.find, ровно один дрейф); id промежутка (S05 — Lattice.straights);
-      offset_m  — сдвиг центра резонатора от начала места по ходу пучка, м, или center (середина места); пусто —
-                  center, а для start — L/2 (вход в s = 0);
+      at        — ориентир: адрес дрейфа чистой решётки (SP05.DR_20, DR_20[3] — Lattice.find, ровно один дрейф;
+                  резонатор может заходить в соседние дрейфы того же пустого участка) или start (пусто — тоже) —
+                  вход резонатора ровно в s = 0; устаревшее — id промежутка (S05 — Lattice.straights);
+      offset_m  — центр резонатора от входа ориентира по ходу пучка, м (может быть отрицательным), или center
+                  (середина дрейфа); пусто — center, а для start — L/2 (вход в s = 0);
       volt_mv   — напряжение, МВ (пусто — напряжение типа);
       phase_deg — пусто — резонатор — доля общего ВЧ кольца (фаза общая); задана — свои параметры (V, φ, h);
       on        — 1 установлен / 0 нет (по умолчанию 1).
@@ -1363,7 +1367,7 @@ def cavity_mode(rows, types) -> Tuple[Optional[str], float]:
 
 _CAV_KEYS = {"name": "name", "type": "type", "at": "at", "offset": "offset", "offset_m": "offset", "volt": "volt",
              "volt_mv": "volt", "phase": "phase", "phase_deg": "phase", "on": "on"}
-_UND_KEYS = {"name": "name", "type": "type", "straight": "straight", "offset": "offset", "offset_m": "offset",
+_UND_KEYS = {"name": "name", "type": "type", "at": "at", "straight": "at", "offset": "offset", "offset_m": "offset",
              "gap": "gap", "gap_mm": "gap", "on": "on"}
 
 
@@ -1724,16 +1728,31 @@ class Lattice:
         for c in self.cells():
             for k in c["members"]:
                 cell_of[k] = c["name"]
-        per_cell = Counter((cell_of[k], self.elements[k].dev) for k in range(n) if cell_of[k] is not None)
-        total = Counter(e.dev for e in self.elements)
+        # кусок дрейфа после вставки устройства (parent) считается вхождением ИСХОДНОГО дрейфа (один раз на дрейф):
+        # номера соседей того же типа не съезжают; адрес самого куска — по его имени (<устройство>_DA|_DB)
+        firsts = set()
+        seen_par = set()
+        for k, e in enumerate(self.elements):
+            par = getattr(e, "parent", None)
+            if par is None or par not in seen_par:
+                firsts.add(k)
+                if par is not None:
+                    seen_par.add(par)
+        cnt = lambda e: getattr(e, "_parent_dev", None) or e.dev
+        per_cell = Counter((cell_of[k], cnt(self.elements[k])) for k in firsts if cell_of[k] is not None)
+        total = Counter(cnt(self.elements[k]) for k in firsts)
         seen_cell, seen_all = defaultdict(int), defaultdict(int)
         out = []
         for k, e in enumerate(self.elements):
-            d = e.dev
-            seen_all[d] += 1
+            d = cnt(e)
             c = cell_of[k]
-            if c is not None:
-                seen_cell[(c, d)] += 1
+            if k in firsts:
+                seen_all[d] += 1
+                if c is not None:
+                    seen_cell[(c, d)] += 1
+            if getattr(e, "parent", None) is not None:
+                out.append(f"{c}.{e.dev}" if c is not None else e.dev)
+            elif c is not None:
                 out.append(f"{c}.{d}" if per_cell[(c, d)] == 1 else f"{c}.{d}.{seen_cell[(c, d)]}")
             else:
                 out.append(d if total[d] == 1 else f"{d}[{seen_all[d]}]")
@@ -2445,7 +2464,9 @@ class Lattice:
         h = hashlib.sha256(repr(sorted((k, v["header"], v["rows"]) for k, v in tabs.items())).encode()).hexdigest()
         rep = MemoryRepository(tabs, passport={int(lattice_id): self.passport()},
                                label=f"lattice:{self.name}:{h[:16]}")
-        return rep.machine(int(lattice_id))
+        m = rep.machine(int(lattice_id))
+        dr = self._drift_specs()                           # дрейфы — проектные ориентиры (ядру не нужны)
+        return dataclasses.replace(m, drifts=dr, fingerprint="") if dr else m
 
     @classmethod
     def from_machine(cls, machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice":
@@ -2517,20 +2538,58 @@ class Lattice:
     def machine_members(self) -> List[List[Element]]:
         """Элементы решётки по магнитам Machine (индекс — номер элемента ядра j): подряд идущие элементы нулевой
         длины одного вида в одной точке (тот же текст x, y, z строк tables()) — один магнит, как обмотки."""
+        out: List[List[Element]] = []
+        for k, (j, e) in enumerate(zip(self._machine_index(), self.elements)):
+            if e.kind in NOT_MAGNETS:
+                continue
+            if j == len(out):
+                out.append([e])
+            else:
+                out[j].append(e)
+        return out
+
+    def _machine_index(self, poses=None) -> List[int]:
+        """Номер элемента ядра у каждого элемента решётки: магнит — его j (склейка нулевой длины — как
+        machine_members), не магнит (дрейф, резонатор, поворот) — номер промежутка: перед элементом ядра j."""
         f = lambda v: repr(float(v))
-        out, last = [], None
-        for ps in self.survey():
+        out, last, j = [], None, -1
+        for ps in (poses if poses is not None else self.survey()):
             e = ps.element
             if e.kind in NOT_MAGNETS:
+                out.append(j + 1)
                 continue
             kind = "dq" if (e.kind == "dipole" and e.k1) else e.kind
             key = (f(ps.center[0]), f(ps.center[1]), "0.0" if ps.planar else f(ps.center[2]), kind)
-            if key == last:
-                out[-1].append(e)
-            else:
-                out.append([e])
+            if key != last:
+                j += 1
+            out.append(j)
             last = key
         return out
+
+    def _drift_specs(self):
+        """Дрейфы решётки для машины (model.DriftSpec): имя, адрес, длина, промежуток ядра, супериод, проектные
+        центр и направление, соседи, родитель (кусок после вставки устройства)."""
+        from .model import DriftSpec
+        poses = self.survey()
+        gap = self._machine_index(poses)
+        A = self.addresses()
+        cell_of = {}
+        if self._cells:
+            for c in self.cells():
+                for k in c["members"]:
+                    cell_of[k] = c["name"]
+        n = len(self.elements)
+        out = []
+        for k, (ps, e) in enumerate(zip(poses, self.elements)):
+            if e.kind != "drift":
+                continue
+            out.append(DriftSpec(name=str(e.name), address=A[k], length=float(e.L), gap=int(gap[k]),
+                                 cell=cell_of.get(k, ""), center=tuple(float(v) for v in ps.center),
+                                 yaw=float(ps.yaw), pitch=float(ps.pitch),
+                                 prev=A[k - 1] if k > 0 else "", next=A[k + 1] if k + 1 < n else "",
+                                 parent=str(getattr(e, "parent", "") or ""),
+                                 parent_dev=str(getattr(e, "_parent_dev", "") or "")))
+        return tuple(out)
 
     def apply_match(self, result, deltas: Optional[Dict[str, float]] = None) -> "Lattice":
         """Перенести найденные подгонкой (`synchrotronsim.match`) приращения в элементы решётки. Ручки —
@@ -2589,10 +2648,13 @@ class Lattice:
         return tb
 
     def straights(self, min_length: float = 1.0) -> List[dict]:
-        """Пустые промежутки — подряд идущие дрейфы общей длиной ≥ min_length, м, по ходу пучка: id S01, S02…;
-        i_first/i_last — индексы крайних дрейфов в self.elements, s_start/s_end — края по пути, м, length, left/right —
-        соседние элементы (имена). У кольца промежуток через начало отсчёта (дрейфы в конце и в начале списка) —
-        один промежуток, последний по номеру (wrap=True): s_start — его вход в конце кольца, s_end — выход за s = 0."""
+        """Справочник пустых промежутков — подряд идущие дрейфы общей длиной ≥ min_length, м, по ходу пучка:
+        drifts — адреса этих дрейфов (ориентиры мест устройств и плоскости старта: at=адрес); i_first/i_last —
+        индексы крайних дрейфов в self.elements, s_start/s_end — края по пути, м, length, left/right — соседние
+        элементы (адреса). У кольца промежуток через начало отсчёта (дрейфы в конце и в начале списка) — один
+        промежуток, последний по номеру (wrap=True): s_start — его вход в конце кольца, s_end — выход за s = 0.
+        id (S01, S02…) — порядковый номер: место им задать можно (устаревшее), но номер сдвигается при правке
+        решётки — указывайте адрес дрейфа."""
         els = self.elements
         n = len(els)
         s_in, s = [], 0.0
@@ -2613,33 +2675,34 @@ class Lattice:
         wrap = None
         if len(runs) >= 2 and runs[0][0] == 0 and runs[-1][1] == n - 1 and not self.is_line():
             wrap = (runs.pop(), runs.pop(0))                  # (в конце списка, в начале списка)
-        name = lambda k: els[k].name if 0 <= k < n else None
+        A = self.addresses()
+        name = lambda k: A[k] if 0 <= k < n else None
         out = []
         for a, b in runs:
             L = sum(els[k].L for k in range(a, b + 1))
             if L >= min_length:
                 out.append(dict(i_first=a, i_last=b, s_start=s_in[a], s_end=s_in[a] + L, length=L,
-                                left=name(a - 1), right=name(b + 1), wrap=False))
+                                left=name(a - 1), right=name(b + 1), wrap=False,
+                                drifts=[A[k] for k in range(a, b + 1)]))
         if wrap:
             (a1, b1), (a2, b2) = wrap
             L1 = sum(els[k].L for k in range(a1, b1 + 1))
             L2 = sum(els[k].L for k in range(a2, b2 + 1))
             if L1 + L2 >= min_length:
                 out.append(dict(i_first=a1, i_last=b2, s_start=s_in[a1], s_end=L2, length=L1 + L2,
-                                left=name(a1 - 1), right=name(b2 + 1), wrap=True, pieces=((a1, b1), (a2, b2))))
+                                left=name(a1 - 1), right=name(b2 + 1), wrap=True, pieces=((a1, b1), (a2, b2)),
+                                drifts=[A[k] for k in list(range(a1, b1 + 1)) + list(range(a2, b2 + 1))]))
         for k, d in enumerate(out, 1):
             d["id"] = f"S{k:02d}"
         return [{"id": d.pop("id"), **d} for d in out]
 
     def with_undulators(self, placements, types, min_length: float = 1.0) -> "Lattice":
-        """Новая решётка с ондуляторами в пустых промежутках (сама решётка не меняется). placements — путь к
-        манифесту (read_placements) или список словарей {name, type, straight, offset, gap[, on]}: straight — id из
-        self.straights(min_length) (годится и любое место with_devices: start, адрес дрейфа); offset — сдвиг ЦЕНТРА
-        устройства от входа промежутка по ходу пучка, м, или "center"; gap — зазор, мм (None — опорный). types —
-        UndulatorType, их список или {имя: тип}. Устройство обязано поместиться (иначе ValueError); дрейфы
-        промежутка заменяются двумя: до и после него. В одном промежутке — несколько устройств, если не
-        перекрываются. Промежуток через начало кольца — только если устройство целиком по одну сторону от s = 0.
-        Результат: .undulators — [{name, id (und_NN — номер вдоль кольца), type, straight, offset, gap}],
+        """Новая решётка с ондуляторами в пустых местах (сама решётка не меняется). placements — путь к
+        манифесту (read_placements) или список словарей {name, type, at, offset, gap[, on]}: at — место, как у
+        with_devices (адрес дрейфа-ориентира или start); offset — ЦЕНТР устройства от входа ориентира по ходу
+        пучка, м, или "center"; gap — зазор, мм (None — опорный). types — UndulatorType, их список или {имя: тип}.
+        Устройство обязано поместиться в пустой участок (иначе ValueError). Результат: .undulators — [{name, id
+        (und_NN — номер вдоль кольца), type, at, offset, gap}],
         .undulator_gaps — {имя: зазор}; зазоры ставятся в ядро — lat.set_undulator_gaps(ring) (по манифесту) или
         lat.set_undulator_gaps(ring, {"U05": 8.0, …}). Типов в машине — сколько угодно: машина (machine(),
         .ssmachine) несёт тип каждого ондулятора (таблица undulator_types), ручка зазора и излучение — по типу
@@ -2650,53 +2713,79 @@ class Lattice:
         undulators=UndulatorSet([UndulatorGroup(тип, места)]), …).build() / .ring()."""
         return self.with_devices(undulators=placements, types=types, min_length=min_length)
 
+    def _drift_run(self, k: int):
+        """Пустой участок вокруг дрейфа k: подряд идущие дрейфы (любой не дрейф, и нулевой длины — BPM, — его
+        граница; через конец списка не продолжается). Возврат (индексы, входы от начала участка, длина)."""
+        els = self.elements
+        a = b = k
+        while a - 1 >= 0 and els[a - 1].kind == "drift":
+            a -= 1
+        while b + 1 < len(els) and els[b + 1].kind == "drift":
+            b += 1
+        ks = list(range(a, b + 1))
+        ent, acc = [], 0.0
+        for i in ks:
+            ent.append(acc)
+            acc += els[i].L
+        return ks, ent, acc
+
     def _place(self, at, min_length: float, st: Dict[str, dict]) -> dict:
-        """Место установки устройства по ИСХОДНОЙ решётке: start | id промежутка | адрес дрейфа. Возврат
-        {label, kind, length, pieces: [(i_first, i_last, начало куска от входа места, длина куска)]}."""
+        """Место установки устройства по ИСХОДНОЙ решётке: адрес дрейфа (ориентир — его вход; устройство может
+        заходить в соседние дрейфы того же пустого участка) | start (s = 0) | id промежутка (устаревшее, S05).
+        Возврат {label, kind, center (сдвиг "center"), parts: [{ks, ent, length, off}]} — off: вход участка в
+        координатах места (0 — вход ориентира)."""
         els = self.elements
         s = "start" if at is None or str(at).strip() == "" else str(at).strip()
         if s.lower() == "start":
             if not els or els[0].kind != "drift":
                 raise ValueError(f"место start: решётка начинается не с дрейфа ({els[0].name if els else 'пусто'}) — "
-                                 f"резонатор входом в s = 0 не поставить; начните решётку дрейфом или укажите "
-                                 f"адрес дрейфа / промежуток")
-            j = 0
-            while j + 1 < len(els) and els[j + 1].kind == "drift":
-                j += 1
-            L = sum(els[k].L for k in range(0, j + 1))
-            return dict(label="start", kind="start", length=L, pieces=[(0, j, 0.0, L)])
-        if s in st:
+                                 f"устройство входом в s = 0 не поставить; начните решётку дрейфом или укажите "
+                                 f"адрес дрейфа")
+            ks, ent, L = self._drift_run(0)
+            return dict(label="start", kind="start", center=L / 2.0, parts=[dict(ks=ks, ent=ent, length=L, off=0.0)])
+        if s in st:                                        # устаревшее: номер промежутка Lattice.straights()
             d = st[s]
             if d["wrap"]:
                 (a1, b1), (a2, b2) = d["pieces"]
-                L1 = sum(els[k].L for k in range(a1, b1 + 1))
-                L2 = sum(els[k].L for k in range(a2, b2 + 1))
-                return dict(label=s, kind="straight", length=d["length"], pieces=[(a1, b1, 0.0, L1), (a2, b2, L1, L2)])
-            return dict(label=s, kind="straight", length=d["length"],
-                        pieces=[(d["i_first"], d["i_last"], 0.0, d["length"])])
+                k1, e1, L1 = self._drift_run(a1)
+                k2, e2, L2 = self._drift_run(a2)
+                return dict(label=s, kind="straight", center=d["length"] / 2.0,
+                            parts=[dict(ks=k1, ent=e1, length=L1, off=0.0), dict(ks=k2, ent=e2, length=L2, off=L1)])
+            ks, ent, L = self._drift_run(d["i_first"])
+            return dict(label=s, kind="straight", center=d["length"] / 2.0,
+                        parts=[dict(ks=ks, ent=ent, length=L, off=0.0)])
         try:
-            ks = self.find(s)
+            found = self.find(s)
         except ValueError:
-            raise ValueError(f"место {s!r}: нет ни промежутка (Lattice.straights(min_length={min_length}): "
-                             f"{', '.join(st) or '—'}), ни элемента с таким адресом; start — вход в s = 0") from None
-        if len(ks) != 1:
-            raise ValueError(f"место {s!r}: адрес указывает на {len(ks)} элементов — нужен один дрейф "
+            raise ValueError(f"место {s!r}: в решётке нет дрейфа с таким адресом (пример: SP05.DR_03.1; список — "
+                             f"Lattice.addresses(), пустые участки — Lattice.straights()); start — вход в s = 0") from None
+        if len(found) != 1:
+            raise ValueError(f"место {s!r}: адрес указывает на {len(found)} элементов — нужен один дрейф "
                              f"(SP05.DR_20, DR_20[3])")
-        k = ks[0]
+        k = found[0]
         if els[k].kind != "drift":
-            raise ValueError(f"место {s!r}: элемент {els[k].name} — {els[k].kind}, а не дрейф")
-        return dict(label=s, kind="drift", length=float(els[k].L), pieces=[(k, k, 0.0, float(els[k].L))])
+            raise ValueError(f"место {s!r}: элемент {els[k].name} — {els[k].kind}, а не дрейф; устройство ставится в "
+                             f"дрейф (соседние дрейфы: Lattice.addresses())")
+        ks, ent, L = self._drift_run(k)
+        i = ks.index(k)
+        return dict(label=s, kind="drift", center=float(els[k].L) / 2.0,
+                    parts=[dict(ks=ks, ent=ent, length=L, off=-ent[i])])
 
     def with_devices(self, undulators=None, cavities=None, types=(), min_length: float = 1.0) -> "Lattice":
         """Новая решётка с устройствами (сама решётка не меняется): ондуляторы (манифест read_placements или
-        список {name, type, straight, offset, gap[, on]}) и резонаторы (манифест read_cavity_placements или список
+        список {name, type, at, offset, gap[, on]}) и резонаторы (манифест read_cavity_placements или список
         {name, type, at, offset, volt, phase[, on]}). types — UndulatorType и CavityType (один, список или
-        {имя: тип}). ВСЕ места разрешаются по ИСХОДНОЙ решётке (id промежутков S01… и адреса не съезжают от
-        соседних вставок): start — вход устройства в s = 0 (первые дрейфы решётки; сдвиг по умолчанию L/2),
-        id промежутка, адрес дрейфа (Lattice.find — ровно один дрейф). Сдвиг — центр устройства от начала места по
-        ходу пучка, м, или "center". Несколько устройств в одном месте (и в дрейфе внутри промежутка) — можно, если
-        не перекрываются (иначе ValueError с именами); дрейфы места заменяются дрейфами между устройствами
-        (<имя>_DA перед первым, <имя>_DB после каждого).
+        {имя: тип}). ВСЕ места разрешаются по ИСХОДНОЙ решётке (адреса не съезжают от соседних вставок).
+        Место at — ориентир:
+          адрес дрейфа (SP05.DR_03.1, DR_20[3] — Lattice.find, ровно один дрейф): offset — центр устройства от ВХОДА
+            этого дрейфа по ходу пучка, м (может быть отрицательным), "center" (по умолчанию) — середина дрейфа;
+            устройство может заходить в соседние дрейфы того же пустого участка (до любого не дрейфа, BPM тоже) —
+            например, промежуток из двух половин на стыке супериодов: at="SP02.DR_01.1", offset=0.0 — его центр;
+          start — вход устройства в s = 0 (первые дрейфы решётки; offset по умолчанию L/2);
+          устаревшее: id промежутка Lattice.straights() (S05; offset — от входа промежутка).
+        Несколько устройств в одном участке — можно, если не перекрываются (иначе ValueError с именами). Дрейфы,
+        которые устройства не задели, остаются как есть (имена и адреса прежние); задетые режутся на куски
+        <имя>_DA (перед устройством) и <имя>_DB (после), у куска — атрибут parent: адрес исходного дрейфа.
         Ондуляторы — как with_undulators (.undulators, .undulator_gaps, типы в машине). Резонаторы: имя из
         манифеста = cavity_id машины (ручка rf.<имя>.volt|phase|harmonic); фаза не задана — доля общего ВЧ кольца:
         Lattice.rf = (Σ V долей, h), h — из типа (частота → кратность по длине и частице; тип без частоты — h
@@ -2790,11 +2879,10 @@ class Lattice:
         # ---- места и устройства
         order_t = list(dict.fromkeys(list(self._und_type_of.values()) + [p["type"] for p in rows]))
         suffix = {tn: ("" if k == 0 else f"_{k + 1}") for k, tn in enumerate(order_t)}
-        devs = []                                          # {name, region, lo, Ld, tail, els}
+        devs = []                                          # {name, run, lo, c, Ld, home, els}
         for kind, src in (("und", rows), ("cav", crows)):
             for p in src:
-                at = p["straight"] if kind == "und" else p.get("at")
-                pl = self._place(at, min_length, st)
+                pl = self._place(p.get("at"), min_length, st)
                 if kind == "und":
                     t = u_types[p["type"]]
                     dev = t.elements(self.energy_mev, group=p["name"], set_model=one_type,
@@ -2807,84 +2895,104 @@ class Lattice:
                     e._cav_id = str(p["name"])                 # id машины = имя манифеста (tables)
                     e._cav_note = f"type={t.name};L={t.L!r}"   # тип и длина — в note таблицы (from_machine)
                     dev = [e]
-                Ld, Ls = t.length, pl["length"]
+                Ld = t.length
                 off = p.get("offset")
                 if off is None:
                     off = "center" if (kind == "und" or pl["kind"] != "start") else Ld / 2.0
-                c = Ls / 2.0 if off == "center" else float(off)
-                a, b = c - Ld / 2.0, Ls - c - Ld / 2.0
-                tol = 1e-12 * max(1.0, Ls)
-                if a < -tol or b < -tol:
-                    raise ValueError(f"{p['name']}: устройство {Ld:g} м с центром {c:g} м от входа не помещается в "
-                                     f"{'промежуток ' if pl['kind'] == 'straight' else 'место '}{pl['label']} длиной "
-                                     f"{Ls:g} м (центр — от {Ld / 2:g} до {Ls - Ld / 2:g} м)")
-                pieces = pl["pieces"]
-                for q, (i1, i2, o, Lp) in enumerate(pieces):
-                    if (len(pieces) == 1 or (q == 0 and c + Ld / 2.0 <= o + Lp + tol)
-                            or (q > 0 and c - Ld / 2.0 >= o - tol)):
-                        last = q == len(pieces) - 1
-                        lo = c - Ld / 2.0 - o
-                        tail = (Ls - c - Ld / 2.0) if last else (Lp - lo - Ld)
-                        break
+                c = pl["center"] if off == "center" else float(off)
+                parts = pl["parts"]
+                L_all = sum(q["length"] for q in parts)
+                tol = 1e-12 * max(1.0, L_all)
+                if len(parts) == 1:
+                    q = parts[0]
+                elif c + Ld / 2.0 <= parts[1]["off"] + tol:
+                    q = parts[0]
+                elif c - Ld / 2.0 >= parts[1]["off"] - tol:
+                    q = parts[1]
                 else:
                     raise ValueError(f"{p['name']}: устройство пересекает начало кольца s = 0 (промежуток "
                                      f"{pl['label']}) — сдвиньте его или начните кольцо в другом месте")
+                c_run = c - q["off"]                       # центр в координатах пустого участка
+                lo = c_run - Ld / 2.0
+                if lo < -tol or q["length"] - c_run - Ld / 2.0 < -tol:
+                    first, last = self.address(q["ks"][0]), self.address(q["ks"][-1])
+                    span = first if first == last else f"{first} … {last}"
+                    raise ValueError(f"{p['name']}: устройство {Ld:g} м с центром {c:g} м от входа {pl['label']} не "
+                                     f"помещается в пустой участок {span} ({q['length']:g} м): центр — от "
+                                     f"{q['off'] + Ld / 2:g} до {q['off'] + q['length'] - Ld / 2:g} м от входа "
+                                     f"{pl['label']}")
+                home = next((i for i, (k0, e0) in enumerate(zip(q["ks"], q["ent"]))
+                             if lo < e0 + self.elements[k0].L - tol), len(q["ks"]) - 1)
                 p["_place"], p["_c"] = pl, c
-                devs.append(dict(name=p["name"], region=(i1, i2), lo=lo, Ld=Ld, tail=tail, els=dev))
-        # ---- области замены: пересекающиеся куски (дрейф внутри промежутка) сливаются в одну
-        s_in, s = [], 0.0
-        for e in self.elements:
-            s_in.append(s)
-            s += e.L
-        regs = sorted({d["region"] for d in devs})
-        merged = []
-        for a, b in regs:
-            if merged and a <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        repl = {}
-        for a, b in merged:
-            ds = [d for d in devs if a <= d["region"][0] and d["region"][1] <= b]
-            Lr = sum(self.elements[k].L for k in range(a, b + 1))
-            for d in ds:
-                if d["region"] != (a, b):                  # в координаты слитой области
-                    d["lo"] = (s_in[d["region"][0]] - s_in[a]) + d["lo"]
-                    d["tail"] = Lr - d["lo"] - d["Ld"]
+                devs.append(dict(name=p["name"], run=q["ks"][0], ent=q["ent"], ks=q["ks"], lo=lo, c=c_run, Ld=Ld,
+                                 home=home, els=dev, tol=tol))
+        # ---- вставка: дрейфы, которые устройство не задело, остаются как есть (имена, адреса); задетые режутся на
+        # куски (<устройство>_DA перед ним, <устройство>_DB после), кусок помнит исходный дрейф (parent — адрес)
+        by_run: Dict[int, list] = {}
+        for d in devs:
+            by_run.setdefault(d["run"], []).append(d)
+        for r0, ds in by_run.items():
             ds.sort(key=lambda d: (d["lo"], d["lo"] + d["Ld"]))
-            tol = 1e-12 * max(1.0, Lr)
-            part = []
-            for k, d in enumerate(ds):
-                gap = d["lo"] if k == 0 else d["lo"] - (ds[k - 1]["lo"] + ds[k - 1]["Ld"])
-                if k > 0 and gap < -tol:
-                    raise ValueError(f"{ds[k - 1]['name']} и {d['name']} перекрываются на {-gap:.6g} м — разнесите "
-                                     f"их (центры, длины)")
+            for d0, d1 in zip(ds, ds[1:]):
+                gap = d1["lo"] - (d0["lo"] + d0["Ld"])
+                if gap < -d1["tol"]:
+                    raise ValueError(f"{d0['name']} и {d1['name']} перекрываются на {-gap:.6g} м — разнесите их "
+                                     f"(центры, длины)")
+        pos_in_run = {}                                    # дрейф → (участок, номер в участке)
+        for r0, ds in by_run.items():
+            for i, k0 in enumerate(ds[0]["ks"]):
+                pos_in_run[k0] = (r0, i)
+        A_old = self.addresses() if devs else []
+        new, first_new, last_new = [], {}, {}
+        for k, e in enumerate(self.elements):
+            if k not in pos_in_run:
+                first_new[k] = last_new[k] = len(new)
+                new.append(e)
+                continue
+            r0, i = pos_in_run[k]
+            ds = by_run[r0]
+            ent0 = ds[0]["ent"][i]
+            ent1 = ent0 + e.L
+            homed = [d for d in ds if d["home"] == i]
+            cont = [d for d in ds if d["home"] < i and d["lo"] + d["Ld"] > ent0 + d["tol"]]
+            if not homed and not cont:
+                first_new[k] = last_new[k] = len(new)
+                new.append(e)
+                continue
+            mine = []                                      # куски этого дрейфа — по ним граница супериода (устройство
+
+            def piece(L, name):                            # на стыке супериодов — вне обоих, как прежде)
+                pc = Drift(L, name)
+                pc.parent, pc._parent_dev = A_old[k], e.dev
+                mine.append(len(new))
+                new.append(pc)
+            prev = cont[-1] if cont else None
+            for d in homed:
+                gap = d["lo"] - ent0 if prev is None else d["lo"] - (prev["lo"] + prev["Ld"])
                 if gap > 0:
-                    part.append(Drift(gap, f"{d['name']}_DA" if k == 0 else f"{ds[k - 1]['name']}_DB"))
-                part += list(d["els"])
-            if ds[-1]["tail"] > 0:
-                part.append(Drift(ds[-1]["tail"], f"{ds[-1]['name']}_DB"))
-            repl[a] = (b, part)
-        new, old_to_new, k = [], {}, 0
-        while k < len(self.elements):
-            if k in repl:
-                last, part = repl[k]
-                new += part
-                k = last + 1
-            else:
-                old_to_new[k] = len(new)
-                new.append(self.elements[k])
-                k += 1
+                    piece(gap, f"{d['name']}_DA" if prev is None else f"{prev['name']}_DB")
+                new.extend(d["els"])
+                prev = d
+            if prev is not None and prev["lo"] + prev["Ld"] <= ent1 + prev["tol"]:
+                tail = ent1 - prev["c"] - prev["Ld"] / 2.0
+                if tail > 0:
+                    piece(tail, f"{prev['name']}_DB")
+            if len(mine) == 1 and abs(new[mine[0]].L - e.L) <= ds[0]["tol"]:
+                new[mine[0]] = e                           # дрейф цел (устройство нулевой длины на его краю) —
+            if mine:                                       # остаётся сам собой: имя и адрес прежние
+                first_new[k], last_new[k] = mine[0], mine[-1]
+        old_to_new = first_new
         out = Lattice(self.name, new, energy_mev=self.energy_mev, rf=self.rf, superperiods=self.superperiods,
                       report=self.report, line=self.line, particle=self._particle)
         out.screens = list(self.screens)
         out.aperture_rules = dict(self.aperture_rules)
         out.girders = [(g, [old_to_new[i] for i in ks if i in old_to_new]) for g, ks in self.girders]
-        out._cells = []                                    # ячейки: границы по уцелевшим элементам (дрейфы
-        for (t, fx, a, b), c in zip(self._cells, self.cells() if self._cells else []):   # места под
-            kept = [old_to_new[i] for i in c["members"] if i in old_to_new]               # устройством уходят из
-            if kept:                                                                     # ячейки); имя — прежнее
-                out._cells.append([t, c["name"], kept[0], kept[-1]])
+        out._cells = []                                    # ячейки: границы по элементам и кускам дрейфов
+        for (t, fx, a, b), c in zip(self._cells, self.cells() if self._cells else []):   # (дрейф, целиком
+            fs = [first_new[i] for i in c["members"] if i in first_new]                   # занятый устройством, —
+            ls = [last_new[i] for i in c["members"] if i in last_new]                     # нет); имя — прежнее
+            if fs:
+                out._cells.append([t, c["name"], fs[0], ls[-1]])
         out.undulator_types = dict(self.undulator_types)
         out._und_type_of = dict(self._und_type_of)
         out.cavity_types = dict(getattr(self, "cavity_types", {}))
@@ -2896,7 +3004,7 @@ class Lattice:
                     pos[e.group] = kk
             order = sorted(names, key=lambda nm: pos[nm])
             by = {p["name"]: p for p in rows}
-            out.undulators = [dict(name=nm, id=f"und_{i:02d}", type=by[nm]["type"], straight=by[nm]["straight"],
+            out.undulators = [dict(name=nm, id=f"und_{i:02d}", type=by[nm]["type"], at=by[nm]["at"],
                                    offset=by[nm]["offset"], gap=(by[nm]["gap"] if by[nm].get("gap") is not None
                                                                  else u_types[by[nm]["type"]].gap_ref))
                               for i, nm in enumerate(order, 1)]
@@ -3352,8 +3460,99 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
         km_of = {sp.instance_id: sp for sp in (getattr(machine, "kickmaps", ()) or ())}
 
         cav_dev = []                                       # резонаторы-устройства: (Cavity машины, тип, длина)
+        dr_of_gap: Dict[int, list] = {}                    # дрейфы-ориентиры документа по промежуткам ядра
+        for d in getattr(machine, "drifts", ()) or ():
+            dr_of_gap.setdefault(int(d.gap), []).append(d)
+        drift_cell: Dict[int, str] = {}                    # индекс в out → супериод дрейфа
+
+        def cav_element(u, c, Lc, mt_):
+            own = getattr(c, "own", False)
+            out.append(Cavity(c.cavity_id, Lc, volt_mv=(float(c.volt_mv) if own and c.volt_mv is not None
+                                                        else float(c.volt_share) * volt),
+                              phase_deg=c.phase_deg if own else None, harmonic=c.harmonic if own else None,
+                              own=own, crab_deg=getattr(c, "crab_deg", None),
+                              **(dict(device=mt_.group(1)) if mt_ else {})))
+            out[-1]._cav_id = str(c.cavity_id)                # tables() сохранит id (без суффикса _N: RF_1 ≠ RF_1_1)
+            if mt_:
+                out[-1]._cav_note = str(c.note)
+                cav_dev.append((c, mt_.group(1), float(mt_.group(2))))
+
+        def cavs_of(g):
+            out_ = []
+            for u, c in sorted(cav_at.get(g, []), key=lambda x: x[0]):
+                mt_ = re.fullmatch(r"type=([^;]*);L=(\S+)", str(getattr(c, "note", "") or ""))
+                out_.append((u, c, float(mt_.group(2)) if mt_ else 0.0, mt_))
+            return out_
+
+        def make_plan(recs, cavs, total):
+            """План промежутка по дрейфам документа: [(вид, объект, позиция)]; cavs — [(начало, резонатор)].
+            Резонатор — там, где его начало совпало со стыком дрейфов (так их ставит вставка устройств). Не сходится
+            с геометрией ядра — None (промежуток по зазору, как прежде). total=None — длину не сверять (замыкающий
+            промежуток кольца: в зазоре ядра — ещё и невязка замыкания, дрейфы документа точнее)."""
+            tot = sum(float(d.length) for d in recs) + sum(x[1][2] for x in cavs)
+            tol = 1e-9 * max(1.0, tot)
+            if total is not None and abs(tot - total) > tol:
+                return None
+            plan, pos, q = [], 0.0, 0
+            for d in list(recs) + [None]:
+                while q < len(cavs) and abs(cavs[q][0] - pos) <= tol:
+                    plan.append(("cav", cavs[q][1], pos))
+                    pos += cavs[q][1][2]
+                    q += 1
+                if d is not None:
+                    plan.append(("drift", d, pos))
+                    pos += float(d.length)
+            return plan if q == len(cavs) else None
+
+        plans: Dict[int, list] = {}                        # промежуток → план по дрейфам документа
+        if dr_of_gap:
+            for g in range(1, n):
+                if g in dr_of_gap:
+                    p = make_plan(dr_of_gap[g], [(u * gaps[g] - Lc / 2.0, (u, c, Lc, m_))
+                                                 for u, c, Lc, m_ in cavs_of(g)], gaps[g])
+                    if p is not None:
+                        plans[g] = p
+            r0, rn = dr_of_gap.get(0, []), dr_of_gap.get(n, [])
+            if meta is not None and meta.is_line:          # линия: начало и конец — свои промежутки
+                for g, rr in ((0, r0), (n, rn)):
+                    p = make_plan(rr, [(u * gaps[g] - Lc / 2.0, (u, c, Lc, m_)) for u, c, Lc, m_ in cavs_of(g)],
+                                  gaps[g]) if rr else None
+                    if p is not None:
+                        plans[g] = p
+            elif r0 or rn:                                 # кольцо: плоскость ядра — внутри замыкающего промежутка,
+                c0, cn = cavs_of(0), cavs_of(n)            # он один; резонаторы — от граней магнитов (невязка
+                span = (sum(float(d.length) for d in list(rn) + list(r0))     # замыкания — у плоскости)
+                        + sum(x[2] for x in c0 + cn))
+                cv = ([(u * gaps[n] - Lc / 2.0, (u, c, Lc, m_)) for u, c, Lc, m_ in cn]
+                      + [(span - (1.0 - u) * gaps[0] - Lc / 2.0, (u, c, Lc, m_)) for u, c, Lc, m_ in c0])
+                p = make_plan(list(rn) + list(r0), sorted(cv, key=lambda x: x[0]), None)
+                if p is not None:                          # хвост списка (дрейфы rn) — в конец, голова — в начало
+                    tot_n = sum(float(d.length) for d in rn)
+                    tol = 1e-9 * max(1.0, gaps[n] + gaps[0])
+                    is_tail = lambda it: (any(it[1] is d for d in rn) if it[0] == "drift" else it[2] < tot_n - tol)
+                    plans[n] = [it for it in p if is_tail(it)]
+                    plans[0] = [it for it in p if not is_tail(it)]
+
+        def emit_plan(g, plan):
+            for what, x, _ in plan:
+                if what == "cav":
+                    cav_element(*x)
+                else:
+                    out.append(Drift(float(x.length), str(x.name)))
+                    if x.parent:
+                        out[-1].parent = str(x.parent)
+                        out[-1]._parent_dev = str(x.parent_dev or x.name)
+                    if x.cell:
+                        drift_cell[len(out) - 1] = str(x.cell)
+            if jumps is not None and g < n and jumps[g]:   # поворот рамки — перед элементом g (как в ядре)
+                out.append(Rotate(float(jumps[g]) / TILT_SIGN))
 
         def gap(g):
+            if g in plans:
+                emit_plan(g, plans[g])
+                return
+            if g in dr_of_gap:
+                report["дрейфы документа не сходятся с зазором ядра — промежуток по зазору"] += 1
             Lg = gaps[g]
             pos = 0.0
             if jumps is not None and g < n and jumps[g]:
@@ -3487,8 +3686,10 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             elif gk == "undulator" and ks:                 # ондулятор — group у его полюсов (und_NN, как прежде)
                 for k in ks:
                     out[k].group = str(g.group_id)
-            elif gk == "cell" and ks:                      # супериод (lt.Cell): от первого до последнего магнита
-                lat._cells.append([str(g.group_id), str(g.group_id), ks[0], ks[-1]])
+            elif gk == "cell" and ks:                      # супериод (lt.Cell): от первого до последнего магнита,
+                kd = [k for k, c in drift_cell.items() if c == str(g.group_id)]   # с дрейфами документа — по ним
+                lo, hi = min(ks + kd), max(ks + kd)
+                lat._cells.append([str(g.group_id), str(g.group_id), lo, hi])
             else:
                 lat.report[f"группа {g.group_id} вида {gk} — не переносится"] = 1
         lat._cells.sort(key=lambda c: c[2])

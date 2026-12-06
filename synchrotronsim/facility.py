@@ -13,7 +13,7 @@
     fac2 = fac.replace(undulators=fac.undulators.edit("U05", on=False))   # другой вариант — та же решётка
     fac.save("passport/", models={"fast": model}); fac = lt.Facility.load("passport/")   # паспорт набором файлов
     model = lt.Model.load("passport/models/fast.json")
-    fac3 = fac.replace(start=lt.StartPlane("S21", "center"), drives=lt.Drives.default())  # старт в S21, приводы
+    fac3 = fac.replace(start=lt.StartPlane("SP21.DR_01.1", offset=0.0), drives=lt.Drives.default())  # старт, приводы
     beam = lt.Beam.equilibrium(fac3, model.replace(radiation="quantum"), n=1000)   # равновесный пучок у старта
 
 Установка (ЧТО за машина) и модель расчёта (КАК её считать: срезы, порядок, излучение, зерно, грани, камеры) —
@@ -308,9 +308,10 @@ class _DeviceSet:
 
 class UndulatorGroup(_DeviceGroup):
     """Ондуляторы ОДНОГО типа: тип (UndulatorType или путь к его .lte) + места — манифест CSV (read_placements:
-    name;straight;offset_m;gap_mm;on, колонка type не нужна) или список записей {name, straight, offset ("center" | м
-    от входа промежутка), gap (мм; None — опорный зазор типа), on}. Места — по чистой решётке (Lattice.straights,
-    адрес дрейфа, start). Инструменты (новая группа): add(запись), remove(имя), edit(имя, gap_mm=…); save(манифест).
+    name;at;offset_m;gap_mm;on, колонка type не нужна) или список записей {name, at (адрес дрейфа-ориентира чистой
+    решётки | start), offset (центр устройства в м от входа ориентира | "center" — середина дрейфа), gap (мм; None —
+    опорный зазор типа), on}; устройство может заходить в соседние дрейфы того же пустого участка (Lattice.with_devices).
+    Инструменты (новая группа): add(запись), remove(имя), edit(имя, gap_mm=…); save(манифест).
 
         cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")
         cpmu_group = lt.UndulatorGroup(cpmu, "workspace/lte/placements_cpmu18.csv")
@@ -321,11 +322,11 @@ class UndulatorGroup(_DeviceGroup):
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _UND_KEYS, "ондулятор")
-        for k in ("name", "straight"):
+        for k in ("name", "at"):
             if not str(r.get(k, "")).strip():
                 raise ValueError(f"ондулятор {r.get('name', '?')}: не задано {k}")
         off = _num_or_center(r.get("offset", "center"), r["name"])
-        return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(), straight=str(r["straight"]).strip(),
+        return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(), at=str(r["at"]).strip(),
                     offset="center" if off is None else off,
                     gap=None if r.get("gap") is None else float(r["gap"]), on=bool(r.get("on", True)))
 
@@ -344,8 +345,8 @@ class UndulatorSet(_DeviceSet):
 class CavityGroup(_DeviceGroup):
     """Резонаторы ОДНОГО типа: тип (CavityType: длина, частота, напряжение, kind — настоящий "sine" или идеальный
     "ideal" с delta, не действующие при этом kind аргументы хранятся; или путь к его .lte) + места — манифест CSV (read_cavity_placements: name;at;offset_m;volt_mv;
-    phase_deg;on, колонка type не нужна) или список записей {name, at (start | id промежутка | адрес дрейфа), offset
-    (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase (° — свои параметры; None — доля
+    phase_deg;on, колонка type не нужна) или список записей {name, at (адрес дрейфа-ориентира | start), offset
+    (None — по умолчанию места | "center" | м от входа ориентира), volt (МВ; None — у типа), phase (° — свои параметры; None — доля
     общего ВЧ), on}. Инструменты (новая группа): add, remove, edit(имя, volt_mv=…); save(манифест)."""
     _keys, _what, _type_cls = _CAV_KEYS, "резонаторы", CavityType
     _read = staticmethod(read_cavity_placements)
@@ -1035,10 +1036,10 @@ class StartPlane:
     """Плоскость старта пучка — s = 0 кольца установки (там пучок задаётся, там конец оборота и пооборотные
     координаты). Неизменяемый объект; место — по ЧИСТОЙ решётке установки:
       at="start"  — начало чистой решётки (s = 0 исходника) + offset (м по ходу пучка);
-      at="S05"    — промежуток Lattice.straights(min_length) чистой решётки: вход промежутка + offset (м) или
-                    offset="center" — его середина;
-      at=адрес    — элемент чистой решётки (SP05.QF1A, SP05.BPM.3, QF1A[12]): side="entry" (по умолчанию) — его ВХОД,
-                    side="exit" — выход; + offset (м по ходу пучка, может быть отрицательным).
+      at=адрес    — элемент чистой решётки (SP05.QF1A, SP05.BPM.3, дрейф SP02.DR_01.1, QF1A[12]): side="entry" (по
+                    умолчанию) — его ВХОД, side="exit" — выход; + offset (м по ходу пучка, может быть
+                    отрицательным); у дрейфа offset="center" — его середина;
+      устаревшее: at="S05" — номер промежутка Lattice.straights(min_length): вход + offset или "center".
     Плоскость — только в пустом месте: внутри дрейфа (он режется на два) или на границе элементов; внутри магнита,
     полюсов ондулятора или резонатора ненулевой длины — ValueError. На границе, где стоят элементы нулевой длины
     (BPM, тонкий резонатор), адрес выбирает сторону сам (entry — перед элементом, exit — после), а s-место
@@ -1055,7 +1056,7 @@ class StartPlane:
         a = "start" if at is None or str(at).strip() == "" else str(at).strip()
         if isinstance(offset, str):
             if offset.strip().lower() not in ("center", "центр"):
-                raise ValueError(f"StartPlane: offset {offset!r} — число (м) или 'center' (середина промежутка)")
+                raise ValueError(f"StartPlane: offset {offset!r} — число (м) или 'center' (середина дрейфа)")
             off = "center"
         else:
             if isinstance(offset, bool) or not math.isfinite(float(offset)):
@@ -1130,7 +1131,7 @@ class StartPlane:
             return k
         if self.at == "start":
             if self.offset == "center":
-                raise ValueError("StartPlane('start'): offset='center' — только у промежутка (S05)")
+                raise ValueError("StartPlane('start'): offset='center' — только у дрейфа (адрес дрейфа)")
             s = float(self.offset)
         else:
             st = {d["id"]: d for d in clean.straights(min_length)}
@@ -1139,13 +1140,11 @@ class StartPlane:
                 off = d["length"] / 2.0 if self.offset == "center" else float(self.offset)
                 s = float(d["s_start"]) + off
             else:
-                if self.offset == "center":
-                    raise ValueError(f"StartPlane({self.at!r}): offset='center' — только у промежутка (S05)")
                 try:
                     ks = clean.find(self.at)
                 except ValueError:
-                    raise ValueError(f"StartPlane: {self.at!r} — нет ни промежутка (Lattice.straights(min_length="
-                                     f"{min_length}): {', '.join(st) or '—'}), ни элемента с таким адресом; start — "
+                    raise ValueError(f"StartPlane: {self.at!r} — в чистой решётке нет элемента с таким адресом "
+                                     f"(Lattice.addresses(); пустые участки — Lattice.straights()); start — "
                                      f"начало решётки") from None
                 if len(ks) != 1:
                     raise ValueError(f"StartPlane: {self.at!r} — {len(ks)} элементов; нужен один (SP05.QF1A, "
@@ -1153,7 +1152,13 @@ class StartPlane:
                 kc = ks[0]
                 e = clean.elements[kc]
                 s_in = float(sum(x.L for x in clean.elements[:kc]))
-                s = s_in + (float(e.L) if self.side == "exit" else 0.0) + float(self.offset)
+                if self.offset == "center":
+                    if e.kind != "drift":
+                        raise ValueError(f"StartPlane({self.at!r}): offset='center' — только у дрейфа, а это "
+                                         f"{e.kind}; у магнита — side='entry'|'exit' и offset в метрах")
+                    s = s_in + float(e.L) / 2.0
+                else:
+                    s = s_in + (float(e.L) if self.side == "exit" else 0.0) + float(self.offset)
                 if self.offset == 0.0:                     # по адресу: сторона у элементов нулевой длины — его
                     A_b = b.addresses()                    # (дрейф собранной решётки — если адрес на том же месте:
                     if self.at in A_b:                     # устройства перенумеровывают дрейфы вне ячеек)
@@ -1242,7 +1247,7 @@ class Facility:
             if v is not None and not isinstance(v, cls):
                 hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet([UndulatorGroup(тип, места)])",
                         "cavities": "CavitySet([CavityGroup(тип, места)])", "screens": "ScreenSet.load(csv)",
-                        "errors": "Errors(допуски, seed)", "start": "StartPlane('S05', 'center')",
+                        "errors": "Errors(допуски, seed)", "start": "StartPlane('SP05.DR_01.1', offset='center')",
                         "drives": "Drives({вид: {slew, lag_tau, …}}) или Drives.default()"}[what]
                 raise TypeError(f"Facility: {what} — {cls.__name__} ({hint}), а не {type(v).__name__}")
         if lattice is None:

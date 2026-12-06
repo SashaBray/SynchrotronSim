@@ -15819,7 +15819,7 @@ class TestUndulatorPlacement(unittest.TestCase):
                 fh.write("name;type;straight;offset_m;gap_mm;on\n# комментарий\nU1;CPMU18;S02;1,25;7,5;1\n"
                          "U2;CPMU18;S04;center;;0\n")
             rows = lt.read_placements(p)
-        self.assertEqual(rows[0], dict(name="U1", type="CPMU18", straight="S02", offset=1.25, gap=7.5, on=True))
+        self.assertEqual(rows[0], dict(name="U1", type="CPMU18", at="S02", offset=1.25, gap=7.5, on=True))
         self.assertEqual(rows[1]["offset"], "center"); self.assertIsNone(rows[1]["gap"]); self.assertFalse(rows[1]["on"])
         with tempfile.TemporaryDirectory() as d:                   # запись ↔ чтение
             p = lt.write_placements(os.path.join(d, "x", "m.csv"), rows, header=["СИЛА-26, проба"])
@@ -16590,8 +16590,8 @@ class TestFacilityBuild(_FacReset):
         g = f1.replace(undulators=_fac_und_set(("S01", "S03")))
         self.assertNotEqual(g.machine().fingerprint, f1.machine().fingerprint)
         self.assertEqual(lat._signature(), sig)
-        self.assertEqual([u["straight"] for u in g.build().undulators], ["S01", "S03"])
-        self.assertEqual([u["straight"] for u in f1.build().undulators], ["S02", "S04", "S06"])
+        self.assertEqual([u["at"] for u in g.build().undulators], ["S01", "S03"])
+        self.assertEqual([u["at"] for u in f1.build().undulators], ["S02", "S04", "S06"])
         self.assertEqual(len(f1.replace(undulators=U.edit("U2", on=False)).build().undulators), 2)
         with self.assertRaises(TypeError):
             f1.replace(undulator=U)
@@ -17600,7 +17600,7 @@ class TestStaStartPlane(_StaReset):
         ks = b.find("SP04")
         self.assertEqual(ks, c["members"])
         A = b.addresses()
-        self.assertEqual([A[k] for k in ks][:3], ["SP04.DS", "SP04.BPM.1", "SP04.QF"])   # 2-й DS ушёл под U2
+        self.assertEqual([A[k] for k in ks][:3], ["SP04.DS.1", "SP04.BPM.1", "SP04.QF"])   # адрес не съехал: кусок 2-го DS — его вхождение
         self.assertEqual(A[0], "SP04.QF")                                     # плоскость — у входа SP04.QF
         self.assertEqual(b.find("SP04.BPM.2"), [A.index("SP04.BPM.2")])
         self.assertEqual(b.find("B[9]"), [A.index("SP05.B.1")])              # k-й — по чистой решётке
@@ -19259,6 +19259,105 @@ class TestCavityRfMode(unittest.TestCase):
             lt.Facility(_mdl_lat()).rf_settings(lt.Model(nsl=4))
 
 
+# ─── Дрейфы — ориентиры: хранятся в .ssmachine, к ним привязываются устройства и плоскость старта ───
+
+class TestDriftLandmarks(unittest.TestCase):
+    """Дрейфы в документе машины (Machine.drifts): решётка после save/load та же (имена, длины, ячейки); места
+    устройств — адрес дрейфа + сдвиг центра от его входа (устройство заходит в соседние дрейфы участка); незадетые
+    дрейфы — те же объекты по тем же адресам, куски помнят родителя; номера S.. — устаревшие, дают ту же решётку."""
+
+    sig = staticmethod(lambda lat: [(e.name, e.kind, e.L) for e in lat.elements])
+
+    def setUp(self):
+        lt.undulator_model(reset=True)
+        self.addCleanup(lambda: lt.undulator_model(reset=True))
+        self.lat = _mdl_lat()
+
+    def test_ssmachine_keeps_drifts(self):
+        lat = self.lat
+        with tempfile.TemporaryDirectory() as d:
+            back = lt.Lattice.load(lat.save(os.path.join(d, "r.ssmachine")))
+        self.assertEqual(self.sig(back), self.sig(lat))
+        self.assertEqual(back.addresses(), lat.addresses())
+        cut = lambda L: [(c["name"], c["i_first"], c["i_last"], c["members"]) for c in L.cells()]
+        self.assertEqual(cut(back), cut(lat))
+        self.assertEqual(back.report, {})
+        m = lat.machine()
+        self.assertEqual(len(m.drifts), sum(e.kind == "drift" for e in lat.elements))
+        d0 = m.drifts[0]
+        self.assertEqual((d0.name, d0.address, d0.cell, d0.prev, d0.next, d0.gap), ("DS", "SP01.DS.1", "SP01", "",
+                                                                                   "SP01.BPM.1", 0))
+        self.assertAlmostEqual(m.drifts[1].center[0], 1.5 + 0.3 + 0.4 / 2, places=12)   # центр D1 за QF (ось X)
+        legacy = lt.Lattice.from_machine(dataclasses.replace(m, drifts=(), fingerprint=""))
+        self.assertLess(len(legacy.elements), len(lat.elements))      # без дрейфов — склейка по зазорам, как прежде
+        self.assertEqual(lat.straights()[0]["drifts"], ["SP01.DS.2", "SP02.DS.1"])
+
+    def test_device_on_drift_landmark(self):
+        lat = self.lat
+        und = _und_set([_MDL_CPMU], [dict(name="U1", type="CPMU18", at="SP02.DS.1", offset=0.0, gap=6.0)])
+        old = _und_set([_MDL_CPMU], [dict(name="U1", type="CPMU18", straight="S01", offset="center", gap=6.0)])
+        b, b0 = lt.Facility(lat, undulators=und).build(), lt.Facility(lat, undulators=old).build()
+        self.assertEqual(self.sig(b), self.sig(b0))                   # стык половин ≡ середина промежутка S01
+        self.assertEqual(b.undulators[0]["at"], "SP02.DS.1")
+        A = b.addresses()
+        da = next(i for i, e in enumerate(b.elements) if e.name == "U1_DA")
+        db = next(i for i, e in enumerate(b.elements) if e.name == "U1_DB")
+        self.assertEqual((A[da], A[db]), ("SP01.U1_DA", "SP02.U1_DB"))
+        self.assertEqual((b.elements[da].parent, b.elements[db].parent), ("SP01.DS.2", "SP02.DS.1"))
+        self.assertTrue(all(not A[i].startswith("SP") for i, e in enumerate(b.elements) if e.group == "U1"))  # вне ячеек
+        idx = {a: i for i, a in enumerate(A)}
+        for a, e in zip(lat.addresses(), lat.elements):              # незадетые дрейфы — сами собой
+            if e.kind == "drift" and a not in ("SP01.DS.2", "SP02.DS.1"):
+                self.assertIs(b.elements[idx[a]], e, a)
+        with tempfile.TemporaryDirectory() as d:                      # паспорт туда-обратно
+            f = lt.Facility(lat, undulators=und)
+            f.save(os.path.join(d, "fac"))
+            g = lt.Facility.load(os.path.join(d, "fac")).build()     # (имена полюсов из .lte — заглавными)
+            self.assertEqual([(e.kind, e.L) for e in g.elements], [(e.kind, e.L) for e in b.elements])
+            self.assertEqual([a for a in g.addresses() if "U1_D" in a], ["SP01.U1_DA", "SP02.U1_DB"])
+
+    def test_cavity_places_and_errors(self):
+        lat = self.lat
+        thin = dataclasses.replace(_MDL_RF, name="RF0", L=0.0)
+        b = lt.Facility(lat, cavities=lt.CavitySet([lt.CavityGroup(thin, [dict(name="C0", at="SP03.D2.1",
+                                                                                   offset=0.0)])])).build()
+        A = b.addresses()
+        self.assertIn("SP03.D2.1", A)                                 # тонкий на входе дрейфа — дрейф цел
+        self.assertEqual(b.elements[A.index("SP03.D2.1") - 1].kind, "cavity")
+        span = lt.CavitySet([lt.CavityGroup(_MDL_RF, [dict(name="RFA", at="SP04.DS.1", offset=-0.1)])])
+        b2 = lt.Facility(lat, cavities=span).build()                  # заходит в предыдущий дрейф SP03.DS.2
+        k = next(i for i, e in enumerate(b2.elements) if e.kind == "cavity")
+        self.assertEqual([b2.elements[i].name for i in (k - 1, k + 1)], ["RFA_DA", "RFA_DB"])
+        self.assertAlmostEqual(b2.elements[k - 1].L, 1.5 - 0.1 - 0.25, places=12)
+        self.assertAlmostEqual(b2.elements[k + 1].L, 1.5 + 0.1 - 0.25, places=12)
+        for row, msg in ((dict(name="X", at="SP02.QF"), "не дрейф"),
+                         (dict(name="X", at="SP02.D1.1", offset=0.0), "не помещается"),
+                         (dict(name="X", at="NOPE.D7"), "нет дрейфа")):
+            with self.assertRaises(ValueError) as cm:
+                lt.Facility(lat, cavities=lt.CavitySet([lt.CavityGroup(_MDL_RF, [row])])).build()
+            self.assertIn(msg, str(cm.exception))
+
+    def test_start_plane_on_drift(self):
+        lat = self.lat
+        s_in = sum(e.L for e in lat.elements[:lat.find("SP02.DS.1")[0]])
+        self.assertAlmostEqual(lt.StartPlane("SP02.DS.1", offset="center").locate(lat)[2], s_in + 0.75, places=12)
+        self.assertAlmostEqual(lt.StartPlane("S01", "center").locate(lat)[2],
+                               lt.StartPlane("SP02.DS.1").locate(lat)[2], places=12)
+        with self.assertRaises(ValueError):
+            lt.StartPlane("SP02.QF", offset="center").locate(lat)
+
+    def test_manifest_at_column(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = lt.write_placements(os.path.join(d, "u.csv"), [dict(name="U1", at="SP02.DS.1", offset=0.0, gap=6.0)])
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn("name;at;offset_m;gap_mm;on", fh.read())
+            self.assertEqual(lt.read_placements(p)[0]["at"], "SP02.DS.1")
+            q = os.path.join(d, "old.csv")
+            with open(q, "w", encoding="utf-8") as fh:
+                fh.write("name;straight;offset_m;gap_mm;on\nU1;S01;center;6,0;1\n")
+            self.assertEqual(lt.read_placements(q)[0]["at"], "S01")   # устаревшая колонка — читается
+
+
 # ─── Ондулятор: выходная опорная орбита коллинеарна входной (предупреждение при чтении решётки) ───
 
 class TestUndulatorCollinear(unittest.TestCase):
@@ -19697,7 +19796,7 @@ class TestDeviceGroups(_FacReset):
         with tempfile.TemporaryDirectory() as d:
             p = g1.save(os.path.join(d, "pl.csv"))
             with open(p, encoding="utf-8") as fh:
-                self.assertIn("name;straight;offset_m;gap_mm;on", fh.read())   # без колонки type
+                self.assertIn("name;at;offset_m;gap_mm;on", fh.read())   # без колонки type
             self.assertEqual(lt.UndulatorGroup(_FAC_CPMU, p).placements, g1.placements)
             tpath = U30.to_lte(os.path.join(d, "u30.lte"), energy_mev=3000.0)
             self.assertEqual(lt.UndulatorGroup(tpath, [dict(name="U9", straight="S03")]).type.name, "U30")
