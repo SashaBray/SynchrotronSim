@@ -1162,10 +1162,13 @@ class CavityType:
                  (как from_lte для RFCA; у e± β0 = 1);
       order    — гармоника основной ВЧ: h = order·h_осн (h_осн — общий ВЧ решётки).
     volt_mv — напряжение по умолчанию, МВ (манифест может задать своё).
-    kind — как резонатор действует на частицу: "sine" (по умолчанию) — настоящий: ΔE = |q|·V·sin(φ + 2πh·t/C_RF),
-      синхротронные колебания; "ideal" — идеальный: после него у частицы δ = delta, какой бы она ни прилетела (потери
-      возмещены, синхротронных колебаний нет); у идеального нет напряжения и частоты (только delta, 0 — проектная
-      энергия). Ядро пока ведёт один режим ВЧ на кольцо: настоящие и идеальные вместе — ValueError (cavity_mode)."""
+    kind — как резонатор действует на частицу (один и тот же тип годится для обоих: опыт переигрывается сменой одного
+      kind, остальные аргументы остаются):
+      "sine" (по умолчанию) — настоящий: ΔE = |q|·V·sin(φ + 2πh·t/C_RF), синхротронные колебания; delta не действует;
+      "ideal" — идеальный: после него у частицы δ = delta (Δp/p0; 0 — проектный импульс), какой бы она ни прилетела
+        (потери возмещены, синхротронных колебаний нет); частота, напряжение (и V, φ из манифеста) хранятся, но не
+        действуют.
+    Ядро пока ведёт один режим ВЧ на кольцо: настоящие и идеальные вместе — ValueError (cavity_mode)."""
     name: str
     L: float = 0.0
     harmonic: Optional[float] = None
@@ -1204,14 +1207,7 @@ class CavityType:
             raise ValueError(f"{self.name}: kind — {' | '.join(CAVITY_KINDS)}, а не {self.kind!r}")
         if isinstance(self.delta, bool) or not math.isfinite(float(self.delta)):
             raise ValueError(f"{self.name}: delta — конечное число, а не {self.delta!r}")
-        self.delta = float(self.delta)
-        if self.kind == "ideal":
-            extra = [k for k in ("harmonic", "freq_mhz", "order", "volt_mv") if getattr(self, k) is not None]
-            if extra:
-                raise ValueError(f"{self.name}: идеальный резонатор (kind='ideal') — без напряжения и частоты (после "
-                                 f"него δ = delta); лишние: {', '.join(extra)}")
-        elif self.delta != 0.0:
-            raise ValueError(f"{self.name}: delta — только у идеального резонатора (kind='ideal')")
+        self.delta = float(self.delta)       # у настоящего хранится, не действует (как V и частота у идеального)
 
     @property
     def length(self) -> float:
@@ -1247,7 +1243,9 @@ class CavityType:
             if v is not None:
                 kv.append(f"{k}={v!r}" if k == "order" else f"{k}={r(v)}")
         if self.kind != "sine":
-            kv += [f"kind={self.kind}", f"delta={r(self.delta)}"]
+            kv.append(f"kind={self.kind}")
+        if self.kind != "sine" or self.delta != 0.0:
+            kv.append(f"delta={r(self.delta)}")
         freq = None
         if self.freq_mhz is not None:
             freq = self.freq_mhz * 1e6
@@ -1257,7 +1255,7 @@ class CavityType:
         body = [f"{nm}: RFCA, L={r(self.L)}, VOLT={r((self.volt_mv or 0.0) * 1e6)}"]
         if freq is not None:
             body[0] += f", FREQ={r(freq)}"
-        what = (f"идеальный: δ после него = {self.delta:g}" if self.kind == "ideal" else
+        what = (f"идеальный: δ после него = {self.delta:g} (частота и напряжение не действуют)" if self.kind == "ideal" else
                 f"кратность h = {self.harmonic:g}" if self.harmonic is not None else
                 f"частота {self.freq_mhz:g} МГц (кратность — при вставке)" if self.freq_mhz is not None else
                 f"гармоника {self.order} основной ВЧ" if self.order is not None else "кратность общего ВЧ кольца")
@@ -1341,15 +1339,12 @@ CAVITY_KINDS = ("sine", "ideal")
 def cavity_mode(rows, types) -> Tuple[Optional[str], float]:
     """Режим ВЧ по включённым резонаторам (записи манифеста rows, типы {имя: CavityType}): (None | "sine" | "ideal",
     delta идеальных). Ядро пока ведёт один режим ВЧ на кольцо: настоящие и идеальные вместе, идеальные с разными
-    delta — ValueError; идеальный с напряжением или фазой в манифесте — ValueError."""
+    delta — ValueError. Напряжение и фаза манифеста у идеального хранятся и не действуют (как у типа)."""
     by = {}
     for p in rows:
         if not p.get("on", True):
             continue
         t = types[p["type"]]
-        if t.kind == "ideal" and (p.get("volt") is not None or p.get("phase") is not None):
-            raise ValueError(f"{p['name']}: идеальный резонатор {t.name} — без напряжения и фазы в манифесте (после "
-                             f"него δ = delta типа)")
         by.setdefault(t.kind, []).append((p["name"], t))
     if not by:
         return None, 0.0
@@ -2752,15 +2747,19 @@ class Lattice:
         dup = sorted(old_cav & set(cnames))
         if dup:
             raise ValueError(f"резонаторы {', '.join(dup)} в решётке уже есть")
-        cavity_mode(crows, c_types)                        # один режим ВЧ на кольцо; идеальный — без V и φ
+        cavity_mode(crows, c_types)                        # один режим ВЧ на кольцо
+        for p in crows:                                    # идеальный: V и φ манифеста хранятся у набора, не действуют
+            if c_types[p["type"]].kind == "ideal":
+                p["volt"], p["phase"] = None, None
         # ---- ВЧ: кратности резонаторов (частота → кратность по длине ИСХОДНОЙ решётки; вставка её не меняет)
         C, E, part = self.length, self.energy_mev, self._particle
         h_old = float(self.rf[1]) if self.rf and self.rf[1] else None
         shared_old = [e for e in self.elements if e.kind == "cavity" and not e.cav_own and e.crab_deg is None]
         h_of = {}
+        harm_of_main = lambda t: t.order is not None and t.kind != "ideal"   # гармоника основной ВЧ (у идеального h=1)
         for p in crows:
             t = c_types[p["type"]]
-            if t.order is None:
+            if not harm_of_main(t):
                 h_of[p["name"]] = t.harmonic_in(C, E, part)
         hs = {h_of[p["name"]] for p in crows if p.get("phase") is None and h_of.get(p["name"]) is not None}
         if len(hs) > 1:
@@ -2774,12 +2773,12 @@ class Lattice:
                              f"h = {h_main:g}")
         for p in crows:
             t = c_types[p["type"]]
-            if t.order is not None:
+            if harm_of_main(t):
                 h_of[p["name"]] = t.harmonic_in(C, E, part, h_main=h_main)
             if p.get("phase") is None and h_of[p["name"]] is None and h_main is None:
                 raise ValueError(f"{p['name']}: доля общего ВЧ, а кратности нет ни у типа {t.name}, ни у решётки "
                                  f"(Lattice.rf)")
-            if p.get("phase") is None and t.order is not None and h_of[p["name"]] != h_main:
+            if p.get("phase") is None and harm_of_main(t) and h_of[p["name"]] != h_main:
                 raise ValueError(f"{p['name']}: тип {t.name} — гармоника {t.order} основной ВЧ; долей общего ВЧ "
                                  f"быть не может — задайте phase_deg (свои параметры)")
             v = p.get("volt") if p.get("volt") is not None else t.volt_mv

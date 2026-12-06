@@ -19159,16 +19159,45 @@ class TestCavityRfMode(unittest.TestCase):
         comp = lt.CavityType("COMP", kind="ideal", delta=-1e-3)
         self.assertEqual((comp.kind, comp.delta, comp.volt_mv, comp.harmonic), ("ideal", -1e-3, None, None))
         self.assertEqual(lt.CavityType("RF", harmonic=112, volt_mv=4.0).kind, "sine")
-        for bad in (dict(kind="cosine"), dict(delta=1e-3), dict(kind="ideal", volt_mv=1.0),
-                    dict(kind="ideal", harmonic=112), dict(kind="ideal", delta=math.nan)):
-            with self.assertRaises(ValueError, msg=str(bad)):
+        for bad in (dict(kind="cosine"), dict(kind="ideal", delta=math.nan), dict(delta="x")):
+            with self.assertRaises((ValueError, TypeError), msg=str(bad)):
                 lt.CavityType("X", **bad)
+        # один тип на оба режима: все аргументы принимаются при любом kind (не действующие — хранятся)
+        both_i = lt.CavityType("RFX", 0.5, harmonic=112, volt_mv=4.0, kind="ideal", delta=2e-4)
+        both_s = dataclasses.replace(both_i, kind="sine")
+        self.assertEqual((both_i.harmonic, both_i.volt_mv, both_s.delta), (112.0, 4.0, 2e-4))
+        self.assertEqual(both_i.harmonic_in(100.0, 3000.0), 1.0)           # у идеального частота не нужна
+        self.assertEqual(both_s.harmonic_in(100.0, 3000.0), 112.0)
         with tempfile.TemporaryDirectory() as d:
-            for t in (comp, _MDL_RF):
-                back = lt.CavityType.from_lte(t.to_lte(os.path.join(d, t.name + ".lte")))
+            for t in (comp, _MDL_RF, both_i, both_s):
+                back = lt.CavityType.from_lte(t.to_lte(os.path.join(d, t.name + t.kind + ".lte")))
                 self.assertEqual(back, t)
-            with open(os.path.join(d, "RF500.lte"), encoding="utf-8") as fh:
-                self.assertNotIn("kind=", fh.read())                 # файл настоящего — как прежде
+            with open(os.path.join(d, "RF500sine.lte"), encoding="utf-8") as fh:
+                txt = fh.read()
+            self.assertNotIn("kind=", txt)                               # файл настоящего — как прежде
+            self.assertNotIn("delta=", txt)
+
+    def test_kind_switch_one_variable(self):
+        """Опыт переигрывается сменой одного kind: идеальный с частотой, V и V/φ в манифесте ≡ голому идеальному
+        (бит в бит), настоящий с delta ≡ настоящему без delta."""
+        x0 = np.array([[1e-4, 0.0, -5e-5, 0.0, 0.0, 2e-3]], float)
+
+        def run(cav_type, row):
+            f = _mdl_fac(errors=False, und=False).replace(cavities=lt.CavitySet([lt.CavityGroup(cav_type, [row])]))
+            r = self.ring(f)
+            return f.rf_mode, r.rf, np.asarray(r.track_tbt(x0, 40, 0.05))
+
+        full = dict(name="RFA", at="start", volt_mv=3.0, phase_deg=170.0)
+        m1, rf1, t1 = run(dataclasses.replace(_MDL_RF, kind="ideal", delta=1e-3), full)
+        m2, rf2, t2 = run(lt.CavityType("RF500", 0.5, kind="ideal", delta=1e-3), dict(name="RFA", at="start"))
+        self.assertEqual((m1, rf1), (m2, rf2))
+        self.assertEqual(m1, {"kind": "ideal", "delta": 1e-3})
+        np.testing.assert_array_equal(t1, t2)
+        self.assertAlmostEqual(t1[0, -1, 5], 1e-3, delta=1e-6)             # после идеального δ = delta
+        m3, rf3, t3 = run(dataclasses.replace(_MDL_RF, delta=1e-3), dict(name="RFA", at="start"))
+        m4, rf4, t4 = run(_MDL_RF, dict(name="RFA", at="start"))
+        self.assertEqual((m3, rf3), (m4, rf4))
+        np.testing.assert_array_equal(t3, t4)
 
     def test_cavityset_tools(self):
         rf3 = lt.CavityType("RF1500", 0.0, order=3, volt_mv=1.0)
@@ -19190,8 +19219,8 @@ class TestCavityRfMode(unittest.TestCase):
         with self.assertRaises(ValueError):                           # настоящие и идеальные вместе — ядро не умеет
             c.add(lt.CavityGroup(lt.CavityType("COMP", kind="ideal"), [dict(name="C1", at="S02")]))
         ideal = _cav_set([lt.CavityType("COMP", kind="ideal")], [dict(name="C1", type="COMP", at="start")])
-        with self.assertRaises(ValueError):                           # у идеального нет напряжения
-            ideal.edit("C1", volt_mv=1.0)
+        kept = ideal.edit("C1", volt_mv=1.0)                          # V у идеального хранится, не действует
+        self.assertEqual((kept.mode["kind"], kept.placements[0]["volt"]), ("ideal", 1.0))
 
     def test_two_cavities_and_own_only(self):
         f = _mdl_fac(errors=False, und=False)

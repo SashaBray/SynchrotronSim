@@ -343,7 +343,7 @@ class UndulatorSet(_DeviceSet):
 
 class CavityGroup(_DeviceGroup):
     """Резонаторы ОДНОГО типа: тип (CavityType: длина, частота, напряжение, kind — настоящий "sine" или идеальный
-    "ideal" с delta; или путь к его .lte) + места — манифест CSV (read_cavity_placements: name;at;offset_m;volt_mv;
+    "ideal" с delta, не действующие при этом kind аргументы хранятся; или путь к его .lte) + места — манифест CSV (read_cavity_placements: name;at;offset_m;volt_mv;
     phase_deg;on, колонка type не нужна) или список записей {name, at (start | id промежутка | адрес дрейфа), offset
     (None — по умолчанию места | "center" | м), volt (МВ; None — у типа), phase (° — свои параметры; None — доля
     общего ВЧ), on}. Инструменты (новая группа): add, remove, edit(имя, volt_mv=…); save(манифест)."""
