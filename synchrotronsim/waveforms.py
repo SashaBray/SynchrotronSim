@@ -149,8 +149,61 @@ class Wave:
         return e * s
 
     def values(self, t):
-        """Значения на массиве времён (для графиков и анализа)."""
-        return np.array([self(float(x)) for x in np.ravel(t)], float).reshape(np.shape(t))
+        """Значения на массиве времён — векторно (доска: значения по оборотам серии; графики, анализ); арифметика
+        та же, что у w(t)."""
+        t = np.asarray(t, float)
+        x = t.reshape(-1)
+        s = np.zeros_like(x)
+        for A, f, fd, ph, tr in self.tones:
+            tau = x - tr
+            s = s + A * np.sin(2.0 * math.pi * (f * tau + 0.5 * fd * tau * tau) + ph)
+        if self.table is not None:
+            s = s + self._table_values(x)
+        if self.env is not None:
+            e = self._envelope_values(x)
+            s = np.where(e == 0.0, 0.0, e * s)                  # вне окна — ровно 0, как w(t)
+        return s.reshape(t.shape)
+
+    def _envelope_values(self, x):
+        kind, t_on, rise, flat, fall = self.env
+        u = x - t_on
+        e = np.zeros_like(x)
+        up = (u >= 0.0) & (u < rise)
+        top = (u >= 0.0) & ~(u < rise) & (u <= rise + flat)
+        down = (u >= 0.0) & ~(u < rise) & ~(u <= rise + flat) & (u < rise + flat + fall)
+        e[up] = u[up] / rise
+        e[down] = 1.0 - (u[down] - rise - flat) / fall
+        if kind == 2:
+            ramp = up | down
+            e[ramp] = np.sin(0.5 * math.pi * e[ramp]) ** 2
+        e[top] = 1.0
+        return e
+
+    def _table_values(self, x):
+        t0, dt, v, per = self.table
+        v = np.asarray(v, float)
+        n = len(v)
+        u = (x - t0) / dt
+        if per:
+            u = np.fmod(u, float(n))
+            u = np.where(u < 0.0, u + float(n), u)
+            fi = np.floor(u)
+            i = np.minimum(fi.astype(np.int64), n - 1)
+            j = (i + 1) % n
+            return v[i] + (v[j] - v[i]) * (u - fi)
+        out = np.zeros_like(x)
+        ok = (u >= 0.0) & (u <= float(n - 1))
+        uo = u[ok]
+        fi = np.floor(uo)
+        i = fi.astype(np.int64)
+        last = i >= n - 1
+        res = np.empty_like(uo)
+        res[last] = v[n - 1]
+        m = ~last
+        im = i[m]
+        res[m] = v[im] + (v[im + 1] - v[im]) * (uo[m] - fi[m])
+        out[ok] = res
+        return out
 
     # -- сборка
     def __add__(self, other):

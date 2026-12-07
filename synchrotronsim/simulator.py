@@ -4,12 +4,14 @@
     sim = lt.Simulator(facility, model, backend="local")     # установка + модель → кольцо ядра (строится один раз)
     beam, board = sim.run(board, lt.Beam.equilibrium(facility, model, n=100), turns=1000)   # первая серия
     beam, board = sim.run(board, beam, turns=1000)           # следующая: beam — lt.BeamState прошлой серии
-    beam, board = sim.step(board, beam, 1000, actors=[program, noise], recorders=[rec])    # шаг целиком
+    beam, board = sim.step(board, beam, 1000, actors=[program, loop], recorders=[rec])    # шаг целиком
 
 ШАГ (порядок зафиксирован): актёры пишут в доску (update(board)) → симулятор строит расписание параметров по
-оборотам серии (приводы DriveBank + формы возмущений) → ядро считает серию (CppRing.track_accum: накопление
-средних по строкам, TbT, потери) → доска получает результаты, фактические значения, состояние приводов, время →
-ящики пишут. step делает это одним вызовом; run — без актёров и ящиков.
+оборотам серии (уставка + возмущения доски на моментах оборотов; скорость изменений НЕ ограничивается — модель
+источника, если нужна, у актёра: SupplyModel) → ядро считает серию (CppRing.track_accum: накопление средних по
+строкам, TbT, потери) → доска получает результаты, фактические значения, время → ящики пишут. step делает это одним
+вызовом; run — без актёров и ящиков. Актёр — любой объект с update(board): контур обратной связи, программа,
+оператор; он живёт вне симулятора и пишет в доску между сериями (уставки действуют до следующей записи).
 
 ПУЧОК. Вход run: lt.Beam (описание — частицы по нему, Beam.particles(установка, модель)), массив (n, 6) состояний
 ядра или lt.BeamState. Выход — ВСЕГДА lt.BeamState: частицы (n, 6) в плоскости старта (потерянные — NaN, число
@@ -21,16 +23,17 @@
 результат повторяется бит в бит).
 
 ЯДРО И ДОСКИ. Симулятор помнит, какое значение каждого параметра сейчас в его ядре (единицы доски), и перед серией
-доводит ядро до доски: каналы по оборотам — расписанием (приращения DK/DK2/DK3 к значению на начало серии, углы
-KICK/VKICK сверх проекта, V/φ ВЧ и резонаторов), ступенькой (положения DX…DROLL и FSE = неточность установки +
-значение доски, зазоры — ручкой undulator.<und_NN>.gap) — транзитными командами до серии. Поэтому одним симулятором
-можно считать разные доски (ветвление board.copy()): ядро следует за той доской, что пришла.
+доводит ядро до доски. ВСЕ параметры меняются по оборотам (расписание ядра): приращения DK/DK2/DK3 к значению на
+начало серии, углы KICK/VKICK сверх проекта, V/φ ВЧ и резонаторов, задающие команды — положения DX…DROLL и FSE
+(неточность установки + значение доски), BSCALE (множитель поля вставки; зазор ондулятора — масштаб полюсов по закону
+типа). Постоянное на серию задающее значение ставится одной транзитной командой до серии (без расписания). Смена
+положения пересчитывает только рамки элемента (соседние промежутки — точный переход между рамками, матриц дрейфов
+нет). Одним симулятором можно считать разные доски (ветвление board.copy()): ядро следует за той доской, что пришла.
 
 backend: "local" — ядро в процессе (synchrotronsim._engine); удалённый счёт и GPU — позже."""
 from __future__ import annotations
 
 import hashlib
-import math
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
@@ -118,9 +121,8 @@ def _summary(Z) -> dict:
 
 
 def facility_fingerprint(fac) -> str:
-    """Отпечаток установки (решётка, устройства, экраны, старт, неточности, приводы, имя) — 16 знаков sha256."""
+    """Отпечаток установки (решётка, устройства, экраны, старт, неточности, имя) — 16 знаков sha256."""
     parts = [repr(fac._key()), repr(fac.errors._key()) if fac.errors is not None else "",
-             repr(fac.drives._key()) if fac.drives is not None else "",
              repr(fac.start._key()) if fac.start is not None else "", str(fac.name)]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
@@ -204,7 +206,7 @@ class Simulator:
         if self._rf0:
             board._bind_rf(self._rf0)
         prev = self._beam_in(beam, board)
-        plan, drv_new, wave_last = board._plan(turns, extra=self._applied.keys())
+        plan, dist_last = board._plan(turns, extra=self._applied.keys())
         sched, steps, newapp = self._schedule(plan)
         need = board.needs
         mon = cat.monitors
@@ -228,7 +230,7 @@ class Simulator:
             self._fac_fp = facility_fingerprint(self.facility)
         ctx = {"model": self.model.to_dict(), "backend": self.backend, "facility": self._fac_fp,
                "beam": prev.source}
-        board._commit(plan, drv_new, wave_last, turns, res, ctx)
+        board._commit(plan, dist_last, turns, res, ctx)
         return new, board
 
     # ---- пучок
@@ -278,8 +280,12 @@ class Simulator:
             if app is None:
                 app = self._design0(p)
             if p.mode in ("step", "gap", "dfield"):
-                if v0 != app:
-                    steps.append((p, v0))
+                if arr is None:                            # постоянно на серию — одной командой до серии
+                    if v0 != app:
+                        steps.append((p, v0))
+                    continue
+                sched += self._set_rows(p, arr)            # меняется внутри серии — расписание по оборотам
+                newapp[a] = float(arr[-1])
                 continue
             if arr is None and v0 == app:
                 continue
@@ -295,15 +301,33 @@ class Simulator:
             newapp[a] = float(x[-1])
         return sched, steps, newapp
 
+    def _gap_knob(self, name):
+        gid = self._cat.und_gid[name]
+        k = self._gap_knobs.get(gid)
+        if k is None:
+            k = self._gap_knobs[gid] = self.ring.knob(f"undulator.{gid}.gap")
+        return k
+
+    def _set_rows(self, p, arr):
+        """Задающий параметр (положение, fse, множитель поля, зазор), меняющийся внутри серии → строки расписания ядра
+        (те же числа, что дала бы команда с этим значением: положение и fse — неточность + доска; зазор — масштаб
+        полюсов по закону типа)."""
+        arr = np.ascontiguousarray(arr, float)
+        if p.mode == "dfield":
+            return [("BSCALE", int(j), arr) for j in p.target]
+        if p.mode == "gap":
+            k = self._gap_knob(p.target)
+            u, inv = np.unique(arr, return_inverse=True)
+            f = np.ascontiguousarray(np.array([float(k._fn(float(g))) for g in u])[inv], float)
+            return [("BSCALE", int(j), f) for j in k.poles]
+        base = float(self._base.get((p.cmd, int(p.target)), 0.0))
+        return [(p.cmd, int(p.target), base + arr)]
+
     def _apply_steps(self, steps):
         cmds = []
         for p, v in steps:
             if p.mode == "gap":
-                gid = self._cat.und_gid[p.target]
-                k = self._gap_knobs.get(gid)
-                if k is None:
-                    k = self._gap_knobs[gid] = self.ring.knob(f"undulator.{gid}.gap")
-                k.set(float(v))
+                self._gap_knob(p.target).set(float(v))
             elif p.mode == "dfield":                        # множитель поля изгибов устройства — как зазор ИД (BSCALE)
                 cmds += [("BSCALE", int(j), float(v)) for j in p.target]
             else:
@@ -352,14 +376,16 @@ class Simulator:
 class ProgramActor:
     """Программа уставок по времени (актёр: update(board)): steps — [(момент, адрес, значение)], момент — секунды
     модельного времени (by="t") или номер оборота (by="turn"). На каждом update по каждому адресу ставится уставка
-    последней записи, чей момент наступил (board.request(адрес, value, source)); до первой записи адрес не трогается.
-    Без своего состояния — годится для ветвления досок. Момент проверяется перед серией: точность — длина серии."""
+    последней записи, чей момент наступил (board.request(адрес, value)); до первой записи адрес не трогается.
+    Значение — число или сигнал (waveforms.Wave, f(t), отклик SupplyModel). Без своего состояния — годится для
+    ветвления досок. Момент проверяется перед серией: точность — длина серии."""
 
-    def __init__(self, steps: Iterable, by: str = "t", source: str = "program"):
+    def __init__(self, steps: Iterable, by: str = "t"):
         if by not in ("t", "turn"):
             raise ValueError("ProgramActor: by — 't' (секунды) или 'turn' (оборот)")
-        self.by, self.source = by, str(source)
-        self.steps = sorted(((float(m), str(a), float(v)) for m, a, v in steps), key=lambda x: x[0])
+        self.by = by
+        self.steps = sorted(((float(m), str(a), v if callable(v) else float(v)) for m, a, v in steps),
+                            key=lambda x: x[0])
 
     def update(self, board: Board) -> None:
         now = board.t if self.by == "t" else board.turn
@@ -368,28 +394,7 @@ class ProgramActor:
             if m <= now:
                 cur[a] = v
         for a, v in cur.items():
-            board.request(a, value=v, source=self.source)
+            board.request(a, value=v)
 
     def __repr__(self):
-        return f"ProgramActor({len(self.steps)} записей, by={self.by!r}, source={self.source!r})"
-
-
-class NoiseActor:
-    """Синусоидальное возмущение (образец объекта шума; по умолчанию — сеть 50 Гц): на каждом update пишет в доску
-    форму на следующую серию disturb_waveform(адрес, f, source), f(t) = amplitude·sin(2π·freq_hz·t + phase) по
-    модельному времени оборотов серии (время берётся с доски — ряд непрерывен от серии к серии при любой их длине)."""
-
-    def __init__(self, addr: str, amplitude: float, freq_hz: float = 50.0, phase_deg: float = 0.0,
-                 source: str = "mains50"):
-        self.addr, self.amplitude, self.freq_hz = str(addr), float(amplitude), float(freq_hz)
-        self.phase_deg, self.source = float(phase_deg), str(source)
-
-    def signal(self, t):
-        return self.amplitude * np.sin(2.0 * math.pi * self.freq_hz * np.asarray(t, float)
-                                       + math.radians(self.phase_deg))
-
-    def update(self, board: Board) -> None:
-        board.disturb_waveform(self.addr, self.signal, source=self.source)
-
-    def __repr__(self):
-        return f"NoiseActor({self.addr!r}, {self.amplitude:g}, {self.freq_hz:g} Гц, source={self.source!r})"
+        return f"ProgramActor({len(self.steps)} записей, by={self.by!r})"

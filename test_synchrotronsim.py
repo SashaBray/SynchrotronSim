@@ -17697,14 +17697,13 @@ class TestStaStartPlane(_StaReset):
 
 # ============================================================================================ паспорт
 class TestStaPassport(_StaReset):
-    def test_save_load_start_drives_beams(self):
-        dr = lt.Drives({"quad": {"slew": 0.05, "lag_tau": 0.1}, "SP05.QF": {"slew": 0.01, "lo": 0.0}})
+    def test_save_load_start_beams(self):
         bm = lt.Beam("twiss", n=10, emit_x=1e-9, emit_y=1e-10, sigma_delta=1e-3, sigma_z=3e-3,
                      twiss=dict(betax=5.0, betay=3.0), center="zero", seed=4)
         with tempfile.TemporaryDirectory() as d:
             lat = lt.Lattice.load(_sta_base().save(os.path.join(d, "ring.ssmachine")))   # из документа — бит в бит
             f = lt.Facility(lat, cavities=_sta_cav(), screens=lt.ScreenSet([lt.Screen("SC2", "B[5]", 5.0, mode="bend")]),
-                            start=lt.StartPlane("S03", "center"), drives=dr,
+                            start=lt.StartPlane("S03", "center"),
                             errors=lt.Errors({"quad": {"dx": 1e-5}, "monitor": {"dx": 1e-5}}, seed=2))
             p = f.save(os.path.join(d, "pass"), models={"fast": lt.Model(nsl=8)}, beams={"inj": bm})
             import json
@@ -17715,13 +17714,23 @@ class TestStaPassport(_StaReset):
             self.assertAlmostEqual(toc["summary"]["start_s_m"], f.build().start_s)
             g = lt.Facility.load(os.path.join(d, "pass"))
             self.assertEqual(g.start, f.start)
-            self.assertEqual(g.drives, dr)
+            self.assertNotIn("drives", toc)
             self.assertEqual(g.machine().fingerprint, f.machine().fingerprint)
             self.assertEqual(lt.Beam.load(os.path.join(d, "pass", "beams", "inj.json")), bm)
-            # прежний паспорт (без start/drives) читается как раньше
+            # прежний паспорт (без start) читается как раньше; с приводами — без них, предупреждение
             p0 = _sta_fac().save(os.path.join(d, "old"))
             h = lt.Facility.load(p0)
-            self.assertIsNone(h.start); self.assertIsNone(h.drives)
+            self.assertIsNone(h.start)
+            with open(p0, encoding="utf-8") as fh:
+                toc0 = json.load(fh)
+            toc0["drives"] = "drives.json"
+            with open(p0, "w", encoding="utf-8") as fh:
+                json.dump(toc0, fh)
+            with self.assertWarns(UserWarning):
+                lt.Facility.load(p0)
+        with self.assertRaises(TypeError) as cm:
+            lt.Facility(f.lattice, drives=None)                                 # приводов у установки нет
+        self.assertIn("SupplyModel", str(cm.exception))
         with self.assertRaises(TypeError):
             f.save(tempfile.gettempdir(), beams={"x": {"kind": "twiss"}})
 
@@ -17822,100 +17831,71 @@ class TestStaBeam(_StaReset):
 
 
 # ============================================================================================ приводы
-class TestStaDrives(_StaReset):
-    def test_levels_and_addresses(self):
-        b = _sta_fac().build()
-        d = lt.Drives({"*": {"slew": 9.0}, "quad": {"slew": 0.05, "lag_tau": 0.1}, "Q*": {"slew": 0.07},
-                       "QD": {"slew": 0.02}, "SP05.QF": {"slew": 0.01, "lo": 0.0, "hi": 2.0, "res": 1e-4},
-                       "cavity": {"volt": {"slew": 1.0}, "phase": {"slew": 100.0}}, "U2": {"gap": {"slew": 0.5}},
-                       "sext": {"slew": 0.5, "k2": {"slew": 0.3}}})
-        t = d.resolve(b)
-        self.assertEqual(t["SP05.QF.k1"]["selector"], "SP05.QF")
-        self.assertEqual((t["SP05.QF.k1"]["lo"], t["SP05.QF.k1"]["hi"], t["SP05.QF.k1"]["res"]), (0.0, 2.0, 1e-4))
-        self.assertEqual(t["SP04.QD.k1"]["selector"], "QD")                     # тип перекрыл шаблон
-        self.assertEqual(t["SP04.QF.k1"]["selector"], "Q*")                     # шаблон перекрыл вид
-        self.assertEqual(t["SP04.QF.k1"]["lag_tau"], 0.0)                       # уровень — целиком
-        self.assertEqual(t["SP01.SX.k2"]["slew"], 0.3)                          # параметр внутри записи
-        self.assertEqual(t["rf.RFA.volt"]["slew"], 1.0); self.assertEqual(t["rf.RFA.phase"]["slew"], 100.0)
-        self.assertEqual(t["undulator.U2.gap"]["selector"], "U2")
-        self.assertEqual(t["undulator.U1.gap"]["selector"], "*")
-        self.assertNotIn("SP01.BPM.1.k1", t)
-        self.assertFalse(any(k.startswith("SP01.B.") for k in t))               # изгибы (не dq) — без привода
-        with self.assertRaises(ValueError):
-            lt.Drives({"SP05.QFF": {"slew": 1.0}}).resolve(b)
-        with self.assertRaises(ValueError):
-            lt.Drives({"quad": {"slw": 1.0}})
-        with self.assertRaises(ValueError):
-            lt.Drives({"quad": {"slew": 0.0}})
-        with self.assertRaises(ValueError):
-            lt.Drives({"quad": {"k5": {"slew": 1.0}}})
-        with self.assertRaises(ValueError):
-            lt.Drives({"quad": {"lo": 1.0, "hi": 0.0}})
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            lt.Drives({"oct": {"slew": 1.0}}).resolve(b)
-        self.assertTrue(any("не задели" in str(x.message) for x in w))
+class TestSupplyModel(unittest.TestCase):
+    """Модель источника питания для актёров (synchrotronsim.supply): точное решение в замкнутой форме — скорость,
+    запаздывание, пределы, квант; от шага и нарезки не зависит; отклик — сигнал уставки доски."""
+    T0 = 67.2 / 299792458.0
 
-    def test_default_and_json(self):
-        from control.state import DRIVE_PROFILE_DEFAULTS
-        d = lt.Drives.default()
-        self.assertEqual(d.drives["kicker"], DRIVE_PROFILE_DEFAULTS["corr"])
-        self.assertEqual(d.drives["quad"], DRIVE_PROFILE_DEFAULTS["quad"])
-        self.assertIn("ДОПУЩЕНИЯ", d.note)
-        e = lt.Drives({"quad": {"slew": math.inf, "lo": -math.inf, "hi": 5.0}, "kicker": {"hkick": {"slew": 1.0}}})
-        with tempfile.TemporaryDirectory() as dd:
-            self.assertEqual(lt.Drives.load(e.save(os.path.join(dd, "drives.json"))), e)
-            self.assertEqual(lt.Drives.load(d.save(os.path.join(dd, "d.json"))), d)
-        f = _sta_fac(drives=d)
-        self.assertEqual(f.replace(drives=None).drives, None)
-        self.assertEqual(f.machine().fingerprint, _sta_fac().machine().fingerprint)   # приводы — не геометрия
-
-    def test_bank_physics(self):
-        T0 = 67.2 / 299792458.0
-        # только скорость: линейно до уставки, ровно в неё
-        bank = lt.DriveBank(["a"], slew=[50.0])                               # 50 1/м²/с: 1,12e-5 за оборот
-        n_ramp = math.ceil(0.001 / (50.0 * T0))                               # 90 оборотов до уставки
-        v, s = bank.advance(bank.rest([1.0]), [1.001], n_ramp + 5, T0)
-        np.testing.assert_allclose(v[:n_ramp, 0] - 1.0, 50.0 * T0 * np.arange(n_ramp), rtol=0, atol=1e-14)
-        self.assertEqual(v[n_ramp, 0], 1.001)                                 # ровно в уставку, без перелёта
-        self.assertEqual(s.out[0], 1.001)
+    def test_closed_form_physics(self):
+        T0 = self.T0
+        # только скорость: линейно до команды, ровно в неё
+        ps = lt.SupplyModel(slew=50.0).start(1.0, t=0.0)                  # 50 1/м²/с: 1,12e-5 за оборот
+        f = ps.command(1.001, t=0.0)
+        n_ramp = math.ceil(0.001 / (50.0 * T0))
+        t = np.arange(n_ramp + 5) * T0
+        v = f(t)
+        np.testing.assert_allclose(v[:n_ramp] - 1.0, 50.0 * t[:n_ramp], rtol=0, atol=1e-14)
+        self.assertEqual(v[n_ramp], 1.001)                                  # ровно в команду, без перелёта
         # только запаздывание: точная экспонента
-        lag = lt.DriveBank(["a"], lag_tau=[1e-3])
-        v, s = lag.advance(lag.rest([0.0]), [1.0], 500, T0)
+        f = lt.SupplyModel(lag_tau=1e-3).start(0.0).command(1.0, t=0.0)
         k = np.arange(500)
-        np.testing.assert_allclose(v[:, 0], 1.0 - np.exp(-k * T0 / 1e-3), rtol=0, atol=1e-12)
-        # скорость + запаздывание: аналитика τ·y′ = r − y при линейном r (от dt не зависит)
-        both = lt.DriveBank(["a"], slew=[0.05], lag_tau=[0.01])
-        t = 0.02
-        for dt in (T0, 10 * T0, 1e-4):
-            n = int(round(t / dt))
-            v, s = both.advance(both.rest([0.0]), [1.0], n, dt)
-            tt = n * dt
-            self.assertAlmostEqual(s.out[0], 0.05 * (tt - 0.01 * (1 - math.exp(-tt / 0.01))), delta=1e-13)
-        # серии — бит в бит как один интервал
-        P = lt.DriveBank(["a", "b", "c"], slew=[0.05, 1.0, math.inf], lag_tau=[0.01, 2e-4, 0.0], res=[0.0, 1e-5, 0.0])
-        st = P.rest([0.0, 0.0, 0.0])
-        v_all, s_all = P.advance(st, [1.0, 2e-3, -1.0], 1000, T0)
-        v_a, s_a = P.advance(st, [1.0, 2e-3, -1.0], 400, T0)
-        v_b, s_b = P.advance(s_a, [1.0, 2e-3, -1.0], 600, T0)
-        np.testing.assert_array_equal(np.vstack([v_a, v_b]), v_all)
-        np.testing.assert_array_equal(s_b.out, s_all.out)
-        self.assertEqual(v_all[1, 2], -1.0)                                   # без привода — мгновенно
-        # пределы и квант — у уставки; уставки по шагам
-        q = lt.DriveBank(["a"], lo=[-1.0], hi=[1.0], res=[0.3])
-        np.testing.assert_allclose(q.command([0.44, 5.0, -0.1]), [0.3, 0.9, -0.0], atol=1e-15)
-        cmd = np.r_[np.zeros(3), np.ones(3)][:, None]
-        v, s = lt.DriveBank(["a"]).advance(lt.DriveBank(["a"]).rest([0.0]), cmd, 6, T0)
-        np.testing.assert_array_equal(v[:, 0], [0, 0, 0, 0, 1, 1])
+        np.testing.assert_allclose(f(k * T0), 1.0 - np.exp(-k * T0 / 1e-3), rtol=0, atol=1e-15)
+        # скорость + запаздывание: аналитика τ·y′ = r − y при линейном r; сверка с мелким шагом ОДУ
+        f = lt.SupplyModel(slew=0.05, lag_tau=0.01).start(0.0).command(1.0, t=0.0)
+        tt = 0.02
+        self.assertAlmostEqual(float(f(tt)), 0.05 * (tt - 0.01 * (1 - math.exp(-tt / 0.01))), delta=1e-15)
+        g = lt.SupplyModel(slew=0.5, lag_tau=0.01).start(0.0).command(0.002, t=0.0)   # дойдёт за 4 мс
+        h, y = 1e-6, 0.0
+        for i in range(20000):                                              # 20 мс методом средней точки (RK2)
+            r0 = min(0.5 * i * h, 0.002)
+            r_mid = min(0.5 * (i + 0.5) * h, 0.002)
+            y_mid = y + 0.5 * h * (r0 - y) / 0.01
+            y += h * (r_mid - y_mid) / 0.01
+        self.assertAlmostEqual(float(g(0.02)), y, delta=1e-10)
+        # мгновенный источник: команда — с момента команды
+        self.assertEqual(float(lt.SupplyModel().start(0.0).command(-1.0, t=0.5)(0.5)), -1.0)
+
+    def test_state_continuity_channels_limits(self):
+        T0 = self.T0
+        # смена команды посреди движения: новое начало = значение старого отклика в этот момент (бит в бит)
+        ps = lt.SupplyModel(slew=[0.05, 1.0, math.inf], lag_tau=[0.01, 2e-4, 0.0], res=[0.0, 1e-5, 0.0])
+        ps.start([0.0, 0.0, 0.0], t=0.0)
+        f1 = ps.command([1.0, 2e-3, -1.0], t=0.0)
+        self.assertEqual(len(f1), 3)
+        t1 = 400 * T0
+        f2 = ps.command([0.5, 1e-3, 1.0], t=t1)
+        for a, b in zip(f1, f2):
+            self.assertEqual(float(a(t1)), b.y0)
+            self.assertEqual(float(a.state(t1)[0]), b.r0)
+        r, y = ps.state(t1)                                                 # состояние — по НОВОЙ команде
+        np.testing.assert_array_equal(y, [float(b(t1)) for b in f2])
+        self.assertEqual(y[2], 1.0)                                         # мгновенный канал — сразу новое
+        # пределы и квант — у команды
+        q = lt.SupplyModel(lo=-1.0, hi=1.0, res=0.3)
+        np.testing.assert_allclose(q.quantize([0.44, 5.0, -0.1]), [0.3, 0.9, -0.0], atol=1e-15)
+        self.assertAlmostEqual(float(q.start(0.0).command(0.44, t=0.0)(1.0)), 0.3, delta=1e-15)
         with self.assertRaises(ValueError):
-            P.advance(st, [1.0, 2.0], 5, T0)
-        # из таблицы resolve
-        tab = lt.Drives({"quad": {"slew": 0.05}}).resolve(_sta_fac().build())
-        B = lt.DriveBank.of(tab, ["SP01.QF.k1", "SP01.SX.k2"])
-        self.assertEqual(list(B.slew), [0.05, math.inf])
+            lt.SupplyModel().command(1.0, t=0.0)                            # сначала start
+        with self.assertRaises(ValueError):
+            ps.command([0.0, 0.0, 0.0], t=0.0)                              # раньше прошлой команды
+        with self.assertRaises(ValueError):
+            lt.SupplyModel(slew=0.0).start(0.0)
+        with self.assertRaises(ValueError):
+            lt.SupplyModel(lo=1.0, hi=0.0).start(0.0)
 
     def test_limits_apply_rate_depends_on_dt(self):
-        """Почему не Limits.apply по оборотам: при dt ≪ τ его скорость ≈ slew·dt/τ (зависит от шага)."""
+        """Почему не control/state.Limits.apply по оборотам: при dt ≪ τ его скорость ≈ slew·dt/τ (зависит от шага);
+        здесь — точное решение."""
         from control.state import Limits, Schema
         L = Limits(Schema(["q"]))
         L.set("q", slew=0.05, lag_tau=0.1)
@@ -17924,10 +17904,9 @@ class TestStaDrives(_StaReset):
         for _ in range(n):
             x = L.apply(x, np.ones(1), T0)
         self.assertLess(float(x[0]), 1e-3 * 0.05 * n * T0)                    # в 1000+ раз медленнее
-        B = lt.DriveBank(["q"], slew=[0.05], lag_tau=[0.1])
-        v, s = B.advance(B.rest([0.0]), [1.0], n, T0)
+        f = lt.SupplyModel(slew=0.05, lag_tau=0.1).start(0.0).command(1.0, t=0.0)
         tt = n * T0
-        self.assertAlmostEqual(s.out[0], 0.05 * (tt - 0.1 * (1 - math.exp(-tt / 0.1))), delta=1e-15)
+        self.assertAlmostEqual(float(f(tt)), 0.05 * (tt - 0.1 * (1 - math.exp(-tt / 0.1))), delta=1e-15)
 
 
 # ============================================================================================ датчики
@@ -18171,7 +18150,9 @@ class TestStbAccumBitwise(_StbBase):
         self.addCleanup(s.close); self.addCleanup(e.close)
         q = _stb_idx(e, "quad")
         S = _stb_beam(12, sx=1e-4, sy=3e-5)
-        sch = [("DK", q[2], np.linspace(0, 1e-3, 4)), ("KICK", q[0], [0.0, 3e-6]), ("RF_PHASE", None, [165.0, 164.0])]
+        d = _stb_idx(e, "dipole")
+        sch = [("DK", q[2], np.linspace(0, 1e-3, 4)), ("KICK", q[0], [0.0, 3e-6]), ("RF_PHASE", None, [165.0, 164.0]),
+               ("DPITCH", q[3], [0.0, 2e-6, -1e-6]), ("DX", q[4], [1e-6]), ("BSCALE", d[0], [1.0, 1.0 + 1e-4])]
         out = [r.track_accum(S, 4, rows="monitors", what="xy", tbt_rows=_stb_idx(e, "monitor")[:20], schedule=sch)
                for r in (s, e)]
         for k in ("final", "sums", "ref_all", "n"):
@@ -18207,8 +18188,13 @@ class TestStbSchedule(_StbBase):
         q, sx = _stb_idx(a, "quad"), _stb_idx(a, "sext")
         dk = np.linspace(0.0, 3e-2, n_t); dk2 = [0.0, 0.0, 5.0, -5.0]; th = [2e-5, 2e-5, -1e-5]
         vk = np.linspace(0, 1e-5, n_t); vv = np.linspace(4.0, 4.6, n_t); cv = [1.5, 2.5]; cp = [140.0, 145.0, 150.0]
+        dp = 1e-5 * np.sin(np.arange(n_t)); dxq = [0.0, 2e-6, 2e-6, -3e-6]
+        bd = _stb_idx(a, "dipole")
+        fs = [0.0, 1e-3, -2e-3]; bs = np.linspace(1.0, 1.0 + 5e-4, n_t)
         sch = [("DK", q[1], dk), ("DK2", sx[0], dk2), ("DK", sx[0], [1e-3]), ("KICK", q[1], th), ("VKICK", q[5], vk),
-               ("RF_VOLT", None, vv), ("CAV_VOLT", "RFA", cv), ("CAV_PHASE", "RFA", cp)]
+               ("RF_VOLT", None, vv), ("CAV_VOLT", "RFA", cv), ("CAV_PHASE", "RFA", cp),
+               ("DPITCH", q[2], dp), ("DYAW", q[2], dp[::-1]), ("DX", q[3], dxq), ("FSE", bd[0], fs),
+               ("BSCALE", bd[1], bs)]
         got = a.track_accum(S, n_t, rows="all", what="mean", ref=None, tbt_rows=[0, 40], schedule=sch)
         at = lambda v, k: float(v[min(k, len(v) - 1)])
         st = b.save_state()
@@ -18220,7 +18206,9 @@ class TestStbSchedule(_StbBase):
             b.push_perturb([(c, j, at(v, k)) for c, j, v in (("DK2", sx[0], dk2), ("DK", sx[0], [1e-3])) if at(v, k)])
             b.push_perturb([("KICK", q[1], at(th, k)), ("VKICK", q[5], at(vk, k))])
             b.set_rf(volt_mv=at(vv, k))
-            b.set_cavity("RFA", volt_mv=at(cv, k), phase_deg=at(cp, k))
+            b.set_cavity("RFA", volt_mv=at(cv, k), phase_deg=at(cp, k))   # до сдвигов: CAV пересобирает путь резонаторов
+            b.push_perturb([("DPITCH", q[2], at(dp, k)), ("DYAW", q[2], at(dp[::-1], k)), ("DX", q[3], at(dxq, k)),
+                            ("FSE", bd[0], at(fs, k)), ("BSCALE", bd[1], at(bs, k))])   # места резонаторов — номинальные
             o = b.track_accum(cur, 1, rows="all", ref=None, tbt_rows=[0, 40])
             tb.append(o["tbt"]["mean"][0]); cur = o["final"]
         self.assertTrue(_stb_bits(got["final"], cur))
@@ -18427,42 +18415,60 @@ class TestStcBoard(_StcBase):
         for bad in ("SP03.QF.k3", "SP99.QF.k1", "QF.k1", "rf.freq", "rf.RFX.volt", "undulator.U9.gap", "SP03.QF"):
             with self.assertRaises(ValueError, msg=bad):
                 b.request(bad, 1.0)
+        for kw in (dict(value=1.0, delta=0.1), dict(), dict(delta=0.1, to=1.0), dict(value=float("nan")),
+                   dict(rate=float("inf"))):
+            with self.assertRaises(ValueError, msg=kw):
+                b.request("SP03.QF.k1", **kw)
         with self.assertRaises(ValueError):
-            b.request("SP03.QF.k1", 1.0, delta=0.1)
-        with self.assertRaises(ValueError):
-            b.request("SP03.QF.k1", float("nan"))
+            b.request(["SP03.QF.k1", "SP03.QD.k1"], delta=[0.1, 0.2, 0.3])   # значений больше, чем адресов
         with self.assertRaises(ValueError):
             b.compute("orbit")
         with self.assertRaises(ValueError):
             b.compute("tbt:SP99.BPM.1")
-        b.request("rf.phase", 150.0)                                  # без проекта — один абсолютный источник
+        with self.assertRaises(ValueError):
+            b.request("rf.phase", delta=1.0)                          # проекта ВЧ ещё нет — прибавлять не к чему
+        b.request("rf.phase", 150.0)                                  # величина — можно и без проекта
         self.assertEqual(b.setpoint("rf.phase"), 150.0)
-        b.request("rf.phase", delta=1.0, source="loop")
+        b.request("rf.phase", delta=1.0)
         self.assertEqual(b.setpoint("rf.phase"), 151.0)
-        b.request("rf.phase", 149.0, source="other")
-        self.assertIsNone(b.setpoint("rf.phase"))                     # два абсолютных — нужен проект
 
-    def test_sources_sum_release_copy(self):
-        """Слоты источников: вклад относительно проекта, сумма; release; copy — независимая."""
+    def test_setpoint_rate_disturb_release_copy(self):
+        """Одна уставка: величина, приращение, производная (рампа к цели, открытая, стоп), пакет по списку; возмущения
+        по именам складываются и живут до release; copy — независимая."""
+        from synchrotronsim import waveforms as wf
         b = lt.Board(_stc_fac())
-        a = "SP02.QF.k1"
-        b.request(a, 1.21)                                            # operator: вклад 0,01
-        b.request(a, delta=0.002, source="fb")
-        b.request(a, delta=0.001, source="fb")
-        b.disturb(a, 0.0005, "vib")
+        a, c = "SP02.QF.k1", "SP02.CH.hkick"
+        b.request(a, 1.21)
+        b.request(a, delta=0.002)
+        b.request(a, delta=0.001)
         self.assertAlmostEqual(b.setpoint(a), 1.213, delta=1e-15)
-        s = b.sources(a)
-        self.assertAlmostEqual(s["request"]["operator"], 0.01, delta=1e-15)
-        self.assertAlmostEqual(s["request"]["fb"], 0.003, delta=1e-15)
-        self.assertEqual(s["disturb"], {"vib": 0.0005})
-        c = b.copy()
-        c.request(a, 1.5)
-        c.release(a, "fb")
-        self.assertAlmostEqual(c.setpoint(a), 1.5, delta=1e-15)
-        self.assertAlmostEqual(b.setpoint(a), 1.213, delta=1e-15)     # исходная не тронута
+        self.assertEqual(b.rate(a), 0.0)
+        b.request(a, rate=-0.5, to=1.25)                              # к цели — модуль скорости, знак — к цели
+        self.assertEqual(b.rate(a), 0.5)
+        b.request(a, rate=0.0)                                        # стоп: держать текущее
+        self.assertAlmostEqual(b.setpoint(a), 1.213, delta=1e-15)
+        b.request([a, c], delta=[1e-3, 2e-6])                         # пакетом по списку
+        self.assertAlmostEqual(b.setpoint(a), 1.214, delta=1e-15)
+        self.assertEqual(b.setpoint(c), 2e-6)
+        b.request([a, c], value=0.0)                                  # одно значение на все
+        self.assertEqual((b.setpoint(a), b.setpoint(c)), (0.0, 0.0))
+        tone = wf.tone(1e-6, 30.0)
+        b.disturb(a, 0.0005, "vib")
+        b.disturb(a, tone, "ripple")
+        self.assertEqual(set(b.disturbances(a)), {"vib", "ripple"})
+        self.assertIs(b.disturbances(a)["ripple"], tone)
+        with self.assertRaises(ValueError):
+            b.disturb(a, float("nan"), "bad")
+        d = b.copy()
+        d.request(a, 1.5)
+        d.release(a, "vib")
+        self.assertEqual(d.setpoint(a), 1.5)
+        self.assertEqual(set(d.disturbances(a)), {"ripple"})
+        self.assertEqual(b.setpoint(a), 0.0)                          # исходная не тронута
+        self.assertEqual(set(b.disturbances(a)), {"vib", "ripple"})
         b.release(a)
-        self.assertEqual(b.setpoint(a), 1.2)
-        self.assertEqual(b.sources(a), {"request": {}, "disturb": {}, "waveform": {}})
+        self.assertEqual(b.disturbances(a), {})
+        self.assertEqual(b.setpoint(a), 0.0)                          # release уставку не трогает
 
 
 # ============================================================================================ серии и пучок
@@ -18542,19 +18548,19 @@ class TestStcChunks(_StcBase):
         self.assertFalse(np.array_equal(out[0][0], out[2][0]))
 
 
-# ============================================================================================ приводы, источники
-class TestStcDrives(_StcBase):
-    def test_setpoint_through_drive_follows_drivebank(self):
-        """Уставка корректора через привод: фактическое поле по оборотам ≡ DriveBank (сериями ≡ подряд), ядро ≡
-        расписанию KICK бит в бит; переходный процесс орбиты: центр на датчике растёт к замкнутой орбите с углом."""
+# ============================================================================================ уставки и сигналы
+class TestStcSignals(_StcBase):
+    def test_supply_response_as_setpoint(self):
+        """Модель источника у актёра: её отклик — уставка доски; ядро ≡ расписанию KICK с теми же значениями бит в
+        бит; переходный процесс орбиты: центр на датчике растёт к замкнутой орбите с углом."""
         import ring_analysis as ra
-        drv = lt.Drives({"kicker": {"slew": 1.0, "lag_tau": 5e-6}})
-        f = _stc_fac(cav=False, drives=drv)
+        f = _stc_fac(cav=False)
         sim = self.sim(f, **_STC_OFF)
         a, th = "SP02.CH.hkick", 2e-5
         j, mon = _stc_row(f, "SP02.CH"), _stc_row(f, "SP05.BPM.1")
         b = lt.Board(f).compute("bpm", "tbt:SP05.BPM.1")
-        b.request(a, th)
+        ps = lt.SupplyModel(slew=1.0, lag_tau=5e-6).start(0.0, t=b.t)
+        b.request(a, ps.command(th, t=b.t))
         x0 = np.zeros((1, 6))
         st, vals, tb, bpm = x0, [], [], []
         n_ch, L = 5, 80
@@ -18563,82 +18569,110 @@ class TestStcDrives(_StcBase):
             vals.append(b.value(a))
             tb.append(b.tbt["x"][:, 0])
             bpm.append(b.bpm["x"][b.bpm["address"].index("SP05.BPM.1")])
-        bank = lt.DriveBank.of(drv.resolve(f.build()), [a])
-        want, state = bank.advance(bank.rest([0.0]), [th], n_ch * L, b.T0)
-        self.assertEqual(vals, [float(want[L * (k + 1) - 1, 0]) for k in range(n_ch)])
-        self.assertEqual(b.drive(a)["out"], float(state.out[0]))
+        T = np.arange(n_ch * L) * b.T0
+        w = ps.responses[0](T)
+        self.assertEqual(vals, [float(w[L * (k + 1) - 1]) for k in range(n_ch)])
         r = self.ring(f, **_STC_OFF)
-        ref = r.track_accum(x0, n_ch * L, rows=[], tbt_rows=[mon], schedule=[("KICK", j, want[:, 0])])
+        ref = r.track_accum(x0, n_ch * L, rows=[], tbt_rows=[mon], schedule=[("KICK", j, w)])
         self.assertTrue(_stc_bits(ref["final"], st.particles))
         np.testing.assert_allclose(ref["tbt"]["mean"][:, 0, 0], np.concatenate(tb), rtol=0, atol=1e-18)
         k_ = self.ring(f, **_STC_OFF)
         k_.push_perturb([("KICK", j, th)])
         co = float(k_.track_elements([ra.closed_orbit(k_)])[0][mon, 0])
         self.assertGreater(abs(co), 1e-6)
-        self.assertLess(abs(bpm[0]), 0.5 * abs(co))                    # в начале привод ещё не дошёл
+        self.assertLess(abs(bpm[0]), 0.5 * abs(co))                    # в начале источник ещё не дошёл
         self.assertLess(abs(bpm[-1] - co), 0.05 * abs(co))             # в конце — у замкнутой орбиты угла th
         self.assertTrue(abs(bpm[1]) > abs(bpm[0]))
 
-    def test_disturbance_bypasses_drive_and_sources_add(self):
-        """Возмущение — мимо медленного привода, с первого оборота; уставки и возмущения источников складываются;
-        ядро ≡ расписанию с суммой бит в бит."""
-        drv = lt.Drives({"kicker": {"slew": 1e-3, "lag_tau": 1e-2}})
-        f = _stc_fac(cav=False, drives=drv)
-        sim = self.sim(f, **_STC_OFF)
+    def test_ramp_and_disturbances_add_slicing(self):
+        """Рампа к цели (производная) + возмущения (число и тон) складываются; сериями ≡ одной серией бит в бит
+        (время сигналов — модельное); ядро ≡ расписанию суммы; рампа, дошедшая до цели, — число."""
+        from synchrotronsim import waveforms as wf
+        f = _stc_fac(cav=False)
         S = _stc_beam(8)
         a, q = "SP02.CH.hkick", "SP03.QF.k1"
-        b = lt.Board(f)
-        b.request(a, 1e-4)                                              # медленный привод: за серию почти 0
-        b.disturb(a, 1e-5, "vib1")
-        b.disturb(a, -2.5e-6, "vib2")
-        b.request(q, 1.21)
-        b.request(q, delta=0.002, source="fb")
-        b.disturb(q, 0.001, "vib")
-        st, b = sim.run(b, S, 30)
-        bank = lt.DriveBank.of(drv.resolve(f.build()), [a])
-        want = bank.advance(bank.rest([0.0]), [1e-4], 30, b.T0)[0][:, 0] + (1e-5 + -2.5e-6)
+        out = []
+        for cuts in ((30,), (7, 11, 12)):
+            sim = self.sim(f, **_STC_OFF)
+            b = lt.Board(f)
+            T0 = b.T0
+            b.request(a, rate=1e-6 / (20 * T0), to=1e-6)               # к 1 мкрад за 20 оборотов
+            b.disturb(a, 2e-7, "dc")
+            b.disturb(a, wf.tone(3e-7, 1.0 / (9.5 * T0), 30.0), "ripple")
+            b.request(q, 1.21)
+            b.disturb(q, 0.001, "vib")
+            st = S
+            for n in cuts:
+                st, b = sim.run(b, st, n)
+            out.append((st.particles, b))
+        self.assertTrue(_stc_bits(out[0][0], out[1][0]))
+        b = out[0][1]
+        T = np.arange(30) * b.T0
+        ramp = np.minimum(1e-6 / (20 * b.T0) * T, 1e-6)
+        want = ramp + 2e-7 + wf.tone(3e-7, 1.0 / (9.5 * b.T0), 30.0).values(T)
         self.assertEqual(b.value(a), float(want[-1]))
-        self.assertLess(abs(b.value(a) - 7.5e-6), 1e-8)                 # почти одно возмущение
-        kq = (1.21 + 0.002) + 0.001                                     # уставки источников, затем + возмущение
-        self.assertEqual(b.value(q), kq)
+        self.assertEqual(b.value(q), 1.21 + 0.001)
+        self.assertEqual(b.last["disturb"][a]["dc"], 2e-7)
+        self.assertEqual(b._set[a], ("num", 1e-6))                     # дошла до цели — число
+        self.assertEqual(b.rate(a), 0.0)
         r = self.ring(f, **_STC_OFF)
         ref = r.track_accum(S, 30, rows=[], schedule=[("KICK", _stc_row(f, "SP02.CH"), want),
-                                                     ("DK", _stc_row(f, "SP03.QF"), [kq - 1.2])])
-        self.assertTrue(_stc_bits(ref["final"], st.particles))
+                                                     ("DK", _stc_row(f, "SP03.QF"), [1.21 + 0.001 - 1.2])])
+        self.assertTrue(_stc_bits(ref["final"], out[0][0]))
 
-    def test_waveforms_noise_and_program_actors(self):
-        """Форма на серию (массив — короче держится последнее, длиннее — ошибка; функция по модельному времени);
-        NoiseActor ≡ расписанию синусоиды бит в бит и снимается после серии; ProgramActor — уставки по обороту."""
+    def test_set_params_change_within_series(self):
+        """Положение, fse и зазор, меняющиеся внутри серии (расписание ядра по оборотам), ≡ тем же значениям по
+        одному обороту на серию бит в бит; постоянное значение — иной ответ (изменение действует)."""
+        f = _stc_fac(und=True, cav=False)
+        S = _stc_beam(6)
+        n = 12
+        vals = {"SP03.QF.dpitch": 1e-5 * np.sin(np.arange(n) * 0.7),
+                "SP04.B.1.fse": 1e-3 * np.cos(np.arange(n) * 0.5),
+                "undulator.U1.gap": 6.0 + 0.5 * np.arange(n)}
+        for a, v in vals.items():
+            s1, s2, s3 = self.sim(f, **_STC_OFF), self.sim(f, **_STC_OFF), self.sim(f, **_STC_OFF)
+            b1, b2, b3 = lt.Board(f), lt.Board(f), lt.Board(f)
+            T0 = b1.T0
+            b1.request(a, lambda t, v=v: v[np.rint(t / T0).astype(int)])
+            st1, b1 = s1.run(b1, S, n)
+            st2 = S
+            for k in range(n):
+                b2.request(a, float(v[k]))
+                st2, b2 = s2.run(b2, st2, 1)
+            self.assertTrue(_stc_bits(st1.particles, st2.particles), a)
+            self.assertEqual(b1.value(a), float(v[-1]))
+            b3.request(a, float(v[0]))
+            st3, b3 = s3.run(b3, S, n)
+            self.assertFalse(np.array_equal(st1.particles, st3.particles), a)
+
+    def test_signal_setpoint_open_ramp_program(self):
+        """Уставка-функция f(t) и открытая рампа; ошибки формы сигнала; возмущение живёт через серии до release;
+        ProgramActor — уставки по обороту."""
         f = _stc_fac(cav=False)
         sim = self.sim(f, **_STC_OFF)
         S = _stc_beam(6)
         a = "SP02.CH.vkick"
-        j = _stc_row(f, "SP02.CH")
         b = lt.Board(f)
-        noise = lt.NoiseActor(a, 3e-6, freq_hz=1.0 / (4.5 * b.T0), phase_deg=30.0)
-        st = S
-        for k in range(2):
-            st, b = sim.step(b, st, 25, actors=[noise])
-        self.assertEqual(b._wave, {})                                   # форма снята
-        t = np.arange(50) * b.T0
-        w = 3e-6 * np.sin(2 * math.pi * noise.freq_hz * t + math.radians(30.0))
-        self.assertAlmostEqual(b.value(a), float(w[-1]), delta=0)
-        self.assertEqual(b.sources(a)["waveform"]["mains50"], float(w[-1]))
-        r = self.ring(f, **_STC_OFF)
-        ref = r.track_accum(S, 50, rows=[], schedule=[("VKICK", j, w)])
-        self.assertTrue(_stc_bits(ref["final"], st.particles))
-        st, b = sim.run(b, st, 5)                                       # без формы — снова 0
-        self.assertEqual(b.value(a), 0.0)
-        b.disturb_waveform(a, [1e-6, 2e-6])
-        st, b = sim.run(b, st, 5)
-        self.assertEqual(b.value(a), 2e-6)
-        b.disturb_waveform(a, np.ones(9) * 1e-6)
+        T0 = b.T0
+        b.request(a, lambda t: 1e-6 * np.cos(t / (7 * T0)))
+        b.disturb("SP01.CH.hkick", lambda t: 1e-7 * np.ones_like(t), "dc")
+        st, b = sim.run(b, S, 10)
+        self.assertEqual(b.value(a), float(1e-6 * np.cos(9 * T0 / (7 * T0))))
+        self.assertIsNone(b.rate(a))
+        st, b = sim.run(b, st, 5)                                       # возмущение — и в следующей серии
+        self.assertEqual(b.value("SP01.CH.hkick"), 1e-7)
+        b.release("SP01.CH.hkick")
+        b.request(a, rate=1e-7 / T0)                                    # открытая рампа от текущего значения
+        v0 = b.setpoint(a)
+        st, b = sim.run(b, st, 4)
+        self.assertAlmostEqual(b.value(a), v0 + 3e-7, delta=1e-18)
+        self.assertEqual(b.value("SP01.CH.hkick"), 0.0)
+        b.request(a, lambda t: np.zeros(3))
         with self.assertRaises(ValueError):
             sim.run(b, st, 5)
-        b.disturb_waveform(a, lambda tt: np.zeros(3))
+        b.request(a, lambda t: np.full_like(t, np.nan))
         with self.assertRaises(ValueError):
             sim.run(b, st, 5)
-        b.release(a)
         prog = lt.ProgramActor([(0, "SP01.QF.k1", 1.21), (20, "SP01.QF.k1", 1.22), (30, "SP02.QF.k1", 1.19)],
                                by="turn")
         b2 = lt.Board(f)
@@ -18743,19 +18777,20 @@ class TestStcResults(_StcBase):
 
     def test_board_memory_bounded(self):
         """Память доски не растёт за 100 серий (уставки, формы, все результаты, TbT)."""
-        f = _stc_fac(cav=False, drives=lt.Drives({"quad": {"slew": 0.5, "lag_tau": 1e-6}}))
+        from synchrotronsim import waveforms as wf
+        f = _stc_fac(cav=False)
         sim = self.sim(f, **_STC_OFF)
         b = lt.Board(f).compute("bpm", "averages", "losses", "beam", "tbt:SP01.BPM.1")
-        noise = lt.NoiseActor("SP02.CH.hkick", 1e-6, freq_hz=1e5)
+        b.disturb("SP02.CH.hkick", wf.tone(1e-6, 1e5), "noise")
         st = _stc_beam(4)
 
         def size():
             return len(pickle.dumps({k: v for k, v in vars(b).items() if k not in ("_fac", "_cat")}))
         sizes = []
         for k in range(110):
-            b.request("SP01.QF.k1", delta=1e-5, source="fb")
+            b.request("SP01.QF.k1", delta=1e-5)
             b.disturb("SP03.QD.dx", 1e-7 * k, "vib")
-            st, b = sim.step(b, st, 2, actors=[noise])
+            st, b = sim.step(b, st, 2)
             if k in (9, 109):
                 sizes.append(size())
         self.assertLessEqual(abs(sizes[1] - sizes[0]), 16, sizes)
@@ -18812,10 +18847,12 @@ raise KeyboardInterrupt
 
 
 class TestStcRecorder(_StcBase):
-    def _run_chunks(self, rec, n, f=None, turns=3):
+    def _run_chunks(self, rec, n, f=None, turns=3, dist=False):
         f = f or _stc_fac(cav=False)
         sim = self.sim(f, **_STC_OFF)
         b = lt.Board(f)
+        if dist:
+            b.disturb("SP02.QF.k1", 1e-6, "vib")
         rec.attach(b)
         st = _stc_beam(4)
         vals = []
@@ -18832,8 +18869,8 @@ class TestStcRecorder(_StcBase):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "run")
             rec = lt.Recorder(["bpm", "time", "field:SP02.QF.k1", "beam", "averages", "losses", "param:SP02.QF.k1",
-                               "source:SP02.QF.k1"], path=p, every=2, keep=3, chunk=2, flush_s=1e9)
-            b, vals = self._run_chunks(rec, 9)
+                               "disturb:SP02.QF.k1"], path=p, every=2, keep=3, chunk=2, flush_s=1e9)
+            b, vals = self._run_chunks(rec, 9, dist=True)
             R0 = lt.Recorder.read(p)                                   # прогон ещё пишется: части уже на диске
             self.assertEqual(R0.manifest["status"], "in_progress")
             self.assertEqual(R0.channel("time.turn")["value"].tolist(), [3.0, 9.0, 15.0, 21.0])
@@ -18848,8 +18885,9 @@ class TestStcRecorder(_StcBase):
             self.assertEqual(R.channels()["bpm.x"]["labels"][:2], ["SP01.BPM.1", "SP01.BPM.2"])
             self.assertEqual(R.series("field:SP02.QF.k1")[2].tolist(), [v[3] for v in vals if v[0] % 2 == 1])
             self.assertEqual(R.channel("averages.sx")["value"].shape[1], len(R.load_artifact("rows")["s"]))
-            src = [n for n in R.channels() if n.startswith("source:SP02.QF.k1:request:")]
-            self.assertEqual(src, ["source:SP02.QF.k1:request:operator"])
+            src = [n for n in R.channels() if n.startswith("disturb:SP02.QF.k1:")]
+            self.assertEqual(src, ["disturb:SP02.QF.k1:vib"])
+            self.assertEqual(R.channel("disturb:SP02.QF.k1:vib")["value"].tolist(), [1e-6] * 5)
             cfg = R.manifest["config"]
             self.assertEqual(cfg["format"], "synchrotronsim.blackbox/1")
             self.assertEqual(cfg["model"]["nsl"], 6)
@@ -19491,7 +19529,7 @@ class TestDeviceType(unittest.TestCase):
             sim = lt.Simulator(fac, model)
             self.addCleanup(sim.close)
             b = lt.Board(fac)
-            b.request(addr, val, source="t")
+            b.request(addr, val)
             st, b = sim.run(b, _MDL_X.copy(), 30)
             out[key] = np.asarray(st.particles)
         np.testing.assert_array_equal(out["und"], out["dev"])
@@ -19501,41 +19539,33 @@ class TestDeviceType(unittest.TestCase):
             lt.Board(lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(
                 name="L1", at="SP03.DS.1")])]))).param("L1.field")  # без изгибов — ручки поля нет
 
-    def test_field_drive(self):
-        """Привод ручки <экземпляр>.field (вид device; уровни вид → экземпляр, как у прочих): скорость — множителя в
-        секунду; ядро меняет множитель ступенькой в начале серии — значением привода на первом обороте серии. У вставки
-        без изгибов ручки нет — и привода тоже."""
+    def test_field_ramp(self):
+        """Производная множителя поля вставки: рампа request(<экз>.field, rate, to) меняет поле КАЖДЫЙ оборот
+        (расписание ядра BSCALE) ≡ те же значения по одному обороту на серию бит в бит; доходит до цели и стоит. У
+        вставки без изгибов ручки field нет."""
         lt.undulator_model(reset=True)
         self.addCleanup(lambda: lt.undulator_model(reset=True))
         ud = lt.DeviceType("UD", self.seg(_MDL_CPMU.elements(self.lat.energy_mev, group="", set_model=False)))
-        grp = lt.DeviceGroup(ud, [dict(name="U1D", at="SP03.DS.1", offset=0.0),
-                                  dict(name="U2D", at="SP05.DS.1", offset=0.0)])
-        lenses = lt.DeviceGroup(self.lens, [dict(name="L1", at="SP06.DS.1")])
-        drv = lt.Drives({"device": {"field": {"slew": 2.0}}, "U2D": {"field": {"slew": 1.0, "lag_tau": 1e-4}}})
-        fac = lt.Facility(self.lat, devices=lt.DeviceSet([grp, lenses]), drives=drv)
-        tab = drv.resolve(fac.build())
-        self.assertEqual({a: (d["slew"], d["lag_tau"], d["selector"]) for a, d in tab.items()},
-                         {"U1D.field": (2.0, 0.0, "device"), "U2D.field": (1.0, 1e-4, "U2D")})   # у линз — нет
-        sim = lt.Simulator(fac, lt.Model(nsl=4))
+        fac = lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP03.DS.1",
+                                                                                     offset=0.0)])]))
+        sim, sim2 = lt.Simulator(fac, lt.Model(nsl=4)), lt.Simulator(fac, lt.Model(nsl=4))
         self.addCleanup(sim.close)
-        b = lt.Board(fac)
-        b.request("U1D.field", 0.5, source="t")
-        T0, n = b.T0, 50
-        fac0 = lt.Facility(self.lat, devices=lt.DeviceSet([grp, lenses]))   # тот же ход без привода: ступеньки руками
-        ref = lt.Board(fac0)
-        sim2 = lt.Simulator(fac0, lt.Model(nsl=4))
         self.addCleanup(sim2.close)
-        X, X2 = _MDL_X.copy(), _MDL_X.copy()
-        for k in range(3):
-            ref.request("U1D.field", b.drive("U1D.field")["out"], source="t")   # значение привода в начале серии
-            st, b = sim.run(b, X, n)
-            X = np.asarray(st.particles)
-            self.assertAlmostEqual(b.drive("U1D.field")["out"], 1.0 - 2.0 * T0 * n * (k + 1), delta=1e-12)
-            st2, ref = sim2.run(ref, X2, n)
+        b, ref = lt.Board(fac), lt.Board(fac)
+        n = 30
+        rate = 0.4 / (20 * b.T0)                                   # к 0,6 за 20 оборотов
+        b.request("U1D.field", rate=rate, to=0.6)
+        st, b = sim.run(b, _MDL_X.copy(), n)
+        X2 = _MDL_X.copy()
+        for k in range(n):
+            ref.request("U1D.field", max(1.0 - rate * k * ref.T0, 0.6))
+            st2, ref = sim2.run(ref, X2, 1)
             X2 = np.asarray(st2.particles)
-        np.testing.assert_array_equal(X, X2)                     # ступенька на серию — бит в бит
-        with self.assertWarns(UserWarning):                       # у вставки — field, не gap: селектор ничего не задел
-            lt.Drives({"device": {"gap": {"slew": 1.0}}}).resolve(fac.build())
+        np.testing.assert_array_equal(np.asarray(st.particles), X2)
+        self.assertEqual((b.value("U1D.field"), b.setpoint("U1D.field"), b.rate("U1D.field")), (0.6, 0.6, 0.0))
+        with self.assertRaises(ValueError):
+            lt.Board(lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(
+                name="L1", at="SP06.DS.1")])]))).request("L1.field", 0.5)
 
     def test_screenset_remove(self):
         s = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend"),

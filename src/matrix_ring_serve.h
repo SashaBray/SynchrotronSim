@@ -99,7 +99,8 @@
 // по блокам после сегмента (у каждой частицы своё состояние, генератор ISR и часы — как LOSS: финал ≡ LOSS бит в бит).
 // РАСПИСАНИЕ (строки «имя j id len» + значения): на обороте k серии строка даёт значение min(k, len−1) (короче
 // серии — последнее держится). DK/DKV/DSK/DK2/DK3 j — ПРИРАЩЕНИЯ к значению на начало серии (как команды),
-// KICK/VKICK j — угол (задать), RF_VOLT/RF_PHASE — общие V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои V/φ
+// KICK/VKICK j — угол, FSE/BSCALE j — ошибка поля / масштаб изгиба, DX…DROLL j — положение (все — задать, как
+// одноимённые команды), RF_VOLT/RF_PHASE — общие V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои V/φ
 // резонатора (задать, как CAV). Ставится в начале оборота, одинаково для всех частиц (между параллельными
 // участками); цель с неизменным значением не трогается. После серии кольцо — в состоянии последнего оборота (свои
 // V/φ резонаторов — в описании, как после CAV). Ступенька в таблице ≡ команде между двумя сериями бит в бит.
@@ -152,9 +153,12 @@ constexpr const char* DESCRIBE_COLS =
 
 // РАСПИСАНИЕ ПАРАМЕТРОВ ПО ОБОРОТАМ СЕРИИ (см. шапку «РАСПИСАНИЕ»): строка — канал (код, элемент j или резонатор id)
 // и значения по оборотам v[off … off+len). Только чтение во время оборота.
-enum SchedCode { SC_DK, SC_DKV, SC_DSK, SC_DK2, SC_DK3, SC_KICK, SC_VKICK, SC_RF_VOLT, SC_RF_PHASE, SC_CAV_VOLT,
-                 SC_CAV_PHASE, SC_COUNT };
-constexpr const char* SCHED_NAMES[SC_COUNT] = { "DK", "DKV", "DSK", "DK2", "DK3", "KICK", "VKICK", "RF_VOLT",
+// Каналы расписания. Элементы (цель — номер магнита j): DK…DK3 — приращения к значению на начало серии; KICK, VKICK,
+// FSE, BSCALE, DX…DROLL — задать (как одноимённые команды). Затем общий ВЧ и свои V/φ резонаторов.
+enum SchedCode { SC_DK, SC_DKV, SC_DSK, SC_DK2, SC_DK3, SC_KICK, SC_VKICK, SC_FSE, SC_BSCALE, SC_DX, SC_DY, SC_DZ,
+                 SC_DYAW, SC_DPITCH, SC_DROLL, SC_RF_VOLT, SC_RF_PHASE, SC_CAV_VOLT, SC_CAV_PHASE, SC_COUNT };
+constexpr const char* SCHED_NAMES[SC_COUNT] = { "DK", "DKV", "DSK", "DK2", "DK3", "KICK", "VKICK", "FSE", "BSCALE",
+                                                "DX", "DY", "DZ", "DYAW", "DPITCH", "DROLL", "RF_VOLT",
                                                 "RF_PHASE", "CAV_VOLT", "CAV_PHASE" };
 struct SchedRow { int code = 0; long j = -1; std::string id; size_t off = 0, len = 0; };
 struct Schedule {
@@ -177,7 +181,8 @@ inline Schedule makeSchedule(const std::vector<std::string>& names, const std::v
         r.code = -1;
         for (int c = 0; c < SC_COUNT; ++c) if (names[i] == SCHED_NAMES[c]) r.code = c;
         if (r.code < 0) throw std::runtime_error("расписание: канал " + names[i] + " неизвестен (DK DKV DSK DK2 DK3 KICK "
-                                                 "VKICK RF_VOLT RF_PHASE CAV_VOLT CAV_PHASE)");
+                                                 "VKICK FSE BSCALE DX DY DZ DYAW DPITCH DROLL RF_VOLT RF_PHASE "
+                                                 "CAV_VOLT CAV_PHASE)");
         if (lens[i] < 1) throw std::runtime_error("расписание: у строки " + names[i] + " нет значений");
         r.j = js[i]; r.id = (ids[i] == "-") ? std::string() : ids[i];
         r.off = off; r.len = (size_t)lens[i]; off += r.len;
@@ -310,8 +315,28 @@ struct RingModel {
         pieces_stale = true;
     }
 
+    // Узлы в НОМИНАЛЬНОЙ геометрии (без живых рассогласований DX…DROLL и масштаба изгиба BSCALE) — для пути событий:
+    // резонаторы и кикеры стоят на своих местах в зале, и их путь не зависит ни от того, сдвинуты ли сейчас соседние
+    // магниты, ни от порядка команд (CAV/CAVERR после сдвига пересобирали путь по сдвинутым рамкам).
+    std::vector<Node> nominalNodes() const {
+        std::vector<Node> m = mags;
+        for (Node& nd : m) {
+            bool mis = false;
+            for (double v : nd.mis) if (v != 0.0) mis = true;
+            const bool bs = (nd.kind == "dipole" || nd.kind == "dq") && nd.phys.theta0 != nd.theta0_0;
+            if (bs) {
+                nd.phys.setBend(nd.theta0_0, nd.edge1_0, nd.edge2_0, cfg.design_mev, false, false);
+                nd.sector = nd.phys.sector;
+            }
+            if (mis) for (double& v : nd.mis) v = 0.0;
+            if (mis || bs) applyMisalign(nd);           // центр, оси и рамки — от номинального ящика (YAW — поверх)
+        }
+        return m;
+    }
+
     // Резонаторы установки и импульсные кикеры на кольце — те же правила, что beam_injection.build_path
-    // (старт = плоскость наблюдения, финиш = старт): события в своих промежутках в порядке хода.
+    // (старт = плоскость наблюдения, финиш = старт): события в своих промежутках в порядке хода (по номинальной
+    // геометрии — nominalNodes).
     void setupEvents() {
         ev_before.assign(mags.size(), {}); ev_tail.clear(); end_share = -1.0; has_cav = false;
         kickers.clear(); kick_end.clear();
@@ -320,7 +345,7 @@ struct RingModel {
         if (cav.empty() && kk.empty()) return;
         ExpPlanes ep; ep.start.c = plane.center; ep.start.n = plane.axis; ep.has_finish = open();
         if (open()) { ep.finish.c = fin.center; ep.finish.n = fin.axis; }
-        Injection path = buildPath(mags, ep, cav, Settings(), true, kk);
+        Injection path = buildPath(nominalNodes(), ep, cav, Settings(), true, kk);
         if (!path.kick_skipped.empty() || !path.kick_begin.empty())
             throw std::runtime_error("кикер " + (path.kick_skipped.empty() ? std::string("?") : path.kick_skipped[0])
                                      + ": плоскость не на кольце");
@@ -986,7 +1011,7 @@ struct RingModel {
             for (size_t i = 0; i < S.rows.size(); ++i) {
                 const SchedRow& r = S.rows[i];
                 if (r.len < 1 || r.off + r.len > S.v.size()) throw std::runtime_error("расписание: длина строки");
-                if (r.code <= SC_VKICK) {                          // элементы
+                if (r.code <= SC_DROLL) {                          // элементы
                     if (r.j < 0 || r.j >= nm) throw std::runtime_error(std::string("расписание: ") + SCHED_NAMES[r.code]
                                                                        + " — нет магнита " + std::to_string(r.j));
                     ElT* t = nullptr;
@@ -1047,7 +1072,10 @@ struct RingModel {
                         case SC_DK2: if (v != 0.0) R.dk2(r.j, v); break;
                         case SC_DK3: if (v != 0.0) R.dk3(r.j, v); break;
                         case SC_KICK: R.kick(r.j, v); break;
-                        default:      R.vkick(r.j, v); break;
+                        case SC_VKICK: R.vkick(r.j, v); break;
+                        case SC_FSE: R.fse(r.j, v); break;
+                        case SC_BSCALE: R.bscale(r.j, v); break;
+                        default: R.misalign(r.j, r.code - SC_DX, v); break;     // DX…DROLL: компонента 0…5
                     }
                 }
             }
@@ -1462,7 +1490,8 @@ struct RingModel {
             double s = norm(cross(nA, nB));
             mags[k].same_plane_as_prev = (s < stg.plane_parallel_tol) && (gap < stg.plane_same_tol_m);
         }
-        pieces_stale = true;
+        // pieces не устаревают: в кусках — только физика элемента (Element), рамки трекинг берёт из живых узлов
+        // (mags[pc.mag].fr_in/fr_out) — смена положения на каждом обороте не пересобирает срезы всего кольца
     }
     // ЛИНЕЙНАЯ АНАЛИТИКА (ring_matrix на C++): матрицы элементов и линии, Твисс, хроматизм, интегралы излучения по
     // текущим узлам — общая функция команды ANALYTIC и модуля (Ring.analytic) ⇒ ext ≡ pipe. См. analytic_linear.h.

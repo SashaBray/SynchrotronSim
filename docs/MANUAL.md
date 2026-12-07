@@ -692,12 +692,11 @@ ring.cavity_errors()            # {'RF1': (0.0, 0.001, 0.0, 0.0), 'RF2': (dz, dy
 - **Паспорт** `fac.save(папка)` / `Facility.load(папка | facility.json)`: `facility.json` (оглавление),
   `lattice.ssmachine`, `undulators/`, `cavities/` (манифест + файлы типов), `screens.csv`, `errors.json`. Туда и
   обратно — бит в бит, если решётка загружена из документа и не менялась; иначе до ~1e-13 по длинам дрейфов.
-**Плоскость старта, пучок, приводы (этап А, `docs/SIMULATOR_ARCHITECTURE.md`).**
+**Плоскость старта, пучок (этап А, `docs/SIMULATOR_ARCHITECTURE.md`).**
 
 ```python
 fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err,
-                  start=lt.StartPlane("SP21.DR_01.1", offset=0.0), # s = 0 кольца — вход дрейфа SP21.DR_01.1
-                  drives=lt.Drives.default())                      # приводы: правдоподобные ДОПУЩЕНИЯ
+                  start=lt.StartPlane("SP21.DR_01.1", offset=0.0)) # s = 0 кольца — вход дрейфа SP21.DR_01.1
 model = lt.Model(nsl=10, radiation="quantum", seed=2026)
 beam = lt.Beam.equilibrium(fac, model, n=1000, coupling=0.1)       # равновесный пучок у старта
 particles = beam.particles(fac, model)                             # (n, 6) — состояния ядра у старта
@@ -746,40 +745,33 @@ b2 = lt.Beam("particles", states=states, center="zero")
   Сильная линза одним шагом схемы считается грубо, и оптика периода становится неустойчивой. У СИЛА-26 так при
   `nsl=1` с любым порядком и при `nsl≤3` с `order=2`; `nsl=5, order=4` уже совпадает с `nsl=40` (набег фазы за
   супериод ±0,002). Другие причины — слишком большие неточности или орбита за пределами камер.
-- **`lt.Drives({селектор: поля | {параметр: поля}})`** — приводы, уровни как у неточностей: адрес → тип → шаблон →
-  вид (`quad`, `sext`, `oct`, `kicker`, `dq`, `cavity`, `undulator`, `device`) → `*`. Параметры: quad/dq — `k1`,
-  sext — `k2`, oct — `k3`, kicker — `hkick`, `vkick`, резонатор — `volt`, `phase` (адрес `rf.RF1.volt`), ондулятор —
-  `gap` (`undulator.U05.gap`), вставка DeviceType с изгибами — `field` (адрес `U07I.field`, как ручка доски; у
-  вставок без изгибов ручки и привода нет). Поля: `slew` — ЕДИНИЦЫ ПАРАМЕТРА В СЕКУНДУ (k1 — 1/м²/с: абсолютные, как
-  А/с источника; относительные сделали бы слабую линзу медленнее сильной на том же источнике; field — 1/с: 0,02 —
-  2 % номинала в секунду), `lag_tau` — запаздывание 1-го порядка, с; `lo`, `hi` — ход; `res` — шаг ЦАП. Нет
-  привода — мгновенно. Зазор и `field` ядро меняет ступенькой в начале серии (значение привода на её первом
-  обороте); плавный ход — серией коротких запусков.
+- **Приводов у установки нет** (с 2026-12-07; `Facility(drives=…)` — TypeError с подсказкой, прежний паспорт с
+  `drives.json` читается без них — предупреждение). Симулятор считает то, что дала доска; как источник доводит поле
+  до команды — модель внешних систем (актёр). Готовая модель источника — **`lt.SupplyModel(slew, lag_tau, lo, hi,
+  res)`** (числа или массивы на n каналов): `ps.start(значение, t)` — покой; `ps.command(значение, t)` → отклик
+  (`SupplyResponse`, сигнал f(t); у массива — список) — его и ставят уставкой доски. Команда → клип [lo, hi] → квант
+  ЦАП; опорное идёт к ней со скоростью slew (ЕДИНИЦЫ ПАРАМЕТРА В СЕКУНДУ, абсолютные: k1 — 1/м²/с, как А/с
+  источника), поле догоняет с запаздыванием lag_tau — точное решение в замкнутой форме, поэтому значение не зависит
+  ни от шага, ни от разрезки на серии. Новая команда доводит состояние до своего момента по прежней.
+  `control/state.Limits.apply` для этого не годится: его скорость при dt ≪ τ ≈ slew·dt/τ (на обороте — в тысячи раз
+  медленнее), а квант выхода замораживает поле.
 
 ```python
-drives = lt.Drives({"quad": {"slew": 0.05, "lag_tau": 0.1},
-                    "device": {"field": {"slew": 0.02}},                  # все вставки: 2 % поля в секунду
-                    "U07I": {"field": {"slew": 0.005, "lag_tau": 0.5}}})  # одна вставка — свой привод
+ps = lt.SupplyModel(slew=0.05, lag_tau=0.1)                      # источник линзы: 0,05 1/м²/с, 0,1 с
+ps.start(board.setpoint("SP05.QF1A.k1"), t=board.t)              # покой на текущем значении
+board.request("SP05.QF1A.k1", ps.command(2.45, t=board.t))       # поле по оборотам — отклик источника
 ```
- `drives.resolve(fac.build())` →
-  `{"SP05.QF1A.k1": {slew, lag_tau, lo, hi, res, selector}, …}`; `Drives.default()` — из
-  `control/state.DRIVE_PROFILE_DEFAULTS` (ДОПУЩЕНИЯ); `save/load` — JSON (`drives.json` паспорта).
-- **`lt.DriveBank`** — интегратор приводов по оборотам (для доски этапа В): `bank = lt.DriveBank.of(table, names)`,
-  `values, state = bank.advance(bank.rest(текущие), уставка, steps, dt=T0)`. Уставка → клип [lo, hi] → квант ЦАП;
-  опорное идёт к ней со скоростью slew, поле догоняет с запаздыванием — точное решение на шаге, поэтому ответ не
-  зависит ни от dt, ни от разрезания на серии (бит в бит). `control/state.Limits.apply` для этого не годится: его
-  скорость при dt ≪ τ ≈ slew·dt/τ (на обороте — в тысячи раз медленнее), а квант выхода замораживает поле.
 - **Датчики в неточностях.** `"monitor"` (СКО с зерном) и адрес `"SP05.BPM.3"` (exact) задают сдвиг и крен датчика;
   `"*"` датчиков не трогает. `fac.monitor_poses()` → `{адрес: (dx, dy, dz, dyaw, dpitch, droll)}` (с опорой).
   `lt.bpm_reading(центр, поза)` — показание: центр пучка в опорной рамке → рамка датчика (точная геометрия). Ядро
   пишет строку сдвинутого датчика уже в ЕГО рамке (≡ `bpm_reading` до 1e-12) — второй раз не применять.
-- Паспорт: `fac.save(папка, models=…, beams=…)` — `"start"` в оглавлении, `drives.json`, `beams/<имя>.json`.
-- Тесты — `tests_stA.py`: `TestStaStartPlane`, `TestStaPassport`, `TestStaBeam`, `TestStaDrives`, `TestStaMonitors`.
+- Паспорт: `fac.save(папка, models=…, beams=…)` — `"start"` в оглавлении, `beams/<имя>.json`.
+- Тесты: `TestStaStartPlane`, `TestStaPassport`, `TestStaBeam`, `TestSupplyModel`, `TestStaMonitors`.
 **Доска, симулятор, чёрный ящик (этап В, `docs/SIMULATOR_ARCHITECTURE.md`).** Симуляция сериями: актёры пишут в
 доску → симулятор считает серию (поля меняются оборот за оборотом) → результаты на доске → ящик пишет историю.
 
 ```python
-board = lt.Board(fac)                                   # состояние СЕЙЧАС: время, уставки, приводы, результаты
+board = lt.Board(fac)                                   # состояние СЕЙЧАС: время, уставки, возмущения, результаты
 rec = lt.Recorder(["bpm", "averages", "beam", "time", "field:SP05.QF1A.k1"], path="workspace/runs/run_001")
 rec.attach(board)                                       # нужды ящика → доска (что считать в сериях)
 sim = lt.Simulator(fac, model, backend="local")         # кольцо ядра строится при первой серии
@@ -787,10 +779,10 @@ beam = lt.Beam.equilibrium(fac, model, n=100)
 for i in range(10):
     beam, board = sim.run(board, beam, turns=1000)      # первая серия — частицы из описания; дальше BeamState
     rec.write(board)
-board.request("SP05.QF1A.k1", 2.40, source="operator")  # уставка → привод ведёт поле по оборотам
-noise = lt.NoiseActor("SP05.SH1A.hkick", 1e-6, freq_hz=50.0)   # форма сети 50 Гц мимо привода
+board.request("SP05.QF1A.k1", rate=0.05, to=2.40)       # производная: к 2,40 со скоростью 0,05 1/м²/с
+board.disturb("SP05.SH1A.hkick", wf.tone(1e-6, 50.0), "mains")   # колебание 50 Гц — до release
 for i in range(10):
-    beam, board = sim.step(board, beam, 1000, actors=[noise], recorders=[rec])
+    beam, board = sim.step(board, beam, 1000, actors=[orbit_loop], recorders=[rec])   # актёр — свой код
 board.screen_map("SCR_U05", quantity="power", mesh=61)  # экран — по запросу
 rec.close(); run = lt.Recorder.read("workspace/runs/run_001"); run.series("field:SP05.QF1A.k1")
 ```
@@ -801,14 +793,23 @@ rec.close(); run = lt.Recorder.read("workspace/runs/run_001"); run.series("field
   `dy`, `dz`, `dyaw`, `dpitch`, `droll` от номинала (неточности установки — сверху, в ядре); ВЧ — `rf.volt`,
   `rf.phase`, `rf.<резонатор>.volt|phase` (первая уставка делает резонатор-долю «своим»); `undulator.<имя>.gap`.
   `design` — из решётки/манифеста; у ВЧ — от кольца модели при первой серии (до неё None).
-- **Источники.** `request(адрес, value | delta, source)` — слот источника = его вклад относительно проекта
-  (`value=V` — «один этот источник дал бы V»; `delta` — прибавить), уставка = проект + Σ вкладов → привод
-  установки (`Facility(drives=…)`, `DriveBank`; состояние приводов — на доске; без привода — мгновенно с первого
-  оборота серии). `disturb(адрес, value, source)` — постоянная добавка мимо привода; `disturb_waveform(адрес,
-  массив | f(t), source)` — форма на следующую серию (массив по оборотам — короче держится последнее, длиннее —
-  ошибка; `f(t)` — по модельному времени оборотов серии), после серии снимается. Фактическое = привод(уставка) +
-  Σ возмущений + Σ форм. `release(адрес, source)`, `setpoint`, `value` (на последнем обороте серии), `sources`,
-  `drive`.
+- **Одно правило для любого параметра** (`k1`, `field`, `dpitch`, `gap`, `rf.volt`…): величина, производная,
+  колебание, шум.
+  - **Уставка — одна** на параметр: `request(адрес | список, …)` — ровно одно из `value` (число или сигнал:
+    `waveforms.Wave`, функция f(t) по массиву модельного времени, отклик `SupplyModel`; заменяет уставку), `delta`
+    (прибавить; у рампы и сигнала — сдвиг), `rate` (производная, ед/с: рампа от текущего значения; `to=V` — к V со
+    скоростью |rate| и стоп; без `to` — открытая; `rate=0` — стоп на текущем). Для списка адресов — одно значение на
+    всех или по адресам (`request(корректоры, delta=du)` — шаг контура обратной связи).
+  - **Возмущения — именованные**: `disturb(адрес | список, сигнал, name)` — число или сигнал (колебание —
+    `wf.tone`, шум — `wf.band_noise`/`psd_noise`/`ar1_noise`, любая f(t)); складываются, живут до
+    `release(адрес, name)` (без name — все; уставку release не трогает).
+  - Значение на обороте k = уставка(t_k) + Σ возмущений(t_k), t_k = (turn + k)·T0 — модельное время: разрезка на
+    серии ответ не меняет (бит в бит). Скорость изменений симулятор не ограничивает — это модель актёра
+    (`SupplyModel`).
+  - `setpoint(адрес)` — уставка сейчас (число), `rate(адрес)` — её производная (у сигнала — None), `value` — на
+    последнем обороте серии, `disturbances(адрес)` — {имя: сигнал}; `board.last["disturb"]` — значения возмущений
+    на последнем обороте серии. Табличный шум `waveforms` вне своей длительности — 0: задавайте длительность на весь
+    опыт.
 - **По оборотам** (расписание ядра `track_accum`): k1/k2/k3 (приращения DK…), hkick/vkick (KICK/VKICK), V/φ ВЧ.
   **Ступенькой на серию** (значение первого оборота — на всю серию; короткие серии точнее): положения, `fse`,
   зазоры — у ядра для них расписания нет (вторая очередь).
@@ -827,22 +828,34 @@ rec.close(); run = lt.Recorder.read("workspace/runs/run_001"); run.series("field
 - **Бит в бит:** серии без изменений ≡ одной длинной (излучение off/mean). Квантовое: шум ядра — от (зерно,
   номер запроса, частица), поэтому другая разрезка — другая (равноценная) реализация; та же последовательность
   серий у свежего симулятора — бит в бит.
-- **Актёры** — объекты с `update(board)`: `lt.ProgramActor([(момент, адрес, значение)], by="t"|"turn")` — уставки
-  по времени; `lt.NoiseActor(адрес, амплитуда, freq_hz=50)` — синусоида формой на серию (время — с доски).
+- **Актёры** — объекты с `update(board)` вне симулятора (контур обратной связи, программа, оператор): пишут в
+  доску между сериями, уставки действуют до следующей записи. Готовый — `lt.ProgramActor([(момент, адрес,
+  значение)], by="t"|"turn")` (значение — число или сигнал). Пример контура:
+
+```python
+class OrbitLoop:                                        # актёр: живёт вне симуляции
+    def __init__(self, correctors, R_inv, ki):
+        self.correctors, self.R_inv, self.ki = correctors, R_inv, ki
+
+    def update(self, board):
+        x = board.bpm["x"]                              # орбита за прошлую серию
+        du = -self.ki * (self.R_inv @ x)                # приращения корректоров
+        board.request(self.correctors, delta=du)        # ступенька — как цифровой контур
+```
 - **`lt.Recorder(watch, path=None, every=1, keep=None, on_change=False, trigger=None, chunk=64, flush_s=10,
   screen=None, overwrite=False)`** — `watch`: `bpm` (bpm.x/y/sum), `averages`, `losses`, `beam`, `time`,
-  `field:<адрес>`, `param:<адрес>`, `source:<адрес>` (каналы `…:request:<источник>` и т. п.), `screen:<имя>`,
+  `field:<адрес>`, `param:<адрес>` (уставка), `disturb:<адрес>` (каналы `disturb:<адрес>:<имя>`), `screen:<имя>`,
   `tbt:<адреса>`. Диск — папка прогона `Run` в потоковом режиме: каждый канал частями
   `channels/<имя>/part_NNNNNN.npz` (chunk отсчётов, не реже flush_s с), manifest пишется атомарно; Ctrl+C,
   исключение, выход без `close` — остаток сбрасывается (atexit, статус stopped/done), жёсткое убийство теряет не
   больше несброшенной части. `every` — прореживание, `on_change` — только при изменении, `keep` — кольцевой буфер
   в памяти (`rec.buffer`), `trigger(board)` — на диск с момента срабатывания вместе с предысторией keep. Паспорт:
-  установка (отпечаток, неточности, приводы, старт), модель, пучок, бэкенд, зёрна, T0 + provenance (git, ядро).
+  установка (отпечаток, неточности, старт), модель, пучок, бэкенд, зёрна, T0 + provenance (git, ядро).
   `lt.Recorder.read(путь)` — `Run` на чтение (`series`, `channel`, `load_artifact("rows")` — адреса и s строк).
   Прежний самописец `synchrotronsim.recorder.Recorder` остаётся для `Simulation`/`Experiment`.
 - **`Run.create(…, stream=True)`** — потоковый прогон: скаляры и векторы тоже частями (не в памяти до finish);
   `tables/signals.csv` — при завершении.
-- Тесты — `tests_stC.py`: `TestStcBoard`, `TestStcChunks`, `TestStcDrives`, `TestStcResults`, `TestStcRecorder`.
+- Тесты: `TestStcBoard`, `TestStcChunks`, `TestStcSignals`, `TestStcResults`, `TestStcRecorder`.
 - **Устаревшие** `with_undulators`, `with_devices`, `Lattice.screen` работают, но для новых сценариев — `Facility`.
 - **Тесты** — `TestFacilityParts`, `TestFacilityBuild`, `TestFacilityRing`, `TestFacilityErrors`,
   `TestFacilityPassport`.
@@ -1019,12 +1032,12 @@ group = lt.DeviceGroup(ud, [dict(name="U05D", at="SP06.DR_01.1", offset=0.0),
                             dict(name="U06D", at="SP07.DR_01.1", offset=0.0, field=law.scale(8.0))])
 group = group.edit("U05D", field=law.scale(10.0))                          # выборочно — по имени или шаблону
 devices = lt.DeviceSet([group])
-board.request("U05D.field", law.scale(8.0), source="operator")            # во время опыта; law.gap(f) — обратное
+board.request("U05D.field", law.scale(8.0))                                # во время опыта; law.gap(f) — обратное
 ```
 
 Ондулятор-вставка из тех же полюсов при `field = law.scale(g)` считается бит в бит как `UndulatorType` при зазоре g
 (тест). Свой закон — любая функция зазор → множитель: `board.request("U05D.field", my_law(g))`. Пока только у класса:
-экраны «напротив ондулятора» (быстрый режим берёт λu, N, K типа), привод зазора в мм/с, неточности на ондулятор
+экраны «напротив ондулятора» (быстрый режим берёт λu, N, K типа), неточности на ондулятор
 целиком (`"U05": {"dy": …}`) — у вставки неточности по элементам (`U05D.und_UPM.3`).
 - **Тесты** — `TestDeviceType`.
 

@@ -15,7 +15,7 @@
     fac2 = fac.replace(undulators=fac.undulators.edit("U05", on=False))   # другой вариант — та же решётка
     fac.save("passport/", models={"fast": model}); fac = lt.Facility.load("passport/")   # паспорт набором файлов
     model = lt.Model.load("passport/models/fast.json")
-    fac3 = fac.replace(start=lt.StartPlane("SP21.DR_01.1", offset=0.0), drives=lt.Drives.default())  # старт, приводы
+    fac3 = fac.replace(start=lt.StartPlane("SP21.DR_01.1", offset=0.0))   # старт пучка в другом месте
     beam = lt.Beam.equilibrium(fac3, model.replace(radiation="quantum"), n=1000)   # равновесный пучок у старта
 
 Установка (ЧТО за машина) и модель расчёта (КАК её считать: срезы, порядок, излучение, зерно, грани, камеры) —
@@ -58,8 +58,9 @@ V·(1 + field); dx, dy, droll хранятся (table, файл), но у тон
 — не цель неточностей (имя краба селектором — ValueError, тип/шаблон/вид его пропускают). Резонаторов в решётке нет —
 селекторы не задевают ничего (предупреждение). В ядро — CppRing.set_cavity_error (MachineVariant.cavities).
 
-ПЛОСКОСТЬ СТАРТА — StartPlane (s = 0 кольца; места — по чистой решётке; см. класс), ПРИВОДЫ — synchrotronsim.drives
-(Drives, DriveBank), ПУЧОК — synchrotronsim.beam.Beam; всё — в паспорте установки (start, drives.json, beams/).
+ПЛОСКОСТЬ СТАРТА — StartPlane (s = 0 кольца; места — по чистой решётке; см. класс), ПУЧОК — synchrotronsim.beam.Beam;
+всё — в паспорте установки (start, beams/). Приводов (источников питания) у установки нет: как меняются параметры —
+модель внешних систем (актёр; готовая модель источника — synchrotronsim.supply.SupplyModel).
 """
 from __future__ import annotations
 
@@ -1282,7 +1283,7 @@ def bpm_reading(center, pose):
 # ================================================================================================ установка
 class Facility:
     """Установка: чистая решётка (Lattice) + UndulatorSet + CavitySet + ScreenSet + Errors + StartPlane (плоскость
-    старта, s = 0 кольца) + Drives (приводы) (все, кроме решётки, необязательны) и имя. build() — решётка с
+    старта, s = 0 кольца) (все, кроме решётки, необязательны) и имя. build() — решётка с
     устройствами и экранами (со start — начатая в плоскости старта), machine() — её Machine, ring() — кольцо ядра
     для трекинга (единственный рекомендуемый путь «установка → кольцо»), replace() — другой вариант, save/load —
     паспорт установки набором файлов, monitor_poses() — позы датчиков из неточностей (показание — bpm_reading)."""
@@ -1290,34 +1291,38 @@ class Facility:
     def __init__(self, lattice: Lattice, undulators: Optional[UndulatorSet] = None,
                  cavities: Optional[CavitySet] = None, screens: Optional[ScreenSet] = None,
                  errors: Optional[Errors] = None, name: str = "", min_length: float = 1.0,
-                 start: Optional[StartPlane] = None, drives=None, devices: Optional["DeviceSet"] = None):
-        from .drives import Drives
+                 start: Optional[StartPlane] = None, devices: Optional["DeviceSet"] = None, **legacy):
+        if "drives" in legacy:
+            raise TypeError("Facility: приводов у установки больше нет (2026-12-07) — симулятор считает то, что дала "
+                            "доска; модель источника — у актёра: lt.SupplyModel(slew=…, lag_tau=…), её отклик — "
+                            "уставка доски board.request(адрес, ps.command(значение, t))")
+        if legacy:
+            raise TypeError(f"Facility: неизвестные части {sorted(legacy)}")
         for v, cls, what in ((lattice, Lattice, "lattice"), (undulators, UndulatorSet, "undulators"),
                              (cavities, CavitySet, "cavities"), (screens, ScreenSet, "screens"),
                              (devices, DeviceSet, "devices"),
-                             (errors, Errors, "errors"), (start, StartPlane, "start"), (drives, Drives, "drives")):
+                             (errors, Errors, "errors"), (start, StartPlane, "start")):
             if v is not None and not isinstance(v, cls):
                 hint = {"lattice": "Lattice.load(путь)", "undulators": "UndulatorSet([UndulatorGroup(тип, места)])",
                         "cavities": "CavitySet([CavityGroup(тип, места)])", "screens": "ScreenSet.load(csv)",
                         "devices": "DeviceSet([DeviceGroup(тип, места)])",
-                        "errors": "Errors(допуски, seed)", "start": "StartPlane('SP05.DR_01.1', offset='center')",
-                        "drives": "Drives({вид: {slew, lag_tau, …}}) или Drives.default()"}[what]
+                        "errors": "Errors(допуски, seed)", "start": "StartPlane('SP05.DR_01.1', offset='center')"}[what]
                 raise TypeError(f"Facility: {what} — {cls.__name__} ({hint}), а не {type(v).__name__}")
         if lattice is None:
             raise TypeError("Facility: нужна решётка (Lattice.load(путь))")
         self.lattice, self.undulators, self.cavities = lattice, undulators, cavities
         self.devices = devices
         self.screens, self.errors = screens, errors
-        self.start, self.drives = start, drives
+        self.start = start
         self.name = str(name or lattice.name)
         self.min_length = float(min_length)
         self._cache = {}
 
     def replace(self, **parts) -> "Facility":
-        """Новая установка с заменёнными частями (lattice, undulators, cavities, screens, errors, start, drives,
+        """Новая установка с заменёнными частями (lattice, undulators, cavities, devices, screens, errors, start,
         name, min_length); None — убрать часть. Исходная не меняется."""
         cur = dict(lattice=self.lattice, undulators=self.undulators, cavities=self.cavities, screens=self.screens,
-                   errors=self.errors, start=self.start, drives=self.drives, name=self.name,
+                   errors=self.errors, start=self.start, name=self.name,
                    min_length=self.min_length, devices=self.devices)
         bad = sorted(set(parts) - set(cur))
         if bad:
@@ -1540,7 +1545,7 @@ class Facility:
     def save(self, folder: str, models: Optional[Dict[str, Model]] = None, beams: Optional[dict] = None) -> str:
         """Паспорт установки в папку: lattice.ssmachine (чистая решётка; загруженная из документа и не менявшаяся —
         тот же документ), undulators/placements.csv + типы <имя>.lte, cavities/cavities.csv + типы, screens.csv,
-        errors.json (допуски, зерно и разыгранные значения по адресам), drives.json (приводы), плоскость старта
+        errors.json (допуски, зерно и разыгранные значения по адресам), плоскость старта
         (start — в оглавлении) и оглавление facility.json. models — модели расчёта, с которыми считали
         ({имя: Model}): models/<имя>.json; beams — описания пучков ({имя: Beam}): beams/<имя>.json (частицы —
         отдельно, Beam.save_particles); ссылки — в оглавлении (установка их не хранит; читать — Model.load,
@@ -1583,8 +1588,6 @@ class Facility:
             toc["errors"] = rel(self.errors.save(os.path.join(folder, "errors.json"), lattice=self.build()))
         if self.start is not None:
             toc["start"] = self.start.to_dict()
-        if self.drives is not None:
-            toc["drives"] = rel(self.drives.save(os.path.join(folder, "drives.json")))
         for what, objs in (("models", models), ("beams", beams)):
             if objs:
                 names = [_safe(k) for k in objs]
@@ -1606,8 +1609,8 @@ class Facility:
     @classmethod
     def load(cls, path: str) -> "Facility":
         """Установка из паспорта: папка или её facility.json (модели и пучки паспорта — Model.load / Beam.load по
-        путям models/<имя>.json, beams/<имя>.json)."""
-        from .drives import Drives
+        путям models/<имя>.json, beams/<имя>.json). Прежний паспорт с приводами (drives.json) читается без них —
+        предупреждение (приводы теперь — модель актёра, SupplyModel)."""
         p = os.fspath(path)
         if os.path.isdir(p):
             p = os.path.join(p, "facility.json")
@@ -1625,6 +1628,10 @@ class Facility:
             from .model import particle_canon
             if particle_canon(part) != lat._particle:
                 raise ValueError(f"{p}: частица паспорта {part!r}, а у решётки {lat.particle.name}")
+        if toc.get("drives"):
+            import warnings
+            warnings.warn(f"{p}: приводы паспорта ({toc['drives']}) пропущены — у установки их больше нет; модель "
+                          f"источника — у актёра (lt.SupplyModel)", stacklevel=2)
         u = toc.get("undulators")
         c = toc.get("cavities")
         d = toc.get("devices")
@@ -1634,7 +1641,6 @@ class Facility:
                    screens=ScreenSet.load(at(toc["screens"])) if toc.get("screens") else None,
                    errors=Errors.load(at(toc["errors"])) if toc.get("errors") else None,
                    start=StartPlane.from_dict(toc["start"]) if toc.get("start") else None,
-                   drives=Drives.load(at(toc["drives"])) if toc.get("drives") else None,
                    name=toc.get("name", ""), min_length=float(toc.get("min_length", 1.0)))
 
     def __repr__(self):
@@ -1644,7 +1650,7 @@ class Facility:
             bits.append(f"старт: {self.start!r}")
         for what, p in (("ондуляторы", self.undulators), ("резонаторы", self.cavities), ("устройства", self.devices),
                         ("экраны", self.screens),
-                        ("неточности", self.errors), ("приводы", self.drives)):
+                        ("неточности", self.errors)):
             if p is not None:
                 bits.append(f"{what}: {p!r}")
         return f"Facility({self.name!r}: " + "; ".join(bits) + ")"

@@ -18,8 +18,8 @@
   "beam"           beam.n_alive — число, beam.mean, beam.std — векторы (x, px, y, py, t, δ) пучка в конце серии
   "time"           time.turn, time.t (с)
   "field:<адрес>"  фактическое значение параметра на последнем обороте серии (board.value)
-  "param:<адрес>"  уставка (board.setpoint: проект + Σ вкладов источников)
-  "source:<адрес>" вклады источников: source:<адрес>:request:<источник>, …:disturb:<…>, …:waveform:<…> (числа)
+  "param:<адрес>"  уставка сейчас (board.setpoint — в момент после серии)
+  "disturb:<адрес>" возмущения параметра на последнем обороте серии: disturb:<адрес>:<имя> (числа)
   "screen:<имя>"   тепловая карта экрана (board.screen_map; настройки — screen=dict(quantity, mesh, point))
   "tbt:<адреса>"   tbt:<адреса>.x, .y — центры по оборотам серии (матрица оборот × строка)
 КОГДА: every — каждый every-й вызов write (прореживание); on_change — канал пишется, только если значение
@@ -31,7 +31,7 @@ channels/<имя>/part_NNNNNN.npz по chunk отсчётов (и не реже 
 переписывается атомарно после каждой части. Прерывание: исключение / Ctrl+C / выход без close — остаток буфера
 сбрасывается (atexit; статус stopped при необработанном исключении, иначе done); жёсткое убийство процесса теряет
 не больше последней несброшенной части, записанное читается. Паспорт (manifest config): установка (имя, отпечаток,
-неточности, приводы, старт), модель, пучок, бэкенд, зёрна, период оборота; версия кода — provenance прогона (git,
+неточности, старт), модель, пучок, бэкенд, зёрна, период оборота; версия кода — provenance прогона (git,
 сборка ядра). Несколько ящиков — независимо (каждый — своя папка)."""
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ import numpy as np
 
 FORMAT = "synchrotronsim.blackbox/1"
 WATCH = ("bpm", "averages", "losses", "beam", "time")
-PREFIX = ("field:", "param:", "source:", "screen:", "tbt:")
+PREFIX = ("field:", "param:", "disturb:", "screen:", "tbt:")
 _NEED = {"bpm": "bpm", "averages": "averages", "losses": "losses", "beam": "beam"}
 _COORD_LABELS = ["x", "px", "y", "py", "t", "δ"]
 _LIVE: "weakref.WeakSet" = weakref.WeakSet()
@@ -127,7 +127,7 @@ class Recorder:
         names = [s.name for s in scr] if scr is not None else []
         for w in self.watch:                              # адреса параметров и экраны — проверить сразу
             head, _, arg = w.partition(":")
-            if head in ("field", "param", "source"):
+            if head in ("field", "param", "disturb"):
                 board.param(arg)
             elif head == "screen" and arg not in names:
                 raise ValueError(f"Recorder: экрана {arg!r} у установки нет")
@@ -224,11 +224,11 @@ class Recorder:
                 v = board.setpoint(arg)
                 out.append((w, float("nan") if v is None else float(v), {"kind": "scalar",
                                                                           "unit": board.param(arg).unit}))
-            elif head == "source":
+            elif head == "disturb":
                 u = board.param(arg).unit
-                for kind, d in board.sources(arg).items():
-                    for src, v in d.items():
-                        out.append((f"{w}:{kind}:{src}", float(v), {"kind": "scalar", "unit": u}))
+                a = board.param(arg).addr
+                for nm, v in ((board.last.get("disturb") or {}).get(a) or {}).items():
+                    out.append((f"{w}:{nm}", float(v), {"kind": "scalar", "unit": u}))
             elif head == "screen":
                 fr = board.screen_map(arg, **self.screen)
                 val = {"heatmap": np.asarray(fr["heatmap"], float), "extent": list(fr.get("extent") or [])[:4]}
@@ -286,8 +286,7 @@ class Recorder:
                              "elements": len(lat.elements), "circumference_m": float(lat.length),
                              "energy_mev": float(lat.energy_mev),
                              "start": fac.start.to_dict() if fac.start is not None else None,
-                             "errors": fac.errors.to_dict() if fac.errors is not None else None,
-                             "drives": fac.drives.to_dict() if fac.drives is not None else None},
+                             "errors": fac.errors.to_dict() if fac.errors is not None else None},
                 "model": ctx.get("model"), "beam": ctx.get("beam"), "backend": ctx.get("backend"),
                 "seeds": {"errors": fac.errors.seed if fac.errors is not None else None, "model": mdl.get("seed"),
                           "beam": beam.get("seed") if isinstance(beam, dict) else None},

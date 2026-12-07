@@ -57,7 +57,8 @@ radiation = off | mean | quantum — режим излучения вместо 
 (ref="auto" — центр пучка, проведённый первым оборотом; массив (n_mag+1, 2|6) — свой, например track_elements
 замкнутой орбиты; None — ноль), каждый every-й оборот ((turn0 + k) mod every = 0). tbt_rows — центры по оборотам.
 schedule=[(канал, цель, значения по оборотам)] — расписание на серию: DK/DKV/DSK/DK2/DK3 j — приращения к значению
-на начало серии, KICK/VKICK j — угол, RF_VOLT/RF_PHASE (цель None) — V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои
+на начало серии, KICK/VKICK j — угол, FSE/BSCALE j — ошибка поля / масштаб изгиба, DX…DROLL j — положение элемента
+(задать, как команды), RF_VOLT/RF_PHASE (цель None) — V (МВ), φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои
 V/φ резонатора; на обороте k — значение min(k, len−1). После серии кольцо — в состоянии последнего оборота (транзитные
 команды/ВЧ/резонаторы записаны, как если бы их поставили командами). Бит в бит при любом числе потоков, ext ≡ pipe.
 
@@ -239,7 +240,7 @@ def parse_describe(flat, n):
 ACCUM_WHAT = {"mean": 1, "sigma": 2, "xy": 3}                  # что копить: N, Σx, Σy | + Σx², Σy² | + Σxy
 ACCUM_WIDTH = {1: 3, 2: 5, 3: 6}
 SCHED_ADDITIVE = ("DK", "DKV", "DSK", "DK2", "DK3")             # приращения к значению на начало серии
-SCHED_SET = ("KICK", "VKICK")                                   # угол корректора — задать
+SCHED_SET = ("KICK", "VKICK", "FSE", "BSCALE", "DX", "DY", "DZ", "DYAW", "DPITCH", "DROLL")   # задать (как команды)
 SCHED_RF = ("RF_VOLT", "RF_PHASE")                              # общие V (МВ), φ (°) ВЧ — задать
 SCHED_CAV = ("CAV_VOLT", "CAV_PHASE")                           # свои V, φ резонатора id — задать
 SCHED_CHANNELS = SCHED_ADDITIVE + SCHED_SET + SCHED_RF + SCHED_CAV
@@ -1419,7 +1420,8 @@ class CppRing:
         (ноль) или массив (n_mag+1, 2|6) (например track_elements замкнутой орбиты). Строки — в опорной рамке (как
         track_elements). tbt_rows — центры на этих строках по оборотам (каждый оборот). schedule — расписание на
         серию [(канал, цель, значения по оборотам)]: DK/DKV/DSK/DK2/DK3 j — приращения к значению на начало серии,
-        KICK/VKICK j — угол, RF_VOLT/RF_PHASE None — V (МВ)/φ (°) ВЧ, CAV_VOLT/CAV_PHASE id — свои V/φ резонатора;
+        KICK/VKICK j — угол, FSE/BSCALE/DX…DROLL j — задать (как команды), RF_VOLT/RF_PHASE None — V (МВ)/φ (°) ВЧ,
+        CAV_VOLT/CAV_PHASE id — свои V/φ резонатора;
         на обороте k серии — значение min(k, len−1). После серии кольцо — в состоянии последнего оборота: значения
         записаны транзитными командами / ВЧ / резонаторами (RESET-повтор, копии и описание это видят).
         Возврат — dict (ring_cpp.accum_result): final, alive, loss, rows, n, sums, ref, mean[, var, std][, cov_xy],
@@ -1451,7 +1453,7 @@ class CppRing:
 
     def _schedule_done(self, sch, n_turns):
         """Ядро после серии с расписанием — в состоянии последнего оборота: то же — в описание кольца, как если бы
-        значения поставили командами (приращения DK… ≠ 0 и углы KICK/VKICK — транзитными, ВЧ — в rf, резонаторы —
+        значения поставили командами (приращения DK… ≠ 0 и задающие KICK…DROLL — транзитными, ВЧ — в rf, резонаторы —
         в свои параметры)."""
         new, rf_kw, cav = [], {}, {}
         for nm, j, cid, v in schedule_last(sch, n_turns):

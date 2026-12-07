@@ -1410,7 +1410,7 @@ class GapLaw:
         law = lt.GapLaw(period=0.018, B0_ref=1.1, gap_ref=5.0)              # экспонента B0_ref·exp(−π(g−g_ref)/λu)
         law = lt.GapLaw(0.018, 1.1, 5.0, table=((4, 5, 8, 12), (1.25, 1.1, 0.8, 0.5)))   # таблица (PCHIP)
         law = lt.GapLaw.of(cpmu)                                           # тот же закон, что у UndulatorType
-        board.request("U05.field", law.scale(8.0), source="operator")       # зазор 8 мм
+        board.request("U05.field", law.scale(8.0))                         # зазор 8 мм
     law(g) ≡ law.scale(g); law.gap(f) — обратное (бисекция по области закона). Свой закон — любая функция зазор →
     множитель: board.request("U05.field", my_law(g))."""
 
@@ -4556,9 +4556,9 @@ def _from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
 from .facility import (CavityGroup, CavitySet, DeviceGroup, DeviceSet, Errors, Facility, Model,  # noqa: E402,F401
                        ScreenSet, StartPlane, UndulatorGroup, UndulatorSet,
                        bpm_reading)
-from .drives import DriveBank, Drives, DriveState  # noqa: E402,F401
+from .supply import SupplyModel, SupplyResponse  # noqa: E402,F401
 from .beam import Beam  # noqa: E402,F401
 # доска, симулятор, чёрный ящик, актёры (docs/SIMULATOR_ARCHITECTURE.md, этап В)
 from .board import Board  # noqa: E402,F401
-from .simulator import BeamState, NoiseActor, ProgramActor, Simulator  # noqa: E402,F401
+from .simulator import BeamState, ProgramActor, Simulator  # noqa: E402,F401
 from .blackbox import Recorder  # noqa: E402,F401

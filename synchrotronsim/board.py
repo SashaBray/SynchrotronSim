@@ -2,15 +2,19 @@
 """Доска (Board) — состояние машины и пучка СЕЙЧАС (docs/SIMULATOR_ARCHITECTURE.md, п. 2–3, 6–7; этап В).
 
     from synchrotronsim import lattice as lt
+    from synchrotronsim import waveforms as wf
     board = lt.Board(facility)                                  # время 0, все параметры — проектные
-    board.request("SP05.QF1A.k1", 2.40, source="operator")      # уставка → привод доведёт оборот за оборотом
-    board.request("SP05.QF1A.k1", delta=1e-3, source="orbit_fb")   # второй источник — свой слот, складываются
-    board.disturb("SP05.QF1A.dx", 5e-6, source="vibration")     # возмущение — мимо привода, сразу
-    board.disturb_waveform("SP05.SH1A.hkick", values, source="mains50")   # форма на следующую серию
+    board.request("SP05.QF1A.k1", 2.40)                         # величина — с первого оборота следующей серии
+    board.request("SP05.QF1A.k1", rate=0.01, to=2.45)           # производная: к 2,45 со скоростью 0,01 1/м²/с
+    board.request("SP05.QF1A.k1", delta=1e-3)                   # прибавить к уставке (контур обратной связи)
+    board.request(["SP01.CH.hkick", "SP02.CH.hkick"], delta=[1e-6, -2e-6])   # пакетом по списку адресов
+    board.disturb("SP05.QF1A.dpitch", wf.tone(1e-6, 30.0), name="vibration")  # колебание (до release)
+    board.disturb("SP05.QF1A.k1", wf.band_noise(1e-5, 1, 1000, 1e-4, 60.0, seed=7), name="ps")   # шум
+    board.release("SP05.QF1A.k1", "ps")                         # снять возмущение
     board.compute("bpm", "averages", "losses", "beam", "tbt:SP05.BPM.1")  # что считать в серии
     beam, board = sim.run(board, beam, turns=1000)              # симулятор: серия → результаты на доску
     board.bpm["x"], board.averages["sx"], board.losses["lost"], board.beam_end["std"]
-    board.value("SP05.QF1A.k1"), board.setpoint("SP05.QF1A.k1"), board.sources("SP05.QF1A.k1")
+    board.value("SP05.QF1A.k1"), board.setpoint("SP05.QF1A.k1"), board.rate("SP05.QF1A.k1")
     board.screen_map("SCR_U05")                                 # тепловая карта экрана по запросу
     other = board.copy()                                        # ветвление — явная копия
 
@@ -36,29 +40,29 @@ SP05.QF1A, SP05.BPM.3, QF1A[12]):
 опорный зазор типа), нули у положений и fse; у ВЧ — из кольца модели (синхронная фаза зависит от модели расчёта:
 доска узнаёт их при первой серии симулятора, до неё design ВЧ — None).
 
-КАК МЕНЯЮТСЯ (п. 3 архитектуры):
-  уставки по источникам — request(адрес, value | delta, source): слот источника хранит его ВКЛАД относительно
-      проекта (value=V — «один этот источник дал бы V», вклад V − design; delta=d — прибавить d к вкладу);
-      уставка = design + Σ вкладов источников; она идёт через ПРИВОД установки (Facility.drives, DriveBank:
-      скорость, запаздывание, пределы, квант ЦАП — состояние приводов хранит доска); параметр без привода —
-      мгновенно (с первого оборота следующей серии);
-  возмущения по источникам — disturb(адрес, value, source): постоянная добавка мимо привода (действует, пока не
-      снята: release); disturb_waveform(адрес, values, source) — форма на СЛЕДУЮЩУЮ серию: массив по оборотам серии
-      (короче серии — дальше держится последнее значение) или функция f(t) → массив (t — модельное время оборотов
-      серии, с; так объект шума не зависит от длины серии); после серии форма снимается;
-  фактическое значение на обороте = отклик привода(уставка) + Σ возмущений + Σ форм.
-Каналы ядра по оборотам (поле меняется ВНУТРИ серии): k1, k2, k3, hkick, vkick, rf.*. СТУПЕНЬКОЙ НА СЕРИЮ
-(значение на первом обороте серии — на всю серию; короткие серии — точнее): положения dx…droll, fse изгибов, зазоры
-ондуляторов, множители поля вставок <экземпляр>.field — у ядра для них нет расписания (вторая очередь архитектуры,
-п. 4); привод (скорость, запаздывание) у зазора и field идёт своим ходом, ядро берёт его значение в начале серии.
+КАК МЕНЯЮТСЯ (одно правило для любого параметра: k1, field, dpitch, gap, rf.volt…):
+  УСТАВКА — одна на параметр, request(адрес | список адресов, …), ровно одно из:
+      value=V    — величина: число или сигнал (waveforms.Wave, функция f(t) по массиву модельного времени, отклик
+                   SupplyModel); заменяет уставку целиком;
+      delta=d    — прибавить к уставке (у рампы и сигнала — сдвиг на d);
+      rate=r     — производная, ед/с: рампа от текущего значения уставки; с to=V — к V со скоростью |r| и стоп на V,
+                   без to — открытая (r со знаком); rate=0 — стоп: держать текущее значение;
+  ВОЗМУЩЕНИЯ — именованные слоты disturb(адрес | список, сигнал, name): число или сигнал (колебание — waveforms.tone,
+      шум — waveforms.band_noise/psd_noise/ar1_noise, любая f(t)); складываются; живут, пока не сняты (release);
+  значение на обороте k серии = уставка(t_k) + Σ возмущений(t_k), t_k = (turn + k)·T0 — модельное время (поэтому
+      разрезка на серии ответ не меняет). Скорость изменений симулятор НЕ ограничивает: как источник доводит поле —
+      модель внешних систем (актёр; готовая — SupplyModel), её отклик — сигнал уставки.
+Все параметры меняются ВНУТРИ серии, оборот за оборотом (расписание ядра): k1, k2, k3, hkick, vkick, rf.*, положения
+dx…droll, fse, зазоры ондуляторов, множители поля вставок <экземпляр>.field.
 
 РЕЗУЛЬТАТЫ — только последней серии и только выбранные (compute ∪ нужды подключённых ящиков): bpm (показания
 датчиков: центр пучка за серию в СОБСТВЕННОЙ рамке датчика — строка ядра у сдвинутого датчика уже в его рамке; sum —
 сколько частиц в среднем за оборот прошло датчик, «сумма сигнала»), averages (средние x, y, σx, σy, cov_xy на выходе
 каждого элемента и в плоскости старта, по живым частицам и оборотам серии), losses (alive — частиц на строке в
 среднем за оборот, lost — потери серии по элементам), beam (сводка пучка в начале и в конце серии), tbt:<адреса>
-(центры по оборотам выбранных строк). Экран — screen_map(имя) по запросу (по состоянию установки на доске).
-Истории доска не хранит: следующая серия перезаписывает результаты, формы снимаются — память не растёт."""
+(центры по оборотам выбранных строк), disturb (значения возмущений на последнем обороте серии: {адрес: {имя:
+значение}}). Экран — screen_map(имя) по запросу (по состоянию установки на доске). Истории доска не хранит:
+следующая серия перезаписывает результаты — память не растёт."""
 from __future__ import annotations
 
 import fnmatch
@@ -81,7 +85,6 @@ UNITS = {"k1": "1/м²", "k2": "1/м³", "k3": "1/м⁴", "hkick": "рад", "vk
          "dz": "м", "dyaw": "рад", "dpitch": "рад", "droll": "рад", "volt": "МВ", "phase": "°", "gap": "мм",
          "field": ""}
 COMPUTE = ("bpm", "averages", "losses", "beam")              # + "tbt:<адрес>[,<адрес>…]"
-SOURCE_KINDS = ("request", "disturb", "waveform")
 
 
 # ================================================================================================ справочник
@@ -101,7 +104,7 @@ class Param:
 
 class Catalog:
     """Справочник установки для доски и симулятора (кэш у установки, Facility._cache): элементы ядра (адрес, вид),
-    датчики, проектные значения, приводы (Drives.resolve), ондуляторы (имя → und_NN ядра, проектный зазор),
+    датчики, проектные значения, ондуляторы (имя → und_NN ядра, проектный зазор),
     резонаторы, период оборота T0. Разрешение адреса параметра — param(адрес) (кэш)."""
 
     def __init__(self, fac):
@@ -154,7 +157,6 @@ class Catalog:
         real = fac.rf_mode["kind"] == "sine"                # у идеальных резонаторов настраивать нечего
         self.cavities = [str(c["name"]) for c in (getattr(lat, "cavities", []) or [])] if real else []
         self.has_rf = bool(lat.rf) and real
-        self.drives = fac.drives.resolve(lat) if fac.drives is not None else {}
         self.C = float(lat.length)
         self.beta0 = float(en.beta(lat.energy_mev, lat.particle))
         self.T0 = self.C / (self.beta0 * C_LIGHT)
@@ -242,6 +244,24 @@ def _finite(v, who):
     return x
 
 
+def _is_signal(v) -> bool:
+    return callable(v)
+
+
+def _signal_values(f, T, who):
+    """Сигнал на моментах T (массив (turns,)): Wave — векторно (Wave.values), функция — f(T) (массив той же длины
+    или число)."""
+    from .waveforms import Wave
+    arr = f.values(T) if isinstance(f, Wave) else np.asarray(f(T.copy()), float)
+    if arr.ndim == 0:
+        arr = np.full(len(T), float(arr))
+    if arr.shape != T.shape:
+        raise ValueError(f"доска: {who} — сигнал вернул форму {arr.shape}, нужно {T.shape} (значения по оборотам)")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"доска: {who} — сигнал дал не конечные значения")
+    return arr
+
+
 class Board:
     """Доска — см. шапку модуля. Board(facility); copy() — ветвление."""
 
@@ -253,10 +273,9 @@ class Board:
         self._cat = catalog(facility)
         self.turn = 0
         self.chunk = 0
-        self._req: Dict[str, Dict[str, tuple]] = {}        # адрес → {источник: ("abs"|"rel", число)}
-        self._dist: Dict[str, Dict[str, float]] = {}       # адрес → {источник: добавка}
-        self._wave: Dict[str, Dict[str, object]] = {}      # адрес → {источник: массив | f(t)} — на следующую серию
-        self._drv: Dict[str, tuple] = {}                   # адрес → (опорное r, поле y) привода
+        # уставка: ("num", v) | ("ramp", начало, скорость со знаком, цель | None, t начала) | ("sig", f, сдвиг)
+        self._set: Dict[str, tuple] = {}
+        self._dist: Dict[str, Dict[str, object]] = {}      # адрес → {имя: число | сигнал}
         self._act: Dict[str, float] = {}                   # адрес → фактическое на последнем обороте серии
         self._rf_design: Dict[str, float] = {}             # проект ВЧ — от кольца модели (первая серия)
         self._compute: set = set()
@@ -286,23 +305,24 @@ class Board:
         return self.turn * self._cat.T0
 
     def copy(self) -> "Board":
-        """Независимая копия (ветвление): та же установка, свои слоты, приводы, время и результаты."""
+        """Независимая копия (ветвление): та же установка, свои уставки, возмущения, время и результаты (сигналы —
+        общие объекты: они безсостоятельны)."""
         import copy as _cp
         b = object.__new__(Board)
         b.__dict__.update(self.__dict__)
-        b._req = {a: dict(s) for a, s in self._req.items()}
-        b._dist = {a: dict(s) for a, s in self._dist.items()}
-        b._wave = {a: {k: (np.array(v) if not callable(v) else v) for k, v in s.items()} for a, s in self._wave.items()}
-        b._drv, b._act, b._rf_design = dict(self._drv), dict(self._act), dict(self._rf_design)
+        b._set = dict(self._set)
+        b._dist = {a: dict(d) for a, d in self._dist.items()}
+        b._act, b._rf_design = dict(self._act), dict(self._rf_design)
         b._compute, b._attached = set(self._compute), dict(self._attached)
         b.last = _cp.deepcopy(self.last)
         b.context = _cp.deepcopy(self.context)
         return b
 
     def __repr__(self):
+        ramps = sum(1 for v in self._set.values() if v[0] == "ramp")
         return (f"Board({self._cat.name!r}: оборот {self.turn}, t = {self.t:.6g} с, серий {self.chunk}; уставок "
-                f"{len(self._req)}, возмущений {len(self._dist)}, приводов в движении "
-                f"{sum(1 for a, (r, y) in self._drv.items() if r != y)}; считать: {', '.join(sorted(self.needs)) or '—'})")
+                f"{len(self._set)} (рамп {ramps}), возмущений {sum(len(d) for d in self._dist.values())}; считать: "
+                f"{', '.join(sorted(self.needs)) or '—'})")
 
     # ---- параметры
     def param(self, addr: str) -> Param:
@@ -318,23 +338,44 @@ class Board:
         p = self._cat.param(addr)
         return p.design if p.design is not None else self._rf_design.get(p.addr)
 
-    def setpoint(self, addr: str) -> Optional[float]:
-        """Уставка = design + Σ вкладов источников (вход привода). None — проект ВЧ ещё не известен."""
-        p = self._cat.param(addr)
-        return self._setpoint(p.addr, self.design(p.addr))
+    def _sp_values(self, a: str, T):
+        """Уставка параметра a на моментах T (число — если постоянна, иначе массив); None — проекта ВЧ ещё нет и
+        уставки нет."""
+        sp = self._set.get(a)
+        if sp is None:
+            return self.design(a)
+        if sp[0] == "num":
+            return sp[1]
+        if sp[0] == "ramp":
+            v0, r, to, tb = sp[1:]
+            v = v0 + r * (np.asarray(T, float) - tb)
+            if to is not None:
+                v = np.minimum(v, to) if r > 0 else np.maximum(v, to)
+            return v
+        f, off = sp[1], sp[2]
+        T = np.atleast_1d(np.asarray(T, float))
+        v = _signal_values(f, T, f"уставка {a}")
+        return v + off if off else v
 
-    def _setpoint(self, a: str, D: Optional[float]) -> Optional[float]:
-        """design + Σ вкладов; при абсолютных источниках — от первого из них (один источник value=V даёт ровно V,
-        без округления V − design + design)."""
-        slots = self._req.get(a, {})
-        ab = [v for m, v in slots.values() if m == "abs"]
-        rel = sum(v for m, v in slots.values() if m == "rel")
-        if not ab:
-            return None if D is None else (D + rel if rel else D)
-        if len(ab) > 1 and D is None:                       # без проекта — только при одном абсолютном источнике
+    def setpoint(self, addr: str) -> Optional[float]:
+        """Уставка СЕЙЧАС (в момент board.t): число. None — проект ВЧ ещё не известен и уставки нет."""
+        p = self._cat.param(addr)
+        v = self._sp_values(p.addr, np.array([self.t]))
+        return None if v is None else float(np.ravel(v)[0])
+
+    def rate(self, addr: str) -> Optional[float]:
+        """Производная уставки сейчас, ед/с: у рампы — её скорость (0 — дошла до цели), у числа — 0, у сигнала —
+        None (сигнал задаёт себя сам)."""
+        p = self._cat.param(addr)
+        sp = self._set.get(p.addr)
+        if sp is None or sp[0] == "num":
+            return 0.0
+        if sp[0] == "sig":
             return None
-        rest = sum(v - D for v in ab[1:]) + rel
-        return ab[0] + rest if rest else ab[0]
+        v0, r, to, tb = sp[1:]
+        if to is not None and (v0 + r * (self.t - tb) - to) * r >= 0.0:
+            return 0.0
+        return r
 
     def value(self, addr: str) -> Optional[float]:
         """Фактическое значение на последнем обороте последней серии (то, что видел пучок); до первой серии —
@@ -342,77 +383,111 @@ class Board:
         p = self._cat.param(addr)
         return self._act.get(p.addr, self.design(p.addr))
 
-    def sources(self, addr: str) -> Dict[str, Dict[str, float]]:
-        """Вклады источников: {"request": {источник: вклад относительно проекта}, "disturb": {источник: добавка},
-        "waveform": {источник: значение формы на последнем обороте последней серии}}."""
+    def disturbances(self, addr: str) -> Dict[str, object]:
+        """Возмущения параметра: {имя: число | сигнал} (копия)."""
         p = self._cat.param(addr)
-        D = self.design(p.addr)
-        req = {}
-        for s, (m, v) in self._req.get(p.addr, {}).items():
-            req[s] = (v - D if D is not None else float("nan")) if m == "abs" else v
-        return {"request": req, "disturb": dict(self._dist.get(p.addr, {})),
-                "waveform": dict((self.last.get("waveforms") or {}).get(p.addr, {}))}
+        return dict(self._dist.get(p.addr, {}))
 
-    def drive(self, addr: str) -> Optional[dict]:
-        """Привод параметра: {slew, lag_tau, lo, hi, res, selector, ref, out} (ref — опорное источника, out — поле
-        после запаздывания) или None — параметр без привода (мгновенный)."""
-        p = self._cat.param(addr)
-        d = self._cat.drives.get(p.addr)
-        if d is None:
-            return None
-        D = self.design(p.addr)
-        r, y = self._drv.get(p.addr, (D, D))
-        return dict(d, ref=r, out=y)
+    def _addrs(self, addr):
+        """Адрес или список адресов → (список адресов параметров, был ли список)."""
+        if isinstance(addr, str):
+            return [self._cat.param(addr).addr], False
+        out = [self._cat.param(a).addr for a in addr]
+        if not out:
+            raise ValueError("доска: пустой список адресов")
+        return out, True
 
-    def request(self, addr: str, value=None, delta=None, source: str = "operator") -> "Board":
-        """Уставка источника source: value — абсолютная («один этот источник дал бы value»), delta — прибавить к
-        вкладу источника. Слоты разных источников складываются (через привод)."""
-        p = self._cat.param(addr)
-        if (value is None) == (delta is None):
-            raise ValueError("Board.request: задайте value (абсолютная уставка источника) или delta (приращение)")
-        src = str(source)
-        slots = self._req.setdefault(p.addr, {})
-        if value is not None:
-            slots[src] = ("abs", _finite(value, f"{p.addr} value"))
-        else:
-            m, v = slots.get(src, ("rel", 0.0))
-            slots[src] = (m, v + _finite(delta, f"{p.addr} delta"))
-        return self
+    @staticmethod
+    def _spread(x, n, many, who):
+        """Значение на каждый адрес: одно (число, сигнал) — всем; последовательность — по адресам."""
+        if not many or x is None or np.ndim(x) == 0 or _is_signal(x):
+            return [x] * n
+        xs = list(x)
+        if len(xs) != n:
+            raise ValueError(f"доска: {who} — одно значение или {n} (по адресам), а не {len(xs)}")
+        return xs
 
-    def disturb(self, addr: str, value, source: str = "disturbance") -> "Board":
-        """Постоянное возмущение источника source — мимо привода, с первого оборота следующей серии (до release)."""
-        p = self._cat.param(addr)
-        self._dist.setdefault(p.addr, {})[str(source)] = _finite(value, f"{p.addr} возмущение")
-        return self
-
-    def disturb_waveform(self, addr: str, values, source: str = "waveform") -> "Board":
-        """Форма возмущения на СЛЕДУЮЩУЮ серию: массив по оборотам (короче серии — держится последнее значение;
-        длиннее — ValueError при счёте) или функция f(t) → массив той же длины, что t (t — модельное время оборотов
-        серии, с). После серии снимается."""
-        p = self._cat.param(addr)
-        if callable(values):
-            w = values
-        else:
-            w = np.array(values, float).ravel()
-            if w.size < 1 or not np.all(np.isfinite(w)):
-                raise ValueError(f"доска: форма {p.addr} — ≥ 1 конечное значение по оборотам")
-        self._wave.setdefault(p.addr, {})[str(source)] = w
-        return self
-
-    def release(self, addr: str, source: Optional[str] = None) -> "Board":
-        """Снять слоты источника source (None — всех) у параметра: уставку, возмущение, форму. Привод доведёт поле
-        до уставки оставшихся источников (проекта)."""
-        p = self._cat.param(addr)
-        for d in (self._req, self._dist, self._wave):
-            s = d.get(p.addr)
-            if s is None:
+    def request(self, addr, value=None, delta=None, rate=None, to=None) -> "Board":
+        """Уставка параметра (адрес или список адресов) — ровно одно из value (число | сигнал), delta (прибавить),
+        rate (производная, ед/с; to — цель, тогда скорость |rate| к ней; rate=0 — стоп на текущем). Значения для
+        списка — одно на всех или по адресам. Действует с первого оборота следующей серии и до новой уставки."""
+        given = [k for k, v in (("value", value), ("delta", delta), ("rate", rate)) if v is not None]
+        if len(given) != 1:
+            raise ValueError("Board.request: задайте ровно одно — value (величина или сигнал), delta (приращение) или "
+                             "rate (производная, to — цель)")
+        if to is not None and rate is None:
+            raise ValueError("Board.request: to (цель) — только вместе с rate")
+        addrs, many = self._addrs(addr)
+        n = len(addrs)
+        V = self._spread(value, n, many, "value")
+        D = self._spread(delta, n, many, "delta")
+        R = self._spread(rate, n, many, "rate")
+        G = self._spread(to, n, many, "to")
+        new = {}
+        for a, v, d, r, g in zip(addrs, V, D, R, G):
+            if v is not None:
+                new[a] = ("sig", v, 0.0) if _is_signal(v) else ("num", _finite(v, f"{a} value"))
                 continue
-            if source is None:
-                s.clear()
+            if d is not None:
+                d = _finite(d, f"{a} delta")
+                sp = self._set.get(a)
+                if sp is None:
+                    base = self._now(a)
+                    new[a] = ("num", base + d)
+                elif sp[0] == "num":
+                    new[a] = ("num", sp[1] + d)
+                elif sp[0] == "ramp":
+                    v0, rr, tg, tb = sp[1:]
+                    new[a] = ("ramp", v0 + d, rr, None if tg is None else tg + d, tb)
+                else:
+                    new[a] = ("sig", sp[1], sp[2] + d)
+                continue
+            r = _finite(r, f"{a} rate")
+            now = self._now(a)
+            if g is not None:
+                g = _finite(g, f"{a} to")
+                if r == 0.0 or g == now:
+                    new[a] = ("num", now if r == 0.0 else g)
+                else:
+                    new[a] = ("ramp", now, math.copysign(abs(r), g - now), g, self.t)
             else:
-                s.pop(str(source), None)
-            if not s:
-                d.pop(p.addr, None)
+                new[a] = ("num", now) if r == 0.0 else ("ramp", now, r, None, self.t)
+        self._set.update(new)
+        return self
+
+    def _now(self, a: str) -> float:
+        v = self.setpoint(a)
+        if v is None:
+            raise ValueError(f"доска: {a} — проектное значение ВЧ ещё не известно (симулятор узнаёт его из кольца "
+                             f"модели при первой серии); задайте value")
+        return v
+
+    def disturb(self, addr, signal, name: str = "disturbance") -> "Board":
+        """Возмущение name параметра (адрес или список): число или сигнал (Wave, f(t)); для списка — одно на всех
+        или по адресам. Складывается с уставкой и другими возмущениями с первого оборота следующей серии и
+        действует, пока не снято (release)."""
+        addrs, many = self._addrs(addr)
+        S = self._spread(signal, len(addrs), many, "сигнал")
+        for a, sg in zip(addrs, S):
+            if sg is None:
+                raise ValueError(f"Board.disturb: {a} — число или сигнал, а не None (снять — release)")
+            val = sg if _is_signal(sg) else _finite(sg, f"{a} возмущение")
+            self._dist.setdefault(a, {})[str(name)] = val
+        return self
+
+    def release(self, addr, name: Optional[str] = None) -> "Board":
+        """Снять возмущение name (None — все) у параметра (адрес или список). Уставку не трогает."""
+        addrs, _ = self._addrs(addr)
+        for a in addrs:
+            d = self._dist.get(a)
+            if d is None:
+                continue
+            if name is None:
+                d.clear()
+            else:
+                d.pop(str(name), None)
+            if not d:
+                self._dist.pop(a, None)
         return self
 
     # ---- что считать
@@ -516,96 +591,46 @@ class Board:
             self._rf_design.setdefault(a, float(v))
 
     def _plan(self, turns: int, extra=()):
-        """План серии: фактические значения параметров по оборотам. Возврат (plan, приводы после серии, последние
-        значения форм): plan — {адрес: (значение на первом обороте, массив (turns,) | None — постоянно)}. Доску не
-        меняет (запись — _commit после успешной серии)."""
-        from .drives import DriveBank, DriveState
+        """План серии: значения параметров по оборотам. Возврат (plan, значения возмущений на последнем обороте):
+        plan — {адрес: (значение на первом обороте, массив (turns,) | None — постоянно)}. Доску не меняет (запись —
+        _commit после успешной серии)."""
         cat = self._cat
-        keys = sorted(set(self._req) | set(self._dist) | set(self._wave) | set(self._drv) | set(self._act)
-                      | set(extra))
-        base, drv_new, wave_last = {}, {}, {}
-        S_of, D_of = {}, {}
+        turns = int(turns)
+        keys = sorted(set(self._set) | set(self._dist) | set(self._act) | set(extra))
+        T = (self.turn + np.arange(turns)) * cat.T0
+        plan, dist_last = {}, {}
         for a in keys:
-            D = self.design(a)
-            S = self._setpoint(a, D)
-            if S is None:
+            v = self._sp_values(a, T)
+            if v is None:
                 raise ValueError(f"доска: {a} — проектное значение ВЧ ещё не известно (симулятор узнаёт его из кольца "
-                                 f"модели: Model(rf='sine') и резонаторы установки)")
-            S_of[a], D_of[a] = S, D
-        driven = [a for a in keys if a in cat.drives]
-        moving = []
-        if driven:
-            cmd = DriveBank.of(cat.drives, driven).command(np.array([S_of[a] for a in driven]))
-            for a, c in zip(driven, cmd):
-                r, y = self._drv.get(a, (D_of[a], D_of[a]))
-                if r == y == float(c):
-                    base[a] = y
-                    drv_new[a] = (r, y)
-                else:
-                    moving.append(a)
-        if moving:
-            bank = DriveBank.of(cat.drives, moving)
-            st = DriveState([self._drv.get(a, (D_of[a], D_of[a]))[0] for a in moving],
-                            [self._drv.get(a, (D_of[a], D_of[a]))[1] for a in moving])
-            vals, ns = bank.advance(st, np.array([S_of[a] for a in moving]), int(turns), cat.T0)
-            for i, a in enumerate(moving):
-                base[a] = vals[:, i].copy()
-                drv_new[a] = (float(ns.ref[i]), float(ns.out[i]))
-        for a in keys:
-            if a not in base:                                # без привода — мгновенно
-                base[a] = S_of[a]
-        t = None
-        plan = {}
-        for a in keys:
-            v = base[a]
-            d = sum(self._dist.get(a, {}).values())
-            if d:
-                v = v + d
-            for src, w in self._wave.get(a, {}).items():
-                if t is None:
-                    t = (self.turn + np.arange(int(turns))) * cat.T0
-                arr = self._wave_values(a, src, w, int(turns), t)
-                v = v + arr
-                wave_last.setdefault(a, {})[src] = float(arr[-1])
+                                 f"модели: резонаторы установки, Model с ВЧ)")
+            for nm, sg in self._dist.get(a, {}).items():
+                w = _signal_values(sg, T, f"возмущение {a} [{nm}]") if _is_signal(sg) else sg
+                v = v + w
+                dist_last.setdefault(a, {})[nm] = float(np.ravel(w)[-1]) if np.ndim(w) else float(w)
             if np.ndim(v) == 0:
                 plan[a] = (float(v), None)
             else:
                 arr = np.ascontiguousarray(v, float)
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"доска: {a} — не конечные значения по оборотам")
                 plan[a] = (float(arr[0]), None) if np.all(arr == arr[0]) else (float(arr[0]), arr)
-        return plan, drv_new, wave_last
+        return plan, dist_last
 
-    @staticmethod
-    def _wave_values(a, src, w, turns, t):
-        if callable(w):
-            arr = np.asarray(w(t.copy()), float)
-            if arr.ndim == 0:
-                arr = np.full(turns, float(arr))
-            if arr.shape != (turns,):
-                raise ValueError(f"доска: форма {a} [{src}] — функция вернула форму {arr.shape}, нужно ({turns},)")
-        else:
-            arr = np.asarray(w, float)
-            if arr.size > turns:
-                raise ValueError(f"доска: форма {a} [{src}] — {arr.size} значений на серию {turns} оборотов")
-            if arr.size < turns:
-                arr = np.concatenate([arr, np.full(turns - arr.size, arr[-1])])
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"доска: форма {a} [{src}] — не конечные значения")
-        return arr
-
-    def _commit(self, plan, drv_new, wave_last, turns: int, results: dict, context: dict) -> None:
-        """После успешной серии: фактические значения (последний оборот), приводы, время, результаты; формы сняты."""
+    def _commit(self, plan, dist_last, turns: int, results: dict, context: dict) -> None:
+        """После успешной серии: фактические значения (последний оборот), время, результаты; рампы, дошедшие до
+        цели, становятся числом."""
         for a, (v0, arr) in plan.items():
             self._act[a] = float(arr[-1]) if arr is not None else v0
-        self._drv.update(drv_new)
-        for a in [a for a, (r, y) in self._drv.items() if a not in self._req and r == y == self.design(a)]:
-            self._drv.pop(a)                                 # привод в покое на проекте — как нетронутый
+        self.turn += int(turns)
+        for a, sp in list(self._set.items()):
+            if sp[0] == "ramp" and sp[3] is not None and (sp[1] + sp[2] * (self.t - sp[4]) - sp[3]) * sp[2] >= 0.0:
+                self._set[a] = ("num", sp[3])
         for a in [a for a, v in self._act.items()
-                  if a not in self._req and a not in self._dist and a not in self._drv and v == self.design(a)]:
-            self._act.pop(a)                                 # фактическое = проект и слотов нет — как нетронутый
-        self._wave = {}
+                  if a not in self._set and a not in self._dist and v == self.design(a)]:
+            self._act.pop(a)                                 # фактическое = проект, уставки нет — как нетронутый
         results = dict(results)
-        results["waveforms"] = wave_last
+        results["disturb"] = dist_last
         self.last = results
         self.context = context
-        self.turn += int(turns)
         self.chunk += 1
