@@ -146,6 +146,9 @@ class Scene:
     def __init__(self, ring, scale: float = 1.0, models="auto", tri_cap: int = 3_000_000,
                  html_tri_cap: int = 400_000, **ring_kw):
         from .models3d import as_model_set
+        if isinstance(models, os.PathLike) or (isinstance(models, str) and models != "auto"):
+            raise TypeError(f"Scene: models — ModelSet, 'auto' или None, а не путь (набор из файла: "
+                            f"models3d.ModelSet.load({str(models)!r}))")
         self.ring = as_ring(ring, **ring_kw)
         self.D = self.ring.describe()                         # рамки ящиков (тела элементов, 3D-модели)
         self.Drows = row_frames(self.D, getattr(self.ring, "row_tilt", None))   # рамки строк (траектории)

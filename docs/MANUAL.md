@@ -176,7 +176,7 @@ lat.closure()        # {'gap_m', 'angle_sum', 'turns', 'angle_err', 'length', 'p
 m = lat.machine(900) # Machine (номер решётки — любой свободный); lat.save("x.ssmachine") — документ
 ring = ring_cpp.CppRing(machine=m, nsl_dev=lat.nsl_dev())   # N_SLICES из .lte — срезами по типам
 lat.write_tables("ws_new")                           # рабочая папка CSV: CppRing(lattice=900, ws="ws_new/")
-lat.to_lte("workspace/lattices/x.lte")               # запись .lte elegant; from_lte(to_lte(lat)) — та же решётка
+lat.to_lte("workspace/lattices/x.lte")               # запись .lte elegant; read_lte + Lattice — та же решётка
 
 # набор руками: силы — нормированные (MAD-X/elegant) при проектной энергии
 qf, qd = lt.Quad("QF", 0.3, k1=1.0), lt.Quad("QD", 0.3, k1=-1.0)
@@ -259,7 +259,7 @@ ring.knob("element.SP05.QF1A.k1").add(0.01)          # одна линза в к
   BEAMBEAM — ValueError (его сила зависит от энергии: соберите `lt.BeamBeam` в коде).
 - **Что не пишется.** Резонаторы, скью-компоненты, `k1v`, матричный элемент, кик-карты, кики на изгибе — для них
   ValueError с именем элемента.
-- **Проверка.** СИЛА-26, собранная в конструкторе из 116 определений и 38 ячеек: `from_lte(to_lte(lat))` даёт
+- **Проверка.** СИЛА-26, собранная в конструкторе из 116 определений и 38 ячеек: `.lte` → `read_lte` + `Lattice` даёт
   ту же решётку бит в бит, тюны и εx совпадают с исходным файлом. С супериодами: `.lte` → `read_lte` + `Lattice` → `save`
   даёт `.ssmachine`, совпадающий с исходным (адреса, ячейки, отпечаток документа, тюны бит в бит). Тесты —
   `TestLteCells`.
@@ -269,7 +269,8 @@ ring.knob("element.SP05.QF1A.k1").add(0.01)          # одна линза в к
 у всех — `tilt` (крен вокруг оси: квадруполь с TILT = π/4 даёт J₁ = −K₁, сверено с MAD-X), `n_slices`, `device`
 (тип/семейство; по умолчанию имя). Из `.lte`: CSBEND/SBEN/RBEN (RBEN — сектор с гранями +ANGLE/2), KQUAD/QUAD/KQUSE,
 KSEXT, KOCT, MULT (KNL порядка ORDER, тонкий при L = 0), HKICK/VKICK/KICKER, MONI, MARK/WATCH (с `keep_markers=True` —
-узлы нулевой длины), RFCA (напряжение и кратность FREQ·C/c в паспорт, если rf не задан), дрейфы; J1…J3 у любого
+узлы нулевой длины), RFCA (у `Lattice.read_lte` — дрейф той же длины и предупреждение: ВЧ — резонаторами
+`CavitySet`), дрейфы; J1…J3 у любого
 типа — скью; изгибы с TILT — неплоская решётка (см. ниже). Не поддержано: RPN-выражения в значениях, файлы
 мультиполей (SYSTEMATIC_MULTIPOLES) — попадают в `report`. Тест — `TestLatticeBuilder`.
 
@@ -615,19 +616,20 @@ fac = lt.Facility.load("workspace/facility_sila26"); model = lt.Model.load("work
     так же. Ондулятор как целое: сдвиг и поворот вокруг центра устройства в системе зала.
   - Ключи двух систем в одной записи — ValueError; разные записи — можно. `girder` — только local.
     `errors.table(...)` и `realized` в `errors.json` — значения в рамке элемента (записи global уже переведены).
-  - **Таблица измерений (геодезия)** — `Errors.load_survey(csv, tolerances=None, seed=None, cutoff=2.5, frame=None)`:
-    точные значения по адресам + допуски `tolerances` (СКО для остальных элементов; `seed` — их зерно). CSV «;»,
-    десятичная запятая или точка, строки с «#» — комментарии, м и рад, пустая ячейка — 0. Система — по заголовку:
-    `address;dX;dY;dZ;rX;rY;rZ[;field]` (global) или `address;dx;dy;dz;dyaw;dpitch;droll[;field]` (local); `frame` —
-    необязательная проверка. Адрес и в таблице, и в допусках — ValueError. Обратно — `errors.save_survey(csv,
-    frame=None)`: точные записи одной системы (СКО — в `errors.json`).
+  - **Таблица измерений (геодезия)** — читается отдельно: `Errors.read_survey(csv, frame=None)` →
+    `{адрес: {dX…, frame}}` (точные значения по адресам), затем `Errors(допуски, seed, survey=…)` — точные значения +
+    СКО допусков для остальных элементов. CSV «;», десятичная запятая или точка, строки с «#» — комментарии, м и рад,
+    пустая ячейка — 0. Система — по заголовку: `address;dX;dY;dZ;rX;rY;rZ[;field]` (global) или
+    `address;dx;dy;dz;dyaw;dpitch;droll[;field]` (local); `frame` — необязательная проверка. Адрес и в таблице, и в
+    допусках — ValueError. Обратно — `errors.save_survey(csv, frame=None)`: точные записи одной системы (СКО — в
+    `errors.json`).
 
 ```python
-geo = lt.Errors.load_survey("workspace/geo.csv",                  # address;dX;dY;dZ;rX;rY;rZ — измерения в зале
-                            tolerances={"quad": {"dx": 10e-6, "dy": 10e-6, "droll": 50e-6},     # σ в рамке элемента
-                                        "SP07.QF1A": {"droll": 1e-4, "dpitch": 2e-5, "dyaw": 3e-5, "exact": True},
-                                        "U05": {"frame": "global", "dZ": 30e-6, "exact": True}},   # ондулятор — в зале
-                            seed=7)
+survey = lt.Errors.read_survey("workspace/geo.csv")              # address;dX;dY;dZ;rX;rY;rZ — измерения в зале
+tolerances = {"quad": {"dx": 10e-6, "dy": 10e-6, "droll": 50e-6},                  # σ в рамке элемента
+              "SP07.QF1A": {"droll": 1e-4, "dpitch": 2e-5, "dyaw": 3e-5, "exact": True},
+              "U05": {"frame": "global", "dZ": 30e-6, "exact": True}}               # ондулятор — в зале
+geo = lt.Errors(tolerances, seed=7, survey=survey)
 fac = lt.Facility(lat, undulators=und, errors=geo)
 ```
 
@@ -660,7 +662,7 @@ fac = lt.Facility(lat, undulators=und, errors=geo)
     - Резонаторов в решётке нет — записи для резонаторов ничего не задевают (предупреждение «селектор … не задел ни
       одного элемента»). Резонатор с неточностями в плоскости наблюдения (нулевой длины на `start` при старте в
       s = 0) — ошибка, как свой резонатор там: задайте L > 0 или сдвиг.
-    - Таблица и файлы: `errors.table(fac.build())["RF1"]`, `realized` в `errors.json`, `Errors.load_survey` /
+    - Таблица и файлы: `errors.table(fac.build())["RF1"]`, `realized` в `errors.json`, `Errors.read_survey` /
       `save_survey` (адрес — имя резонатора). Вариант машины несёт их в `MachineVariant.cavities`
       (`{id: [dx, dy, dz, dyaw, dpitch, droll, field]}`, необязательный ключ `cavities` файла варианта).
     - Ядро: `ring.set_cavity_error("RF1", dz=…, dyaw=…, dpitch=…, field=…)` (команда сервера
@@ -700,7 +702,9 @@ model = lt.Model(nsl=10, radiation="quantum", seed=2026)
 beam = lt.Beam.equilibrium(fac, model, n=1000, coupling=0.1)       # равновесный пучок у старта
 particles = beam.particles(fac, model)                             # (n, 6) — состояния ядра у старта
 fac.save("workspace/facility_sila26", models={"tracking": model}, beams={"equilibrium": beam})
-beam.save_particles("workspace/beam.h5", fac, model); b2 = lt.Beam.load_particles("workspace/beam.h5")
+beam.save_particles("workspace/beam.h5", fac, model)
+states = lt.Beam.read_particles("workspace/beam.h5")              # файл → массив (n, 6), абсолютные состояния
+b2 = lt.Beam("particles", states=states, center="zero")
 ```
 
 - **`lt.StartPlane(at="start", offset=0.0, side="entry")`** — где у кольца s = 0 (там задаётся пучок, конец оборота,
@@ -724,12 +728,13 @@ beam.save_particles("workspace/beam.h5", fac, model); b2 = lt.Beam.load_particle
   паспорт `fac.save` хранит чистую решётку + плоскость (`"start"` в `facility.json`). У решётки с SROT — пока нет.
 - **`lt.Beam(kind, …)`** — неизменяемое описание пучка: `"twiss"` (n, `emit_x`, `emit_y`, `sigma_delta`, `sigma_z` —
   м пути c·t, `twiss` — dict у старта или None — Твисс кольца), `"matched"` (по модам матрицы оборота, связь учтена;
-  εz = σδ·σz), `"gaussian"` (6 СКО), `"particles"` (явные смещения), `"file"` (openPMD). `center` — `"orbit"`
+  εz = σδ·σz), `"gaussian"` (6 СКО), `"particles"` (явные смещения; частицы из файла — `Beam.read_particles(путь)`,
+  абсолютные: `center="zero"`). `center` — `"orbit"`
   (замкнутая орбита кольца модели у старта), `"zero"` или 6 чисел; `offset` — сдвиг центра (инжекция); `seed`.
   `particles(fac, model)` — частицы (кэш; орбита/Твисс — на кольце модели без квантового шума, 6D при настоящих
   резонаторах);
-  розыгрыш — прежний `beam.from_spec` (низкоуровневый). `save/load` — JSON описания, `save_particles` /
-  `load_particles` — частицы openPMD.
+  розыгрыш — прежний `beam.from_spec` (низкоуровневый). `save/load` — JSON описания, `save_particles` — частицы
+  openPMD, `read_particles` — обратно (массив состояний; пути в описании пучка нет).
 - **`Beam.equilibrium(fac, model, n, coupling=0.1, seed=None, kind="twiss")`** — то, что раньше собирали вручную:
   кольцо `radiation="mean"` с резонаторами установки (настоящими, иначе ValueError — равновесной длины нет) и
   неточностями;
@@ -742,11 +747,21 @@ beam.save_particles("workspace/beam.h5", fac, model); b2 = lt.Beam.load_particle
   `nsl=1` с любым порядком и при `nsl≤3` с `order=2`; `nsl=5, order=4` уже совпадает с `nsl=40` (набег фазы за
   супериод ±0,002). Другие причины — слишком большие неточности или орбита за пределами камер.
 - **`lt.Drives({селектор: поля | {параметр: поля}})`** — приводы, уровни как у неточностей: адрес → тип → шаблон →
-  вид (`quad`, `sext`, `oct`, `kicker`, `dq`, `cavity`, `undulator`) → `*`. Параметры: quad/dq — `k1`, sext — `k2`,
-  oct — `k3`, kicker — `hkick`, `vkick`, резонатор — `volt`, `phase` (адрес `rf.RF1.volt`), ондулятор — `gap`
-  (`undulator.U05.gap`). Поля: `slew` — ЕДИНИЦЫ ПАРАМЕТРА В СЕКУНДУ (k1 — 1/м²/с: абсолютные, как А/с источника;
-  относительные сделали бы слабую линзу медленнее сильной на том же источнике), `lag_tau` — запаздывание 1-го
-  порядка, с; `lo`, `hi` — ход; `res` — шаг ЦАП. Нет привода — мгновенно. `drives.resolve(fac.build())` →
+  вид (`quad`, `sext`, `oct`, `kicker`, `dq`, `cavity`, `undulator`, `device`) → `*`. Параметры: quad/dq — `k1`,
+  sext — `k2`, oct — `k3`, kicker — `hkick`, `vkick`, резонатор — `volt`, `phase` (адрес `rf.RF1.volt`), ондулятор —
+  `gap` (`undulator.U05.gap`), вставка DeviceType с изгибами — `field` (адрес `U07I.field`, как ручка доски; у
+  вставок без изгибов ручки и привода нет). Поля: `slew` — ЕДИНИЦЫ ПАРАМЕТРА В СЕКУНДУ (k1 — 1/м²/с: абсолютные, как
+  А/с источника; относительные сделали бы слабую линзу медленнее сильной на том же источнике; field — 1/с: 0,02 —
+  2 % номинала в секунду), `lag_tau` — запаздывание 1-го порядка, с; `lo`, `hi` — ход; `res` — шаг ЦАП. Нет
+  привода — мгновенно. Зазор и `field` ядро меняет ступенькой в начале серии (значение привода на её первом
+  обороте); плавный ход — серией коротких запусков.
+
+```python
+drives = lt.Drives({"quad": {"slew": 0.05, "lag_tau": 0.1},
+                    "device": {"field": {"slew": 0.02}},                  # все вставки: 2 % поля в секунду
+                    "U07I": {"field": {"slew": 0.005, "lag_tau": 0.5}}})  # одна вставка — свой привод
+```
+ `drives.resolve(fac.build())` →
   `{"SP05.QF1A.k1": {slew, lag_tau, lo, hi, res, selector}, …}`; `Drives.default()` — из
   `control/state.DRIVE_PROFILE_DEFAULTS` (ДОПУЩЕНИЯ); `save/load` — JSON (`drives.json` паспорта).
 - **`lt.DriveBank`** — интегратор приводов по оборотам (для доски этапа В): `bank = lt.DriveBank.of(table, names)`,
@@ -850,11 +865,12 @@ lat.set_undulator_gaps(ring, 12.0)                 # всем 12 мм
 lat.set_undulator_gaps(ring, {"U05": 8.0, "U19": 6.5})   # отдельным (остальные не меняются)
 ```
 
-- **Манифест** (`lt.read_placements`, запись — `lt.write_placements(path, placements, header=[…])`) — CSV с разделителем «;»: `name;type;at;offset_m;gap_mm;on`. Здесь
+- **Манифест** (чтение — `lt.UndulatorGroup.read_places(path)` → список мест, запись — `group.save(path)`) — CSV с
+  разделителем «;»: `name;type;at;offset_m;gap_mm;on`. Здесь
   `at` — ориентир: адрес дрейфа чистой решётки (`SP02.DR_01.1`), `offset_m` — центр устройства от ВХОДА этого
   дрейфа по ходу пучка в метрах (может быть отрицательным) или `center` (середина дрейфа), `gap_mm` — зазор (пусто —
   опорный), `on` — 1 или 0. Десятичная запятая и точка обе годятся. Вместо файла можно передать список словарей с
-  ключами `name, type, at, offset, gap, on`. Устаревшее: колонка/ключ `straight` с номером промежутка (`S05`) —
+  ключами `name, type, at, offset, gap, on` — группа принимает только список (файл — отдельным шагом). Устаревшее: колонка/ключ `straight` с номером промежутка (`S05`) —
   читается, но номер сдвигается при правке решётки; места задавайте адресами дрейфов.
 - **Проверки.** Устройство обязано поместиться в пустой участок вокруг ориентира (подряд идущие дрейфы до любого не
   дрейфа, BPM тоже), иначе ValueError с допустимым диапазоном центра. Несколько устройств в участке — можно, если
@@ -899,7 +915,8 @@ lat.set_undulator_gaps(ring, {"U05": 8.0, "U19": 6.5})   # отдельным (�
 
 ```python
 rf = lt.CavityType("RF350", L=0.5, harmonic=1296, volt_mv=2.0)      # или freq_mhz=350.0 | order=3 (гармоника n·h)
-rf.to_lte("workspace/lte/rf350.lte")                                 # строка ! CAVITY_TYPE в шапке; from_lte
+rf.to_lte("workspace/lte/rf350.lte")                                 # строка ! CAVITY_TYPE в шапке; from_lte —
+#                                                                      только свой файл (чужой RFCA — тип в коде)
 cav = [dict(name="RF1", type="RF350", at="start", volt_mv=2.0),      # вход в s = 0
        dict(name="RF2", type="RF350", at="SP20.DR_09", offset=0.3), # центр в 0,3 м от входа дрейфа DR_09 в SP20
        dict(name="RF3", type="RF350", at="SP04.DR_01.1", offset=0.0)]   # центр на стыке половин промежутка
@@ -909,7 +926,7 @@ ring.knob("rf.RF1.volt").set(3.0)                                    # ручк�
 
 - **Тип.** Частота задаётся одним из трёх способов: `harmonic`, `freq_mhz` (кратность при вставке
   round(f·C/(β0c))) или `order` (n-я гармоника основной ВЧ). Ничего не задано — h общего ВЧ кольца.
-- **Манифест** (`lt.read_cavity_placements` / `write_cavity_placements`): `name;type;at;offset_m;volt_mv;phase_deg;on`.
+- **Манифест** (`lt.CavityGroup.read_places(path)` / `group.save(path)`): `name;type;at;offset_m;volt_mv;phase_deg;on`.
   - `at`: адрес одного дрейфа (`SP05.DR_20`, `DR_20[3]`) или `start`/пусто — вход ровно в s = 0; устаревшее —
     номер промежутка `S05`.
   - `offset_m` — центр от входа ориентира (может быть отрицательным); пусто — `center` (середина дрейфа), у `start` —
@@ -959,8 +976,9 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
 
 - **Место** — как у ондуляторов и резонаторов: `at` — адрес дрейфа чистой решётки (или `start`), `offset` — центр
   устройства от входа этого дрейфа, м, или `"center"` (по умолчанию); устройство может заходить в соседние дрейфы
-  пустого участка. Манифест — `lt.read_device_placements` / `write_device_placements`:
-  `name;[type;]at;offset_m;[field;]on`; группа из манифеста — `lt.DeviceGroup(тип | путь к .lte, путь к .csv)`.
+  пустого участка. Манифест — `lt.DeviceGroup.read_places(path)` / `group.save(path)`:
+  `name;[type;]at;offset_m;[field;]on`; группа из манифеста — `lt.DeviceGroup(тип, lt.DeviceGroup.read_places(путь))`
+  (тип — объект: участок решётки или `DeviceType.from_lte(свой файл типа)`).
 - **Экземпляр.** У каждого экземпляра свои копии элементов. Адрес — `<экземпляр>.<имя элемента>` (повтор имени —
   `.<k>`): `L1.QX`, `L1.DL.1`; `find("L1")` — все элементы экземпляра; ручки доски и неточности — по этим адресам
   (`L1.QX.k1`). Тип в машине — `<тип>_<имя>` (`LENS_QX`): ручка ядра `element.LENS_QX.k1` меняет семейство всех
@@ -1017,8 +1035,8 @@ screens = [lt.Screen("SCR_U05", "U05", dist_m=20.0, width_mm=40, height_mm=20), 
            lt.Screen("SCR_SBM5", "SBM[5]", dist_m=15.0, mode="bend"),                         # пятый SBM по ходу пучка
            lt.Screen("SCR_DL", "DL1A_5[5]", dist_m=15.0, mode="bend", extract_mrad=2.0),     # точка дуги 2 мрад от входа
            lt.Screen("SCR_GEO", "U05", mode="global", gx=150.0, gy=-40.0, gz=0.0)]            # центр по геодезии, м
-lt.write_screens("workspace/lte/screens.csv", screens, header=["СИЛА-26: экраны"])
-lat_id.add_screens("workspace/lte/screens.csv")    # или список Screen
+lt.ScreenSet(screens).save("workspace/lte/screens.csv")                  # манифест экранов
+lat_id.add_screens(lt.ScreenSet.load("workspace/lte/screens.csv"))     # чтение — отдельно; или список Screen
 ```
 
 - **Формат** — тот же, что `undulators/screens.csv`: `screen_id;source;mode;dist_m;los_h_mrad;los_v_mrad;
@@ -1066,18 +1084,20 @@ viz.save_frames(viz.heatmap_frames(frames, extent), "screen.mp4")   # тепло
 ```python
 from synchrotronsim import models3d as m3, viz
 ms = m3.ModelSet()
-ms.assign("kind:quad", "cad/quad.stl", length=0.30)           # всем квадруполям; модель — квадруполь 0,30 м
-ms.assign("QF", "cad/qf.obj", beam="+z", up="+y", units="m")   # типу QF; в модели пучок по z, верх по y
-ms.assign("SP03.QF.2", "cad/qf_special.stl", length=0.25)      # одному элементу (имя — как в адресах)
+quad = m3.Model3D(file="cad/quad.stl", length=0.30)            # модель из файла сетки: квадруполь 0,30 м
+ms.assign("kind:quad", quad)                                    # всем квадруполям
+ms.assign("QF", m3.Model3D(file="cad/qf.obj", beam="+z", up="+y", units="m"))   # типу QF; пучок по z, верх по y
+ms.assign("SP03.QF.2", quad, length=0.25)                       # одному элементу (имя — как в адресах); kw — поверх
 ms.assign("B*", m3.box(0.35, 0.25), color="#cc3333")           # шаблон по типу; примитив (брусок, на изгибе — дугой)
 ms.assign("kind:monitor", m3.cylinder(0.03))                    # цилиндр вдоль элемента
 ms.assign("#12", None)                                          # этот элемент не рисовать
 for r in ms.table(ring): print(r)                               # кто что получил: имя, тип, вид, селектор, модель
 ms.save("models.toml")                                          # пути сеток — относительно файла набора
 
-sc = viz.Scene(ring, models=ms)          # или models="models.toml"; "auto" (умолчание) — справочник БД; None — блоки
+sc = viz.Scene(ring, models=ms)          # набор из файла — m3.ModelSet.load("models.toml"); "auto" (умолчание) —
+#                                          справочник БД; None — блоки
 sc.show(); sc.to_html("ring.html")       # элементы без модели — блоками по видам
-ms = m3.ModelSet.from_machine(m).assign("SP01.und_QF1A", "cad/new_qf.stl")   # справочник БД + свои поверх
+ms = m3.ModelSet.from_machine(m).assign("SP01.und_QF1A", m3.Model3D(file="cad/new_qf.stl"))   # БД + свои поверх
 
 exp = Experiment(..., models="models.toml")    # или models=ms.to_dict(); кокпит рисует тела по набору опыта
 exp.save("опыт/")                               # папка: models.toml + models/ (копии сеток); .toml — <имя>.models.toml
@@ -1684,7 +1704,8 @@ Js = 2 + D + 1/γ²), диффузия ISR, IBS (r частицы, кулоно�
 
 **Обмен:** MAD-X — `beam, particle=…, mass=…, charge=…, pc=…` (lag ВЧ по знаку η); pyAT — `at.Particle` с явными
 массой и зарядом (внимание: 6D-трекинг pyAT 0.9 предполагает β = 1 — для адронов неверен, синхротронный тюн сверять
-с MAD-X); openPMD — `mass`/`charge`. Импорт `.lte` — `from_lte(..., particle=)` (кратность RFCA = f·C/(β0c)).
+с MAD-X); openPMD — `mass`/`charge`. Импорт `.lte` — `lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…, particle=…)`; кратность резонатора по
+частоте — у `CavityType(freq_mhz=…)`: round(f·C/(β0c)).
 Трекер опытов — столбцы `particle_mass_mev`, `particle_charge` (или `particle`) в `radiation_params.csv`; Python-ядро —
 переменные окружения `SS_PARTICLE_MASS`, `SS_PARTICLE_CHARGE`.
 
@@ -4177,7 +4198,7 @@ exp.to_store(store, machine=m)        # в хранилище ревизий: м
 | общий ВЧ (все резонаторы) | паспорт `rf=(V, h)`; кольцо `rf=dict(volt_mv, harmonic, phase_deg, freq_hz)`; на ходу `ring.set_rf(…)`, ручки `rf.volt`, `rf.phase`, `rf.freq`; модуляция `rf_mod`; в опыте — `cavity.volt_mv/phase_deg/df_hz`, контур частоты |
 | свой резонатор | `lt.Cavity("H3", volt_mv=0.3, phase_deg=10, harmonic=60)` — свои V (МВ), φ (°), кратность (гармонический — n·h; не задано — общие): ΔE = V·sin(φ + 2πh·t/C_RF); БД — колонки `volt_mv`, `phase_deg`, `harmonic` в `rf_cavities.csv` |
 | менять на ходу | `ring.set_cavity("H3_2", volt_mv=…, phase_deg=…, harmonic=…)` (`None` — вернуть общий ВЧ), `ring.cavities()` — действующие параметры; ручки `rf.<id>.volt|phase|harmonic` (отклик, подгонка, `Experiment.setup`); команда ядра `CAV` переживает сброс и копии |
-| импорт `.lte` | RFCA на основной частоте — общий ВЧ (V = Σ VOLT, h = FREQ·C/c); RFCA на иной частоте — свой резонатор (h = FREQ·C/c, φ = PHASE, V = VOLT) |
+| импорт `.lte` | `Lattice.read_lte`: RFCA → дрейф той же длины (предупреждение), резонаторы — `CavityType`/`CavityGroup` установки; внутренний импорт БД/JSON-API (`_from_lte`): RFCA на основной частоте — общий ВЧ (V = Σ VOLT, h = FREQ·C/c), на иной — свой резонатор (h = FREQ·C/c, φ = PHASE, V = VOLT) |
 | аналитика | `longitudinal` (синхронная фаза, сепаратриса), `dualrf` (Хаиссински с гармоническим и пассивными), `beamloading` (фазоры, генератор, LLRF), `ibs` |
 
 Ограничения: резонатор со своими параметрами не может стоять ровно в плоскости наблюдения (ошибка с подсказкой); активная

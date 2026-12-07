@@ -122,7 +122,7 @@ def _machine(req):
             path = f.name
         line_name = req.get("line_name") or (req["line"] if isinstance(req.get("line"), str) else None)
         try:                                                       # line строкой — ИМЯ линии .lte (не «открытая линия»)
-            lat = lt.from_lte(path, line=line_name, name=req.get("name", "json"), **kw)
+            lat = lt._from_lte(path, line=line_name, name=req.get("name", "json"), **kw)
         finally:
             os.unlink(path)
     else:

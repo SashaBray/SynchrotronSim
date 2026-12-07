@@ -3,15 +3,15 @@
 
     from synchrotronsim import models3d as m3, viz
     ms = m3.ModelSet()
-    ms.assign("kind:quad", "cad/quad.stl", length=0.30)          # всем квадруполям; модель изображает квадруполь
-    #                                                              длиной 0,30 м — у каждого растянется до своей L
-    ms.assign("QF", "cad/qf.obj", beam="+z", up="+y", units="m") # типу устройства; оси модели: пучок по z, верх по y
-    ms.assign("SP03.QF.2", "cad/qf_special.stl")                 # одному элементу (имя как в адресах SP<nn>.<тип>)
+    quad = m3.Model3D(file="cad/quad.stl", length=0.30)          # модель из файла сетки: изображает квадруполь 0,30 м
+    ms.assign("kind:quad", quad)                                 # всем квадруполям — у каждого растянется до своей L
+    ms.assign("QF", m3.Model3D(file="cad/qf.obj", beam="+z", up="+y", units="m"))   # типу; оси: пучок по z, верх по y
+    ms.assign("SP03.QF.2", m3.Model3D(file="cad/qf_special.stl"))   # одному элементу (имя как в адресах SP<nn>.<тип>)
     ms.assign("B*", m3.box(0.35, 0.25), color="#cc3333")         # шаблон по типу; примитив вместо файла
     ms.assign("kind:monitor", None)                              # не рисовать
     print(ms.table(ring))                                        # кто какую модель получил
     ms.save("models.toml")                                       # пути к файлам — относительно models.toml
-    viz.Scene(ring, models=ms).show()                            # или models="models.toml"
+    viz.Scene(ring, models=ms).show()                            # набор из файла — m3.ModelSet.load("models.toml")
 
 Селекторы — как у ручек и наблюдаемых (`synchrotronsim.response`): `#12`, имя `SP01.QF`, `inst:<id>`, тип устройства
 `QF`, `fam:`, шаблон `Q*`, `group:<id>`, `kind:quad` (вид можно и без `kind:`, если такого типа устройства нет),
@@ -309,20 +309,20 @@ class ModelSet:
     def __repr__(self):
         return f"ModelSet({len(self.rules)} назначений{', ' + self.source if self.source else ''})"
 
-    def assign(self, selector: str, model: Union[None, str, Model3D] = "", **kw) -> "ModelSet":
-        """Назначить модель элементам селектора (см. шапку): путь к файлу (+ параметры Model3D: units, beam, up,
-        rot_deg, origin, length, offset, color, opacity), готовую Model3D (параметры — поверх) или None — не
-        рисовать. Список через запятую — каждому селектору отдельно. Возврат self (цепочкой)."""
+    def assign(self, selector: str, model: Optional[Model3D] = "", **kw) -> "ModelSet":
+        """Назначить модель элементам селектора (см. шапку): готовую Model3D (из файла сетки — Model3D(file=путь, …),
+        примитив — box/cylinder…; параметры kw — поверх: units, beam, up, rot_deg, origin, length, offset, color,
+        opacity) или None — не рисовать. Список через запятую — каждому селектору отдельно. Возврат self (цепочкой)."""
         if model is None:
             m = Model3D(hidden=True)
         elif isinstance(model, Model3D):
             m = replace(model, **kw) if kw else model
-        elif isinstance(model, str) and model:
-            m = Model3D(file=os.path.abspath(model), **kw)
+        elif isinstance(model, (str, os.PathLike)) and str(model):
+            raise TypeError(f"assign: модель — объект Model3D, а не путь (файл сетки: Model3D(file={str(model)!r}, …))")
         elif kw.get("shape"):
             m = Model3D(**kw)
         else:
-            raise ValueError("assign(селектор, путь | Model3D | None, ...)")
+            raise ValueError("assign(селектор, Model3D | None, ...)")
         for part in str(selector).split(","):
             if part.strip():
                 self.rules.append((part.strip(), m))

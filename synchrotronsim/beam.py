@@ -17,6 +17,7 @@ Beam — неизменяемое ОПИСАНИЕ пучка установки
 равновесный пучок в плоскости старта установки (docs/SIMULATOR_ARCHITECTURE.md, этап А). Розыгрыш — from_spec."""
 import math
 import os
+from typing import Optional
 
 import numpy as np
 
@@ -122,7 +123,7 @@ def twiss_gaussian(n, twiss, emit_x, emit_y, sigma_delta=0.0, sigma_t=0.0, cente
     return out
 
 
-BEAM_KINDS = ("gaussian", "twiss", "matched", "particles", "file")
+BEAM_KINDS = ("gaussian", "twiss", "matched", "particles")
 
 
 def from_spec(spec: dict, ring=None, orbit=None, seed: int = 0):
@@ -191,7 +192,7 @@ def from_spec(spec: dict, ring=None, orbit=None, seed: int = 0):
 
 # ================================================================================================ описание пучка
 BEAM_FORMAT = "synchrotronsim.beam/1"
-_BEAM_FIELDS = ("kind", "n", "emit_x", "emit_y", "sigma_delta", "sigma_z", "twiss", "sigma", "states", "path",
+_BEAM_FIELDS = ("kind", "n", "emit_x", "emit_y", "sigma_delta", "sigma_z", "twiss", "sigma", "states",
                 "center", "offset", "seed", "note")
 _TWISS_KEYS = ("betax", "alphax", "betay", "alphay", "etax", "etapx", "etay", "etapy")
 
@@ -211,19 +212,23 @@ class Beam:
       "matched"   — согласованный с матрицей оборота по собственным модам (связь учтена): n, emit_x, emit_y моды;
                     sigma_delta и sigma_z — продольная мода с εz = σδ·σz (оба 0 — 4D: δ и t как у центра);
       "gaussian"  — независимые гауссы: n, sigma (6 СКО: σx, σpx, σy, σpy, σt, σδ);
-      "particles" — явные частицы states ((m, 6) — смещения от центра);
-      "file"      — частицы openPMD path (абсолютные состояния, Beam.load_particles).
+      "particles" — явные частицы states ((m, 6) — смещения от центра; из файла — Beam.read_particles(путь),
+                    абсолютные состояния: center="zero").
     center — центр: "orbit" (по умолчанию: замкнутая орбита кольца модели в плоскости старта), "zero" или 6 чисел;
     offset — сдвиг центра (инжекция), 6 чисел; seed — зерно розыгрыша; note — пояснение.
     Beam.equilibrium(установка, модель, n) — равновесный пучок у старта; .particles(установка, модель) — (n, 6)
-    состояния ядра (кэш); save/load — JSON описания; save_particles/load_particles — частицы openPMD. Розыгрыш —
+    состояния ядра (кэш); save/load — JSON описания; save_particles — частицы openPMD, read_particles — обратно
+    (массив состояний; пучок из них — Beam("particles", states=…, center="zero")). Розыгрыш —
     низкоуровневый beam.from_spec (один способ)."""
     __slots__ = _BEAM_FIELDS + ("_cache",)
 
     def __init__(self, kind: str = "twiss", n=None, emit_x: float = 0.0, emit_y: float = 0.0,
-                 sigma_delta: float = 0.0, sigma_z: float = 0.0, twiss=None, sigma=None, states=None, path=None,
+                 sigma_delta: float = 0.0, sigma_z: float = 0.0, twiss=None, sigma=None, states=None,
                  center="orbit", offset=None, seed: int = 0, note: str = ""):
         kind = str(kind).strip().lower()
+        if kind == "file":
+            raise ValueError("Beam: вид 'file' убран — частицы из файла читаются отдельно: states = "
+                             "Beam.read_particles(путь); пучок — Beam('particles', states=states, center='zero')")
         if kind not in BEAM_KINDS:
             raise ValueError(f"Beam: kind {kind!r}; допустимы {BEAM_KINDS}")
         put = lambda k, v: object.__setattr__(self, k, v)
@@ -263,13 +268,6 @@ class Beam:
             nn = len(stt)
         elif states is not None:
             raise ValueError("Beam: states — только у kind='particles'")
-        pth = None
-        if kind == "file":
-            if not path:
-                raise ValueError("Beam file: нужен path (openPMD)")
-            pth = os.fspath(path)
-        elif path is not None:
-            raise ValueError("Beam: path — только у kind='file'")
         if isinstance(center, str):
             c = center.strip().lower()
             if c not in ("orbit", "zero"):
@@ -281,7 +279,7 @@ class Beam:
         put("n", nn)
         put("emit_x", float(emit_x)); put("emit_y", float(emit_y))
         put("sigma_delta", float(sigma_delta)); put("sigma_z", float(sigma_z))
-        put("twiss", tw); put("sigma", sg); put("states", stt); put("path", pth)
+        put("twiss", tw); put("sigma", sg); put("states", stt)
         put("center", cen)
         put("offset", None if offset is None else _six(offset, "offset"))
         put("seed", int(seed))
@@ -326,8 +324,6 @@ class Beam:
             bits.append(f"n={self.n}")
         if self.kind in ("twiss", "matched"):
             bits.append(f"εx={self.emit_x:.4g}, εy={self.emit_y:.4g}, σδ={self.sigma_delta:.4g}, σz={self.sigma_z:.4g}")
-        if self.kind == "file":
-            bits.append(f"path={self.path!r}")
         bits.append(f"center={'орбита' if self.center == 'orbit' else self.center}")
         if self.offset is not None:
             bits.append(f"offset={self.offset}")
@@ -352,6 +348,10 @@ class Beam:
             d = json.load(f)
         if not str(d.pop("format", "")).startswith("synchrotronsim.beam/"):
             raise ValueError(f"{path}: не описание пучка SynchrotronSim (format synchrotronsim.beam/…)")
+        if d.get("kind") == "file":
+            raise ValueError(f"{path}: пучок вида 'file' (путь к частицам) больше не поддержан — прочитайте частицы "
+                             f"Beam.read_particles({d.get('path')!r}) и соберите Beam('particles', states=…, "
+                             f"center='zero')")
         bad = sorted(set(d) - set(_BEAM_FIELDS))
         if bad:
             raise ValueError(f"{path}: неизвестные поля пучка {bad}")
@@ -359,7 +359,7 @@ class Beam:
 
     # ---- частицы
     def _needs_ring(self) -> bool:
-        return (self.kind != "file" and self.center == "orbit") or self.kind == "matched" or \
+        return self.center == "orbit" or self.kind == "matched" or \
             (self.kind == "twiss" and self.twiss is None)
 
     @staticmethod
@@ -381,8 +381,6 @@ class Beam:
                                  f"по орбите, Твисс кольца или матрица оборота")
             key = (repr(facility._key()), repr(facility.errors._key()) if facility.errors is not None else None,
                    model)
-        elif self.kind == "file" and isinstance(facility, Facility):
-            key = ("file", facility.lattice.energy_mev)
         else:
             key = ("free",)
         if key in self._cache:
@@ -398,11 +396,7 @@ class Beam:
             spec.update(sigma=self.sigma)
         elif self.kind == "particles":
             spec.update(states=self.states)
-        else:
-            spec.update(path=self.path)
-            if isinstance(facility, Facility):
-                spec["energy_mev"] = facility.lattice.energy_mev
-        if self.offset is not None and self.kind != "file":
+        if self.offset is not None:
             spec["offset"] = self.offset
         ring = None
         try:
@@ -416,17 +410,14 @@ class Beam:
                     six = mode["kind"] == "sine" and bool(ring.rf)
                     d0 = mode["delta"] if mode["kind"] == "ideal" else 0.0
                     orbit = np.asarray(ra.closed_orbit(ring, delta=d0, dims=6 if six else 4), float).reshape(6)
-            if self.kind != "file":
-                if self.center == "zero":
-                    orbit = np.zeros(6)
-                elif self.center != "orbit":
-                    orbit = np.asarray(self.center, float)
+            if self.center == "zero":
+                orbit = np.zeros(6)
+            elif self.center != "orbit":
+                orbit = np.asarray(self.center, float)
             Z = np.asarray(from_spec(spec, ring=ring, orbit=orbit, seed=self.seed), float)
         finally:
             if ring is not None:
                 ring.close()
-        if self.kind == "file" and self.offset is not None:
-            Z = Z + np.asarray(self.offset, float)
         self._cache[key] = Z
         return Z.copy()
 
@@ -439,10 +430,14 @@ class Beam:
         return write_openpmd(path, Z, energy_mev=facility.lattice.energy_mev, charge_c=charge_c,
                              particle=facility.lattice._particle)
 
-    @classmethod
-    def load_particles(cls, path: str, offset=None, note: str = "") -> "Beam":
-        """Описание пучка из файла частиц openPMD (kind="file"; частицы читаются при particles())."""
-        return cls(kind="file", path=os.path.abspath(os.fspath(path)), offset=offset, note=note)
+    @staticmethod
+    def read_particles(path: str, energy_mev: Optional[float] = None) -> np.ndarray:
+        """Частицы из файла openPMD (save_particles или чужой код) → состояния ядра (n, 6), абсолютные. energy_mev —
+        опорный импульс p0c, МэВ/c, к которому приводятся импульсы (по умолчанию — из файла). Пучок из них —
+        Beam("particles", states=states, center="zero")."""
+        from .exchange import read_openpmd
+        Z, _ = read_openpmd(os.fspath(path), energy_mev=energy_mev)
+        return np.asarray(Z, float)
 
     # ---- равновесный пучок
     @classmethod

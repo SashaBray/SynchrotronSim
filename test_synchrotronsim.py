@@ -10277,7 +10277,7 @@ class TestLatticeBuilder(unittest.TestCase):
     def test_siberia_lte_equals_db(self):
         import ring_cpp as rc, ring_analysis as ra
         from synchrotronsim import db, lattice as lt
-        lat = lt.from_lte(self.LTE_SIB, energy_mev=3000.0, rf=(2.5, 75), superperiods=6)
+        lat = lt._from_lte(self.LTE_SIB, energy_mev=3000.0, rf=(2.5, 75), superperiods=6)
         c = lat.closure()
         self.assertTrue(c["closed"]); self.assertEqual(lat.report, {})
         M, Md = lat.machine(900), db.open_db().machine(2)
@@ -10372,7 +10372,7 @@ class TestLatticeBuilder(unittest.TestCase):
                         "CELL: LINE=(HALF, -HALF)\n"
                         "D2: DRIF, L=0.2\nINS: LINE=(MT, SK, HC, AP, W)\n"     # вставки по 0,2 м напротив
                         "RING: LINE=(4*CELL, INS, 4*CELL, D2, RF)\n")          # друг друга — кольцо замкнуто
-            lat = lt.from_lte(p, energy_mev=1000.0)
+            lat = lt._from_lte(p, energy_mev=1000.0)
             self.assertTrue(lat.closure()["closed"], lat.closure())
             self.assertIsNone(lat.report.get("MAXAMP"))                   # MAXAMP переносится (фаза 6): камера
             qs = [e for e in lat.elements if e.kind == "quad"]             # следующим элементам, Y_MAX нет — ∞
@@ -11471,7 +11471,7 @@ class TestCavityOwnParams(unittest.TestCase):
         p = os.path.join(tmp, "x.lte")
         with open(p, "w") as f:
             f.write(txt)
-        lat = lt.from_lte(p, energy_mev=1000.0)
+        lat = lt._from_lte(p, energy_mev=1000.0)
         self.assertEqual(lat.rf, (1.0, 20))
         h3 = [e for e in lat.elements if e.kind == "cavity" and e.cav_own]
         self.assertEqual(len(h3), 1)
@@ -11623,7 +11623,11 @@ class TestModels3D(unittest.TestCase):
 
     def test_selectors_precedence_and_table(self):
         from synchrotronsim import models3d as m3, viz
-        ms = (m3.ModelSet().assign("kind:quad", self.cube).assign("QF", m3.box(0.1, 0.1))
+        with self.assertRaises(TypeError):                                    # путь — не модель: Model3D(file=…)
+            m3.ModelSet().assign("kind:quad", self.cube)
+        with self.assertRaises(TypeError):                                    # путь к набору — ModelSet.load
+            viz.Scene(self.lat, models=os.path.join(self.tmp, "models.toml"))
+        ms = (m3.ModelSet().assign("kind:quad", m3.Model3D(file=self.cube)).assign("QF", m3.box(0.1, 0.1))
               .assign("#2", None).assign("XX*", m3.box()).assign("quad", m3.cylinder(0.1)))
         sc = viz.Scene(self.lat, models=ms)
         self.assertEqual(sc.unmatched, ["XX*"])
@@ -11667,7 +11671,7 @@ class TestModels3D(unittest.TestCase):
 
     def test_scene_placement_follows_element_frame(self):
         from synchrotronsim import models3d as m3, viz
-        sc = viz.Scene(self.lat, models=m3.ModelSet().assign("QD", self.cube, length=0.3))
+        sc = viz.Scene(self.lat, models=m3.ModelSet().assign("QD", m3.Model3D(file=self.cube, length=0.3)))
         part = sc.model_parts()[0]
         self.assertEqual(part["count"], 8)
         j = sc.names.index("QD")
@@ -11682,7 +11686,7 @@ class TestModels3D(unittest.TestCase):
         import pyvista as pv
         from synchrotronsim import models3d as m3
         from synchrotronsim.experiment import Experiment, PlantSpec
-        ms = m3.ModelSet().assign("kind:quad", self.cube, length=0.3, color="#123456").assign("#1", None)
+        ms = m3.ModelSet().assign("kind:quad", m3.Model3D(file=self.cube, length=0.3, color="#123456")).assign("#1", None)
         for ext in ("toml", "json"):
             f = ms.save(os.path.join(self.tmp, "sets", f"models.{ext}"))
             self.assertEqual(m3.ModelSet.load(f).rules, ms.rules)
@@ -11721,7 +11725,7 @@ class TestModels3D(unittest.TestCase):
         from synchrotronsim.experiment import Experiment, PlantSpec
         from synchrotronsim.simulation import build_session
         from client import scene3d
-        ms = m3.ModelSet().assign("kind:quad", self.cube, length=0.3, color="#123456").assign("BPM", m3.cylinder(0.05))
+        ms = m3.ModelSet().assign("kind:quad", m3.Model3D(file=self.cube, length=0.3, color="#123456")).assign("BPM", m3.cylinder(0.05))
         exp = Experiment(name="m3", lattice_id=1961, plant=PlantSpec("tbt", dict(nsl=4, settle_turns=5)),
                          models=ms.to_dict())
         S = build_session(exp, machine=self.lat.machine(1961))
@@ -11955,7 +11959,7 @@ class TestNonPlanarLattice(unittest.TestCase):
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("D: DRIF, L=0.5\nQ: QUAD, L=0.2, K1=1.0\nBV: SBEN, L=1.0, ANGLE=0.1, TILT=1.5707963267948966\n"
                      "BW: SBEN, L=1.0, ANGLE=-0.1, TILT=1.5707963267948966\nL: LINE=(D, Q, D, BV, D, BW, D)\n")
-        lat = lt.from_lte(f, energy_mev=3000.0)
+        lat = lt._from_lte(f, energy_mev=3000.0)
         lat.line = True
         self.assertFalse(lat.planar)
         sc = viz.Scene(lat)
@@ -12073,7 +12077,7 @@ class TestRotatePlanes(unittest.TestCase):
         cols = [f"R{i}{j}" for i in range(1, 7) for j in range(1, 7)]
         c = ed.columns("ss_rot_test.mat", cols)
         Re = np.stack([c[k] for k in cols], 1).reshape(-1, 6, 6)[-1]
-        lat = lt.from_lte(os.path.join(ed.DIAG, "ss_rot_test.lte"), energy_mev=3000.0)
+        lat = lt._from_lte(os.path.join(ed.DIAG, "ss_rot_test.lte"), energy_mev=3000.0)
         lat.line = True
         self.assertEqual(sum(1 for e in lat.elements if e.kind == "srot"), 3)
         Ro = ra.transfer_matrices(self._ring(lat, 2108, nsl=80))[1][-1]
@@ -12223,7 +12227,7 @@ class TestSolenoidMatrixFringe(unittest.TestCase):
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("D: DRIF, L=0.2\nM: EMATRIX, L=0.4, R11=1, R22=1, R33=1, R44=1, R55=1, R66=1, R21=-0.5, "
                      "R43=0.3, R16=0.02, C2=1e-5\nL: LINE=(D, M, D)\n")
-        lm = lt.from_lte(f, energy_mev=3000.0); lm.line = True
+        lm = lt._from_lte(f, energy_mev=3000.0); lm.line = True
         e = next(x for x in lm.elements if x.kind == "matrix")
         self.assertEqual(e.params, {"C2": 1e-5, "R16": 0.02, "R21": -0.5, "R43": 0.3,   # наклоны → импульсы:
                                     "T216": -0.5, "T436": 0.3})                          # px = x′(1+δ)
@@ -12263,7 +12267,7 @@ class TestSolenoidMatrixFringe(unittest.TestCase):
                 "M: EMATRIX, L=0.1, R11=1, R22=1, R33=1, R44=1, R55=1, R66=1, R21=-0.5, R43=0.3, R16=0.02"]
         import elegant_diag as ed
         el = _elegant_track_line(defs + ["MK: MONI"], ["D", "S", "D", "Q", "D", "M", "D", "MK"], Z)
-        lat = lt.from_lte(os.path.join(ed.DIAG, "ss_trk.lte"), energy_mev=3000.0)   # тот же .lte
+        lat = lt._from_lte(os.path.join(ed.DIAG, "ss_trk.lte"), energy_mev=3000.0)   # тот же .lte
         lat.line = True
         import ring_cpp as rc
         r = rc.CppRing(machine=lat.machine(2214), design_mev=3000.0, nsl=400, apertures=None, backend="ext",
@@ -12439,7 +12443,7 @@ class TestCrabCavity(unittest.TestCase):
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("D: DRIF, L=0.5\nCR: RFDF, L=0, VOLTAGE=3e6, FREQUENCY=5.0e9, PHASE=10, TILT=1.5707963267948966\n"
                      "M: MONI\nL: LINE=(M, D, CR, D, M)\n")
-        lat = lt.from_lte(f, energy_mev=3000.0)
+        lat = lt._from_lte(f, energy_mev=3000.0)
         e = next(x for x in lat.elements if x.kind == "cavity")
         self.assertAlmostEqual(e.crab_deg, 90.0, delta=1e-9)
         self.assertAlmostEqual(e.volt_mv, 3.0, delta=1e-12)
@@ -12492,7 +12496,7 @@ class TestCrabCavity(unittest.TestCase):
         f = os.path.join(tmp, "c.lte")
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
-        lat = lt.from_lte(f, energy_mev=3000.0)
+        lat = lt._from_lte(f, energy_mev=3000.0)
         lat.line = True
         r = rc.CppRing(machine=lat.machine(2504), design_mev=3000.0, nsl=8, apertures=None, backend="ext",
                        rf=dict(volt_mv=0.0, harmonic=1, phase_deg=0.0))
@@ -12614,7 +12618,7 @@ class TestLenses(unittest.TestCase):
         f = os.path.join(tmp, "bb.lte")
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
-        lat = lt.from_lte(f, energy_mev=3000.0); lat.line = True
+        lat = lt._from_lte(f, energy_mev=3000.0); lat.line = True
         e = next(x for x in lat.elements if x.kind == "lens")
         self.assertAlmostEqual(e.params["lens_sx"], 1e-4); self.assertAlmostEqual(e.params["lens_y0"], -2e-5)
         self.assertGreater(e.params["lens_K"], 0.0)                        # позитроны притягивают электроны
@@ -12872,7 +12876,7 @@ class TestMatter(unittest.TestCase):
         f = os.path.join(tmp, "m.lte")
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
-        lat = lt.from_lte(f, energy_mev=self.E); lat.line = True
+        lat = lt._from_lte(f, energy_mev=self.E); lat.line = True
         kinds = [(e.kind, e.params) for e in lat.elements if e.kind == "matter"]
         self.assertEqual(kinds[0][1], {"matter_X0": 0.08897})
         self.assertEqual(kinds[1][1], {"scat_xp": 1e-5, "scat_dp": 1e-4})
@@ -13145,7 +13149,7 @@ class TestApertures(unittest.TestCase):
         f = os.path.join(tmp, "a.lte")
         with open(f, "w", encoding="utf-8") as fh:
             fh.write("\n".join(defs) + "\nL: LINE=(" + ",".join(names) + ")\n")
-        lat = lt.from_lte(f, energy_mev=self.E); lat.line = True
+        lat = lt._from_lte(f, energy_mev=self.E); lat.line = True
         self.assertFalse([k for k in lat.report if k.split(".")[0] in ("ECOL", "RCOL", "SCRAPER", "MAXAMP")])
         q = next(e for e in lat.elements if e.kind == "quad")
         self.assertEqual(q.aperture[0], "ellipse")                       # MAXAMP — камера следующим элементам
@@ -13662,7 +13666,7 @@ class TestParticleKernel(unittest.TestCase):
         c = ed.columns("ss_pp.out", ["x", "xp", "y", "yp", "t", "p", "particleID"])
         o = np.argsort(c["particleID"])
         el = ed.from_elegant(np.stack([c["x"], c["xp"], c["y"], c["yp"], c["t"], c["p"] / pce - 1.0], 1)[o])
-        lat = lt.from_lte(os.path.join(ed.DIAG, "ss_pp.lte"), energy_mev=PC, line="RING")
+        lat = lt._from_lte(os.path.join(ed.DIAG, "ss_pp.lte"), energy_mev=PC, line="RING")
         r = rc.CppRing(machine=lat.machine(2952), design_mev=PC, nsl=40, backend="ext", particle=P,
                        start_before_first_m=1.0)
         self.addCleanup(r.close)
@@ -14531,7 +14535,7 @@ class TestParticleMachine(unittest.TestCase):
                          f"B: CSBEND, L=1.5, ANGLE={2 * math.pi / 16!r}\nD5: DRIF, L=0.5\n"
                          f"RF: RFCA, L=0, VOLT=1e6, FREQ={f!r}, PHASE=180\n"
                          f"CELL: LINE=(D,QF,D5,B,D5,QD,D5,B,D5)\nRING: LINE=(8*CELL,RF)\n")
-            L = lt.from_lte(path, energy_mev=pc, particle=part)
+            L = lt._from_lte(path, energy_mev=pc, particle=part)
             self.assertAlmostEqual(L.length, C, delta=1e-12)
             self.assertEqual(L.rf[1], want)
             self.assertEqual(L.machine().meta.particle, None if part is None else "proton")
@@ -15668,7 +15672,7 @@ class TestLatticeToLte(unittest.TestCase):
             p = lat.to_lte(os.path.join(d, "x", "fodo.lte"))
             with open(p, encoding="utf-8") as fh:
                 txt = fh.read()
-            back = lt.from_lte(p, energy_mev=1000.0)
+            back = lt._from_lte(p, energy_mev=1000.0)
         self.assertEqual(len(back.elements), len(lat.elements))
         self.assertEqual(txt.count("\nB: CSBEND"), 1)
         self.assertEqual(txt.count("\nB_2: CSBEND"), 1)           # другой изгиб с тем же именем
@@ -15724,7 +15728,7 @@ class TestUndulatorPlacement(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = t.to_lte(os.path.join(d, "cpmu18.lte"), energy_mev=3000.0)
             t2 = lt.UndulatorType.from_lte(p)
-            dev = lt.from_lte(p, energy_mev=3000.0)
+            dev = lt._from_lte(p, energy_mev=3000.0)
         self.assertEqual((t2.name, t2.period, t2.n_periods, t2.B0_ref, t2.gap_ref, t2.energy_mev),
                          (t.name, t.period, t.n_periods, t.B0_ref, t.gap_ref, 3000.0))
         self.assertAlmostEqual(dev.length, t.length, places=12)
@@ -15818,12 +15822,12 @@ class TestUndulatorPlacement(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write("name;type;straight;offset_m;gap_mm;on\n# комментарий\nU1;CPMU18;S02;1,25;7,5;1\n"
                          "U2;CPMU18;S04;center;;0\n")
-            rows = lt.read_placements(p)
+            rows = lt._read_placements(p)
         self.assertEqual(rows[0], dict(name="U1", type="CPMU18", at="S02", offset=1.25, gap=7.5, on=True))
         self.assertEqual(rows[1]["offset"], "center"); self.assertIsNone(rows[1]["gap"]); self.assertFalse(rows[1]["on"])
         with tempfile.TemporaryDirectory() as d:                   # запись ↔ чтение
-            p = lt.write_placements(os.path.join(d, "x", "m.csv"), rows, header=["СИЛА-26, проба"])
-            self.assertEqual(lt.read_placements(p), rows)
+            p = lt._write_placements(os.path.join(d, "x", "m.csv"), rows, header=["СИЛА-26, проба"])
+            self.assertEqual(lt._read_placements(p), rows)
             with open(p, encoding="utf-8") as fh:
                 txt = fh.read()
         self.assertTrue(txt.startswith("# СИЛА-26, проба\n"))
@@ -15854,9 +15858,11 @@ class TestScreenManifest(unittest.TestCase):
                lt.Screen("S4", "UA", mode="global", gx=30.0, gy=-5.0, gz=0.1),
                lt.Screen("S5", "UA", dist_m=20.0)]
         with tempfile.TemporaryDirectory() as d:
-            p = lt.write_screens(os.path.join(d, "s", "screens.csv"), scr, header=["проба"])
-            self.assertEqual(lt.read_screens(p), scr)
-            lat = self._lat().add_screens(p)
+            p = lt._write_screens(os.path.join(d, "s", "screens.csv"), scr, header=["проба"])
+            self.assertEqual(lt._read_screens(p), scr)
+            with self.assertRaises(TypeError):
+                self._lat().add_screens(p)                              # путь — манифест читается отдельно
+            lat = self._lat().add_screens(lt.ScreenSet.load(p))
         t = lat.tables(900)["screens"]
         rows = {r[1]: dict(zip(t["header"], r)) for r in t["rows"]}
         self.assertEqual(rows["S1"]["source_kind"], "undulator")
@@ -16231,7 +16237,7 @@ class TestCavityType(unittest.TestCase):
                       lt.CavityType("ANY", 0.4)):
                 p = t.to_lte(os.path.join(d, t.name + ".lte"), energy_mev=3000.0, length=67.2)
                 self.assertEqual(lt.CavityType.from_lte(p), t)
-                dev = lt.from_lte(p, energy_mev=3000.0)                      # годится и как .lte elegant
+                dev = lt._from_lte(p, energy_mev=3000.0)                      # годится и как .lte elegant
                 self.assertEqual([e.kind for e in dev.elements], ["cavity"])
                 self.assertAlmostEqual(dev.length, t.L, places=15)
             txt = open(os.path.join(d, "HC.lte"), encoding="utf-8").read()
@@ -16240,8 +16246,9 @@ class TestCavityType(unittest.TestCase):
             p = os.path.join(d, "plain.lte")                                   # RFCA без строки типа
             with open(p, "w") as fh:
                 fh.write("RFX: RFCA, L=0.4, VOLT=1.5e6, FREQ=499.654e6, PHASE=160\nL: LINE=(RFX)\n")
-            t = lt.CavityType.from_lte(p)
-            self.assertEqual((t.name, t.L, t.freq_mhz, t.volt_mv), ("RFX", 0.4, 499.654, 1.5))
+            with self.assertRaises(ValueError) as cm:                          # чужой резонатор — тип задаётся в коде
+                lt.CavityType.from_lte(p)
+            self.assertIn("lt.CavityType(", str(cm.exception))
 
 
 class TestCavityManifest(unittest.TestCase):
@@ -16249,18 +16256,18 @@ class TestCavityManifest(unittest.TestCase):
         """Словари манифестов принимают и имена колонок файла (volt_mv, phase_deg, offset_m, gap_mm); неизвестный
         ключ — ошибка, а не молчаливый пропуск."""
         with tempfile.TemporaryDirectory() as d:
-            p = lt.write_cavity_placements(os.path.join(d, "c.csv"), [
+            p = lt._write_cavity_placements(os.path.join(d, "c.csv"), [
                 dict(name="R1", type="T", at="start", volt_mv=2.5, phase_deg=160.0),
                 dict(name="R2", type="T", at="S03", offset_m=1.0, volt=1.5)])
-            rows = lt.read_cavity_placements(p)
-            q = lt.write_placements(os.path.join(d, "u.csv"), [dict(name="U", type="X", straight="S01",
+            rows = lt._read_cavity_placements(p)
+            q = lt._write_placements(os.path.join(d, "u.csv"), [dict(name="U", type="X", straight="S01",
                                                                      offset_m=1.2, gap_mm=7.0)])
-            urows = lt.read_placements(q)
+            urows = lt._read_placements(q)
         self.assertEqual((rows[0]["volt"], rows[0]["phase"]), (2.5, 160.0))
         self.assertEqual((rows[1]["offset"], rows[1]["volt"]), (1.0, 1.5))
         self.assertEqual((urows[0]["offset"], urows[0]["gap"]), (1.2, 7.0))
         with tempfile.TemporaryDirectory() as d, self.assertRaises(ValueError):
-            lt.write_cavity_placements(os.path.join(d, "c.csv"), [dict(name="R", type="T", voltage=2.0)])
+            lt._write_cavity_placements(os.path.join(d, "c.csv"), [dict(name="R", type="T", voltage=2.0)])
         t = lt.CavityType("T", L=0.3, harmonic=112, volt_mv=1.0)
         lat = _cav_base().with_devices(cavities=[dict(name="R", type="T", at="S03", volt_mv=3.0)], types=t)
         self.assertEqual(lat.cavities[0]["volt"], 3.0)                # volt_mv из словаря — не потерян
@@ -16273,14 +16280,14 @@ class TestCavityManifest(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write("# резонаторы\nname;type;at;offset_m;volt_mv;phase_deg;on\nRFA;RF500;;;2,5;;1\n"
                          "RFB;RF500;S05;center;;;1\nHC1;HC;SP03.D2.2;0,25;0,4;10,5;0\n")
-            rows = lt.read_cavity_placements(p)
+            rows = lt._read_cavity_placements(p)
             self.assertEqual(rows[0], dict(name="RFA", type="RF500", at="start", offset=None, volt=2.5, phase=None,
                                            on=True))
             self.assertEqual(rows[1]["offset"], "center"); self.assertIsNone(rows[1]["volt"])
             self.assertEqual(rows[2], dict(name="HC1", type="HC", at="SP03.D2.2", offset=0.25, volt=0.4, phase=10.5,
                                            on=False))
-            q = lt.write_cavity_placements(os.path.join(d, "x", "c2.csv"), rows, header=["проба"])
-            self.assertEqual(lt.read_cavity_placements(q), rows)
+            q = lt._write_cavity_placements(os.path.join(d, "x", "c2.csv"), rows, header=["проба"])
+            self.assertEqual(lt._read_cavity_placements(q), rows)
             self.assertIn("HC1;HC;SP03.D2.2;0,25;0,4;10,5;0", open(q, encoding="utf-8").read())
 
 
@@ -16555,9 +16562,9 @@ class TestFacilityParts(_FacReset):
             p = lat.save(os.path.join(d, "r.ssmachine"))
             a = lt.Lattice.load(p)
             self.assertEqual(len(a.cells()), 8)                             # ячейки из документа
-            with self.assertRaises(ValueError):
-                lt.Lattice.load(p, energy_mev=6000.0)                       # расходится с документом
-            self.assertEqual(lt.Lattice.load(p, energy_mev=3000.0).energy_mev, 3000.0)
+            self.assertEqual((a.energy_mev, a.particle.name), (3000.0, "electron"))   # опора — из документа
+            with self.assertRaises(TypeError):
+                lt.Lattice.load(p, energy_mev=3000.0)                       # аргументов сверки у load нет
             q = lt.Lattice("line", [lt.Drift(1.0), lt.Quad("Q", 0.2, 1.0), lt.Drift(1.0)], energy_mev=1000.0,
                            line=True).to_lte(os.path.join(d, "l.lte"))
             with self.assertRaises(ValueError) as cm:
@@ -17081,7 +17088,9 @@ class TestErrorsSurveyTable(_FacReset):
             with io.open(p, "w", encoding="utf-8") as fh:              # руками, как от геодезистов: запятая, пустые
                 fh.write("# измерения 2026-12\naddress;dX;dY;dZ;rX;rY;rZ;field\n"
                          "SP05.QF;5,0e-5;-1.2e-5;;0;0;1,5e-4;\nSP02.B.1;0;0;2e-5;1e-4;;;1e-3\n")
-            e = lt.Errors.load_survey(p, tolerances={"quad": {"dx": 1e-5}}, seed=7)
+            geo = lt.Errors.read_survey(p)                                  # таблица → точные значения по адресам
+            self.assertEqual(geo["SP05.QF"], {"dX": 5e-5, "dY": -1.2e-5, "rZ": 1.5e-4, "frame": "global"})
+            e = lt.Errors({"quad": {"dx": 1e-5}}, seed=7, survey=geo)
             self.assertEqual(e.tolerances["SP05.QF"], {"dX": 5e-5, "dY": -1.2e-5, "rZ": 1.5e-4, "exact": True,
                                                        "frame": "global"})
             self.assertEqual(e.tolerances["SP02.B.1"], {"dZ": 2e-5, "rX": 1e-4, "field": 1e-3, "exact": True,
@@ -17096,17 +17105,18 @@ class TestErrorsSurveyTable(_FacReset):
                 txt = fh.read()
             self.assertIn("address;dX;dY;dZ;rX;rY;rZ;field", txt); self.assertIn("5e-05", txt)
             self.assertNotIn("quad", txt)                                   # СКО в таблицу не входят
-            e2 = lt.Errors.load_survey(q, tolerances={"quad": {"dx": 1e-5}}, seed=7, frame="global")
+            e2 = lt.Errors({"quad": {"dx": 1e-5}}, seed=7, survey=lt.Errors.read_survey(q, frame="global"))
             self.assertEqual(e2._key(), e._key())
             self.assertEqual(e2.realize(lat).pose.tolist(), e.realize(lat).pose.tolist())
             # local-таблица
             el = lt.Errors({"SP01.QD": {"dx": 1e-5, "droll": -2e-4, "exact": True}})
             pl = el.save_survey(os.path.join(d, "loc.csv"))
-            self.assertEqual(lt.Errors.load_survey(pl)._key(), el._key())
+            self.assertEqual(lt.Errors({}, survey=lt.Errors.read_survey(pl))._key(), el._key())
             with self.assertRaises(ValueError):
-                lt.Errors.load_survey(pl, frame="global")                   # заголовок — другой системы
+                lt.Errors.read_survey(pl, frame="global")                   # заголовок — другой системы
             with self.assertRaises(ValueError):                             # адрес и в таблице, и в допусках
-                lt.Errors.load_survey(p, tolerances={"SP05.QF": {"dx": 1e-6, "exact": True}})
+                lt.Errors({"SP05.QF": {"dx": 1e-6, "exact": True}}, survey=geo)
+            self.assertFalse(hasattr(lt.Errors, "load_survey"))             # путь в конструктор не передаётся
             with self.assertRaises(ValueError):                             # две системы — нужна явная
                 lt.Errors({"SP01.QD": {"dx": 1e-5, "exact": True},
                            "SP01.QF": {"frame": "global", "dX": 1e-5, "exact": True}}).save_survey(os.path.join(d, "x"))
@@ -17116,11 +17126,11 @@ class TestErrorsSurveyTable(_FacReset):
                 with io.open(bad, "w", encoding="utf-8") as fh:
                     fh.write(body)
                 with self.assertRaises(ValueError):
-                    lt.Errors.load_survey(bad)
+                    lt.Errors.read_survey(bad)
             with io.open(bad, "w", encoding="utf-8") as fh:
                 fh.write("address;dX;dY;dZ;rX;rY;rZ\nSP09.QF;1e-5;0;0;0;0;0\n")
             with self.assertRaises(ValueError):                             # адрес-опечатка — при розыгрыше
-                lt.Errors.load_survey(bad).realize(lat)
+                lt.Errors({}, survey=lt.Errors.read_survey(bad)).realize(lat)
 
     def test_facility_passport_keeps_global(self):
         e = lt.Errors({"quad": {"frame": "global", "dX": 1e-5, "dY": 1e-5}, "SP05.QF": {"frame": "global",
@@ -17803,8 +17813,12 @@ class TestStaBeam(_StaReset):
         np.testing.assert_allclose(Z, ref, rtol=0, atol=1e-15)                # один способ: тот же from_spec
         with tempfile.TemporaryDirectory() as d:
             p = b.save_particles(os.path.join(d, "beam.h5"), f, model)
-            bf = lt.Beam.load_particles(p)
+            states = lt.Beam.read_particles(p)                               # файл → массив (n, 6), абсолютные
+            np.testing.assert_allclose(states, Z, rtol=0, atol=1e-12)
+            bf = lt.Beam("particles", states=states, center="zero")
             np.testing.assert_allclose(bf.particles(f), Z, rtol=0, atol=1e-12)
+            with self.assertRaises(ValueError):
+                lt.Beam("file")                                              # вид «файл» (путь в описании) — убран
 
 
 # ============================================================================================ приводы
@@ -18961,7 +18975,7 @@ class TestLteCells(unittest.TestCase):
             p = os.path.join(d, "f.lte")
             open(p, "w", encoding="utf-8").write(txt)
             lat = lt.Lattice("f", lt.Lattice.read_lte(p, line="USE"), energy_mev=1000.0)   # обёртка USE → RING
-            flat = lt.from_lte(p, energy_mev=1000.0, line="HALF")
+            flat = lt._from_lte(p, energy_mev=1000.0, line="HALF")
         cells = lat.cells()
         self.assertEqual([c["name"] for c in cells], ["CELL01", "CELL02", "CELL03", "CELL04"])
         self.assertEqual(cells[0]["i_first"], 1)                   # D1 в начале — вне супериодов
@@ -19355,14 +19369,14 @@ class TestDriftLandmarks(unittest.TestCase):
 
     def test_manifest_at_column(self):
         with tempfile.TemporaryDirectory() as d:
-            p = lt.write_placements(os.path.join(d, "u.csv"), [dict(name="U1", at="SP02.DS.1", offset=0.0, gap=6.0)])
+            p = lt._write_placements(os.path.join(d, "u.csv"), [dict(name="U1", at="SP02.DS.1", offset=0.0, gap=6.0)])
             with open(p, encoding="utf-8") as fh:
                 self.assertIn("name;at;offset_m;gap_mm;on", fh.read())
-            self.assertEqual(lt.read_placements(p)[0]["at"], "SP02.DS.1")
+            self.assertEqual(lt._read_placements(p)[0]["at"], "SP02.DS.1")
             q = os.path.join(d, "old.csv")
             with open(q, "w", encoding="utf-8") as fh:
                 fh.write("name;straight;offset_m;gap_mm;on\nU1;S01;center;6,0;1\n")
-            self.assertEqual(lt.read_placements(q)[0]["at"], "S01")   # устаревшая колонка — читается
+            self.assertEqual(lt._read_placements(q)[0]["at"], "S01")   # устаревшая колонка — читается
 
 
 # ─── Устройство из произвольных элементов (DeviceType): вставка в дрейф, адреса экземпляра, файлы ───
@@ -19487,6 +19501,42 @@ class TestDeviceType(unittest.TestCase):
             lt.Board(lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(
                 name="L1", at="SP03.DS.1")])]))).param("L1.field")  # без изгибов — ручки поля нет
 
+    def test_field_drive(self):
+        """Привод ручки <экземпляр>.field (вид device; уровни вид → экземпляр, как у прочих): скорость — множителя в
+        секунду; ядро меняет множитель ступенькой в начале серии — значением привода на первом обороте серии. У вставки
+        без изгибов ручки нет — и привода тоже."""
+        lt.undulator_model(reset=True)
+        self.addCleanup(lambda: lt.undulator_model(reset=True))
+        ud = lt.DeviceType("UD", self.seg(_MDL_CPMU.elements(self.lat.energy_mev, group="", set_model=False)))
+        grp = lt.DeviceGroup(ud, [dict(name="U1D", at="SP03.DS.1", offset=0.0),
+                                  dict(name="U2D", at="SP05.DS.1", offset=0.0)])
+        lenses = lt.DeviceGroup(self.lens, [dict(name="L1", at="SP06.DS.1")])
+        drv = lt.Drives({"device": {"field": {"slew": 2.0}}, "U2D": {"field": {"slew": 1.0, "lag_tau": 1e-4}}})
+        fac = lt.Facility(self.lat, devices=lt.DeviceSet([grp, lenses]), drives=drv)
+        tab = drv.resolve(fac.build())
+        self.assertEqual({a: (d["slew"], d["lag_tau"], d["selector"]) for a, d in tab.items()},
+                         {"U1D.field": (2.0, 0.0, "device"), "U2D.field": (1.0, 1e-4, "U2D")})   # у линз — нет
+        sim = lt.Simulator(fac, lt.Model(nsl=4))
+        self.addCleanup(sim.close)
+        b = lt.Board(fac)
+        b.request("U1D.field", 0.5, source="t")
+        T0, n = b.T0, 50
+        fac0 = lt.Facility(self.lat, devices=lt.DeviceSet([grp, lenses]))   # тот же ход без привода: ступеньки руками
+        ref = lt.Board(fac0)
+        sim2 = lt.Simulator(fac0, lt.Model(nsl=4))
+        self.addCleanup(sim2.close)
+        X, X2 = _MDL_X.copy(), _MDL_X.copy()
+        for k in range(3):
+            ref.request("U1D.field", b.drive("U1D.field")["out"], source="t")   # значение привода в начале серии
+            st, b = sim.run(b, X, n)
+            X = np.asarray(st.particles)
+            self.assertAlmostEqual(b.drive("U1D.field")["out"], 1.0 - 2.0 * T0 * n * (k + 1), delta=1e-12)
+            st2, ref = sim2.run(ref, X2, n)
+            X2 = np.asarray(st2.particles)
+        np.testing.assert_array_equal(X, X2)                     # ступенька на серию — бит в бит
+        with self.assertWarns(UserWarning):                       # у вставки — field, не gap: селектор ничего не задел
+            lt.Drives({"device": {"gap": {"slew": 1.0}}}).resolve(fac.build())
+
     def test_screenset_remove(self):
         s = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend"),
                           lt.Screen("SC3", "B[6]", 5.0, mode="bend")])
@@ -19498,10 +19548,10 @@ class TestDeviceType(unittest.TestCase):
 
     def test_manifest(self):
         with tempfile.TemporaryDirectory() as d:
-            p = lt.write_device_placements(os.path.join(d, "d.csv"), [dict(name="L1", at="SP03.DS.1", offset=0.75)])
+            p = lt._write_device_placements(os.path.join(d, "d.csv"), [dict(name="L1", at="SP03.DS.1", offset=0.75)])
             with open(p, encoding="utf-8") as fh:
                 self.assertIn("name;at;offset_m;on", fh.read())
-            self.assertEqual(lt.read_device_placements(p)[0],
+            self.assertEqual(lt._read_device_placements(p)[0],
                              dict(name="L1", type=None, at="SP03.DS.1", offset=0.75, field=None, on=True))
             g = lt.DeviceGroup(self.lens, lt.DeviceGroup.read_places(p))
             self.assertEqual(g.edit("L1", offset="center").placements[0]["offset"], "center")
@@ -19761,8 +19811,8 @@ class TestCavityErrorsSelectors(_FacReset):
             ps = e.save_survey(os.path.join(d, "geo.csv"))                 # точная запись резонатора — по имени
             with open(ps, encoding="utf-8") as fh:
                 self.assertIn("RF1;", fh.read())
-            s = lt.Errors.load_survey(ps, tolerances={"cavity": {"dz": 1e-4, "field": 1e-3}, "quad": {"dx": 1e-5}},
-                                      seed=21)
+            s = lt.Errors({"cavity": {"dz": 1e-4, "field": 1e-3}, "quad": {"dx": 1e-5}}, seed=21,
+                          survey=lt.Errors.read_survey(ps))
         self.assertEqual(s.table(f.build()), tb)
         v = f.variant()
         from synchrotronsim.variant import MachineVariant
@@ -20050,7 +20100,7 @@ class TestDeviceGroups(_FacReset):
             self.assertEqual(g.undulators.placements, f.undulators.placements)
             self.assertEqual(g.cavities.placements, f.cavities.placements)
             # прежний паспорт: общий манифест с колонкой type + список типов
-            old_m = lt.write_placements(os.path.join(d, "pass", "undulators", "placements.csv"), f.undulators.placements)
+            old_m = lt._write_placements(os.path.join(d, "pass", "undulators", "placements.csv"), f.undulators.placements)
             toc["undulators"] = {"placements": "undulators/placements.csv",
                                  "types": ["undulators/CPMU18.lte", "undulators/U30.lte"]}
             with open(p, "w", encoding="utf-8") as fh:

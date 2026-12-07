@@ -2,8 +2,9 @@
 """Конструктор решётки: загрузить из `.lte` (elegant) или набрать из элементов — и получить `Machine`.
 
     from synchrotronsim import lattice as lt
-    lat = lt.from_lte("workspace/lte/configuration_v3_syberia/s2lattice.lte", energy_mev=3000, rf=(2.5, 75))
-    lat.closure()                       # невязка замыкания: зазор, угол; lat.report — что не перенесено
+    line = lt.Lattice.read_lte("workspace/lte/configuration_v3_syberia/s2lattice.lte")   # линия .lte (список)
+    lat = lt.Lattice("s2", line, energy_mev=3000, rf=(2.5, 75))                         # решётка из линии
+    lat.closure()                       # невязка замыкания: зазор, угол
     m = lat.machine()                   # Machine — тот же разбор, что из таблиц БД (synchrotronsim.db)
     ring = ring_cpp.CppRing(machine=m)  # трекинг, оптика, отклик — как у решёток БД
 
@@ -1047,7 +1048,7 @@ class UndulatorType:
     def to_lte(self, path: str, energy_mev: Optional[float] = None) -> str:
         """Файл устройства .lte: линия полюсов при опорном поле и энергии energy_mev (по умолчанию — энергия явной
         решётки, иначе 6000 МэВ/c; годна для elegant), строка параметров типа в шапке и, у табличного закона
-        зазора, строка «! UNDULATOR_GAP_LAW gap_mm=… B0_T=…» (from_lte). Закон-функция — ValueError."""
+        зазора, строка «! UNDULATOR_GAP_LAW gap_mm=… B0_T=…» (_from_lte). Закон-функция — ValueError."""
         if callable(self.gap_law):
             raise ValueError(f"{self.name}: закон зазора-функция в файл не записывается — задайте таблицей "
                              f"(UndulatorType.tabulated(зазоры))")
@@ -1079,12 +1080,12 @@ class UndulatorType:
         if kv is None:
             raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
         E = float(kv.get("energy_mev", 6000.0))
-        dev = from_lte(path, energy_mev=E)
+        dev = _from_lte(path, energy_mev=E)
         return cls(kv["name"], float(kv["period"]), int(kv["n_periods"]), float(kv["B0_ref"]),
                    float(kv.get("gap_ref", 5.0)), poles=list(dev.elements), energy_mev=E, gap_law=law)
 
 
-def read_placements(path: str) -> List[dict]:
+def _read_placements(path: str) -> List[dict]:
     """Манифест ондуляторов (CSV «;», десятичная запятая или точка; строки с «#» — комментарии):
     name;[type;]at;offset_m;gap_mm[;on]
       name     — имя ондулятора (в машине ондуляторы нумеруются по порядку вдоль кольца: und_01, und_02…;
@@ -1118,8 +1119,8 @@ def read_placements(path: str) -> List[dict]:
     return out
 
 
-def write_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
-    """Манифест ондуляторов в CSV (обратное read_placements): name;[type;]at;offset_m;gap_mm;on (type — если
+def _write_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
+    """Манифест ондуляторов в CSV (обратное _read_placements): name;[type;]at;offset_m;gap_mm;on (type — если
     задан у записей; манифест группы — без него), разделитель «;»,
     десятичная запятая (открывается в Excel; read_placements читает и запятую, и точку). header — строки-комментарии
     в начало файла («# …»). Возврат пути."""
@@ -1273,15 +1274,16 @@ class CavityType:
 
     @classmethod
     def from_lte(cls, path: str) -> "CavityType":
-        """Тип резонатора из файла устройства (CavityType.to_lte): параметры — из строки CAVITY_TYPE. Нет строки —
-        из первого RFCA файла (имя, L, FREQ → freq_mhz, VOLT → volt_mv)."""
+        """Тип резонатора из СВОЕГО файла (CavityType.to_lte): параметры — из строки CAVITY_TYPE. Чужой .lte (RFCA без
+        строки типа) — ValueError: параметры чужого резонатора задаются в коде (lt.CavityType(имя, L, freq_mhz=…,
+        volt_mv=…))."""
         kv = None
         with io.open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
                 if ln.startswith(_CTYPE_TAG):
                     kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_CTYPE_TAG):]))
                     break
-        elems, _, order = read_lte(path)
+        elems, _, order = _parse_lte(path)
         rfca = [(nm, p) for nm, p in elems.items() if p.get("type") in ("RFCA", "RFCW", "RFCAVITY")]
         if kv is not None:
             t = cls(kv["name"], float(kv.get("L", 0.0)),
@@ -1293,15 +1295,11 @@ class CavityType:
             if rfca and abs(float(rfca[0][1].get("L", 0.0) or 0.0) - t.L) > 1e-12 * max(1.0, t.L):
                 raise ValueError(f"{path}: длина RFCA {rfca[0][0]} расходится со строкой типа (L = {t.L!r})")
             return t
-        if not rfca:
-            raise ValueError(f"{path}: нет ни строки «{_CTYPE_TAG} …», ни элемента RFCA")
-        nm, p = rfca[0]
-        f = float(p.get("FREQ", 0.0) or 0.0)
-        return cls(nm, float(p.get("L", 0.0) or 0.0), freq_mhz=(f * 1e-6 if f else None),
-                   volt_mv=float(p.get("VOLT", 0.0) or 0.0) * 1e-6)
+        raise ValueError(f"{path}: нет строки «{_CTYPE_TAG} …» — это не файл типа резонатора; чужой резонатор задайте "
+                         f"в коде: lt.CavityType(имя, L, freq_mhz=… | harmonic=…, volt_mv=…)")
 
 
-def read_cavity_placements(path: str) -> List[dict]:
+def _read_cavity_placements(path: str) -> List[dict]:
     """Манифест резонаторов (CSV «;», десятичная запятая или точка; строки с «#» — комментарии):
     name;type;at;offset_m;volt_mv;phase_deg;on
       name      — имя резонатора = его id в машине (ручки rf.<name>.volt|phase|harmonic);
@@ -1385,8 +1383,8 @@ def _norm_row(p: dict, keys: dict, what: str) -> dict:
     return out
 
 
-def write_cavity_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
-    """Манифест резонаторов в CSV (обратное read_cavity_placements): name;type;at;offset_m;volt_mv;phase_deg;on,
+def _write_cavity_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
+    """Манифест резонаторов в CSV (обратное _read_cavity_placements): name;type;at;offset_m;volt_mv;phase_deg;on,
     «;», десятичная запятая. header — строки-комментарии в начало файла. Возврат пути."""
     num = lambda v: repr(float(v)).replace(".", ",")
     lines = [h if h.startswith("#") else "# " + h for h in header]
@@ -1607,7 +1605,7 @@ class DeviceType:
             raise ValueError(f"{path}: в строке «{_DTYPE_TAG}» нет опоры (energy_mev) — пересохраните тип (to_lte)")
         p = kv.get("particle", "electron")
         part = None if p == "electron" else (json.loads(p) if p.startswith("{") else p)
-        seg = from_lte(os.fspath(path), line=kv.get("line", kv["name"].upper()), energy_mev=float(kv["energy_mev"]),
+        seg = _from_lte(os.fspath(path), line=kv.get("line", kv["name"].upper()), energy_mev=float(kv["energy_mev"]),
                        particle=part)
         return cls(kv["name"], seg, field=float(kv.get("field", 1.0)))
 
@@ -1644,7 +1642,7 @@ _DEV_KEYS = {"name": "name", "type": "type", "at": "at", "offset": "offset", "of
              "on": "on"}
 
 
-def read_device_placements(path: str) -> List[dict]:
+def _read_device_placements(path: str) -> List[dict]:
     """Манифест устройств DeviceType (CSV «;», десятичная запятая или точка; «#» — комментарий): name;[type;]at;
     offset_m;[field;]on — имя экземпляра, тип (у манифеста группы колонки нет), ориентир (адрес дрейфа чистой решётки
     или start), центр устройства от входа ориентира, м (или center — середина дрейфа; пусто — center), начальный
@@ -1670,8 +1668,8 @@ def read_device_placements(path: str) -> List[dict]:
     return out
 
 
-def write_device_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
-    """Манифест устройств в CSV (обратное read_device_placements): name;[type;]at;offset_m;[field;]on, «;», десятичная
+def _write_device_placements(path: str, placements: Sequence[dict], header: Sequence[str] = ()) -> str:
+    """Манифест устройств в CSV (обратное _read_device_placements): name;[type;]at;offset_m;[field;]on, «;», десятичная
     запятая. header — строки-комментарии в начало файла. Возврат пути."""
     num = lambda v: repr(float(v)).replace(".", ",")
     lines = [h if h.startswith("#") else "# " + h for h in header]
@@ -1695,7 +1693,7 @@ _SCREEN_COLS = ("screen_id", "source", "mode", "dist_m", "los_h_mrad", "los_v_mr
                 "roll_mrad", "width_mm", "height_mm", "gx", "gy", "gz", "extract_mrad")
 
 
-def read_screens(path: str) -> List[Screen]:
+def _read_screens(path: str) -> List[Screen]:
     """Манифест экранов (CSV «;», десятичная запятая или точка, «#» — комментарий; формат undulators/screens.csv):
     screen_id;source;mode;dist_m;los_h_mrad;los_v_mrad;tilt_h_mrad;tilt_v_mrad;roll_mrad;width_mm;height_mm;gx;gy;gz;
     extract_mrad. Обязательны screen_id, source, mode; пустые поля — по умолчанию (см. Screen)."""
@@ -1722,7 +1720,7 @@ def read_screens(path: str) -> List[Screen]:
     return out
 
 
-def write_screens(path: str, screens: Sequence[Screen], header: Sequence[str] = ()) -> str:
+def _write_screens(path: str, screens: Sequence[Screen], header: Sequence[str] = ()) -> str:
     """Манифест экранов в CSV (обратное read_screens; формат undulators/screens.csv, десятичная запятая).
     header — строки-комментарии в начало файла. Возврат пути."""
     num = lambda v: repr(float(v)).replace(".", ",")
@@ -2146,9 +2144,12 @@ class Lattice:
         return self
 
     def add_screens(self, screens) -> "Lattice":
-        """Экраны из манифеста: путь к CSV (read_screens) или список Screen. Имена не должны повторяться."""
+        """Экраны — список Screen (или ScreenSet); манифест читается отдельно: ScreenSet.load(путь). Имена не должны
+        повторяться."""
         if isinstance(screens, (str, os.PathLike)):
-            screens = read_screens(str(screens))
+            raise TypeError("add_screens: экраны — список Screen, а не путь (манифест читается отдельно: "
+                            "ScreenSet.load(путь))")
+        screens = list(screens)
         names = [s.name for s in self.screens] + [s.name for s in screens]
         dup = sorted({n for n in names if names.count(n) > 1})
         if dup:
@@ -2792,7 +2793,7 @@ class Lattice:
         lt.BeamBeam(…, energy_mev=…) в коде); неперенесённые параметры — предупреждение."""
         import warnings
         p = os.fspath(path)
-        elems, lines, order = read_lte(p)
+        elems, lines, order = _parse_lte(p)
         nm = line
         if nm is None:
             nm = next((c for c in ("RING", "R", "LATTICE", "MACHINE", "ALL") if c in lines),
@@ -2804,7 +2805,7 @@ class Lattice:
         if bb:
             raise ValueError(f"{p}: в линии BEAMBEAM {bb} — его сила зависит от энергии пучка; соберите элемент в коде "
                              f"(lt.BeamBeam(…, energy_mev=…)) и вставьте в список линии")
-        lat = from_lte(p, line=nm, energy_mev=6000.0)        # силы нормированные — от энергии не зависят
+        lat = _from_lte(p, line=nm, energy_mev=6000.0)        # силы нормированные — от энергии не зависят
         if lat.report:
             warnings.warn(f"{p}: не перенесено из .lte: {lat.report}", stacklevel=2)
         cav = [e.name for e in lat.elements if e.kind == "cavity"]
@@ -2823,9 +2824,9 @@ class Lattice:
         return out + els[k:]
 
     @classmethod
-    def load(cls, path: str, energy_mev: Optional[float] = None, particle=None) -> "Lattice":
+    def load(cls, path: str) -> "Lattice":
         """Решётка из СВОЕГО файла .ssmachine (документ машины: элементы, дрейфы, ячейки, опоры, экраны, устройства,
-        энергия, частица; energy_mev/particle — необязательная сверка с паспортом документа, расхождение — ValueError).
+        энергия, частица — всё внутри; сверить при нужде — после загрузки: lat.energy_mev, lat.particle).
         Чужой формат .lte — отдельным чтением линии и конструктором: lt.Lattice(имя, lt.Lattice.read_lte(путь),
         energy_mev=…, particle=…). Решётка из документа помнит его: пока она не изменена, Facility.save пишет тот же документ (бит в бит —
         повторная разборка таблиц сдвигает длины дрейфов на ~1e-13)."""
@@ -2835,12 +2836,6 @@ class Lattice:
             from .documents import load_machine
             m = load_machine(p)
             lat = from_machine(m)
-            if energy_mev is not None and float(energy_mev) != lat.energy_mev:
-                raise ValueError(f"{p}: энергия документа {lat.energy_mev!r} МэВ, а задана {float(energy_mev)!r}")
-            if particle is not None:
-                from .model import particle_canon
-                if particle_canon(particle) != lat._particle:
-                    raise ValueError(f"{p}: частица документа {lat.particle.name}, а задана {particle!r}")
             lat._source_doc = (m, lat._signature())
             return lat
         if ext == ".lte":
@@ -3043,7 +3038,7 @@ class Lattice:
 
     def with_undulators(self, placements, types, min_length: float = 1.0) -> "Lattice":
         """Новая решётка с ондуляторами в пустых местах (сама решётка не меняется). placements — путь к
-        манифесту (read_placements) или список словарей {name, type, at, offset, gap[, on]}: at — место, как у
+        список словарей {name, type, at, offset, gap[, on]} (манифест — UndulatorGroup.read_places): at — место, как у
         with_devices (адрес дрейфа-ориентира или start); offset — ЦЕНТР устройства от входа ориентира по ходу
         пучка, м, или "center"; gap — зазор, мм (None — опорный). types — UndulatorType, их список или {имя: тип}.
         Устройство обязано поместиться в пустой участок (иначе ValueError). Результат: .undulators — [{name, id
@@ -3118,10 +3113,9 @@ class Lattice:
 
     def with_devices(self, undulators=None, cavities=None, types=(), min_length: float = 1.0,
                      devices=None) -> "Lattice":
-        """Новая решётка с устройствами (сама решётка не меняется): ондуляторы (манифест read_placements или
-        список {name, type, at, offset, gap[, on]}), резонаторы (манифест read_cavity_placements или список
-        {name, type, at, offset, volt, phase[, on]}) и устройства из произвольных элементов (манифест
-        read_device_placements или список {name, type, at, offset[, on]}). types — UndulatorType, CavityType и
+        """Новая решётка с устройствами (сама решётка не меняется): ондуляторы (список {name, type, at, offset,
+        gap[, on]}), резонаторы (список {name, type, at, offset, volt, phase[, on]}) и устройства из произвольных
+        элементов (список {name, type, at, offset[, field][, on]}); манифесты читаются отдельно (Group.read_places). types — UndulatorType, CavityType и
         DeviceType (один, список или {имя: тип}). ВСЕ места разрешаются по ИСХОДНОЙ решётке (адреса не съезжают от соседних вставок).
         Место at — ориентир:
           адрес дрейфа (SP05.DR_03.1, DR_20[3] — Lattice.find, ровно один дрейф): offset — центр устройства от ВХОДА
@@ -3154,8 +3148,10 @@ class Lattice:
         u_types = {t.name: t for t in types if isinstance(t, UndulatorType)}
         c_types = {t.name: t for t in types if isinstance(t, CavityType)}
         d_types = {t.name: t for t in types if isinstance(t, DeviceType)}
-        if isinstance(devices, (str, os.PathLike)):
-            devices = read_device_placements(str(devices))
+        for what, v in (("undulators", undulators), ("cavities", cavities), ("devices", devices)):
+            if isinstance(v, (str, os.PathLike)):
+                raise TypeError(f"with_devices: {what} — список записей мест, а не путь (манифест читается отдельно: "
+                                f"UndulatorGroup/CavityGroup/DeviceGroup.read_places(путь))")
         drows = [r for r in (_norm_row(p, _DEV_KEYS, "устройство") for p in (devices or ())) if r.get("on", True)]
         for p in drows:
             if p.get("type") not in d_types:
@@ -3164,10 +3160,6 @@ class Lattice:
             if not _DEV_NAME.fullmatch(str(p["name"])):
                 raise ValueError(f"устройство {p['name']!r}: имя — буквы, цифры, _ (с буквы): оно — начало адресов "
                                  f"его элементов")
-        if isinstance(undulators, (str, os.PathLike)):
-            undulators = read_placements(str(undulators))
-        if isinstance(cavities, (str, os.PathLike)):
-            cavities = read_cavity_placements(str(cavities))
         rows = [r for r in (_norm_row(p, _UND_KEYS, "ондулятор") for p in (undulators or ())) if r.get("on", True)]
         crows = [r for r in (_norm_row(p, _CAV_KEYS, "резонатор") for p in (cavities or ())) if r.get("on", True)]
         st = {d["id"]: d for d in self.straights(min_length)}
@@ -3627,7 +3619,7 @@ class Lattice:
                 p = [f"CSBEND, L={r(e.L)}, ANGLE={r(e.angle)}"]
                 p += [f"{k}={r(v)}" for k, v in (("E1", e.e1), ("E2", e.e2), ("K1", e.k1), ("K2", e.k2),
                                                    ("K3", e.k3)) if v]
-                if e.lf1 or e.lf2:                           # L_f = 2·HGAP·FINTi (правила elegant, см. from_lte)
+                if e.lf1 or e.lf2:                           # L_f = 2·HGAP·FINTi (правила elegant, см. _from_lte)
                     h = 0.5 * max(e.lf1, e.lf2)
                     p += [f"HGAP={r(h)}", f"FINT1={r(e.lf1 / (2 * h))}", f"FINT2={r(e.lf2 / (2 * h))}"]
                 return ", ".join(p + com)
@@ -4215,7 +4207,7 @@ _HARMLESS = {"INTEGRATION_ORDER", "SYNCH_RAD", "ISR", "ISR1PART", "USE_RAD_DIST"
              "NONLINEAR", "EXPANSION_ORDER", "GROUP", "EDGE_ORDER", "BORE", "CHANGE_P0", "N_BINS"}
 
 
-def read_lte(path: str):
+def _parse_lte(path: str):
     """Определения и линии .lte: ({имя: {"type", параметры…, "_str": [строковые ключи]}}, {линия: [токены]},
     порядок линий). `&` переносит следующую строку, комментарии «!», имена — в верхнем регистре."""
     with io.open(path, encoding="utf-8", errors="replace") as fh:
@@ -4363,7 +4355,7 @@ def element_from_lte(name: str, p: dict, report: collections.Counter, keep_marke
     if kind == "lens":                                    # BEAMBEAM elegant: жёсткий гауссов встречный сгусток
         q = float(p.get("CHARGE", 0.0))                   # Кл; знак — заряд встречного (> 0 притягивает электроны)
         if energy_mev is None:
-            raise ValueError(f"{name}: BEAMBEAM — нужна энергия решётки (from_lte(energy_mev=…))")
+            raise ValueError(f"{name}: BEAMBEAM — нужна энергия решётки (сила зависит от энергии пучка)")
         return BeamBeam(name, abs(q) / 1.602176634e-19, float(p.get("XSIZE", 0.0)), float(p.get("YSIZE", 0.0)),
                         energy_mev=energy_mev, x0=float(p.get("XCENTER", 0.0)), y0=float(p.get("YCENTER", 0.0)),
                         opposing_charge=1.0 if q >= 0 else -1.0, L=L)
@@ -4461,7 +4453,7 @@ def _ematrix_params(p: dict, report) -> Dict[str, float]:
     return out
 
 
-def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
+def _from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
              rf: Optional[Tuple[float, int]] = None, superperiods: int = 1, keep_markers: bool = False,
              name: Optional[str] = None, particle=None) -> Lattice:
     """Решётка из .lte: линия line (по умолчанию RING/R/LATTICE/MACHINE/ALL или последняя объявленная),
@@ -4469,7 +4461,7 @@ def from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
     rf — (МВ, кратность); не задано, а в линии есть RFCA, — напряжение Σ VOLT, кратность — FREQ·C/c.
     particle — частица пучка (synchrotronsim.particles; None — электрон, как &change_particle elegant): у
     не-электрона кратности резонаторов по FREQ — f·C/(β0·c) (период обращения C/(β0·c), β0 при energy_mev = p0c)."""
-    elems, lines, order = read_lte(path)
+    elems, lines, order = _parse_lte(path)
     if line is None:
         for cand in ("RING", "R", "LATTICE", "MACHINE", "ALL"):
             if cand in lines:

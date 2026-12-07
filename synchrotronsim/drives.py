@@ -5,7 +5,9 @@
     drives = lt.Drives({"quad": {"slew": 0.05, "lag_tau": 0.1},            # все квадруполи: 0,05 1/м² в секунду
                         "SP05.QF1A": {"slew": 0.01, "lo": 0.0, "hi": 6.0},  # одна линза — свой привод
                         "kicker": {"slew": 1.0, "lag_tau": 2e-4},           # корректоры: hkick и vkick, рад/с
-                        "cavity": {"volt": {"slew": 1.0}, "phase": {"slew": 100.0}}})   # свой привод на параметр
+                        "cavity": {"volt": {"slew": 1.0}, "phase": {"slew": 100.0}},    # свой привод на параметр
+                        "device": {"field": {"slew": 0.02}},                # вставки DeviceType: множитель поля, 1/с
+                        "U07I": {"field": {"slew": 0.005, "lag_tau": 0.5}}})   # один экземпляр вставки — свой
     drives = lt.Drives.default()                     # правдоподобные (ДОПУЩЕНИЯ: control/state.DRIVE_PROFILE_DEFAULTS)
     table = drives.resolve(fac.build())              # {"SP05.QF1A.k1": {slew, lag_tau, lo, hi, res, selector}, …}
     bank = lt.DriveBank.of(table, ["SP05.QF1A.k1"])  # векторный интегратор (этап В: расписание по оборотам)
@@ -13,10 +15,12 @@
     values, state = bank.advance(state, [2.45], steps=27000, dt=T0)   # поле на каждом обороте серии
 
 ПАРАМЕТРЫ И ЕДИНИЦЫ. Управляемые параметры по виду элемента (DRIVEN): quad — k1 (1/м²), sext — k2 (1/м³), oct — k3
-(1/м⁴), kicker — hkick, vkick (рад), cavity — volt (МВ), phase (°), undulator — gap (мм). Адрес параметра —
+(1/м⁴), kicker — hkick, vkick (рад), cavity — volt (МВ), phase (°), undulator — gap (мм), device — field
+(множитель поля изгибов вставки DeviceType, безразмерный; у вставок без изгибов ручки нет). Адрес параметра —
 «<адрес элемента>.<параметр>» (SP05.QF1A.k1, SP05.SH1A.hkick), у резонатора — «rf.<имя>.<параметр>» (rf.RF1.volt),
-у ондулятора — «undulator.<имя>.gap». Поля привода: slew — предельная скорость, ЕДИНИЦЫ ПАРАМЕТРА В СЕКУНДУ (k1 —
-1/м²/с, hkick — рад/с, volt — МВ/с, gap — мм/с); lag_tau — постоянная времени запаздывания 1-го порядка, с (полоса
+у ондулятора — «undulator.<имя>.gap», у вставки — «<экземпляр>.field» (U07I.field — как ручка доски). Поля привода:
+slew — предельная скорость, ЕДИНИЦЫ ПАРАМЕТРА В СЕКУНДУ (k1 — 1/м²/с, hkick — рад/с, volt — МВ/с, gap — мм/с,
+field — 1/с: 0,02 — 2 % номинала в секунду); lag_tau — постоянная времени запаздывания 1-го порядка, с (полоса
 источника питания + вихревые токи); lo, hi — область допустимых значений (ход), в единицах параметра; res — квант
 уставки (ЦАП), в единицах параметра. Не задано: slew = ∞, lag_tau = 0, lo = −∞, hi = +∞, res = 0.
 
@@ -25,12 +29,14 @@
 долях номинала сделал бы слабую линзу на том же источнике медленнее сильной. Поэтому slew, lo, hi, res — в единицах
 параметра (абсолютные).
 
-УРОВНИ (как у Errors; более конкретный перекрывает общий ЦЕЛИКОМ): адрес элемента (SP05.QF1A; резонатор/ондулятор —
-имя из манифеста, RF1, U05) → тип (QF1A; тип резонатора/ондулятора RF350, CPMU18) → шаблон fnmatch по адресу и типу
-(Q*, SP05.*; длиннейший) → вид (quad, sext, oct, kicker, dq, cavity, undulator) → «*» (все управляемые параметры —
+УРОВНИ (как у Errors; более конкретный перекрывает общий ЦЕЛИКОМ): адрес элемента (SP05.QF1A; резонатор/ондулятор/
+вставка — имя экземпляра, RF1, U05, U07I) → тип (QF1A; тип резонатора/ондулятора/вставки RF350, CPMU18, CPMU18_INS) →
+шаблон fnmatch по адресу и типу (Q*, SP05.*, U0*I; длиннейший) → вид (quad, sext, oct, kicker, dq, cavity, undulator,
+device) → «*» (все управляемые параметры —
 единицы у видов разные, задавайте лучше по видам). Запись — поля привода (на все параметры элемента) или
 {параметр: поля} (свой привод на параметр; вместе с общими полями — параметр перекрывает общие целиком). Параметр
-без привода меняется мгновенно.
+без привода меняется мгновенно. Зазор ондулятора и множитель поля вставки ядро меняет ступенькой в начале серии
+(значение привода на первом обороте серии): медленный ход — серией из нескольких запусков.
 
 МОДЕЛЬ ПРИВОДА (DriveBank, шаг dt — обычно оборот T0): уставка → клип в [lo, hi] → квант res (ЦАП) = команда c
 (постоянна на шаге); опорное значение источника r идёт к c со скоростью slew, пока не дойдёт (за время
@@ -56,12 +62,13 @@ import numpy as np
 
 DRIVES_FORMAT = "synchrotronsim.drives/1"
 DRIVE_FIELDS = ("slew", "lag_tau", "lo", "hi", "res")
-# управляемые параметры по виду элемента (первая очередь — силы, кики, ВЧ; зазор ондулятора — для описания)
+# управляемые параметры по виду элемента (силы, кики, ВЧ; зазор ондулятора и множитель поля вставки — ступенькой
+# на серию)
 DRIVEN = {"quad": ("k1",), "dq": ("k1",), "sext": ("k2",), "oct": ("k3",), "kicker": ("hkick", "vkick"),
-          "cavity": ("volt", "phase"), "undulator": ("gap",)}
+          "cavity": ("volt", "phase"), "undulator": ("gap",), "device": ("field",)}
 PARAMS = tuple(sorted({p for ps in DRIVEN.values() for p in ps}))
 UNITS = {"k1": "1/м²", "k2": "1/м³", "k3": "1/м⁴", "hkick": "рад", "vkick": "рад", "volt": "МВ", "phase": "°",
-         "gap": "мм"}
+         "gap": "мм", "field": ""}
 _DEFAULTS = dict(slew=math.inf, lag_tau=0.0, lo=-math.inf, hi=math.inf, res=0.0)
 _KIND_OF_PROFILE = {"corr": "kicker"}          # control/state: тип актуатора → вид элемента
 
@@ -213,7 +220,7 @@ class Drives:
         {slew, lag_tau, lo, hi, res, selector}} — только параметры, которым нашёлся привод (остальные мгновенны).
         Магниты — по Lattice.addresses (вид dq — изгиб с градиентом; полюса ондуляторов — не магниты-ручки),
         резонаторы — по описи lattice.cavities (rf.<имя>.volt|phase), ондуляторы — lattice.undulators
-        (undulator.<имя>.gap). Адрес-селектор, которого нет, — ValueError; селектор, не задевший ничего, —
+        (undulator.<имя>.gap), вставки DeviceType с изгибами — lattice.devices (<экземпляр>.field). Адрес-селектор, которого нет, — ValueError; селектор, не задевший ничего, —
         предупреждение."""
         A = lattice.addresses()
         und_names = {u["name"] for u in getattr(lattice, "undulators", []) or []}
@@ -228,6 +235,10 @@ class Drives:
             items.append((f"rf.{c['name']}", c["name"], str(c.get("type") or ""), "cavity", ()))
         for u in getattr(lattice, "undulators", []) or []:
             items.append((f"undulator.{u['name']}", u["name"], str(u.get("type") or ""), "undulator", ()))
+        bent = {getattr(e, "_device", None) for e in lattice.elements if e.kind == "dipole"} - {None}
+        for d in getattr(lattice, "devices", []) or []:
+            if d["name"] in bent:                          # ручка поля — только у вставок с изгибами (как у доски)
+                items.append((d["name"], d["name"], str(d.get("type") or ""), "device", ()))
         known = {a for _, a, _, _, _ in items} | set(A)
         for sel in self._spec:
             if "." in sel and not any(ch in sel for ch in "*?[") and sel not in known:

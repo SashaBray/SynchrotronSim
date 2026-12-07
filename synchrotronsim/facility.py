@@ -44,7 +44,8 @@
 новая тройка R(ω)·(A, U, V) раскладывается в (dyaw, dpitch, droll) — в первом порядке dyaw = ω·V, dpitch = ω·U,
 droll = ω·A. СКО global разыгрываются в системе зала (тем же генератором) и затем переводятся; ондулятор — как целое
 (рамка устройства от входа первого полюса до выхода последнего). Смешивать ключи двух систем в одной записи нельзя.
-Таблица измерений (геодезия) — Errors.load_survey / save_survey: точные значения по адресам (CSV «;»).
+Таблица измерений (геодезия) — Errors.read_survey (чтение) / save_survey: точные значения по адресам (CSV «;»);
+неточности с ней — Errors(допуски, seed, survey=Errors.read_survey(путь)).
 ДАТЧИКИ: вид "monitor" (СКО) и адрес "SP05.BPM.3" (exact) задают сдвиг/крен датчика, «*» их не трогает;
 Facility.monitor_poses() — позы, bpm_reading(центр, поза) — показание в рамке датчика.
 РЕЗОНАТОРЫ (тонкие: толчок в точке резонатора вдоль его оси): селекторы — имя из манифеста (RF1; уровень адреса) →
@@ -74,9 +75,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .lattice import (_CAV_KEYS, _DEV_KEYS, _UND_KEYS, CavityType, DeviceType, Lattice, Screen, UndulatorType,
-                      _norm_row, _orthonormal, cavity_mode, read_cavity_placements, read_device_placements,
-                      read_placements, read_screens, write_cavity_placements, write_device_placements,
-                      write_placements, write_screens)
+                      _norm_row, _orthonormal, cavity_mode, _read_cavity_placements, _read_device_placements,
+                      _read_placements, _read_screens, _write_cavity_placements, _write_device_placements,
+                      _write_placements, _write_screens)
 
 FORMAT = "synchrotronsim.facility/1"
 ERR_FORMAT = "synchrotronsim.errors/1"
@@ -310,8 +311,8 @@ class UndulatorGroup(_DeviceGroup):
         cpmu_group = lt.UndulatorGroup(cpmu, cpmu_places)
         undulators = lt.UndulatorSet([cpmu_group])"""
     _keys, _what, _type_cls = _UND_KEYS, "ондуляторы", UndulatorType
-    _read = staticmethod(read_placements)
-    _write = staticmethod(write_placements)
+    _read = staticmethod(_read_placements)
+    _write = staticmethod(_write_placements)
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _UND_KEYS, "ондулятор")
@@ -343,8 +344,8 @@ class CavityGroup(_DeviceGroup):
     CavityType.from_lte(путь), места — CavityGroup.read_places(манифест CSV name;at;offset_m;volt_mv;phase_deg;on).
     Инструменты (новая группа): add, remove, edit(имя, volt_mv=…); save(манифест)."""
     _keys, _what, _type_cls = _CAV_KEYS, "резонаторы", CavityType
-    _read = staticmethod(read_cavity_placements)
-    _write = staticmethod(write_cavity_placements)
+    _read = staticmethod(_read_cavity_placements)
+    _write = staticmethod(_write_cavity_placements)
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _CAV_KEYS, "резонатор")
@@ -391,8 +392,8 @@ class DeviceGroup(_DeviceGroup):
         lens_group = lt.DeviceGroup(lens, [dict(name="L1", at="SP05.DR_03.1", offset=0.2)])
         devices = lt.DeviceSet([lens_group])"""
     _keys, _what, _type_cls = _DEV_KEYS, "устройства", DeviceType
-    _read = staticmethod(read_device_placements)
-    _write = staticmethod(write_device_placements)
+    _read = staticmethod(_read_device_placements)
+    _write = staticmethod(_write_device_placements)
 
     def _row(self, p) -> dict:
         r = _norm_row(p, _DEV_KEYS, "устройство")
@@ -428,10 +429,12 @@ class ScreenSet:
 
     @classmethod
     def load(cls, path: str) -> "ScreenSet":
-        return cls(read_screens(os.fspath(path)))
+        return cls(_read_screens(os.fspath(path)))
 
-    def save(self, path: str) -> str:
-        return write_screens(os.fspath(path), self.screens, header=["фотонные экраны установки (ScreenSet)"])
+    def save(self, path: str, header: Optional[Sequence[str]] = None) -> str:
+        """Манифест экранов (CSV «;»; читается ScreenSet.load); header — строки комментария в шапке файла."""
+        return _write_screens(os.fspath(path), self.screens,
+                              header=list(header) if header else ["фотонные экраны установки (ScreenSet)"])
 
     def __len__(self):
         return len(self.screens)
@@ -466,9 +469,18 @@ class Errors:
     (рад) в системе зала (шапка модуля). Селекторы и порядок — в шапке модуля; "girder": {"dx": σ, "dy": σ} — опоры.
     Резонаторы — по имени из манифеста (RF1), типу (RF350), шаблону или виду "cavity"; «*» их не задевает (шапка
     модуля: действуют dz, dyaw, dpitch, field). Разыгрываются на собранной решётке установки (realize) при
-    Facility.ring. Геодезия — load_survey/save_survey (адрес резонатора — его имя)."""
+    Facility.ring. Геодезия: survey — точные значения по адресам (Errors.read_survey(путь) — таблица измерений;
+    адрес резонатора — его имя); адрес и в survey, и в допусках — ValueError (что главнее — решает пользователь).
+    save_survey — запись таблицы."""
 
-    def __init__(self, tolerances: dict, seed: Optional[int] = None, cutoff: float = 2.5, note: str = ""):
+    def __init__(self, tolerances: dict, seed: Optional[int] = None, cutoff: float = 2.5, note: str = "",
+                 survey: Optional[dict] = None):
+        tolerances = dict(tolerances or {})
+        if survey:
+            both = sorted(set(survey) & set(tolerances))
+            if both:
+                raise ValueError(f"неточности: адреса {both} заданы и таблицей измерений (survey), и допусками")
+            tolerances.update({str(a): dict(sp, exact=True) for a, sp in dict(survey).items()})
         tol = {}
         for sel, spec in dict(tolerances).items():
             sel = str(sel).strip()
@@ -541,15 +553,13 @@ class Errors:
 
     # ---- таблица измерений (геодезия)
     @classmethod
-    def load_survey(cls, path: str, tolerances: Optional[dict] = None, seed: Optional[int] = None,
-                    cutoff: float = 2.5, frame: Optional[str] = None, note: str = "") -> "Errors":
-        """Неточности из таблицы измерений: точные значения по адресам ("exact": True) + допуски tolerances (СКО и
-        прочие записи для остальных элементов; seed — их зерно). CSV «;», десятичная запятая или точка, строки с
-        «#» — комментарии; м и рад. Система — по заголовку:
+    def read_survey(cls, path: str, frame: Optional[str] = None) -> Dict[str, dict]:
+        """Таблица измерений (геодезия) → точные значения по адресам {адрес: {dx…, [frame]}} — для
+        Errors(допуски, seed, survey=…). CSV «;», десятичная запятая или точка, строки с «#» — комментарии; м и рад.
+        Система — по заголовку:
           address;dX;dY;dZ;rX;rY;rZ[;field]           — global (система зала, шапка модуля);
           address;dx;dy;dz;dyaw;dpitch;droll[;field]  — local (номинальная рамка элемента).
-        frame — необязательная проверка заголовка. Пустая ячейка — 0. Адрес, заданный и таблицей, и tolerances, —
-        ValueError (что главнее — решает пользователь, а не порядок)."""
+        frame — необязательная проверка заголовка. Пустая ячейка — 0."""
         import csv
         with io.open(path, encoding="utf-8-sig") as fh:
             rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
@@ -575,19 +585,13 @@ class Errors:
                 raise ValueError(f"{path}: адрес {a} дважды")
             spec = {k: float(d[k].replace(",", ".")) for k in keys if d.get(k)}
             spec = {k: x for k, x in spec.items() if x}
-            spec["exact"] = True
             if fr == "global":
                 spec["frame"] = "global"
             meas[a] = spec
-        tol = dict(tolerances or {})
-        both = sorted(set(meas) & set(tol))
-        if both:
-            raise ValueError(f"{path}: адреса {both} заданы и таблицей измерений, и допусками")
-        tol.update(meas)
-        return cls(tol, seed, cutoff, note)
+        return meas
 
     def save_survey(self, path: str, frame: Optional[str] = None) -> str:
-        """Таблица измерений (обратное load_survey): точные записи ("exact") системы frame — по строке на селектор
+        """Таблица измерений (обратное read_survey): точные записи ("exact") системы frame — по строке на селектор
         (address), колонки системы (+ field, если есть), «;», десятичная запятая, м и рад. frame=None — система
         единственная среди точных записей (обе — ValueError). Записи СКО в таблицу не входят (они — в save)."""
         ex = {s: sp for s, sp in self.tolerances.items() if sp.get("exact")}
@@ -1614,8 +1618,13 @@ class Facility:
         base = os.path.dirname(os.path.abspath(p))
         at = lambda r: os.path.join(base, *str(r).split("/"))
         part = toc.get("particle")
-        lat = Lattice.load(at(toc["lattice"]), energy_mev=toc.get("energy_mev"),
-                           particle=None if part in (None, "electron") else part)
+        lat = Lattice.load(at(toc["lattice"]))
+        if toc.get("energy_mev") is not None and float(toc["energy_mev"]) != lat.energy_mev:
+            raise ValueError(f"{p}: энергия паспорта {toc['energy_mev']!r} МэВ/c, а у решётки {lat.energy_mev!r}")
+        if part not in (None, "electron"):
+            from .model import particle_canon
+            if particle_canon(part) != lat._particle:
+                raise ValueError(f"{p}: частица паспорта {part!r}, а у решётки {lat.particle.name}")
         u = toc.get("undulators")
         c = toc.get("cavities")
         d = toc.get("devices")

@@ -180,6 +180,7 @@ def report(obj, path: str, d: Optional[dict] = None, **kw) -> str:
         extra = _transition_html(d)
         if extra:                                       # частица и переход — отдельной таблицей в конце отчёта
             html = html.replace("</body>", extra + "</body>", 1) if "</body>" in html else html + extra
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
     return path
