@@ -1492,53 +1492,56 @@ def _device_axis_check(elements: Sequence[Element], name: str) -> None:
                          f"в прямой дрейф и обязано вернуть орбиту на его ось")
 
 
-@dataclasses.dataclass
 class DeviceType:
     """Устройство из произвольных элементов — тип, который хранится ОТДЕЛЬНО от решётки и вставляется в её дрейфы
     (Lattice.with_devices; установка — Facility(devices=DeviceSet([DeviceGroup(тип, места)]))): линзы, секступоли,
     корректоры, датчики, изгибы (шикана, полюса ондулятора) и дрейфы между ними — что угодно, кроме резонаторов (они —
-    CavityType). Условие одно: выходная опорная орбита коллинеарна входной (на продолжении входной оси, то же
-    направление, без крена рамки; допуск — округления), иначе ValueError.
-      energy_mev, particle — опора типа: импульс p0c, МэВ/c, и частица, при которых записаны нормированные силы и углы
-        (k1 = G/Bρ, θ = B·L/Bρ). В решётке с другой опорой они пересчитываются множителем Bρ_типа/Bρ_решётки (знак —
-        по зарядам): поле магнитов то же — как у ондуляторов. energy_mev=None — силы заданы для решётки, куда
-        вставляется (не пересчитываются);
+    CavityType). Тип строится из УЧАСТКА решётки — объекта lt.Lattice, разомкнутой линии (прочитанной из .lte или
+    .ssmachine, собранной в коде):
+        segment = lt.Lattice.load("cpmu18.lte", energy_mev=ref.p0c_mev, particle=ref.particle)
+        cpmu_insert = lt.DeviceType("CPMU18_INS", segment, field=1.0)
+    Условие: выходная опорная орбита коллинеарна входной (на продолжении входной оси, то же направление, без крена
+    рамки; допуск — округления), иначе ValueError.
+      опора — энергия (p0c) и частица участка: при них записаны нормированные силы и углы (k1 = G/Bρ, θ = B·L/Bρ). В
+        решётке с другой опорой они пересчитываются множителем Bρ_типа/Bρ_решётки (знак — по зарядам): поле магнитов
+        то же — как у ондуляторов;
       field — начальный множитель поля изгибов (1 — как записано; экземпляр может задать свой; на доске — ручка
         <экземпляр>.field, тем же способом, что зазор ондулятора).
     В решётке у каждого экземпляра свои копии элементов: тип в машине — <тип>_<имя элемента> (семейство всех
     экземпляров), адрес — <экземпляр>.<имя элемента> (повтор имени — .<k>): ручки, неточности, find — по нему
-    (L1.QX.k1). Файл типа — .lte (to_lte/from_lte; годится и чужой .lte: берётся его линия)."""
-    name: str
-    elements: List[Element]
-    energy_mev: Optional[float] = None
-    particle: object = None
-    field: float = 1.0
+    (L1.QX.k1). Свой файл типа — to_lte/from_lte (участок + опора и field в шапке)."""
 
-    def __post_init__(self):
-        from .model import particle_canon
-        self.name = str(self.name).strip()
+    def __init__(self, name: str, segment: "Lattice", field: float = 1.0):
+        self.name = str(name).strip()
         if not _DEV_NAME.fullmatch(self.name):
             raise ValueError(f"DeviceType: имя {self.name!r} — буквы, цифры, _ (с буквы)")
-        self.elements = list(self.elements)
-        if not self.elements:
-            raise ValueError(f"DeviceType {self.name}: нет элементов")
-        for e in self.elements:
-            if not isinstance(e, Element):
-                raise TypeError(f"DeviceType {self.name}: элемент — lt.Element, а не {type(e).__name__}")
+        if not isinstance(segment, Lattice):
+            raise TypeError(f"DeviceType {self.name}: участок — lt.Lattice (разомкнутая линия: Lattice.load(.lte, "
+                            f"energy_mev=…, particle=…) или Lattice(имя, элементы, energy_mev=…, particle=…)), а не "
+                            f"{type(segment).__name__}")
+        if not segment.elements:
+            raise ValueError(f"DeviceType {self.name}: в участке нет элементов")
+        if not segment.is_line():
+            raise ValueError(f"DeviceType {self.name}: участок {segment.name} — кольцо, а нужна разомкнутая линия")
+        self.elements = [_copy.deepcopy(e) for e in segment.elements]   # тип не зависит от дальнейших правок участка
+        self.energy_mev = float(segment.energy_mev)
+        self.particle = segment._particle
         cav = [e.name for e in self.elements if e.kind == "cavity"]
         if cav:
             raise ValueError(f"DeviceType {self.name}: резонаторы {cav} — отдельным типом CavityType (CavityGroup)")
-        if self.energy_mev is not None:
-            self.energy_mev = float(self.energy_mev)
-            if not self.energy_mev > 0:
-                raise ValueError(f"DeviceType {self.name}: energy_mev — p0c > 0, МэВ/c")
-        elif self.particle is not None:
-            raise ValueError(f"DeviceType {self.name}: частица — вместе с energy_mev (опора нормированных сил)")
-        self.particle = particle_canon(self.particle)
-        self.field = _field_value(self.field, f"DeviceType {self.name}")
+        self.field = _field_value(field, f"DeviceType {self.name}")
         if self.field != 1.0 and not self.has_bends:
             raise ValueError(f"DeviceType {self.name}: field — множитель поля изгибов, а изгибов в устройстве нет")
         _device_axis_check(self.elements, self.name)
+
+    def segment(self) -> "Lattice":
+        """Участок типа — новая решётка (разомкнутая линия) из копий его элементов, с опорой типа."""
+        return Lattice(self.name, [_copy.deepcopy(e) for e in self.elements], energy_mev=self.energy_mev,
+                       particle=self.particle, line=True)
+
+    def _sig(self) -> str:
+        """Отпечаток содержимого (кэш установки): элементы, опора, field."""
+        return repr((self.name, [repr(e) for e in self.elements], self.energy_mev, repr(self.particle), self.field))
 
     @property
     def length(self) -> float:
@@ -1550,9 +1553,7 @@ class DeviceType:
 
     def rigidity_factor(self, energy_mev: float, particle=None) -> float:
         """Множитель нормированных сил при вставке в решётку с опорой (energy_mev, particle): Bρ_типа/Bρ_решётки, знак —
-        по зарядам (поле магнитов то же). Без опоры у типа — 1."""
-        if self.energy_mev is None:
-            return 1.0
+        по зарядам (поле магнитов то же)."""
         from . import energy as en, particles as pt
         q_t, q_l = pt.get(self.particle).charge, pt.get(particle).charge
         f = en.brho(self.energy_mev, self.particle) / en.brho(float(energy_mev), particle)
@@ -1575,66 +1576,45 @@ class DeviceType:
         return out
 
     def to_lte(self, path: str) -> str:
-        """Файл устройства .lte: строка «! DEVICE_TYPE name=… energy_mev=… particle=… field=…» в шапке и линия <ИМЯ>
-        из элементов (годна для elegant, где элементы представимы). Возврат пути."""
+        """Свой файл типа .lte: строка «! DEVICE_TYPE name=… energy_mev=… particle=… field=…» в шапке и линия <ИМЯ>
+        из элементов участка (годна и для elegant, где элементы представимы). Возврат пути."""
         import json
         from .model import particle_json
-        kv = [f"name={self.name}", f"line={self.name.upper()}", f"length={self.length!r}", f"field={self.field!r}"]
-        if self.energy_mev is not None:
-            pj = particle_json(self.particle)
-            kv += [f"energy_mev={self.energy_mev!r}",
-                   f"particle={'electron' if pj is None else pj if isinstance(pj, str) else json.dumps(pj, separators=(',', ':'))}"]
+        pj = particle_json(self.particle)
+        kv = [f"name={self.name}", f"line={self.name.upper()}", f"length={self.length!r}", f"field={self.field!r}",
+              f"energy_mev={self.energy_mev!r}",
+              f"particle={'electron' if pj is None else pj if isinstance(pj, str) else json.dumps(pj, separators=(',', ':'))}"]
         info = (f"! устройство {self.name}: {len(self.elements)} элементов, L = {self.length:g} м; вставка в дрейф — "
-                f"DeviceGroup(тип, места); "
-                + ("силы нормированные для решётки, куда вставляется" if self.energy_mev is None else
-                   f"силы и углы — при p0c = {self.energy_mev:g} МэВ/c (в решётке с другой опорой — пересчёт, поле то же)"))
-        lat = Lattice(self.name, [_copy.deepcopy(e) for e in self.elements], energy_mev=self.energy_mev or 6000.0,
-                      particle=self.particle, line=True)
-        return lat.to_lte(os.fspath(path), line=self.name.upper(), header=[_DTYPE_TAG + " " + " ".join(kv), info])
+                f"DeviceGroup(тип, места); силы и углы — при p0c = {self.energy_mev:g} МэВ/c (в решётке с другой опорой — "
+                f"пересчёт, поле то же)")
+        return self.segment().to_lte(os.fspath(path), line=self.name.upper(), header=[_DTYPE_TAG + " " + " ".join(kv),
+                                                                                      info])
 
     @classmethod
-    def from_lte(cls, path: str, energy_mev: Optional[float] = None, particle=None, field: Optional[float] = None,
-                 line: Optional[str] = None, name: Optional[str] = None) -> "DeviceType":
-        """Тип устройства из .lte: файл DeviceType.to_lte (имя, линия, опора, field — из строки «! DEVICE_TYPE»),
-        файл UndulatorType.to_lte (полюса; энергия — из «! UNDULATOR_TYPE») или любой .lte (line — его линия; по
-        умолчанию — последняя объявленная; имя — name или имя линии).
-        energy_mev, particle — опора: при них записаны углы и силы файла (как у Lattice.load). Шапка файла несёт свою
-        энергию (частицу) — заданное обязано с ней совпасть (иначе ValueError: углы файла — при его энергии); не задано
-        — берётся из шапки; нет нигде — тип без опоры (силы — для решётки, куда вставляется). field — начальный
-        множитель поля изгибов (None — из шапки, иначе 1)."""
+    def from_lte(cls, path: str) -> "DeviceType":
+        """Тип из СВОЕГО файла (DeviceType.to_lte): имя, линия, опора и field — из строки «! DEVICE_TYPE». Чужой .lte —
+        участком: lt.DeviceType(имя, lt.Lattice.load(путь, energy_mev=…, particle=…))."""
         import json
-        from .model import particle_canon
-        kv, ukv = {}, {}
+        kv = None
         with io.open(os.fspath(path), encoding="utf-8", errors="replace") as fh:
             for ln in fh:
                 if ln.startswith(_DTYPE_TAG):
                     kv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_DTYPE_TAG):]))
-                elif ln.startswith(_UTYPE_TAG):
-                    ukv = dict(re.findall(r"(\w+)=(\S+)", ln[len(_UTYPE_TAG):]))
-        f_E = kv.get("energy_mev") or ukv.get("energy_mev")
-        f_E = None if f_E is None else float(f_E)
-        f_p = kv.get("particle")
-        if f_p is not None:
-            f_p = None if f_p == "electron" else (json.loads(f_p) if f_p.startswith("{") else f_p)
-        if energy_mev is not None and f_E is not None and abs(float(energy_mev) - f_E) > 1e-12 * f_E:
-            raise ValueError(f"{path}: углы и силы в файле — при p0c = {f_E:g} МэВ/c, а задано {float(energy_mev):g}; "
-                             f"задайте энергию файла (пересчёт на решётку сделает вставка сама)")
-        if particle is not None and "particle" in kv and particle_canon(particle) != particle_canon(f_p):
-            raise ValueError(f"{path}: частица файла — {kv['particle']}, а задана {particle!r}")
-        E = float(energy_mev) if energy_mev is not None else f_E
-        part = particle if particle is not None else f_p
-        _, lines, order = read_lte(os.fspath(path))
-        ln_name = line or kv.get("line") or (order[-1] if order else None)
-        if ln_name is None:
-            raise ValueError(f"{path}: в файле нет линии (LINE) — элементы устройства не заданы")
-        lat = from_lte(os.fspath(path), line=ln_name, energy_mev=E or 6000.0, particle=part)
-        nm = name or kv.get("name") or re.sub(r"[^A-Za-z0-9_]", "_", str(ln_name))
-        fld = field if field is not None else float(kv.get("field", 1.0))
-        return cls(nm, list(lat.elements), energy_mev=E, particle=part if E is not None else None, field=fld)
+                    break
+        if kv is None:
+            raise ValueError(f"{path}: нет строки «{_DTYPE_TAG} …» — это не файл типа устройства; чужой .lte — участком: "
+                             f"lt.DeviceType(имя, lt.Lattice.load(путь, energy_mev=…, particle=…))")
+        if "energy_mev" not in kv:
+            raise ValueError(f"{path}: в строке «{_DTYPE_TAG}» нет опоры (energy_mev) — пересохраните тип (to_lte)")
+        p = kv.get("particle", "electron")
+        part = None if p == "electron" else (json.loads(p) if p.startswith("{") else p)
+        seg = from_lte(os.fspath(path), line=kv.get("line", kv["name"].upper()), energy_mev=float(kv["energy_mev"]),
+                       particle=part)
+        return cls(kv["name"], seg, field=float(kv.get("field", 1.0)))
 
     def __repr__(self):
         kinds = collections.Counter(e.kind for e in self.elements)
-        ref = "" if self.energy_mev is None else f"; опора p0c = {self.energy_mev:g} МэВ/c"
+        ref = f"; опора p0c = {self.energy_mev:g} МэВ/c"
         fld = "" if self.field == 1.0 else f"; field = {self.field:g}"
         return (f"DeviceType({self.name}: {len(self.elements)} эл., L = {self.length:.6g} м — "
                 + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) + ref + fld + ")")

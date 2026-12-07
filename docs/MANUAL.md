@@ -929,14 +929,19 @@ ring.knob("rf.RF1.volt").set(3.0)                                    # ручк�
 
 **Устройства из произвольных элементов — `lt.DeviceType` (2026-12-06).** Любой набор элементов (линзы, секступоли,
 корректоры, датчики, изгибы-шикана, дрейфы между ними) — тип, который хранится отдельно от решётки и вставляется в
-её дрейф, как ондулятор и резонатор. Условие одно: выходная опорная орбита коллинеарна входной (выход на продолжении
+её дрейф, как ондулятор и резонатор. Тип строится из УЧАСТКА решётки — объекта `lt.Lattice`, разомкнутой линии
+(прочитанной из .lte или .ssmachine, собранной в коде): `lt.DeviceType(имя, участок, field=1.0)`; опора (энергия,
+частица) — у участка. Условие одно: выходная опорная орбита коллинеарна входной (выход на продолжении
 входной оси, направление то же, рамка без крена; допуск — округления: миллионная доля сильнейшего угла и размаха
 траектории внутри), иначе ValueError с числами. Резонаторы в устройство не входят — для них `CavityType`.
 
 ```python
-lens = lt.DeviceType("LENS", [lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt.Drift(0.05, "DL")])
-lens.to_lte("workspace/lte/lens.lte")                     # строка «! DEVICE_TYPE» + линия LENS
-lens = lt.DeviceType.from_lte("workspace/lte/lens.lte")   # или любой .lte: from_lte(путь, line="LN", name="…")
+lens_seg = lt.Lattice("lens", [lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt.Drift(0.05, "DL")],
+                      energy_mev=ref.p0c_mev, particle=ref.particle)          # участок — собран в коде
+lens = lt.DeviceType("LENS", lens_seg)
+lens.to_lte("workspace/lte/lens.lte")                     # свой файл типа: «! DEVICE_TYPE …» (опора, field) + линия
+lens = lt.DeviceType.from_lte("workspace/lte/lens.lte")   # только свой файл; чужой .lte — участком (Lattice.load)
+seg = lens.segment()                                      # участок типа — снова объект решётки
 lens_group = lt.DeviceGroup(lens, [dict(name="L1", at="SP05.DR_03.1", offset=0.2),
                                    dict(name="L2", at="SP06.DR_03.1")])   # центр — середина дрейфа
 fac = lt.Facility(lat, undulators=und, cavities=cav, devices=lt.DeviceSet([lens_group]))
@@ -951,12 +956,10 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
   `.<k>`): `L1.QX`, `L1.DL.1`; `find("L1")` — все элементы экземпляра; ручки доски и неточности — по этим адресам
   (`L1.QX.k1`). Тип в машине — `<тип>_<имя>` (`LENS_QX`): ручка ядра `element.LENS_QX.k1` меняет семейство всех
   экземпляров. Имя экземпляра — буквы, цифры, `_`; не совпадает с супериодом, ондулятором, резонатором.
-- **Опора типа — энергия и частица** (`DeviceType(…, energy_mev=, particle=)`, `from_lte(путь, energy_mev=,
-  particle=)`): при них записаны нормированные силы и углы (k1 = G/Bρ, θ = B·L/Bρ). В решётке с другой опорой они
-  пересчитываются множителем Bρ_типа/Bρ_решётки (знак — по зарядам): поле магнитов то же — как у ондуляторов. Шапка
-  файла несёт свою энергию (`! DEVICE_TYPE … energy_mev=`, у файла ондулятора — `! UNDULATOR_TYPE … energy_mev=`):
-  заданная обязана совпасть (углы файла — при его энергии), не задана — берётся из шапки; нигде нет — тип без опоры
-  (силы — для решётки, куда вставляется).
+- **Опора типа — энергия и частица участка**: при них записаны нормированные силы и углы (k1 = G/Bρ, θ = B·L/Bρ).
+  В решётке с другой опорой они пересчитываются множителем Bρ_типа/Bρ_решётки (знак — по зарядам): поле магнитов то
+  же — как у ондуляторов. Чужой .lte читается участком (`lt.Lattice.load(путь, energy_mev=…, particle=…)` — энергия
+  та, при которой в файле записаны углы); свой файл типа (`to_lte`) несёт опору и `field` в шапке.
 - **Начальный множитель поля** — `field` у типа (по умолчанию 1), у записи группы — свой (`field=0.8`; нет — у типа);
   `group.edit("U0*I", field=…)` — выборочно, по имени или шаблону. Ставится в ядро при сборке кольца (как зазоры
   ондуляторов) и служит проектным значением ручки доски `<экземпляр>.field`; во время опыта — `board.request`.
@@ -981,8 +984,8 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
 ```python
 law = lt.GapLaw(period=0.018, B0_ref=1.1, gap_ref=5.0)                    # экспонента; table=((g…), (B0…)) — таблица
 law = lt.GapLaw.of(cpmu)                                                   # тот же закон, что у UndulatorType
-ud = lt.DeviceType.from_lte("workspace/lte/cpmu18.lte", energy_mev=ref.p0c_mev, particle=ref.particle,
-                            name="CPMU18D", field=1.0)                     # полюса из .lte ондулятора
+und_seg = lt.Lattice.load("workspace/lte/cpmu18.lte", energy_mev=ref.p0c_mev, particle=ref.particle)  # полюса
+ud = lt.DeviceType("CPMU18D", und_seg, field=1.0)
 group = lt.DeviceGroup(ud, [dict(name="U05D", at="SP06.DR_01.1", offset=0.0),
                             dict(name="U06D", at="SP07.DR_01.1", offset=0.0, field=law.scale(8.0))])
 group = group.edit("U05D", field=law.scale(10.0))                          # выборочно — по имени или шаблону

@@ -206,7 +206,8 @@ class _DeviceGroup:
                 f"{'…' if len(self) > 4 else ''}" + (f"; снято {off}" if off else "") + ")")
 
     def _key(self):
-        return (type(self).__name__, repr(self.placements), repr(self.type))
+        sig = getattr(self.type, "_sig", None)               # DeviceType: repr — сводка, отпечаток — содержимое
+        return (type(self).__name__, repr(self.placements), sig() if sig is not None else repr(self.type))
 
 
 class _DeviceSet:

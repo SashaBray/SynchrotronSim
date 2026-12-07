@@ -19361,14 +19361,20 @@ class TestDriftLandmarks(unittest.TestCase):
 # ─── Устройство из произвольных элементов (DeviceType): вставка в дрейф, адреса экземпляра, файлы ───
 
 class TestDeviceType(unittest.TestCase):
-    """DeviceType: любые элементы (кроме резонаторов), выходная опорная орбита коллинеарна входной (иначе ValueError);
-    .lte туда-обратно (и чужой .lte); DeviceGroup/DeviceSet в Facility: адреса <экземпляр>.<элемент>, тип в машине
+    """DeviceType из участка решётки (разомкнутая линия; любые элементы, кроме резонаторов), выходная опорная орбита
+    коллинеарна входной (иначе ValueError); свой файл типа туда-обратно (чужой .lte — участком через Lattice.load);
+    DeviceGroup/DeviceSet в Facility: адреса <экземпляр>.<элемент>, тип в машине
     <тип>_<элемент>, доска, .ssmachine собранной решётки, паспорт установки."""
+
+    @staticmethod
+    def seg(els, E=3000.0, particle=None):
+        """Участок решётки (разомкнутая линия) из элементов — вход DeviceType."""
+        return lt.Lattice("seg", list(els), energy_mev=E, particle=particle, line=True)
 
     def setUp(self):
         self.lat = _mdl_lat()
-        self.lens = lt.DeviceType("LENS", [lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt.Monitor("BPMX"),
-                                           lt.Drift(0.05, "DL")])
+        self.lens = lt.DeviceType("LENS", self.seg([lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt.Monitor("BPMX"),
+                                                    lt.Drift(0.05, "DL")]))
 
     def test_type_files_and_axis(self):
         t = self.lens
@@ -19380,20 +19386,27 @@ class TestDeviceType(unittest.TestCase):
             q = os.path.join(d, "foreign.lte")
             with open(q, "w", encoding="utf-8") as fh:
                 fh.write("Q: KQUAD, L=0.2, K1=0.8\nD: DRIF, L=0.1\nLN: LINE=(D,Q,D)\n")
-            f = lt.DeviceType.from_lte(q)
-            self.assertEqual((f.name, [e.kind for e in f.elements]), ("LN", ["drift", "quad", "drift"]))
+            with self.assertRaises(ValueError) as cm:
+                lt.DeviceType.from_lte(q)                             # чужой .lte — не файл типа
+            self.assertIn("участком", str(cm.exception))
+            f = lt.DeviceType("LN", lt.Lattice.load(q, energy_mev=3000.0))   # чужой .lte — участком
+            self.assertEqual(([e.kind for e in f.elements], f.energy_mev), (["drift", "quad", "drift"], 3000.0))
+        with self.assertRaises(TypeError):
+            lt.DeviceType("LST", [lt.Drift(0.1)])                     # список элементов — только через участок
+        with self.assertRaises(ValueError):
+            lt.DeviceType("RING", self.lat)                           # кольцо — не участок
         chic = [lt.Bend("C1", 0.2, 0.01), lt.Drift(0.3), lt.Bend("C2", 0.2, -0.01), lt.Drift(0.2),
                 lt.Bend("C3", 0.2, -0.01), lt.Drift(0.3), lt.Bend("C4", 0.2, 0.01)]
-        lt.DeviceType("CHIC", chic)                                   # шикана: выход на оси
+        lt.DeviceType("CHIC", self.seg(chic))                         # шикана: выход на оси
         for bad in ([lt.Bend("B1", 0.3, 0.01), lt.Drift(0.5), lt.Bend("B2", 0.3, -0.01)],   # доглег: сдвиг
                     [lt.Bend("B1", 0.3, 0.01), lt.Drift(0.5)]):                            # поворот
             with self.assertRaises(ValueError) as cm:
-                lt.DeviceType("BAD", bad)
+                lt.DeviceType("BAD", self.seg(bad))
             self.assertIn("не коллинеарна", str(cm.exception))
+        with self.assertRaises(ValueError):                          # резонатор — CavityType
+            lt.DeviceType("RFD", self.seg([lt.Drift(0.1), lt.Cavity("RF", volt_mv=1.0), lt.Drift(0.1)]))
         with self.assertRaises(ValueError):
-            lt.DeviceType("RFD", [lt.Cavity("RF", volt_mv=1.0)])        # резонатор — CavityType
-        with self.assertRaises(ValueError):
-            lt.DeviceType("L-1", [lt.Drift(0.1)])
+            lt.DeviceType("L-1", self.seg([lt.Drift(0.1)]))
 
     def test_insert_addresses_board_and_files(self):
         import ring_analysis as ra
@@ -19444,7 +19457,7 @@ class TestDeviceType(unittest.TestCase):
         self.assertAlmostEqual(tab.B0(8.0), 0.8, places=12)
         with self.assertRaises(ValueError):
             tab.scale(20.0)                                         # вне таблицы
-        ud = lt.DeviceType("UD", t.elements(self.lat.energy_mev, group="", set_model=False))
+        ud = lt.DeviceType("UD", self.seg(t.elements(self.lat.energy_mev, group="", set_model=False)))
         f_und = lt.Facility(self.lat, undulators=_und_set([t], [dict(name="U1", type="CPMU18", at="SP03.DS.1",
                                                                       offset=0.0, gap=5.0)]))
         f_dev = lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP03.DS.1",
@@ -19497,15 +19510,15 @@ class TestDeviceType(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p6 = t.to_lte(os.path.join(d, "cpmu6.lte"), energy_mev=6000.0)
             p3 = t.to_lte(os.path.join(d, "cpmu3.lte"), energy_mev=3000.0)
-            ud6 = lt.DeviceType.from_lte(p6, name="UD")              # энергия — из шапки UNDULATOR_TYPE
+            ud6 = lt.DeviceType("UD", lt.Lattice.load(p6, energy_mev=6000.0))      # опора — у участка
             self.assertEqual((ud6.energy_mev, ud6.particle, ud6.field), (6000.0, None, 1.0))
-            with self.assertRaises(ValueError):
-                lt.DeviceType.from_lte(p6, energy_mev=3000.0)        # углы файла — при 6000
-            ud3 = lt.DeviceType.from_lte(p3, energy_mev=3000.0, particle="electron", name="UD",
-                                         field=law.scale(8.0))
+            ud3 = lt.DeviceType("UD", lt.Lattice.load(p3, energy_mev=3000.0, particle="electron"),
+                                field=law.scale(8.0))
             q = ud3.to_lte(os.path.join(d, "ud3.lte"))                # опора и field — в шапке
             back = lt.DeviceType.from_lte(q)
             self.assertEqual((back.energy_mev, back.field), (3000.0, law.scale(8.0)))
+            seg = back.segment()                                      # участок типа — снова объект решётки
+            self.assertEqual((seg.energy_mev, len(seg.elements), seg.is_line()), (3000.0, len(ud3.elements), True))
         e6 = ud6.instance_elements("X", lat.energy_mev, lat.particle)   # 6000 → 3000: углы ×2 (поле то же)
         e3 = ud3.instance_elements("X", lat.energy_mev, lat.particle)
         np.testing.assert_allclose([e.angle for e in e6], [e.angle for e in e3], rtol=1e-12, atol=1e-18)
@@ -19537,7 +19550,7 @@ class TestDeviceType(unittest.TestCase):
                 self.assertIn("name;at;offset_m;field;on", fh.read())
             self.assertEqual([r["field"] for r in lt.DeviceGroup(ud3, m).placements], [None, 0.9])
         with self.assertRaises(ValueError):
-            lt.DeviceType("LX", list(self.lens.elements), field=0.5)    # у линз изгибов нет — field не к чему
+            lt.DeviceType("LX", self.lens.segment(), field=0.5)        # у линз изгибов нет — field не к чему
 
 
 # ─── Ондулятор: выходная опорная орбита коллинеарна входной (предупреждение при чтении решётки) ───
