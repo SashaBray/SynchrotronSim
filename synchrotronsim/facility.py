@@ -388,9 +388,10 @@ class DeviceGroup(_DeviceGroup):
     """Устройства ОДНОГО типа из произвольных элементов: тип (DeviceType или путь к его .lte) + места — манифест CSV
     (read_device_placements: name;at;offset_m;on, колонка type не нужна) или список записей {name (имя экземпляра —
     начало адресов его элементов: L1.QX), at (адрес дрейфа-ориентира чистой решётки | start), offset (центр
-    устройства в м от входа ориентира | "center" — середина дрейфа; по умолчанию center), on}; устройство может
-    заходить в соседние дрейфы того же пустого участка (Lattice.with_devices). Инструменты (новая группа):
-    add(запись), remove(имя), edit(имя, offset=…); save(манифест).
+    устройства в м от входа ориентира | "center" — середина дрейфа; по умолчанию center), field (начальный множитель
+    поля изгибов этого экземпляра; None — у типа), on}; устройство может заходить в соседние дрейфы того же пустого
+    участка (Lattice.with_devices). Инструменты (новая группа): add(запись), remove(имя), edit(имя | шаблон,
+    field=…, offset=…); save(манифест).
 
         lens = lt.DeviceType.from_lte("workspace/lte/lens_q.lte")
         lens_group = lt.DeviceGroup(lens, [dict(name="L1", at="SP05.DR_03.1", offset=0.2)])
@@ -405,8 +406,10 @@ class DeviceGroup(_DeviceGroup):
             if not str(r.get(k, "")).strip():
                 raise ValueError(f"устройство {r.get('name', '?')}: не задано {k}")
         off = _num_or_center(r.get("offset", "center"), r["name"])
+        fld = r.get("field")
         return dict(name=str(r["name"]).strip(), type=str(r["type"]).strip(), at=str(r["at"]).strip(),
-                    offset="center" if off is None else off, on=bool(r.get("on", True)))
+                    offset="center" if off is None else off,
+                    field=None if fld is None else float(fld), on=bool(r.get("on", True)))
 
 
 class DeviceSet(_DeviceSet):
@@ -1527,6 +1530,8 @@ class Facility:
             self.errors.realize(lat, lattice_id, machine=M).apply(ring)
         if getattr(lat, "undulators", None):
             lat.set_undulator_gaps(ring)
+        if getattr(lat, "devices", None):                  # начальные множители поля изгибов устройств (BSCALE)
+            lat.set_device_fields(ring)
         return ring
 
     # ---- паспорт установки

@@ -19482,9 +19482,62 @@ class TestDeviceType(unittest.TestCase):
             with open(p, encoding="utf-8") as fh:
                 self.assertIn("name;at;offset_m;on", fh.read())
             self.assertEqual(lt.read_device_placements(p)[0],
-                             dict(name="L1", type=None, at="SP03.DS.1", offset=0.75, on=True))
+                             dict(name="L1", type=None, at="SP03.DS.1", offset=0.75, field=None, on=True))
             g = lt.DeviceGroup(self.lens, p)
             self.assertEqual(g.edit("L1", offset="center").placements[0]["offset"], "center")
+
+    def test_reference_rescale_and_initial_field(self):
+        """Опора типа (энергия, частица): из шапки .lte ондулятора; заданная — сверяется; в решётке с другой энергией
+        углы ×Bρ_типа/Bρ_решётки (поле то же). Начальный field (тип → экземпляр → edit) ставится в ядро при сборке
+        кольца и служит проектом ручки доски; field = law.scale(g) ≡ ондулятор-класс при зазоре g бит в бит."""
+        lt.undulator_model(reset=True)
+        self.addCleanup(lambda: lt.undulator_model(reset=True))
+        t, lat = _MDL_CPMU, self.lat                                 # решётка — 3000 МэВ/c
+        law = lt.GapLaw.of(t)
+        with tempfile.TemporaryDirectory() as d:
+            p6 = t.to_lte(os.path.join(d, "cpmu6.lte"), energy_mev=6000.0)
+            p3 = t.to_lte(os.path.join(d, "cpmu3.lte"), energy_mev=3000.0)
+            ud6 = lt.DeviceType.from_lte(p6, name="UD")              # энергия — из шапки UNDULATOR_TYPE
+            self.assertEqual((ud6.energy_mev, ud6.particle, ud6.field), (6000.0, None, 1.0))
+            with self.assertRaises(ValueError):
+                lt.DeviceType.from_lte(p6, energy_mev=3000.0)        # углы файла — при 6000
+            ud3 = lt.DeviceType.from_lte(p3, energy_mev=3000.0, particle="electron", name="UD",
+                                         field=law.scale(8.0))
+            q = ud3.to_lte(os.path.join(d, "ud3.lte"))                # опора и field — в шапке
+            back = lt.DeviceType.from_lte(q)
+            self.assertEqual((back.energy_mev, back.field), (3000.0, law.scale(8.0)))
+        e6 = ud6.instance_elements("X", lat.energy_mev, lat.particle)   # 6000 → 3000: углы ×2 (поле то же)
+        e3 = ud3.instance_elements("X", lat.energy_mev, lat.particle)
+        np.testing.assert_allclose([e.angle for e in e6], [e.angle for e in e3], rtol=1e-12, atol=1e-18)
+        self.assertAlmostEqual(ud6.rigidity_factor(3000.0), 2.0, places=14)
+        self.assertAlmostEqual(ud6.rigidity_factor(6000.0, "positron"), -1.0, places=14)   # другой знак заряда
+        place = dict(name="U1D", at="SP03.DS.1", offset=0.0)
+        f_und = lt.Facility(lat, undulators=_und_set([t], [dict(name="U1", type="CPMU18", at="SP03.DS.1",
+                                                                     offset=0.0, gap=8.0)]))
+        f_dev = lt.Facility(lat, devices=lt.DeviceSet([lt.DeviceGroup(ud3, [place])]))   # field типа = scale(8)
+        self.assertEqual(lt.Board(f_dev).design("U1D.field"), law.scale(8.0))
+        model = lt.Model(nsl=4, radiation="mean")
+        out = []
+        for fac in (f_und, f_dev):
+            sim = lt.Simulator(fac, model)
+            self.addCleanup(sim.close)
+            st, _ = sim.run(lt.Board(fac), _MDL_X.copy(), 20)
+            out.append(np.asarray(st.particles))
+        np.testing.assert_array_equal(out[0], out[1])                # начальный field ≡ зазор класса
+        g = lt.DeviceGroup(ud3, [place, dict(name="U2D", at="SP05.DS.1", offset=0.0, field=0.9)])
+        self.assertEqual([r["field"] for r in g.placements], [None, 0.9])
+        g2 = g.edit("U*D", field=1.0)                                 # шаблон: всем свой множитель
+        b = lt.Facility(lat, devices=lt.DeviceSet([g2])).build()
+        self.assertEqual([d["field"] for d in b.devices], [1.0, 1.0])
+        self.assertEqual([d["field"] for d in lt.Facility(lat, devices=lt.DeviceSet([g])).build().devices],
+                         [law.scale(8.0), 0.9])                       # нет своего — у типа
+        with tempfile.TemporaryDirectory() as d:
+            m = g.save(os.path.join(d, "g.csv"))
+            with open(m, encoding="utf-8") as fh:
+                self.assertIn("name;at;offset_m;field;on", fh.read())
+            self.assertEqual([r["field"] for r in lt.DeviceGroup(ud3, m).placements], [None, 0.9])
+        with self.assertRaises(ValueError):
+            lt.DeviceType("LX", list(self.lens.elements), field=0.5)    # у линз изгибов нет — field не к чему
 
 
 # ─── Ондулятор: выходная опорная орбита коллинеарна входной (предупреждение при чтении решётки) ───

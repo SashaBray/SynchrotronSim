@@ -945,14 +945,22 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
 
 - **Место** — как у ондуляторов и резонаторов: `at` — адрес дрейфа чистой решётки (или `start`), `offset` — центр
   устройства от входа этого дрейфа, м, или `"center"` (по умолчанию); устройство может заходить в соседние дрейфы
-  пустого участка. Манифест — `lt.read_device_placements` / `write_device_placements`: `name;[type;]at;offset_m;on`.
+  пустого участка. Манифест — `lt.read_device_placements` / `write_device_placements`:
+  `name;[type;]at;offset_m;[field;]on`; группа из манифеста — `lt.DeviceGroup(тип | путь к .lte, путь к .csv)`.
 - **Экземпляр.** У каждого экземпляра свои копии элементов. Адрес — `<экземпляр>.<имя элемента>` (повтор имени —
   `.<k>`): `L1.QX`, `L1.DL.1`; `find("L1")` — все элементы экземпляра; ручки доски и неточности — по этим адресам
   (`L1.QX.k1`). Тип в машине — `<тип>_<имя>` (`LENS_QX`): ручка ядра `element.LENS_QX.k1` меняет семейство всех
   экземпляров. Имя экземпляра — буквы, цифры, `_`; не совпадает с супериодом, ондулятором, резонатором.
-- **Силы** — нормированные (k1 = G/Bρ…), как у решётки, куда вставляется; при другой энергии решётки не
-  пересчитываются.
-- **Опись** собранной решётки — `.devices` (`name, type, at, offset, s` — центр по пути) и `.device_types`. Документ
+- **Опора типа — энергия и частица** (`DeviceType(…, energy_mev=, particle=)`, `from_lte(путь, energy_mev=,
+  particle=)`): при них записаны нормированные силы и углы (k1 = G/Bρ, θ = B·L/Bρ). В решётке с другой опорой они
+  пересчитываются множителем Bρ_типа/Bρ_решётки (знак — по зарядам): поле магнитов то же — как у ондуляторов. Шапка
+  файла несёт свою энергию (`! DEVICE_TYPE … energy_mev=`, у файла ондулятора — `! UNDULATOR_TYPE … energy_mev=`):
+  заданная обязана совпасть (углы файла — при его энергии), не задана — берётся из шапки; нигде нет — тип без опоры
+  (силы — для решётки, куда вставляется).
+- **Начальный множитель поля** — `field` у типа (по умолчанию 1), у записи группы — свой (`field=0.8`; нет — у типа);
+  `group.edit("U0*I", field=…)` — выборочно, по имени или шаблону. Ставится в ядро при сборке кольца (как зазоры
+  ондуляторов) и служит проектным значением ручки доски `<экземпляр>.field`; во время опыта — `board.request`.
+- **Опись** собранной решётки — `.devices` (`name, type, at, offset, s` — центр по пути, `field`) и `.device_types`. Документ
   машины хранит экземпляры группами вида `device:<тип>` (адреса переживают `.ssmachine`); паспорт установки —
   `devices/<тип>.lte` + `devices/<тип>.csv`.
 - **Поле устройства — ручка `<экземпляр>.field`** (у устройств с изгибами): множитель поля всех изгибов экземпляра,
@@ -973,9 +981,13 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
 ```python
 law = lt.GapLaw(period=0.018, B0_ref=1.1, gap_ref=5.0)                    # экспонента; table=((g…), (B0…)) — таблица
 law = lt.GapLaw.of(cpmu)                                                   # тот же закон, что у UndulatorType
-ud = lt.DeviceType("CPMU18D", cpmu.elements(lat.energy_mev, set_model=False))   # или DeviceType.from_lte(…)
-devices = lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U05D", at="SP06.DR_01.1", offset=0.0)])])
-board.request("U05D.field", law.scale(8.0), source="operator")            # зазор 8 мм; law.gap(f) — обратное
+ud = lt.DeviceType.from_lte("workspace/lte/cpmu18.lte", energy_mev=ref.p0c_mev, particle=ref.particle,
+                            name="CPMU18D", field=1.0)                     # полюса из .lte ондулятора
+group = lt.DeviceGroup(ud, [dict(name="U05D", at="SP06.DR_01.1", offset=0.0),
+                            dict(name="U06D", at="SP07.DR_01.1", offset=0.0, field=law.scale(8.0))])
+group = group.edit("U05D", field=law.scale(10.0))                          # выборочно — по имени или шаблону
+devices = lt.DeviceSet([group])
+board.request("U05D.field", law.scale(8.0), source="operator")            # во время опыта; law.gap(f) — обратное
 ```
 
 Ондулятор-вставка из тех же полюсов при `field = law.scale(g)` считается бит в бит как `UndulatorType` при зазоре g

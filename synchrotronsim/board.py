@@ -120,6 +120,8 @@ class Catalog:
         self.j_of: Dict[str, int] = {}
         self.elem_of: Dict[str, object] = {}
         self.dev_bends: Dict[str, List[int]] = {}           # экземпляр DeviceType → изгибы (ручка <экз>.field)
+        self.dev_field = {str(d["name"]): float(d.get("field", 1.0))   # начальный множитель (проект ручки)
+                          for d in getattr(lat, "devices", []) or []}
         first_pole: Dict[str, int] = {}
         for j in range(n):
             iids = [str(i) for i in M.instances.instance_id[E.members(j)]]
@@ -184,7 +186,8 @@ class Catalog:
                              f"{', '.join(self.und_gid) or 'нет'})")
         obj, _, p = s.rpartition(".")
         if p == "field" and obj in self.dev_bends:          # множитель поля изгибов устройства (BSCALE)
-            return Param(s, "field", "dfield", "BSCALE", tuple(self.dev_bends[obj]), 1.0, UNITS["field"], "device")
+            return Param(s, "field", "dfield", "BSCALE", tuple(self.dev_bends[obj]), self.dev_field.get(obj, 1.0),
+                         UNITS["field"], "device")
         j = self.j_of.get(obj)
         if j is None:
             raise ValueError(f"доска: {s!r} — нет элемента {obj!r} (адрес параметра — «<адрес элемента>.<параметр>»: "
