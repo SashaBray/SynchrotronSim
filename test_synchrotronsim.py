@@ -18802,7 +18802,9 @@ class TestStcResults(_StcBase):
         sim = self.sim(f, **_STC_OFF)
         b = lt.Board(f)
         st, b = sim.run(b, _stc_beam(2), 2)
-        m6 = b.screen_map("SC1", mesh=21)
+        with self.assertRaises(ValueError):                             # по пучку серии — нужны средние
+            b.screen_map("SC1", mesh=21)
+        m6 = b.screen_map("SC1", mesh=21, beam=False)                   # по проектной орбите
         self.assertEqual(np.asarray(m6["heatmap"]).shape, (21, 21))
         b.request("undulator.U1.gap", 9.0)
         with tempfile.TemporaryDirectory() as d:
@@ -18820,6 +18822,57 @@ class TestStcResults(_StcBase):
             self.assertEqual(R.channel("field:undulator.U1.gap")["value"].tolist(), [9.0])
         with self.assertRaises(ValueError):
             b.screen_map("NOPE")
+
+    def test_screen_by_series_beam(self):
+        """Карта экрана по пучку серии: пучок на проектной орбите ≡ карта по проекту; центр и угол пучка у
+        ондулятора сдвигают пятно на x + D·x′ (по строкам на входе/выходе); размер пучка размывает карту (дисперсии
+        складываются); экран у диполя — карта по траектории, сдвиг по центру пучка у диполя."""
+        scr = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SB", "B[5]", 5.0, mode="bend")])
+        f = _stc_fac(und=True, cav=False, screens=scr)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("averages")
+        st, b = sim.run(b, np.zeros((1, 6)), 4)
+        m0 = b.screen_map("SC1", mesh=41, beam=False)
+        z = b.copy()                                                    # пучок ровно на проектной орбите, точечный
+        for k in ("x", "y", "sx", "sy", "cxy"):
+            z.last["averages"][k] = np.zeros_like(z.last["averages"][k])
+        mb = z.screen_map("SC1", mesh=41)
+        np.testing.assert_allclose(mb["heatmap"], m0["heatmap"], rtol=1e-12, atol=1e-15)
+        self.assertGreater(m0["peak"], 0.0)
+        # центр и угол пучка: корректор перед ондулятором
+        b.request("SP01.CH.hkick", 3e-5)
+        b.request("SP01.CH.vkick", -2e-5)
+        st, b = sim.run(b, np.zeros((1, 6)), 1)
+        m1 = b.screen_map("SC1", mesh=41)
+        g = next(iter(m1["beam"]))
+        sb = m1["beam"][g]
+        D = m1["D"]
+        frac = m1["und_W"] / m1["total"]                                   # веера диполей — по проекту, не двигаются
+        want = math.hypot(sb["x"] + D * sb["xp"], sb["y"] + D * sb["yp"]) * 1e3 * frac   # мм
+        got = math.hypot(m1["centroid"][0] - m0["centroid"][0], m1["centroid"][1] - m0["centroid"][1])
+        self.assertGreater(want, 0.05)
+        self.assertAlmostEqual(got / want, 1.0, delta=0.02)
+        # размер пучка: дисперсии складываются
+        b2 = lt.Board(f).compute("averages")
+        S = _stc_beam(400, seed=5, sx=2e-4, sy=1e-4)
+        st, b2 = sim.run(b2, S, 3)
+        m2 = b2.screen_map("SC1", mesh=81)
+        m2p = b2.screen_map("SC1", mesh=81, beam=False)
+        g = next(iter(m2["beam"]))
+        cxx, cyy = m2["beam"][g]["cxx"], m2["beam"][g]["cyy"]
+        self.assertGreater(cxx, 0.0)
+        var = lambda m, k: m["rms"][k] ** 2                                              # мм²
+        fr2 = m2["und_W"] / m2["total"]                                    # веера — без размера пучка
+        self.assertAlmostEqual((var(m2, 0) - var(m2p, 0)) / (cxx * 1e6 * fr2), 1.0, delta=0.1)
+        self.assertLess(m2["peak"], m2p["peak"])
+        # экран у диполя: карта есть, вертикальный центр пучка сдвигает её
+        mb0 = b.screen_map("SB", mesh=41, beam=False)
+        self.assertGreater(mb0["peak"], 0.0)
+        mb1 = b.screen_map("SB", mesh=41)
+        sbb = next(iter(mb1["beam"].values()))
+        self.assertIsNotNone(sbb)
+        dv = mb1["centroid"][1] - mb0["centroid"][1]
+        self.assertGreater(abs(dv), 0.0)
 
 
 # ============================================================================================ чёрный ящик

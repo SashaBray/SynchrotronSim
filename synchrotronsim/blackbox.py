@@ -20,7 +20,8 @@
   "field:<адрес>"  фактическое значение параметра на последнем обороте серии (board.value)
   "param:<адрес>"  уставка сейчас (board.setpoint — в момент после серии)
   "disturb:<адрес>" возмущения параметра на последнем обороте серии: disturb:<адрес>:<имя> (числа)
-  "screen:<имя>"   тепловая карта экрана (board.screen_map; настройки — screen=dict(quantity, mesh, point))
+  "screen:<имя>"   тепловая карта экрана по пучку серии (board.screen_map; настройки — screen=dict(quantity, mesh,
+                   point, beam)); ящик сам заказывает доске средние по строкам (averages)
   "tbt:<адреса>"   tbt:<адреса>.x, .y — центры по оборотам серии (матрица оборот × строка)
 КОГДА: every — каждый every-й вызов write (прореживание); on_change — канал пишется, только если значение
 изменилось; trigger(board) → bool — на диск пишется, только пока триггер истинен, а в момент срабатывания — и
@@ -118,6 +119,8 @@ class Recorder:
         """Что доска должна считать в сериях для этого ящика."""
         out = {_NEED[w] for w in self.watch if w in _NEED}
         out |= {w for w in self.watch if w.startswith("tbt:")}
+        if any(w.startswith("screen:") for w in self.watch):
+            out.add("averages")                          # карта экрана — по пучку серии (центр, угол, размер у источника)
         return out
 
     def attach(self, board) -> "Recorder":

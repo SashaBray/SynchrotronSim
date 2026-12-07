@@ -124,13 +124,21 @@ def machine_screen_rows(m):
     return out
 
 
+def machine_E(lattice) -> float:
+    """Энергия пучка, ГэВ: у документа машины — её проектная (meta), иначе общая модель undulator_sr.P.E."""
+    e = getattr(getattr(lattice, "meta", None), "design_energy_mev", None) if is_machine(lattice) else None
+    return float(e) / 1e3 if e else float(sr.P.E)
+
+
 def load_groups(lattice):
-    """{group_id: set(instance_ids)} для решётки (или документа машины)."""
+    """{group_id: set(instance_ids)} ОНДУЛЯТОРОВ решётки (или документа машины): группы вида undulator — у машины из
+    конструктора есть и другие (супериоды cell, опоры girder, устройства device:…), их полюсами считать нельзя
+    (иначе все диполи ячеек выпадают из вееров как «полюса ИД»)."""
     if is_machine(lattice):
-        return {g.group_id: set(g.instance_ids) for g in lattice.groups}
+        return {g.group_id: set(g.instance_ids) for g in lattice.groups if g.kind == "undulator"}
     out = {}
     for r in csv.DictReader(open(EG, encoding="utf-8-sig"), delimiter=";"):
-        if r.get("lattice_id") == str(lattice):
+        if r.get("lattice_id") == str(lattice) and r.get("kind", "undulator") == "undulator":
             out[r["group_id"]] = set(r["instance_ids"].split("|"))
     return out
 
@@ -428,7 +436,8 @@ def live_context(lattice, screen_id, bends=True):
         if scr is None:
             return None
         poles = set().union(*groups.values()) if groups else set()
-        c = dict(ci=ci, byid=byid, groups=groups, scr=scr, fans=find_bends(scr, ci, byid, poles) if bends else [])
+        c = dict(ci=ci, byid=byid, groups=groups, scr=scr,
+                 fans=find_bends(scr, ci, byid, poles, E=machine_E(lattice)) if bends else [])
         _LIVE[key] = c
     return c
 
@@ -455,6 +464,167 @@ def live_power_map(lattice, screen_id, gaps, mesh=121, default_gap=5.0, bends=Tr
         D = float(np.linalg.norm(scr["C"] - srcP)) if srcP is not None else None
     fp.update(illuminators=ill, src=scr["src"], D=D, kind=scr.get("mode", "axis"))
     return fp
+
+
+_FRAMES = {}                  # ключ решётки → {gid: (P, axis, u, v)} — рамки ондуляторов по железу (пересчёт ~1 с)
+
+
+def device_frames(lattice, groups, ci, byid):
+    """Рамки всех ондуляторов машины по железу {gid: (P, axis, u, v)} — один раз на машину (кэш): u, v — оси ядра x, y
+    у источника (u — плоскость колебаний = поперечная горизонтальная, v = ось × u — вверх)."""
+    key = lat_key(lattice)
+    fr = _FRAMES.get(key)
+    if fr is None:
+        fr = {}
+        for gid, insts in groups.items():
+            P, axis, u, v = emitter_frame(insts, ci, byid)
+            if P is not None:
+                fr[gid] = (P, axis, u, v)
+        _FRAMES[key] = fr
+    return fr
+
+
+def _on_screen(scr, axis, vec):
+    """Смещение источника vec (глобальное, поперёк оси) → смещение пятна в осях экрана (du, dv), м: перенос вдоль
+    направления света axis до плоскости экрана."""
+    n = scr["n"]
+    an = float(np.dot(axis, n))
+    p = vec - (float(np.dot(vec, n)) / an) * axis if an else vec
+    return float(np.dot(p, scr["u"])), float(np.dot(p, scr["v"]))
+
+
+def gauss_blur(S, scr, C):
+    """Свёртка карты S (mesh × mesh на экране scr) с гауссом ковариации C (2×2, м², в осях экрана u, v) — БПФ с
+    запасом по краям (без заворота), точна и при σ меньше пикселя. Мощность, ушедшая за края экрана, теряется (как
+    у настоящего экрана)."""
+    C = np.asarray(C, float)
+    if not np.any(C):
+        return S
+    m = S.shape[0]
+    du = scr["w"] / 1e3 / (m - 1)
+    dv = scr["h"] / 1e3 / (m - 1)
+    pu = int(np.ceil(4.0 * np.sqrt(max(C[0, 0], 0.0)) / du)) + 1
+    pv = int(np.ceil(4.0 * np.sqrt(max(C[1, 1], 0.0)) / dv)) + 1
+    A = np.pad(S, ((pu, pu), (pv, pv)))
+    ku = np.fft.fftfreq(A.shape[0], du)
+    kv = np.fft.rfftfreq(A.shape[1], dv)
+    KU, KV = np.meshgrid(ku, kv, indexing="ij")
+    H = np.exp(-2.0 * np.pi ** 2 * (C[0, 0] * KU ** 2 + 2.0 * C[0, 1] * KU * KV + C[1, 1] * KV ** 2))
+    B = np.fft.irfft2(np.fft.rfft2(A) * H, s=A.shape)
+    return B[pu:pu + m, pv:pv + m]
+
+
+def shift_map(S, scr, du, dv):
+    """Сдвиг карты S на (du, dv), м, в осях экрана — линейная интерполяция; вне карты — 0."""
+    if not du and not dv:
+        return S
+    m = S.shape[0]
+    hu, hv = scr["w"] / 2e3, scr["h"] / 2e3
+    gu, gv = np.linspace(-hu, hu, m), np.linspace(-hv, hv, m)
+    A = np.array([np.interp(gu - du, gu, S[:, k], left=0.0, right=0.0) for k in range(m)]).T
+    return np.array([np.interp(gv - dv, gv, A[i, :], left=0.0, right=0.0) for i in range(m)])
+
+
+def _summary(S, scr, extra=None):
+    """Сводка карты S [Вт/мм²]: пик, перехваченная мощность, центроид, СКО (как footprint)."""
+    hw, hh, UU, VV, cell, _ = _grid(scr, S.shape[0])
+    Sw = S * 1e6
+    tot = float(Sw.sum() * cell)
+    wsum = float(Sw.sum()) or 1.0
+    cu = float((Sw * UU).sum() / wsum) * 1e3
+    cv = float((Sw * VV).sum() / wsum) * 1e3
+    ru = math.sqrt(max(0.0, float((Sw * (UU * 1e3 - cu) ** 2).sum() / wsum)))
+    rv = math.sqrt(max(0.0, float((Sw * (VV * 1e3 - cv) ** 2).sum() / wsum)))
+    out = dict(S=S, extent=(-hw * 1e3, hw * 1e3, -hh * 1e3, hh * 1e3), peak=float(S.max()), total=tot,
+               cu=cu, cv=cv, ru=ru, rv=rv)
+    out.update(extra or {})
+    return out
+
+
+def beam_power_map(lattice, screen_id, gaps, mesh=61, beam=None, default_gap=5.0, bends=True):
+    """Карта ПЛОТНОСТИ МОЩНОСТИ экрана по ПУЧКУ СЕРИИ (быстрый режим, Льенар) — для доски: рамки ондуляторов и
+    геометрия экрана — из кэша (один раз на машину), на вызов — только эмиттеры, освещающие экран, и сетка.
+    gaps — {gid: мм}; beam(insts, D) → None (проектная орбита, точечный пучок) или dict(x, xp, y, yp — центр и
+    угол пучка у центра источника в осях ядра, м и рад; cxx, cyy, cxy — ковариация изображения пучка на расстоянии D
+    от источника, м²): эмиттер сдвигается и поворачивается по центру пучка, карта каждого ондулятора свёртывается с
+    гауссом размера пучка на экране. Веера диполей (их вклад в экран ондулятора) — по проектной орбите. Экран у
+    диполя — beam_bend_map. Возврат — как footprint (S, extent, peak, total, und_W, bend_W, n_bend, cu, cv, ru, rv)
+    + illuminators, src, D, kind, beam (что взято у пучка по источникам); None — экран не построить."""
+    c = live_context(lattice, screen_id, bends)
+    if c is None:
+        return None
+    scr = c["scr"]
+    frames = device_frames(lattice, c["groups"], c["ci"], c["byid"])
+    S = np.zeros((int(mesh), int(mesh)))
+    ill, used = [], {}
+    for gid, (P, axis, u, v) in frames.items():
+        gap = float(gaps.get(gid, default_gap))
+        p = und_params(lattice, gid)
+        B0, K, P_tot, Pd0, sig = power_params(gap, p)
+        em = dict(gid=gid, P=P, axis=axis, u=u, v=v, tab=sr.angular_power_cached(K, p), Pd0=Pd0, sig=sig)
+        if not find_illuminators(scr, {gid: em}):
+            continue
+        D = float(np.linalg.norm(scr["C"] - P))
+        st = beam(c["groups"][gid], D) if beam is not None else None
+        if st is not None:                               # центр и угол пучка: сдвиг и поворот рамки эмиттера
+            a2 = _unit(axis + st["xp"] * u + st["yp"] * v)
+            u2 = _unit(u - np.dot(u, a2) * a2)
+            em = dict(em, P=P + st["x"] * u + st["y"] * v, axis=a2, u=u2, v=np.cross(a2, u2))
+        Si = footprint(scr, [em], int(mesh))["S"]
+        if st is not None and (st.get("cxx") or st.get("cyy")):
+            Ju = _on_screen(scr, em["axis"], u)
+            Jv = _on_screen(scr, em["axis"], v)
+            J = np.array([[Ju[0], Jv[0]], [Ju[1], Jv[1]]])
+            Cb = np.array([[st["cxx"], st.get("cxy", 0.0)], [st.get("cxy", 0.0), st["cyy"]]])
+            Si = gauss_blur(Si, scr, J @ Cb @ J.T)
+        S += Si
+        ill.append((gid, gap))
+        used[gid] = st
+    hw, hh, UU, VV, cell, _ = _grid(scr, int(mesh))
+    und_W = float(S.sum() * 1e6 * cell)
+    bend_W = 0.0
+    if c["fans"]:
+        import bend_screen as bs
+        Sb = bs.footprint(scr, c["fans"], machine_E(lattice) / sr.MC2, sr.P.I, int(mesh))["S"]
+        bend_W = float(Sb.sum() * 1e6 * cell)
+        S = S + Sb
+    if scr.get("mode") == "bend":
+        D = float(scr["D"]) if scr.get("D") else None
+    else:
+        srcP = frames[scr["src"]][0] if scr["src"] in frames else None
+        D = float(np.linalg.norm(scr["C"] - srcP)) if srcP is not None else None
+    return _summary(S, scr, dict(und_W=und_W, bend_W=bend_W, n_bend=len(c["fans"]), illuminators=ill,
+                                 src=scr["src"], D=D, kind=scr.get("mode", "axis"), beam=used))
+
+
+def beam_bend_map(lattice, screen_id, mesh=61, beam=None, quantity="power"):
+    """Карта экрана у ДИПОЛЯ по пучку серии: точная карта bend_view (траектория по картам поля, кэш на экран),
+    сдвинутая по центру и углу пучка у диполя-источника (beam([iid], D) → x, xp, y, yp; изображение центра пучка
+    на экране x + D·x′, y + D·y′). Размер пучка в карту диполя не входит (веер ~1/γ по вертикали, его свёртку
+    даёт точный режим sr_trace с эффектом beam). Возврат — как bend_view + сводка + beam; None — не экран диполя."""
+    v = bend_view(lattice, screen_id, int(mesh), quantity)
+    if v is None:
+        return None
+    c = live_context(lattice, screen_id)
+    scr = c["scr"]
+    S = np.asarray(v["S"], float)
+    st = None
+    D = float(v.get("D") or scr.get("D") or 0.0)
+    if beam is not None and scr.get("src"):
+        st = beam([scr["src"]], D)
+    if st is not None:
+        r = c["byid"].get(scr["src"])
+        ax, uh, vh = mt.frame(*(float(r[c["ci"][k]] or 0) for k in ("yaw", "pitch", "roll")))
+        vec = (st["x"] + D * st["xp"]) * np.asarray(uh, float) + (st["y"] + D * st["yp"]) * np.asarray(vh, float)
+        du, dv = _on_screen(scr, -np.asarray(scr["n"], float), vec)
+        S = shift_map(S, scr, du, dv)
+    out = dict(v)
+    if quantity == "power":
+        out.update(_summary(S, scr, dict(bend_W=v.get("bend_W", 0.0), und_W=0.0, n_bend=v.get("n_bend", 0))))
+    else:
+        out["S"] = S
+    out["beam"] = {scr.get("src"): st}
+    return out
 
 
 _TRACE_CTX = {}               # решётка → контекст sr_trace (модули, цепочки, кэш траекторий)
