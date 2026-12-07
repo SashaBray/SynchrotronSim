@@ -16514,7 +16514,8 @@ class TestFacilityParts(_FacReset):
         with tempfile.TemporaryDirectory() as d:
             ps = s.save(os.path.join(d, "u"))
             self.assertEqual(len(ps), 2)                                    # 2 группы: (тип, манифест мест)
-            s2 = lt.UndulatorSet([lt.UndulatorGroup(tp, mp) for tp, mp in ps])
+            s2 = lt.UndulatorSet([lt.UndulatorGroup(lt.UndulatorType.from_lte(tp), lt.UndulatorGroup.read_places(mp))
+                                  for tp, mp in ps])
         self.assertEqual(s2.placements, s.placements)
         for n in ("CPMU18", "U30"):
             a, b = s.types[n], s2.types[n]
@@ -16538,7 +16539,8 @@ class TestFacilityParts(_FacReset):
         sc = _fac_scr_set()
         with tempfile.TemporaryDirectory() as d:
             ps = c.save(os.path.join(d, "c"))
-            c2 = lt.CavitySet([lt.CavityGroup(tp, mp) for tp, mp in ps])
+            c2 = lt.CavitySet([lt.CavityGroup(lt.CavityType.from_lte(tp), lt.CavityGroup.read_places(mp))
+                               for tp, mp in ps])
             p = sc.save(os.path.join(d, "screens.csv"))
             sc2 = lt.ScreenSet.load(p)
         self.assertEqual(c2.placements, c.placements)
@@ -16558,10 +16560,11 @@ class TestFacilityParts(_FacReset):
             self.assertEqual(lt.Lattice.load(p, energy_mev=3000.0).energy_mev, 3000.0)
             q = lt.Lattice("line", [lt.Drift(1.0), lt.Quad("Q", 0.2, 1.0), lt.Drift(1.0)], energy_mev=1000.0,
                            line=True).to_lte(os.path.join(d, "l.lte"))
-            with self.assertRaises(ValueError):
-                lt.Lattice.load(q)                                         # .lte без энергии
-            b = lt.Lattice.load(q, energy_mev=1000.0)
-            self.assertEqual(b.energy_mev, 1000.0)
+            with self.assertRaises(ValueError) as cm:
+                lt.Lattice.load(q)                                         # .lte — не файл решётки
+            self.assertIn("read_lte", str(cm.exception))
+            b = lt.Lattice("line", lt.Lattice.read_lte(q), energy_mev=1000.0)   # .lte — чтение линии + конструктор
+            self.assertEqual((b.energy_mev, [e.kind for e in b.elements]), (1000.0, ["drift", "quad", "drift"]))
             with self.assertRaises(ValueError):
                 lt.Lattice.load(os.path.join(d, "x.txt"))
 
@@ -18923,7 +18926,7 @@ class TestLteCells(unittest.TestCase):
             self.assertIn("SP_KICK: LINE=(", txt)
             self.assertIn("RING: LINE=(DS,2*SP,SP_KICK,INJ,2*SP)", txt)
             self.assertFalse(os.path.exists(p + ".json"))          # сопроводительного файла нет
-            back = lt.Lattice.load(p, energy_mev=3000.0)
+            back = lt.Lattice(lat.name, lt.Lattice.read_lte(p), energy_mev=3000.0)
         self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP_KICK", "INJ", "SP03", "SP04"])
         self.assertEqual(back.addresses(), lat.addresses())
         self.assertEqual([repr(e) for e in back.elements], [repr(e) for e in lat.elements])
@@ -18938,7 +18941,7 @@ class TestLteCells(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = lat.to_lte(os.path.join(d, "dv.lte"))
             txt = open(p, encoding="utf-8").read()
-            back = lt.Lattice.load(p, energy_mev=1000.0)
+            back = lt.Lattice("dv", lt.Lattice.read_lte(p), energy_mev=1000.0)
         self.assertIn("RING: LINE=(SP01,SP02,SP03)", txt)
         self.assertEqual([c["name"] for c in back.cells()], ["SP01", "SP02", "SP03"])
         self.assertEqual(back.addresses(), lat.addresses())
@@ -18957,7 +18960,7 @@ class TestLteCells(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "f.lte")
             open(p, "w", encoding="utf-8").write(txt)
-            lat = lt.Lattice.load(p, energy_mev=1000.0, line="USE")     # обёртка USE → RING
+            lat = lt.Lattice("f", lt.Lattice.read_lte(p, line="USE"), energy_mev=1000.0)   # обёртка USE → RING
             flat = lt.from_lte(p, energy_mev=1000.0, line="HALF")
         cells = lat.cells()
         self.assertEqual([c["name"] for c in cells], ["CELL01", "CELL02", "CELL03", "CELL04"])
@@ -18974,7 +18977,11 @@ class TestLteCells(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = _ltc_lat().to_lte(os.path.join(d, "toy.lte"))
             with self.assertRaises(ValueError):
-                lt.Lattice.load(p)
+                lt.Lattice.load(p)                                  # .lte — read_lte + конструктор
+            with self.assertRaises(TypeError):
+                lt.Lattice.load(p, energy_mev=1000.0, line="RING")    # аргументов чтения .lte у load нет
+            txt = open(p, encoding="utf-8").read()
+            self.assertIn("lt.Lattice.read_lte(path)", txt)        # подсказка в шапке файла
 
 
 class TestReference(unittest.TestCase):
@@ -19010,7 +19017,7 @@ class TestReference(unittest.TestCase):
             p = lat.to_lte(os.path.join(d, "toy.lte"))
             rp = ref.save(os.path.join(d, "ref.json"))
             r2 = _ltc_pt.Reference.load(rp)
-            back = lt.Lattice.load(p, energy_mev=r2.p0c_mev, particle=r2.particle)
+            back = lt.Lattice(lat.name, lt.Lattice.read_lte(p), energy_mev=r2.p0c_mev, particle=r2.particle)
         self.assertEqual(back.particle, ref.particle)
         self.assertEqual(back.energy_mev, ref.p0c_mev)
         self.assertEqual(back.addresses(), lat.addresses())
@@ -19389,7 +19396,7 @@ class TestDeviceType(unittest.TestCase):
             with self.assertRaises(ValueError) as cm:
                 lt.DeviceType.from_lte(q)                             # чужой .lte — не файл типа
             self.assertIn("участком", str(cm.exception))
-            f = lt.DeviceType("LN", lt.Lattice.load(q, energy_mev=3000.0))   # чужой .lte — участком
+            f = lt.DeviceType("LN", lt.Lattice("LN", lt.Lattice.read_lte(q), energy_mev=3000.0))   # чужой .lte — участком
             self.assertEqual(([e.kind for e in f.elements], f.energy_mev), (["drift", "quad", "drift"], 3000.0))
         with self.assertRaises(TypeError):
             lt.DeviceType("LST", [lt.Drift(0.1)])                     # список элементов — только через участок
@@ -19496,7 +19503,7 @@ class TestDeviceType(unittest.TestCase):
                 self.assertIn("name;at;offset_m;on", fh.read())
             self.assertEqual(lt.read_device_placements(p)[0],
                              dict(name="L1", type=None, at="SP03.DS.1", offset=0.75, field=None, on=True))
-            g = lt.DeviceGroup(self.lens, p)
+            g = lt.DeviceGroup(self.lens, lt.DeviceGroup.read_places(p))
             self.assertEqual(g.edit("L1", offset="center").placements[0]["offset"], "center")
 
     def test_reference_rescale_and_initial_field(self):
@@ -19510,9 +19517,9 @@ class TestDeviceType(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p6 = t.to_lte(os.path.join(d, "cpmu6.lte"), energy_mev=6000.0)
             p3 = t.to_lte(os.path.join(d, "cpmu3.lte"), energy_mev=3000.0)
-            ud6 = lt.DeviceType("UD", lt.Lattice.load(p6, energy_mev=6000.0))      # опора — у участка
+            ud6 = lt.DeviceType("UD", lt.Lattice("U6", lt.Lattice.read_lte(p6), energy_mev=6000.0))   # опора — у участка
             self.assertEqual((ud6.energy_mev, ud6.particle, ud6.field), (6000.0, None, 1.0))
-            ud3 = lt.DeviceType("UD", lt.Lattice.load(p3, energy_mev=3000.0, particle="electron"),
+            ud3 = lt.DeviceType("UD", lt.Lattice("U3", lt.Lattice.read_lte(p3), energy_mev=3000.0, particle="electron"),
                                 field=law.scale(8.0))
             q = ud3.to_lte(os.path.join(d, "ud3.lte"))                # опора и field — в шапке
             back = lt.DeviceType.from_lte(q)
@@ -19548,7 +19555,7 @@ class TestDeviceType(unittest.TestCase):
             m = g.save(os.path.join(d, "g.csv"))
             with open(m, encoding="utf-8") as fh:
                 self.assertIn("name;at;offset_m;field;on", fh.read())
-            self.assertEqual([r["field"] for r in lt.DeviceGroup(ud3, m).placements], [None, 0.9])
+            self.assertEqual([r["field"] for r in lt.DeviceGroup(ud3, lt.DeviceGroup.read_places(m)).placements], [None, 0.9])
         with self.assertRaises(ValueError):
             lt.DeviceType("LX", self.lens.segment(), field=0.5)        # у линз изгибов нет — field не к чему
 
@@ -19992,9 +19999,14 @@ class TestDeviceGroups(_FacReset):
             p = g1.save(os.path.join(d, "pl.csv"))
             with open(p, encoding="utf-8") as fh:
                 self.assertIn("name;at;offset_m;gap_mm;on", fh.read())   # без колонки type
-            self.assertEqual(lt.UndulatorGroup(_FAC_CPMU, p).placements, g1.placements)
+            self.assertEqual(lt.UndulatorGroup(_FAC_CPMU, lt.UndulatorGroup.read_places(p)).placements, g1.placements)
             tpath = U30.to_lte(os.path.join(d, "u30.lte"), energy_mev=3000.0)
-            self.assertEqual(lt.UndulatorGroup(tpath, [dict(name="U9", straight="S03")]).type.name, "U30")
+            u30 = lt.UndulatorType.from_lte(tpath)                     # файлы — отдельным чтением
+            self.assertEqual(lt.UndulatorGroup(u30, [dict(name="U9", straight="S03")]).type.name, "U30")
+            with self.assertRaises(TypeError):
+                lt.UndulatorGroup(tpath, [dict(name="U9", straight="S03")])     # путь вместо типа
+            with self.assertRaises(TypeError):
+                lt.UndulatorGroup(_FAC_CPMU, p)                                 # путь вместо мест
         for bad in (lambda: lt.UndulatorGroup(_FAC_CPMU, [dict(name="X", type="U30", straight="S01")]),   # чужой тип
                     lambda: lt.UndulatorGroup(_FAC_CPMU, [dict(name="X", straight="S01")] * 2),         # повтор имени
                     lambda: lt.UndulatorSet([g1, lt.UndulatorGroup(_FAC_CPMU, [])]),                    # тип дважды
@@ -20021,7 +20033,8 @@ class TestDeviceGroups(_FacReset):
             c.add(comp)
         with tempfile.TemporaryDirectory() as d:
             ps = c.save(os.path.join(d, "cav"))
-            c2 = lt.CavitySet([lt.CavityGroup(tp, mp) for tp, mp in ps])
+            c2 = lt.CavitySet([lt.CavityGroup(lt.CavityType.from_lte(tp), lt.CavityGroup.read_places(mp))
+                               for tp, mp in ps])
         self.assertEqual(c2.placements, c.placements)
 
     def test_passport_groups_and_legacy(self):

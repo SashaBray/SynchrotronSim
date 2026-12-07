@@ -3,8 +3,10 @@
 
     from synchrotronsim import lattice as lt
     fac = lt.Facility(lt.Lattice.load("sila26.ssmachine"),
-                      undulators=lt.UndulatorSet([lt.UndulatorGroup("cpmu18.lte", "placements_cpmu18.csv")]),
-                      cavities=lt.CavitySet([lt.CavityGroup("rf350.lte", "cavities_rf350.csv")]),
+                      undulators=lt.UndulatorSet([lt.UndulatorGroup(lt.UndulatorType.from_lte("cpmu18.lte"),
+                                                                     lt.UndulatorGroup.read_places("placements_cpmu18.csv"))]),
+                      cavities=lt.CavitySet([lt.CavityGroup(lt.CavityType.from_lte("rf350.lte"),
+                                                            lt.CavityGroup.read_places("cavities_rf350.csv"))]),
                       screens=lt.ScreenSet.load("screens.csv"),
                       errors=lt.Errors({"quad": {"dx": 10e-6}, "SP05.QF1A": {"dx": 50e-6, "exact": True}}, seed=7),
                       name="СИЛА-26")
@@ -87,26 +89,6 @@ def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_\-]", "_", str(name)) or "type"
 
 
-def _types_dict(types, cls, what: str) -> Dict[str, object]:
-    """Типы устройств: объект, путь к файлу устройства .lte, их список или {имя: тип} → {имя: тип}."""
-    if types is None:
-        return {}
-    if isinstance(types, (cls, str, os.PathLike)):
-        types = [types]
-    if isinstance(types, dict):
-        types = list(types.values())
-    out = {}
-    for t in types:
-        if isinstance(t, (str, os.PathLike)):
-            t = cls.from_lte(os.fspath(t))
-        if not isinstance(t, cls):
-            raise TypeError(f"{what}: тип — {cls.__name__} или путь к его .lte, а не {type(t).__name__}")
-        if t.name in out and out[t.name] is not t:
-            raise ValueError(f"{what}: два разных типа с именем {t.name}")
-        out[t.name] = t
-    return out
-
-
 def _num_or_center(v, who):
     if v is None:
         return None
@@ -126,12 +108,14 @@ class _DeviceGroup:
     _type_cls = object
 
     def __init__(self, device_type, placements=()):
-        t = _types_dict(device_type, self._type_cls, self._what)
-        if len(t) != 1:
-            raise ValueError(f"{self._what}: у группы один тип (UndulatorGroup/CavityGroup(тип, места)), а задано {len(t)}")
-        self.type = next(iter(t.values()))
+        g = type(self).__name__
+        if not isinstance(device_type, self._type_cls):
+            raise TypeError(f"{g}: тип — объект {self._type_cls.__name__} (файл типа читается отдельно: "
+                            f"{self._type_cls.__name__}.from_lte(путь)), а не {type(device_type).__name__}")
+        self.type = device_type
         if isinstance(placements, (str, os.PathLike)):
-            placements = self._read(os.fspath(placements))
+            raise TypeError(f"{g}: места — список записей (манифест читается отдельно: {g}.read_places(путь)), "
+                            f"а не путь")
         rows = []
         for p in placements:
             p = dict(p)
@@ -149,6 +133,12 @@ class _DeviceGroup:
 
     def _row(self, p) -> dict:
         raise NotImplementedError
+
+    @classmethod
+    def read_places(cls, path: str) -> List[dict]:
+        """Места из манифеста группы (CSV «;», без колонки type; формат — у save) — список записей для конструктора
+        группы: places = UndulatorGroup.read_places(путь); group = UndulatorGroup(тип, places)."""
+        return cls._read(os.fspath(path))
 
     @property
     def names(self) -> List[str]:
@@ -308,14 +298,16 @@ class _DeviceSet:
 
 
 class UndulatorGroup(_DeviceGroup):
-    """Ондуляторы ОДНОГО типа: тип (UndulatorType или путь к его .lte) + места — манифест CSV (read_placements:
-    name;at;offset_m;gap_mm;on, колонка type не нужна) или список записей {name, at (адрес дрейфа-ориентира чистой
+    """Ондуляторы ОДНОГО типа: тип (объект UndulatorType) + места — список записей {name, at (адрес дрейфа-ориентира чистой
     решётки | start), offset (центр устройства в м от входа ориентира | "center" — середина дрейфа), gap (мм; None —
     опорный зазор типа), on}; устройство может заходить в соседние дрейфы того же пустого участка (Lattice.with_devices).
-    Инструменты (новая группа): add(запись), remove(имя), edit(имя, gap_mm=…); save(манифест).
+    Файлы читаются отдельно: тип — UndulatorType.from_lte(путь), места — UndulatorGroup.read_places(манифест CSV
+    name;at;offset_m;gap_mm;on). Инструменты (новая группа): add(запись), remove(имя), edit(имя, gap_mm=…);
+    save(манифест).
 
         cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")
-        cpmu_group = lt.UndulatorGroup(cpmu, "workspace/lte/placements_cpmu18.csv")
+        cpmu_places = lt.UndulatorGroup.read_places("workspace/lte/placements_cpmu18.csv")
+        cpmu_group = lt.UndulatorGroup(cpmu, cpmu_places)
         undulators = lt.UndulatorSet([cpmu_group])"""
     _keys, _what, _type_cls = _UND_KEYS, "ондуляторы", UndulatorType
     _read = staticmethod(read_placements)
@@ -344,11 +336,12 @@ class UndulatorSet(_DeviceSet):
 
 
 class CavityGroup(_DeviceGroup):
-    """Резонаторы ОДНОГО типа: тип (CavityType: длина, частота, напряжение, kind — настоящий "sine" или идеальный
-    "ideal" с delta, не действующие при этом kind аргументы хранятся; или путь к его .lte) + места — манифест CSV (read_cavity_placements: name;at;offset_m;volt_mv;
-    phase_deg;on, колонка type не нужна) или список записей {name, at (адрес дрейфа-ориентира | start), offset
-    (None — по умолчанию места | "center" | м от входа ориентира), volt (МВ; None — у типа), phase (° — свои параметры; None — доля
-    общего ВЧ), on}. Инструменты (новая группа): add, remove, edit(имя, volt_mv=…); save(манифест)."""
+    """Резонаторы ОДНОГО типа: тип (объект CavityType: длина, частота, напряжение, kind — настоящий "sine" или
+    идеальный "ideal" с delta, не действующие при этом kind аргументы хранятся) + места — список записей {name, at
+    (адрес дрейфа-ориентира | start), offset (None — по умолчанию места | "center" | м от входа ориентира), volt (МВ;
+    None — у типа), phase (° — свои параметры; None — доля общего ВЧ), on}. Файлы читаются отдельно: тип —
+    CavityType.from_lte(путь), места — CavityGroup.read_places(манифест CSV name;at;offset_m;volt_mv;phase_deg;on).
+    Инструменты (новая группа): add, remove, edit(имя, volt_mv=…); save(манифест)."""
     _keys, _what, _type_cls = _CAV_KEYS, "резонаторы", CavityType
     _read = staticmethod(read_cavity_placements)
     _write = staticmethod(write_cavity_placements)
@@ -386,13 +379,13 @@ class CavitySet(_DeviceSet):
 
 
 class DeviceGroup(_DeviceGroup):
-    """Устройства ОДНОГО типа из произвольных элементов: тип (DeviceType или путь к его .lte) + места — манифест CSV
-    (read_device_placements: name;at;offset_m;on, колонка type не нужна) или список записей {name (имя экземпляра —
+    """Устройства ОДНОГО типа из произвольных элементов: тип (объект DeviceType) + места — список записей {name (имя экземпляра —
     начало адресов его элементов: L1.QX), at (адрес дрейфа-ориентира чистой решётки | start), offset (центр
     устройства в м от входа ориентира | "center" — середина дрейфа; по умолчанию center), field (начальный множитель
     поля изгибов этого экземпляра; None — у типа), on}; устройство может заходить в соседние дрейфы того же пустого
-    участка (Lattice.with_devices). Инструменты (новая группа): add(запись), remove(имя), edit(имя | шаблон,
-    field=…, offset=…); save(манифест).
+    участка (Lattice.with_devices). Файлы читаются отдельно: тип — DeviceType.from_lte(свой файл типа) или
+    DeviceType(имя, участок), места — DeviceGroup.read_places(манифест CSV name;at;offset_m;[field;]on).
+    Инструменты (новая группа): add(запись), remove(имя), edit(имя | шаблон, field=…, offset=…); save(манифест).
 
         lens = lt.DeviceType.from_lte("workspace/lte/lens_q.lte")
         lens_group = lt.DeviceGroup(lens, [dict(name="L1", at="SP05.DR_03.1", offset=0.2)])
@@ -878,10 +871,14 @@ def _set_from_toc(set_cls, rec, at):
     """Набор устройств из паспорта: список групп [{type, placements}] или прежний вид {placements, types} (общий
     манифест с колонкой type — делится на группы по типам)."""
     G = set_cls._group_cls
-    if isinstance(rec, list):
-        return set_cls([G(at(g["type"]), at(g["placements"])) for g in rec])
-    types = _types_dict([at(t) for t in rec["types"]], G._type_cls, set_cls._what)
-    rows = G._read(at(rec["placements"]))
+    T = G._type_cls
+    if isinstance(rec, list):                              # чтение — явно: тип из своего файла, места из манифеста
+        return set_cls([G(T.from_lte(at(g["type"])), G.read_places(at(g["placements"]))) for g in rec])
+    types = {}
+    for tp in rec["types"]:
+        t = T.from_lte(at(tp))
+        types[t.name] = t
+    rows = G.read_places(at(rec["placements"]))
     return set_cls([G(t, [r for r in rows if r.get("type") == name]) for name, t in types.items()])
 
 

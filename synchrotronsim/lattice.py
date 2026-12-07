@@ -199,7 +199,7 @@ class CellLayout:
 
         layout = lt.CellLayout({"SP01": [0, 111], "SP02": [112, 223]})
         layout.save("workspace/lte/sila26_cells.json")
-        lat = lt.Lattice.load("x.lte", energy_mev=6000).with_cells(lt.CellLayout.load("workspace/lte/sila26_cells.json"))"""
+        lat = lt.Lattice("x", lt.Lattice.read_lte("x.lte"), energy_mev=6000).with_cells(layout)"""
     __slots__ = ("cells", "note")
 
     def __init__(self, cells: Dict[str, Sequence[int]], note: str = ""):
@@ -1498,7 +1498,7 @@ class DeviceType:
     корректоры, датчики, изгибы (шикана, полюса ондулятора) и дрейфы между ними — что угодно, кроме резонаторов (они —
     CavityType). Тип строится из УЧАСТКА решётки — объекта lt.Lattice, разомкнутой линии (прочитанной из .lte или
     .ssmachine, собранной в коде):
-        segment = lt.Lattice.load("cpmu18.lte", energy_mev=ref.p0c_mev, particle=ref.particle)
+        segment = lt.Lattice("CPMU18", lt.Lattice.read_lte("cpmu18.lte"), energy_mev=ref.p0c_mev, particle=ref.particle)
         cpmu_insert = lt.DeviceType("CPMU18_INS", segment, field=1.0)
     Условие: выходная опорная орбита коллинеарна входной (на продолжении входной оси, то же направление, без крена
     рамки; допуск — округления), иначе ValueError.
@@ -1516,9 +1516,8 @@ class DeviceType:
         if not _DEV_NAME.fullmatch(self.name):
             raise ValueError(f"DeviceType: имя {self.name!r} — буквы, цифры, _ (с буквы)")
         if not isinstance(segment, Lattice):
-            raise TypeError(f"DeviceType {self.name}: участок — lt.Lattice (разомкнутая линия: Lattice.load(.lte, "
-                            f"energy_mev=…, particle=…) или Lattice(имя, элементы, energy_mev=…, particle=…)), а не "
-                            f"{type(segment).__name__}")
+            raise TypeError(f"DeviceType {self.name}: участок — lt.Lattice (разомкнутая линия: Lattice(имя, элементы "
+                            f"или Lattice.read_lte(путь), energy_mev=…, particle=…)), а не {type(segment).__name__}")
         if not segment.elements:
             raise ValueError(f"DeviceType {self.name}: в участке нет элементов")
         if not segment.is_line():
@@ -1593,7 +1592,7 @@ class DeviceType:
     @classmethod
     def from_lte(cls, path: str) -> "DeviceType":
         """Тип из СВОЕГО файла (DeviceType.to_lte): имя, линия, опора и field — из строки «! DEVICE_TYPE». Чужой .lte —
-        участком: lt.DeviceType(имя, lt.Lattice.load(путь, energy_mev=…, particle=…))."""
+        участком: lt.DeviceType(имя, lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…, particle=…))."""
         import json
         kv = None
         with io.open(os.fspath(path), encoding="utf-8", errors="replace") as fh:
@@ -1603,7 +1602,7 @@ class DeviceType:
                     break
         if kv is None:
             raise ValueError(f"{path}: нет строки «{_DTYPE_TAG} …» — это не файл типа устройства; чужой .lte — участком: "
-                             f"lt.DeviceType(имя, lt.Lattice.load(путь, energy_mev=…, particle=…))")
+                             f"lt.DeviceType(имя, lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…, particle=…))")
         if "energy_mev" not in kv:
             raise ValueError(f"{path}: в строке «{_DTYPE_TAG}» нет опоры (energy_mev) — пересохраните тип (to_lte)")
         p = kv.get("particle", "electron")
@@ -2780,22 +2779,60 @@ class Lattice:
         """Машина → решётка конструктора (см. функцию from_machine)."""
         return from_machine(machine, name=name, nsl=nsl)
 
+    @staticmethod
+    def read_lte(path: str, line: Optional[str] = None) -> list:
+        """Линия .lte elegant → список для конструктора решётки: элементы и супериоды (вложенные LINE верхнего уровня
+        главной линии — lt.Cell; плоская линия — одни элементы). line — какая линия (по умолчанию RING/R/LATTICE/
+        MACHINE/ALL или последняя объявленная; обёртка из одной линии раскрывается). Энергию и частицу формат .lte не
+        хранит — их задаёт конструктор:
+            line = lt.Lattice.read_lte("sila26.lte")
+            lat = lt.Lattice("sila26", line, energy_mev=ref.p0c_mev, particle=ref.particle)
+        Силы элементов — нормированные (как в .lte), от энергии не зависят. Резонаторы RFCA → дрейфы той же длины (ВЧ
+        установки — CavitySet; предупреждение с именами); BEAMBEAM — ValueError (его сила зависит от энергии — соберите
+        lt.BeamBeam(…, energy_mev=…) в коде); неперенесённые параметры — предупреждение."""
+        import warnings
+        p = os.fspath(path)
+        elems, lines, order = read_lte(p)
+        nm = line
+        if nm is None:
+            nm = next((c for c in ("RING", "R", "LATTICE", "MACHINE", "ALL") if c in lines),
+                      order[-1] if order else None)
+        if nm is None or nm.upper() not in lines:
+            raise ValueError(f"{p}: линия {nm!r} не найдена; есть: {', '.join(sorted(lines)) or '—'}")
+        names = {t[1:] if t.startswith("-") else t for t in expand_line(nm.upper(), lines, signed=True)}
+        bb = sorted(t for t in names if str(elems.get(t, {}).get("type", "")).upper() == "BEAMBEAM")
+        if bb:
+            raise ValueError(f"{p}: в линии BEAMBEAM {bb} — его сила зависит от энергии пучка; соберите элемент в коде "
+                             f"(lt.BeamBeam(…, energy_mev=…)) и вставьте в список линии")
+        lat = from_lte(p, line=nm, energy_mev=6000.0)        # силы нормированные — от энергии не зависят
+        if lat.report:
+            warnings.warn(f"{p}: не перенесено из .lte: {lat.report}", stacklevel=2)
+        cav = [e.name for e in lat.elements if e.kind == "cavity"]
+        els = [Drift(e.L, e.name) if e.kind == "cavity" else e for e in lat.elements]
+        if cav:
+            warnings.warn(f"{p}: резонаторы {sorted(set(cav))} — дрейфами той же длины: ВЧ установки задаётся "
+                          f"CavitySet (CavityGroup(тип, места))", stacklevel=2)
+        if not lat._cells:
+            return els
+        out, k = [], 0
+        for t, fx, a, b in sorted(lat._cells, key=lambda c: c[2]):
+            out += els[k:a]                                # элементы между супериодами — как есть
+            c = Cell(t, els[a:b + 1])
+            out.append(c.named(fx) if fx is not None and fx != t else c)
+            k = b + 1
+        return out + els[k:]
+
     @classmethod
-    def load(cls, path: str, energy_mev: Optional[float] = None, particle=None, **kw) -> "Lattice":
-        """Решётка из файла — единственный загрузчик: .ssmachine (документ машины; ячейки, опоры, экраны, устройства
-        сохраняются; energy_mev/particle — необязательная сверка с паспортом документа, расхождение — ValueError)
-        или .lte elegant (энергия и частица в формат не входят — energy_mev обязателен, particle — по умолчанию
-        электрон; их можно хранить файлом particles.Reference: energy_mev=ref.p0c_mev, particle=ref.particle;
-        супериоды — вложенные линии верхнего уровня главной линии: адреса SP05.QF1A, плоская линия — QF1A[12];
-        прочие аргументы from_lte — в kw: line, rf, superperiods, name…).
-        Решётка из документа помнит его: пока она не изменена, Facility.save пишет тот же документ (бит в бит —
+    def load(cls, path: str, energy_mev: Optional[float] = None, particle=None) -> "Lattice":
+        """Решётка из СВОЕГО файла .ssmachine (документ машины: элементы, дрейфы, ячейки, опоры, экраны, устройства,
+        энергия, частица; energy_mev/particle — необязательная сверка с паспортом документа, расхождение — ValueError).
+        Чужой формат .lte — отдельным чтением линии и конструктором: lt.Lattice(имя, lt.Lattice.read_lte(путь),
+        energy_mev=…, particle=…). Решётка из документа помнит его: пока она не изменена, Facility.save пишет тот же документ (бит в бит —
         повторная разборка таблиц сдвигает длины дрейфов на ~1e-13)."""
         p = os.fspath(path)
         ext = os.path.splitext(p)[1].lower()
         if ext == ".ssmachine":
             from .documents import load_machine
-            if kw:
-                raise ValueError(f"{p}: аргументы {', '.join(sorted(kw))} — только для .lte")
             m = load_machine(p)
             lat = from_machine(m)
             if energy_mev is not None and float(energy_mev) != lat.energy_mev:
@@ -2807,11 +2844,10 @@ class Lattice:
             lat._source_doc = (m, lat._signature())
             return lat
         if ext == ".lte":
-            if energy_mev is None:
-                raise ValueError(f"{p}: в .lte нет энергии — задайте energy_mev (p0c, МэВ/c) и, если не электрон, "
-                                 f"particle (хранить их можно файлом particles.Reference)")
-            return from_lte(p, energy_mev=float(energy_mev), particle=particle, **kw)
-        raise ValueError(f"{p}: решётка — .ssmachine или .lte, а не {ext or 'файл без расширения'}")
+            raise ValueError(f"{p}: .lte — не файл решётки SynchrotronSim, а линия elegant: прочитайте её отдельно и "
+                             f"соберите решётку — lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…, particle=…)")
+        raise ValueError(f"{p}: файл решётки — .ssmachine, а не {ext or 'файл без расширения'} (.lte — "
+                         f"lt.Lattice.read_lte)")
 
     def _signature(self) -> str:
         """Отпечаток содержимого решётки (элементы, ячейки, опоры, экраны, камеры, паспорт, устройства) — для кэша
@@ -3674,7 +3710,7 @@ class Lattice:
                 f"! элементов в линии {len(seq)}, различных определений {len(defs)}; ВЧ: {rf}",
                 f"! супериоды: {sup_txt}",
                 f"! энергия, частица и ВЧ в формат .lte не входят — при чтении задайте их явно:",
-                f"!   synchrotronsim.lattice.Lattice.load(path, energy_mev={pc:g}, particle=\"{P.name}\""
+                f"!   lt.Lattice(имя, lt.Lattice.read_lte(path), energy_mev={pc:g}, particle=\"{P.name}\""
                 + (f", rf={tuple(self.rf)})" if self.rf else ")")]
         head += [h if h.startswith("!") else "! " + h for h in header]
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

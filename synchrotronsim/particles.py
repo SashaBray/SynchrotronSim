@@ -137,13 +137,13 @@ class Reference:
     «proton», «e+»…), словарь {name, mass_mev, charge, anomaly, spin} или None (электрон): своя частица — Particle(…)
     или ion(A, Z, …). Хранится одним файлом JSON: ref.save(путь) / Reference.load(путь) — частица целиком (имя,
     масса, заряд, аномалия, спин), поэтому своя частица читается без пресета. Объекты на основе: ref.particle —
-    Particle, ref.p0c_mev — для Lattice(…, energy_mev=ref.p0c_mev, particle=ref.particle) и Lattice.load(…);
+    Particle, ref.p0c_mev — для Lattice(…, energy_mev=ref.p0c_mev, particle=ref.particle);
     производные — total_energy_mev, kinetic_energy_mev, gamma, beta, brho (Т·м).
 
         ref = pt.Reference(pt.ELECTRON, 6000.0)
         ref.save("workspace/lte/reference.json")
         ref = pt.Reference.load("workspace/lte/reference.json")
-        lat = lt.Lattice.load("sila26.lte", energy_mev=ref.p0c_mev, particle=ref.particle)"""
+        lat = lt.Lattice("sila26", lt.Lattice.read_lte("sila26.lte"), energy_mev=ref.p0c_mev, particle=ref.particle)"""
     particle: Particle
     p0c_mev: float
 

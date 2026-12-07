@@ -169,10 +169,10 @@ LINE, `n*ИМЯ`, `-ИМЯ`); матричные типы elegant/MAD (SBEN, QUA
 from synchrotronsim import lattice as lt
 import ring_cpp
 
-lat = lt.from_lte("workspace/lte/configuration_v3_syberia/s2lattice.lte", energy_mev=3000, rf=(2.5, 75),
-                  superperiods=6)                    # line= — какая линия (по умолчанию RING/R/…/последняя)
+line = lt.Lattice.read_lte("workspace/lte/configuration_v3_syberia/s2lattice.lte")   # line= — какая линия
+lat = lt.Lattice("s2", line, energy_mev=3000, rf=(2.5, 75), superperiods=6)
 lat.closure()        # {'gap_m', 'angle_sum', 'turns', 'angle_err', 'length', 'planar', 'closed'}: кольцо/линия
-lat.report           # что не перенесено: выброшенные типы (MAXAMP, ZLONGIT…) и параметры («QUAD.DX»: позиций)
+                     # что не перенесено (MAXAMP, ZLONGIT…, «QUAD.DX») — предупреждение read_lte
 m = lat.machine(900) # Machine (номер решётки — любой свободный); lat.save("x.ssmachine") — документ
 ring = ring_cpp.CppRing(machine=m, nsl_dev=lat.nsl_dev())   # N_SLICES из .lte — срезами по типам
 lat.write_tables("ws_new")                           # рабочая папка CSV: CppRing(lattice=900, ws="ws_new/")
@@ -223,7 +223,7 @@ ring.knob("element.SP05.QF1A.k1").add(0.01)          # одна линза в к
   главная линия.
 - **Супериоды в .lte (2026-12-05).** Вхождения шаблона с одинаковым содержимым — одна линия по имени шаблона, в
   главной — `RING: LINE=(19*SP,INJ1,INJ2,19*SP)`; явное имя `named()` или разошедшиеся после правок вхождения —
-  линия по имени вхождения. Чтение (`Lattice.load`/`from_lte`): каждая вложенная линия верхнего уровня главной
+  линия по имени вхождения. Чтение (`Lattice.read_lte`): каждая вложенная линия верхнего уровня главной
   линии — супериод с именем по правилу `lt.Cell` (линия несколько раз — имя+номер, один раз — имя; `-ИМЯ` —
   обращённое вхождение; главная линия из одной вложенной — обёртка, спуск в неё); элементы верхнего уровня — вне
   супериодов. Так же читаются и чужие .lte с вложенными линиями; плоская линия — без супериодов (адреса `QF1A[12]`).
@@ -249,12 +249,18 @@ ring.knob("element.SP05.QF1A.k1").add(0.01)          # одна линза в к
   HGAP/FINT1/FINT2), KICKER, MONI, MARK, SOLE, ROTATE.
 - **Шапка-комментарий.** Название решётки, дата и время записи, SynchrotronSim с версией, частица (масса, заряд),
   p0c, E, γ, Bρ, тип (кольцо или линия), периметр, сумма углов, число элементов, ВЧ, супериоды, готовая строка
-  `Lattice.load(...)`. Энергию, частицу и ВЧ формат .lte не хранит, поэтому при чтении их надо задать явно; частицу и
-  энергию можно хранить отдельным файлом — `particles.Reference` (раздел «Вид частицы»).
+  `lt.Lattice(имя, lt.Lattice.read_lte(path), energy_mev=…, particle=…)`. Энергию, частицу и ВЧ формат .lte не
+  хранит, поэтому их задаёт конструктор; частицу и энергию можно хранить отдельным файлом — `particles.Reference`
+  (раздел «Вид частицы»).
+- **Чтение (2026-12-07).** `.lte` — не файл решётки SynchrotronSim, а линия elegant: читается отдельно и
+  собирается конструктором — `line = lt.Lattice.read_lte(путь, line=None)` (список элементов и супериодов-`lt.Cell`),
+  затем `lt.Lattice(имя, line, energy_mev=…, particle=…)`. `Lattice.load` — только свой `.ssmachine` (у `.lte` —
+  ValueError с подсказкой). У `read_lte` резонаторы RFCA → дрейфы той же длины (ВЧ — `CavitySet`, предупреждение),
+  BEAMBEAM — ValueError (его сила зависит от энергии: соберите `lt.BeamBeam` в коде).
 - **Что не пишется.** Резонаторы, скью-компоненты, `k1v`, матричный элемент, кик-карты, кики на изгибе — для них
   ValueError с именем элемента.
 - **Проверка.** СИЛА-26, собранная в конструкторе из 116 определений и 38 ячеек: `from_lte(to_lte(lat))` даёт
-  ту же решётку бит в бит, тюны и εx совпадают с исходным файлом. С супериодами: `.lte` → `Lattice.load` → `save`
+  ту же решётку бит в бит, тюны и εx совпадают с исходным файлом. С супериодами: `.lte` → `read_lte` + `Lattice` → `save`
   даёт `.ssmachine`, совпадающий с исходным (адреса, ячейки, отпечаток документа, тюны бит в бит). Тесты —
   `TestLteCells`.
 
@@ -282,7 +288,7 @@ lat.planar                                           # False — 3D-обход; 
 c = lat.closure()                                    # кольцо: зазор < 1 мкм И поворот рамки конца < 1 мкрад
 for ps in lat.survey():                              # позы: ps.center (x, y, z), ps.yaw/pitch/roll, ps.axis/uhat/vhat
     ...
-lt.from_lte("v.lte")                                 # SBEN/CSBEND с TILT читаются так же
+lt.Lattice.read_lte("v.lte")                         # SBEN/CSBEND с TILT читаются так же
 
 # плоскость поворота (SROT MAD-X, ROTATE elegant): система координат опорной орбиты поворачивается вокруг оси
 # пучка для ВСЕГО, что дальше; Rotate(ψ) + элемент + Rotate(−ψ) ≡ элемент с tilt = ψ
@@ -517,11 +523,13 @@ E) — ОБЩИЕ на процесс; `Undulator(…, set_model=True)` став
 путь от файлов к кольцу для трекинга.
 
 ```python
-lat = lt.Lattice.load("workspace/lte/sila26.ssmachine")                          # чистая решётка (.ssmachine | .lte)
+lat = lt.Lattice.load("workspace/lte/sila26.ssmachine")                          # чистая решётка (свой .ssmachine)
 cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")                    # тип ондулятора
-und = lt.UndulatorSet([lt.UndulatorGroup(cpmu, "workspace/lte/placements_cpmu18.csv")])   # ондуляторы: группы
+cpmu_places = lt.UndulatorGroup.read_places("workspace/lte/placements_cpmu18.csv")  # места — отдельным чтением
+und = lt.UndulatorSet([lt.UndulatorGroup(cpmu, cpmu_places)])                     # ондуляторы: группы
 rf = lt.CavityType.from_lte("workspace/lte/rf350.lte")                           # тип резонатора
-cav = lt.CavitySet([lt.CavityGroup(rf, "workspace/lte/cavities_rf350.csv")])     # резонаторы: группы
+rf_places = lt.CavityGroup.read_places("workspace/lte/cavities_rf350.csv")
+cav = lt.CavitySet([lt.CavityGroup(rf, rf_places)])                              # резонаторы: группы
 scr = lt.ScreenSet.load("workspace/lte/screens.csv")                             # экраны; scr.remove("SCR_U05") — без экрана
 err = lt.Errors({"*": {"dx": 10e-6, "dy": 10e-6}, "quad": {"field": 2e-4},      # неточности установки
                  "SP05.QF1A": {"dx": 50e-6, "exact": True}, "U05": {"dy": 30e-6}}, seed=7)
@@ -571,7 +579,8 @@ fac = lt.Facility.load("workspace/facility_sila26"); model = lt.Model.load("work
   Прежние аргументы `fac.ring(nsl=…, order=…, radiation=…, seed=…, nsl_dev=…, rf=True|False|dict)` работают
   (устаревшие), смешивать их с моделью нельзя (TypeError). ВЧ в самой решётке (паспорт `Lattice.rf` или резонаторы
   из .lte) у установки с моделью — ValueError: резонаторы задаются только `CavitySet` (иначе ВЧ задан дважды).
-- **Резонаторы — всё о ВЧ (2026-12-05).** `cav = lt.CavitySet([lt.CavityGroup("rf350.lte", "cavities_rf350.csv")])`.
+- **Резонаторы — всё о ВЧ (2026-12-05).** `cav = lt.CavitySet([lt.CavityGroup(rf, rf_places)])` (тип и места —
+  объекты, прочитанные отдельно: `CavityType.from_lte(путь)`, `CavityGroup.read_places(путь)`).
   Инструменты — новый набор, исходный не меняется: `cav.edit("RF1", volt_mv=9.0)`, перенос — `cav.edit("RF1",
   at="SP21.DR_01.1", offset="center")`, снять — `cav.edit("RF1", on=False)` (имя или шаблон: `cav.edit("*", on=False)` — без ВЧ,
   записи остаются), ещё резонатор того же типа — `cav.group("RF350").add(name=…, at=…)`, другого типа — новая группа
@@ -831,7 +840,7 @@ cpmu = lt.UndulatorType("CPMU18", period=0.018, n_periods=30, B0_ref=1.1, gap_re
 cpmu.to_lte("workspace/lte/cpmu18.lte")            # файл устройства: полюса при опорном поле + параметры типа
 cpmu = lt.UndulatorType.from_lte("workspace/lte/cpmu18.lte")
 
-base = lt.from_lte("workspace/lte/sila26.lte", energy_mev=6000.0)
+base = lt.Lattice("sila26", lt.Lattice.read_lte("workspace/lte/sila26.lte"), energy_mev=6000.0)
 for d in base.straights():                         # справочник пустых промежутков (дрейфы подряд ≥ 1 м)
     print(d["drifts"], d["s_start"], d["length"], d["left"], d["right"])   # адреса дрейфов — ориентиры мест
 lat = base.with_undulators("placements.csv", cpmu) # новая решётка; base не меняется
@@ -940,7 +949,7 @@ lens_seg = lt.Lattice("lens", [lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt
                       energy_mev=ref.p0c_mev, particle=ref.particle)          # участок — собран в коде
 lens = lt.DeviceType("LENS", lens_seg)
 lens.to_lte("workspace/lte/lens.lte")                     # свой файл типа: «! DEVICE_TYPE …» (опора, field) + линия
-lens = lt.DeviceType.from_lte("workspace/lte/lens.lte")   # только свой файл; чужой .lte — участком (Lattice.load)
+lens = lt.DeviceType.from_lte("workspace/lte/lens.lte")   # только свой файл; чужой .lte — участком (read_lte)
 seg = lens.segment()                                      # участок типа — снова объект решётки
 lens_group = lt.DeviceGroup(lens, [dict(name="L1", at="SP05.DR_03.1", offset=0.2),
                                    dict(name="L2", at="SP06.DR_03.1")])   # центр — середина дрейфа
@@ -958,7 +967,8 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
   экземпляров. Имя экземпляра — буквы, цифры, `_`; не совпадает с супериодом, ондулятором, резонатором.
 - **Опора типа — энергия и частица участка**: при них записаны нормированные силы и углы (k1 = G/Bρ, θ = B·L/Bρ).
   В решётке с другой опорой они пересчитываются множителем Bρ_типа/Bρ_решётки (знак — по зарядам): поле магнитов то
-  же — как у ондуляторов. Чужой .lte читается участком (`lt.Lattice.load(путь, energy_mev=…, particle=…)` — энергия
+  же — как у ондуляторов. Чужой .lte читается участком (`lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…,
+  particle=…)` — энергия
   та, при которой в файле записаны углы); свой файл типа (`to_lte`) несёт опору и `field` в шапке.
 - **Начальный множитель поля** — `field` у типа (по умолчанию 1), у записи группы — свой (`field=0.8`; нет — у типа);
   `group.edit("U0*I", field=…)` — выборочно, по имени или шаблону. Ставится в ядро при сборке кольца (как зазоры
@@ -984,7 +994,8 @@ board = lt.Board(fac); board.parameters("L1.*")           # L1.QX.k1, L1.QX.dx, 
 ```python
 law = lt.GapLaw(period=0.018, B0_ref=1.1, gap_ref=5.0)                    # экспонента; table=((g…), (B0…)) — таблица
 law = lt.GapLaw.of(cpmu)                                                   # тот же закон, что у UndulatorType
-und_seg = lt.Lattice.load("workspace/lte/cpmu18.lte", energy_mev=ref.p0c_mev, particle=ref.particle)  # полюса
+poles = lt.Lattice.read_lte("workspace/lte/cpmu18.lte")                         # полюса — линия .lte
+und_seg = lt.Lattice("CPMU18", poles, energy_mev=ref.p0c_mev, particle=ref.particle)   # участок
 ud = lt.DeviceType("CPMU18D", und_seg, field=1.0)
 group = lt.DeviceGroup(ud, [dict(name="U05D", at="SP06.DR_01.1", offset=0.0),
                             dict(name="U06D", at="SP07.DR_01.1", offset=0.0, field=law.scale(8.0))])
@@ -1631,8 +1642,8 @@ SynchrotronSim). `ref.save(путь)` — JSON (`synchrotronsim.reference/1`): �
 спин — своя частица читается без пресета) и p0c, справочно E, Eк, γ, β, Bρ; `pt.Reference.load(путь)` — объект;
 `ref.particle` (Particle), `ref.p0c_mev`, производные `total_energy_mev`, `kinetic_energy_mev`, `gamma`, `beta`,
 `brho`. Ничего не подхватывается автоматически: объекты строятся явно —
-`lt.Lattice.load("x.lte", energy_mev=ref.p0c_mev, particle=ref.particle)`, `lt.Lattice(..., energy_mev=ref.p0c_mev,
-particle=ref.particle)`. Тесты — `TestReference`.
+`lt.Lattice(имя, lt.Lattice.read_lte("x.lte"), energy_mev=ref.p0c_mev, particle=ref.particle)`. Тесты —
+`TestReference`.
 
 ```python
 from synchrotronsim import particles as pt, energy as en, lattice as lt
