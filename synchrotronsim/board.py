@@ -17,6 +17,9 @@
     board.value("SP05.QF1A.k1"), board.setpoint("SP05.QF1A.k1"), board.rate("SP05.QF1A.k1")
     board.screen_map("SCR_U05")                                 # тепловая карта экрана по запросу
     other = board.copy()                                        # ветвление — явная копия
+    board.save("workspace/board_0042")                          # документ доски + таблицы для глаз (снимок опыта
+    board = lt.Board.load("workspace/board_0042", facility)     # целиком — установка, модель, доска, пучок —
+                                                                # lt.Snapshot)
 
 ВРЕМЯ: turn — номер оборота (с начала опыта), t = turn·T0, T0 = C/(β0·c) — период оборота опорной частицы
 установки (C — периметр собранной решётки). chunk — сколько серий посчитано.
@@ -62,11 +65,24 @@ dx…droll, fse, зазоры ондуляторов, множители пол�
 среднем за оборот, lost — потери серии по элементам), beam (сводка пучка в начале и в конце серии), tbt:<адреса>
 (центры по оборотам выбранных строк), disturb (значения возмущений на последнем обороте серии: {адрес: {имя:
 значение}}). Экран — screen_map(имя) по запросу (по состоянию установки на доске). Истории доска не хранит:
-следующая серия перезаписывает результаты — память не растёт."""
+следующая серия перезаписывает результаты — память не растёт.
+
+ДОКУМЕНТ ДОСКИ (to_dict / from_dict; save / load — файлом): чистые данные (JSON; массивы — synchrotronsim.jsonwire,
+{"$nd": [dtype, форма, base64]}) — тот же вид годится для файла и для сети (будущий сервер, клиенты из MATLAB):
+format, facility {name, fingerprint}, time {turn, t, T0, chunk}, setpoints {адрес: {kind: number | ramp | signal}},
+disturbances {адрес: {имя: сигнал}}, values (фактические), rf_design, compute, every, results (последняя серия),
+context. Сигналы — описанием: число, waveforms.Wave (тоны, окно, таблица — отсчёты целиком), отклик SupplyModel;
+произвольная функция f(t) — только в памяти (при сохранении — ValueError с подсказкой). Установку доска хранит
+ссылкой: в документе — её имя и отпечаток; загрузка — к той же установке (другая — ValueError). save(папка) пишет
+board.json и таблицы для глаз (CSV «;», десятичная запятая): parameters.csv (тронутые параметры: проект, уставка,
+скорость, фактическое, возмущения), results/bpm.csv, averages.csv, losses.csv, beam.csv."""
 from __future__ import annotations
 
 import fnmatch
+import io
+import json
 import math
+import os
 from typing import Dict, Iterable, List, Optional
 
 import numpy as np
@@ -85,6 +101,7 @@ UNITS = {"k1": "1/м²", "k2": "1/м³", "k3": "1/м⁴", "hkick": "рад", "vk
          "dz": "м", "dyaw": "рад", "dpitch": "рад", "droll": "рад", "volt": "МВ", "phase": "°", "gap": "мм",
          "field": ""}
 COMPUTE = ("bpm", "averages", "losses", "beam")              # + "tbt:<адрес>[,<адрес>…]"
+BOARD_FORMAT = "synchrotronsim.board/1"
 
 
 # ================================================================================================ справочник
@@ -260,6 +277,61 @@ def _signal_values(f, T, who):
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"доска: {who} — сигнал дал не конечные значения")
     return arr
+
+
+def signal_spec(sg, who: str = "сигнал") -> dict:
+    """Сигнал → описание (данные): число, waveforms.Wave, отклик SupplyModel. Произвольная функция — ValueError."""
+    from .supply import SupplyResponse
+    from .waveforms import Wave
+    if not callable(sg):
+        return {"type": "number", "value": float(sg)}
+    if isinstance(sg, Wave):
+        tab = None
+        if sg.table is not None:
+            t0, dt, v, per = sg.table
+            tab = {"t0": float(t0), "dt": float(dt), "values": np.asarray(v, float), "periodic": bool(per)}
+        return {"type": "wave", "tones": [list(t) for t in sg.tones], "env": None if sg.env is None else list(sg.env),
+                "table": tab}
+    if isinstance(sg, SupplyResponse):
+        return {"type": "supply", "t0": sg.t0, "r0": sg.r0, "y0": sg.y0, "c": sg.c, "slew": sg.slew, "lag_tau": sg.tau}
+    raise ValueError(f"{who}: сигнал {type(sg).__name__} — код, а не данные: в файл и по сети он не сохраняется. "
+                     f"Задайте его описанием: waveforms.Wave (tone, chirp, table, band_noise…), отклик SupplyModel, "
+                     f"рампа request(rate=…, to=…) или число")
+
+
+def signal_from_spec(d: dict):
+    """Описание → сигнал (обратное signal_spec)."""
+    from .supply import SupplyResponse
+    from .waveforms import Wave
+    t = d.get("type")
+    if t == "number":
+        return float(d["value"])
+    if t == "wave":
+        tab = d.get("table")
+        env = d.get("env")
+        return Wave([tuple(float(x) for x in tn) for tn in d.get("tones") or []],
+                    None if env is None else (int(env[0]),) + tuple(float(x) for x in env[1:]),
+                    None if tab is None else (float(tab["t0"]), float(tab["dt"]), np.asarray(tab["values"], float),
+                                              bool(tab["periodic"])))
+    if t == "supply":
+        return SupplyResponse(d["t0"], d["r0"], d["y0"], d["c"], d["slew"], d["lag_tau"])
+    raise ValueError(f"описание сигнала: вид {t!r} неизвестен (number, wave, supply)")
+
+
+def _csv_num(v) -> str:
+    """Число для таблицы человеку (Excel): десятичная запятая; None — пусто."""
+    if v is None:
+        return ""
+    x = float(v)
+    return repr(x).replace(".", ",") if math.isfinite(x) else str(x)
+
+
+def _write_csv(path: str, header: List[str], rows: List[list]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with io.open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(";".join(header) + "\n")
+        for r in rows:
+            f.write(";".join(c if isinstance(c, str) else _csv_num(c) for c in r) + "\n")
 
 
 class Board:
@@ -489,6 +561,122 @@ class Board:
             if not d:
                 self._dist.pop(a, None)
         return self
+
+    # ---- документ доски и файл
+    def to_dict(self) -> dict:
+        """Документ доски — чистые данные (шапка модуля): JSON-совместим через synchrotronsim.jsonwire."""
+        from .simulator import facility_fingerprint
+        sp = {}
+        for a, v in self._set.items():
+            if v[0] == "num":
+                sp[a] = {"kind": "number", "value": v[1]}
+            elif v[0] == "ramp":
+                sp[a] = {"kind": "ramp", "start": v[1], "rate": v[2], "to": v[3], "t0": v[4]}
+            else:
+                sp[a] = {"kind": "signal", "signal": signal_spec(v[1], f"уставка {a}"), "offset": v[2]}
+        dist = {a: {nm: signal_spec(sg, f"возмущение {a} [{nm}]") for nm, sg in d.items()}
+                for a, d in self._dist.items()}
+        return {"format": BOARD_FORMAT,
+                "facility": {"name": self._fac.name, "fingerprint": facility_fingerprint(self._fac)},
+                "time": {"turn": int(self.turn), "t": self.t, "T0": self.T0, "chunk": int(self.chunk)},
+                "setpoints": sp, "disturbances": dist, "values": dict(self._act), "rf_design": dict(self._rf_design),
+                "compute": sorted(self._compute), "every": int(self.every), "results": self.last,
+                "context": self.context}
+
+    @classmethod
+    def from_dict(cls, d: dict, facility) -> "Board":
+        """Доска из документа (to_dict) — к той же установке: отпечаток документа и установки совпадают, иначе
+        ValueError."""
+        from .simulator import facility_fingerprint
+        if not str(d.get("format", "")).startswith("synchrotronsim.board/"):
+            raise ValueError("не документ доски SynchrotronSim (format synchrotronsim.board/…)")
+        b = cls(facility)
+        fp = (d.get("facility") or {}).get("fingerprint")
+        if fp != facility_fingerprint(facility):
+            raise ValueError(f"доска записана для другой установки ({(d.get('facility') or {}).get('name')!r}, "
+                             f"отпечаток {fp}), а дана {facility.name!r} ({facility_fingerprint(facility)})")
+        tm = d.get("time") or {}
+        b.turn, b.chunk = int(tm.get("turn", 0)), int(tm.get("chunk", 0))
+        for a, v in (d.get("setpoints") or {}).items():
+            a = b._cat.param(a).addr
+            k = v.get("kind")
+            if k == "number":
+                b._set[a] = ("num", float(v["value"]))
+            elif k == "ramp":
+                b._set[a] = ("ramp", float(v["start"]), float(v["rate"]),
+                             None if v.get("to") is None else float(v["to"]), float(v["t0"]))
+            elif k == "signal":
+                b._set[a] = ("sig", signal_from_spec(v["signal"]), float(v.get("offset", 0.0)))
+            else:
+                raise ValueError(f"документ доски: уставка {a} — вид {k!r} неизвестен (number, ramp, signal)")
+        for a, dd in (d.get("disturbances") or {}).items():
+            a = b._cat.param(a).addr
+            b._dist[a] = {str(nm): signal_from_spec(sg) for nm, sg in dd.items()}
+        b._act = {b._cat.param(a).addr: float(v) for a, v in (d.get("values") or {}).items()}
+        b._rf_design = {str(a): float(v) for a, v in (d.get("rf_design") or {}).items()}
+        b._compute = set(d.get("compute") or [])
+        b.every = int(d.get("every", 1))
+        b.last = dict(d.get("results") or {})
+        b.context = dict(d.get("context") or {})
+        return b
+
+    def save(self, path: str) -> str:
+        """Доска в папку path: board.json (документ — для загрузки) и таблицы для глаз (CSV «;», десятичная запятая):
+        parameters.csv, results/bpm.csv, averages.csv, losses.csv, beam.csv (что посчитано в последней серии).
+        Возврат пути к board.json."""
+        from .jsonwire import to_jsonable
+        doc = to_jsonable(self.to_dict())
+        os.makedirs(path, exist_ok=True)
+        p = os.path.join(path, "board.json")
+        with io.open(p, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        self._save_tables(path)
+        return p
+
+    @classmethod
+    def load(cls, path: str, facility) -> "Board":
+        """Доска из папки (или её board.json) — к установке facility (та же, что при записи: сверка отпечатка)."""
+        from .jsonwire import from_jsonable
+        p = os.fspath(path)
+        if os.path.isdir(p):
+            p = os.path.join(p, "board.json")
+        with io.open(p, encoding="utf-8") as f:
+            return cls.from_dict(from_jsonable(json.load(f)), facility)
+
+    def _save_tables(self, path: str) -> None:
+        keys = sorted(set(self._set) | set(self._dist) | set(self._act))
+        rows = []
+        for a in keys:
+            sp = self._set.get(a)
+            kind = "проект" if sp is None else {"num": "число", "ramp": "рампа", "sig": "сигнал"}[sp[0]]
+            dist = ", ".join(sorted(self._dist.get(a, {})))
+            rows.append([a, self.param(a).unit, self.design(a), kind, self.setpoint(a), self.rate(a), self.value(a),
+                         dist])
+        _write_csv(os.path.join(path, "parameters.csv"),
+                   ["address", "unit", "design", "setpoint_kind", "setpoint", "rate_per_s", "value_last_turn",
+                    "disturbances"], rows)
+        res = os.path.join(path, "results")
+        r = self.last.get("bpm")
+        if r:
+            _write_csv(os.path.join(res, "bpm.csv"), ["address", "x_m", "y_m", "sum"],
+                       [[a, x, y, sm] for a, x, y, sm in zip(r["address"], r["x"], r["y"], r["sum"])])
+        r = self.last.get("averages")
+        if r:
+            _write_csv(os.path.join(res, "averages.csv"), ["address", "s_m", "x_m", "y_m", "sx_m", "sy_m", "cxy_m2"],
+                       [list(t) for t in zip(r["address"], r["s"], r["x"], r["y"], r["sx"], r["sy"], r["cxy"])])
+        r = self.last.get("losses")
+        if r:
+            _write_csv(os.path.join(res, "losses.csv"), ["address", "s_m", "alive", "lost"],
+                       [list(t) for t in zip(r["address"], r["s"], r["alive"], r["lost"])])
+        rows = []
+        for what in ("beam_start", "beam_end"):
+            r = self.last.get(what)
+            if r:
+                rows.append([what, r["n"], r["n_alive"], *list(r["mean"]), *list(r["std"])])
+        if rows:
+            co = ("x", "px", "y", "py", "t", "delta")
+            _write_csv(os.path.join(res, "beam.csv"), ["when", "n", "n_alive"] + [f"mean_{c}" for c in co]
+                       + [f"std_{c}" for c in co], rows)
 
     # ---- что считать
     def compute(self, *items: str, every: Optional[int] = None, replace: bool = False) -> "Board":

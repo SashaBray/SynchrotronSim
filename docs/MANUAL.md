@@ -855,7 +855,39 @@ class OrbitLoop:                                        # актёр: живёт
   Прежний самописец `synchrotronsim.recorder.Recorder` остаётся для `Simulation`/`Experiment`.
 - **`Run.create(…, stream=True)`** — потоковый прогон: скаляры и векторы тоже частями (не в памяти до finish);
   `tables/signals.csv` — при завершении.
-- Тесты: `TestStcBoard`, `TestStcChunks`, `TestStcSignals`, `TestStcResults`, `TestStcRecorder`.
+- Тесты: `TestStcBoard`, `TestStcChunks`, `TestStcSignals`, `TestStcResults`, `TestStcRecorder`, `TestSnapshot`.
+
+**Снимок опыта и доска в файле.** Опыт можно остановить и продолжить с того же оборота в другом скрипте (позже — на
+сервере): `lt.Snapshot(установка, модель, доска, пучок)` пишет всё одной папкой.
+
+```python
+snap = lt.Snapshot(facility, model, board, beam_state, note="после 10 000 оборотов")
+snap.save("workspace/snapshots/example_03")              # overwrite=True — заменить прежний снимок
+# … в другом скрипте:
+snap = lt.Snapshot.load("workspace/snapshots/example_03")
+sim = lt.Simulator(snap.facility, snap.model)
+beam, board = sim.run(snap.board, snap.beam, turns=1000) # дальше — с того же оборота
+```
+
+- **Папка снимка:** `snapshot.json` (оглавление: время записи, заметка, оборот, t, отпечаток установки), `facility/`
+  (паспорт `Facility.save`; `save(…, passport=путь)` — ссылка на уже записанный паспорт той же установки: длинный
+  опыт — один паспорт на много снимков), `model.json`, `board/`, `beam.npz` (`BeamState`: частицы, оборот,
+  летопись потерь) или `beam.json` (описание `lt.Beam`). Чужую непустую папку `save` не трогает.
+- **Продолжение бит в бит** (излучение off/mean): серии до снимка + серии после загрузки ≡ те же серии подряд
+  (сигналы — по модельному времени, свежий симулятор доводит ядро до доски). Квантовое излучение — другая,
+  статистически равноценная реализация шума (как при другой разрезке на серии).
+- **Доска отдельно:** `board.save(папка)` → `board.json` (документ доски) и таблицы для глаз (CSV «;», десятичная
+  запятая): `parameters.csv` (тронутые параметры: проект, вид уставки, уставка, скорость, фактическое, имена
+  возмущений), `results/bpm.csv`, `averages.csv`, `losses.csv`, `beam.csv` (что посчитано в последней серии);
+  `lt.Board.load(папка, установка)`. `board.to_dict()` / `Board.from_dict(d, установка)` — тот же документ в
+  памяти: чистые данные (JSON, массивы — `synchrotronsim.jsonwire`, `{"$nd": [dtype, форма, base64]}`) — этот же вид
+  пойдёт по сети (сервер, клиенты из MATLAB).
+- **Сигналы — описанием:** число, рампа, `waveforms.Wave` (тоны, окно, таблица — отсчёты целиком), отклик
+  `SupplyModel`. Произвольная функция f(t) работает в памяти, но не сохраняется: `ValueError` с подсказкой.
+- **Та же установка** проверяется отпечатком по физике (`simulator.facility_fingerprint`: `Machine.physics_fingerprint`
+  — знак нуля не различается, тип ондулятора без энергии = с энергией машины; режим ВЧ, неточности, имя): паспорт
+  туда-обратно даёт тот же отпечаток, другая установка — `ValueError`. Самописец — своя папка прогона, в снимок не
+  входит.
 - **Устаревшие** `with_undulators`, `with_devices`, `Lattice.screen` работают, но для новых сценариев — `Facility`.
 - **Тесты** — `TestFacilityParts`, `TestFacilityBuild`, `TestFacilityRing`, `TestFacilityErrors`,
   `TestFacilityPassport`.

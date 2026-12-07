@@ -38,10 +38,13 @@ _NAN = struct.pack("<Q", 0x7FF8000000000000)
 
 
 class _Hasher:
-    """Каноническая кодировка для отпечатка: тип + длина + данные; NaN приводится к одному битовому образу."""
+    """Каноническая кодировка для отпечатка: тип + длина + данные; NaN приводится к одному битовому образу.
+    zero_sign=False — и −0,0 к +0,0 (физический отпечаток: знак нуля не физика; отпечаток документов его различает,
+    чтобы записанные ревизии сверялись как прежде)."""
 
-    def __init__(self, tag: str):
+    def __init__(self, tag: str, zero_sign: bool = True):
         self.h = hashlib.sha256()
+        self.zero_sign = bool(zero_sign)
         self.str(tag)
 
     def _raw(self, b: bytes):
@@ -53,6 +56,8 @@ class _Hasher:
     def num(self, x: float):
         self.h.update(b"f")
         x = float(x)
+        if not self.zero_sign:
+            x = x + 0.0                                  # −0,0 → +0,0
         self._raw(_NAN if x != x else struct.pack("<d", x))
 
     def arr(self, a: np.ndarray):
@@ -60,6 +65,8 @@ class _Hasher:
         if a.dtype.kind in "fc":
             v = np.ascontiguousarray(a, "<f8").copy()
             v[np.isnan(v)] = np.nan                      # единый образ NaN (знак/полезная нагрузка не важны)
+            if not self.zero_sign:
+                v = v + 0.0                              # −0,0 → +0,0
             self.h.update(b"F"); self.h.update(struct.pack("<Q", v.size)); self._raw(v.tobytes())
         elif a.dtype.kind in "iub":
             self.h.update(b"I"); self._raw(np.ascontiguousarray(a, "<i8").tobytes())
@@ -107,8 +114,8 @@ class _Hasher:
         return self.h.hexdigest()
 
 
-def fingerprint_of(tag: str, *parts) -> str:
-    h = _Hasher(tag)
+def fingerprint_of(tag: str, *parts, zero_sign: bool = True) -> str:
+    h = _Hasher(tag, zero_sign)
     for p in parts:
         h.obj(p)
     return h.hexdigest()
@@ -706,6 +713,24 @@ class Machine:
             object.__setattr__(self, "fingerprint", self.compute_fingerprint())
 
     def compute_fingerprint(self) -> str:
+        return fingerprint_of("Machine/1", *self._fingerprint_parts())
+
+    def physics_fingerprint(self) -> str:
+        """Отпечаток ФИЗИКИ машины: те же части, что fingerprint, но знак нуля не различается (−0,0 и +0,0 в полях —
+        одна машина: например, нулевой градиент, умноженный на знак заряда электрона). Для сверки «та же установка»
+        после записи и чтения (паспорт, снимок опыта); fingerprint — отпечаток документа (ревизии хранилища)."""
+        import dataclasses
+        E = getattr(self.meta, "design_energy_mev", None)
+        parts = []
+        for p in self._fingerprint_parts():
+            if isinstance(p, tuple) and len(p) == 2 and p[0] == "undulator_types" and E is not None:
+                # энергия типа не задана — значит, энергия машины (тип, прочитанный из файла, несёт её явно)
+                p = (p[0], tuple(dataclasses.replace(t, energy_mev=float(E)) if t.energy_mev is None else t
+                                 for t in p[1]))
+            parts.append(p)
+        return fingerprint_of("Machine/phys/1", *parts, zero_sign=False)
+
+    def _fingerprint_parts(self) -> list:
         parts = [self.lattice_id, self.instances, {k: self.devices[k] for k in sorted(self.devices)}, self.groups,
                  self.cavities, self.kickers, self.bpms, self.screens, self.meta]
         if self.apertures:                          # без камер — прежний отпечаток (ревизии хранилища те же)
@@ -723,7 +748,7 @@ class Machine:
         mc =np.asarray(self.elements.member_count).tolist()
         if mc != float_members(self.instances):     # склейка обмоток не следует из чисел строк (текст x, y, z разный)
             parts.append(("members", np.asarray(mc, np.int64)))
-        return fingerprint_of("Machine/1", *parts)
+        return parts
 
     def undulator_type(self, group_id: str) -> Optional[UndulatorTypeSpec]:
         """Тип ондулятора-группы group_id (und_NN) или None — машина типов не несёт (общая модель undulator_sr.P)."""

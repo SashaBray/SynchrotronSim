@@ -121,9 +121,11 @@ def _summary(Z) -> dict:
 
 
 def facility_fingerprint(fac) -> str:
-    """Отпечаток установки (решётка, устройства, экраны, старт, неточности, имя) — 16 знаков sha256."""
-    parts = [repr(fac._key()), repr(fac.errors._key()) if fac.errors is not None else "",
-             repr(fac.start._key()) if fac.start is not None else "", str(fac.name)]
+    """Отпечаток установки ПО ФИЗИКЕ — 16 знаков sha256: машина ядра (решётка с устройствами, старт, резонаторы,
+    экраны — Machine.physics_fingerprint: знак нуля не различается), режим ВЧ резонаторов, неточности, имя. От записи
+    мест не зависит (S05 или адрес дрейфа, center или число): паспорт установки туда-обратно — тот же отпечаток."""
+    parts = [str(fac.machine().physics_fingerprint()), repr(sorted(fac.rf_mode.items())),
+             repr(fac.errors._key()) if fac.errors is not None else "", str(fac.name)]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 

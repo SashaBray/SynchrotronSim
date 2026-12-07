@@ -18953,6 +18953,111 @@ class TestStcRecorder(_StcBase):
 # ─── Супериоды в .lte и опорная частица одним файлом (particles.Reference) ───
 from synchrotronsim import particles as _ltc_pt               # noqa: E402
 
+# ============================================================================================ снимок опыта
+class TestSnapshot(_StcBase):
+    """Документ доски (данные: файл и сеть) и снимок опыта lt.Snapshot (установка + модель + доска + пучок):
+    продолжение после загрузки ≡ те же серии подряд бит в бит; таблицы для глаз; защиты."""
+
+    def _board(self, f):
+        from synchrotronsim import waveforms as wf
+        b = lt.Board(f).compute("bpm", "averages", "losses", "beam")
+        T0 = b.T0
+        ps = lt.SupplyModel(slew=1e-6 / (12 * T0), lag_tau=3 * T0).start(0.0, t=0.0)
+        b.request("SP02.CH.hkick", ps.command(1e-6, t=0.0))                    # отклик источника — сигнал
+        b.request("SP03.QF.k1", rate=0.01 / (40 * T0), to=1.21)                 # рампа к цели
+        b.request("SP04.QD.k1", -1.199)                                         # число
+        b.disturb("SP03.QF.dpitch", wf.tone(2e-6, 1.0 / (13 * T0)), "vibration")
+        b.disturb("SP03.QF.k1", wf.white_noise(1e-5, T0, 200 * T0, seed=3), "ps")
+        b.disturb("SP05.CH.vkick", 3e-7, "dc")
+        return b
+
+    def test_board_document_roundtrip(self):
+        from synchrotronsim import jsonwire
+        f = _stc_fac(und=True)
+        b = self._board(f)
+        st, b = self.sim(f).run(b, _stc_beam(6), 10)
+        doc = jsonwire.dumps(b.to_dict())
+        c = lt.Board.from_dict(jsonwire.loads(doc), f)
+        self.assertEqual(jsonwire.dumps(c.to_dict()), doc)
+        self.assertEqual((c.turn, c.chunk, c.setpoint("SP03.QF.k1"), c.rate("SP03.QF.k1")),
+                         (b.turn, b.chunk, b.setpoint("SP03.QF.k1"), b.rate("SP03.QF.k1")))
+        np.testing.assert_array_equal(c.bpm["x"], b.bpm["x"])
+        d = b.to_dict()
+        self.assertEqual(d["setpoints"]["SP04.QD.k1"], {"kind": "number", "value": -1.199})
+        self.assertEqual(d["setpoints"]["SP02.CH.hkick"]["signal"]["type"], "supply")
+        self.assertEqual(d["disturbances"]["SP03.QF.dpitch"]["vibration"]["type"], "wave")
+        with self.assertRaises(ValueError):                                     # другая установка
+            lt.Board.from_dict(jsonwire.loads(doc), _stc_fac())
+        b.request("SP01.QF.k1", lambda t: 1.2 + 0 * t)
+        with self.assertRaises(ValueError) as cm:                               # код — не данные
+            b.to_dict()
+        self.assertIn("waveforms.Wave", str(cm.exception))
+
+    def test_continue_from_snapshot_bitwise(self):
+        """Серии до снимка + серии после загрузки (свежие установка, модель, доска, симулятор) ≡ подряд бит в бит."""
+        f = _stc_fac(und=True)
+        S = _stc_beam(8)
+        b1 = self._board(f)
+        s1 = self.sim(f)
+        st1 = S
+        for k in range(3):
+            st1, b1 = s1.run(b1, st1, 10)
+        b2 = self._board(f)
+        st2, b2 = self.sim(f).run(b2, S, 10)
+        with tempfile.TemporaryDirectory() as d:
+            p = lt.Snapshot(f, lt.Model(**_STC_MEAN), b2, st2, note="проба").save(os.path.join(d, "snap"))
+            snap = lt.Snapshot.load(os.path.dirname(p))
+            self.assertEqual((snap.board.turn, snap.beam.turn, snap.note), (10, 10, "проба"))
+            sim = self.sim(snap.facility)
+            st, b = snap.beam, snap.board
+            for k in range(2):
+                st, b = sim.run(b, st, 10)
+        self.assertTrue(_stc_bits(st.particles, st1.particles))
+        np.testing.assert_array_equal(st.lost_turn, st1.lost_turn)
+        self.assertTrue(_stc_bits(b.bpm["x"], b1.bpm["x"]))
+        for a in ("SP02.CH.hkick", "SP03.QF.k1", "SP03.QF.dpitch", "SP04.QD.k1", "SP05.CH.vkick"):
+            self.assertEqual(b.value(a), b1.value(a), a)
+
+    def test_files_reference_and_guards(self):
+        f = _stc_fac()
+        b = self._board(f)
+        st, b = self.sim(f).run(b, _stc_beam(4), 5)
+        model = lt.Model(**_STC_MEAN)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "snap")
+            lt.Snapshot(f, model, b, st).save(p)
+            for name in ("snapshot.json", "facility/facility.json", "model.json", "board/board.json",
+                         "board/parameters.csv", "board/results/bpm.csv", "board/results/averages.csv",
+                         "board/results/losses.csv", "board/results/beam.csv", "beam.npz"):
+                self.assertTrue(os.path.isfile(os.path.join(p, *name.split("/"))), name)
+            with open(os.path.join(p, "board", "parameters.csv"), encoding="utf-8-sig") as fh:
+                txt = fh.read()
+            self.assertIn("address;unit;design;setpoint_kind;setpoint;rate_per_s;value_last_turn;disturbances", txt)
+            self.assertIn("SP04.QD.k1;1/м²;-1,2;число;-1,199;0,0;-1,199;", txt)     # десятичная запятая
+            with self.assertRaises(ValueError):
+                lt.Snapshot(f, model, b, st).save(p)                              # папка не пуста
+            lt.Snapshot(f, model, b, st).save(p, overwrite=True)                  # прежний снимок — заменить
+            other = os.path.join(d, "other")
+            os.makedirs(other)
+            open(os.path.join(other, "keep.txt"), "w").close()
+            with self.assertRaises(ValueError):
+                lt.Snapshot(f, model, b, st).save(other, overwrite=True)           # чужую папку не очищает
+            q = os.path.join(d, "light")                                          # паспорт — ссылкой
+            lt.Snapshot(f, model, b, lt.Beam("particles", states=np.zeros((2, 6)))).save(
+                q, passport=os.path.join(p, "facility"))
+            self.assertFalse(os.path.isdir(os.path.join(q, "facility")))
+            s2 = lt.Snapshot.load(q)
+            self.assertIsInstance(s2.beam, lt.Beam)
+            self.assertEqual(s2.board.setpoint("SP04.QD.k1"), -1.199)
+            fu = _stc_fac(und=True)
+            with self.assertRaises(ValueError):                                   # паспорт другой установки
+                lt.Snapshot(fu, model, lt.Board(fu)).save(os.path.join(d, "bad"), passport=os.path.join(p, "facility"))
+        with self.assertRaises(TypeError):
+            lt.Snapshot(f, model, b, _stc_beam(4))                                # массив — не пучок снимка
+        with self.assertRaises(ValueError):
+            lt.Snapshot(f, model, lt.Board(f), st)                                # пучок другого оборота
+
+
 def _ltc_lat(particle=None, energy=3000.0):
     """Решётка с супериодами: шаблон SP ×4 (два — вокруг именованного SP_KICK и одного вхождения INJ), элемент
     вне ячеек в начале."""

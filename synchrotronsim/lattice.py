@@ -4562,3 +4562,4 @@ from .beam import Beam  # noqa: E402,F401
 from .board import Board  # noqa: E402,F401
 from .simulator import BeamState, ProgramActor, Simulator  # noqa: E402,F401
 from .blackbox import Recorder  # noqa: E402,F401
+from .snapshot import Snapshot  # noqa: E402,F401
