@@ -9943,6 +9943,44 @@ class TestPackaging(unittest.TestCase):
         loaded = set(r.stdout.split())
         self.assertFalse(loaded - mods, f"модули корня вне колеса (SS_ROOT_MODULES): {sorted(loaded - mods)}")
 
+    # модули проекта, которые установленные файлы импортируют, но в колесо они не входят по замыслу
+    _OUTSIDE_WHEEL = {
+        "saturation_solve": "таблицы насыщения из workspace/ проекта (ring_response — под try, откат штатный)",
+        "screen_report": "демо-скрипты control (mode4_report, interference_compare) — запуск из репозитория",
+        "viz_html": "демо-скрипт control/mode1_trajectory — запуск из репозитория",
+    }
+
+    def test_wheel_covers_lazy_imports(self):
+        """По тексту импортов (и ленивых — внутри функций): каждый модуль проекта, который импортируют файлы
+        колеса (synchrotronsim/, control/, SS_ROOT_MODULES, SS_UND_MODULES), сам в колесе. Замер по факту
+        (выше) видит только пройденные ветви: так из колеса выпал build_screens (цепочки диполей в карте экрана
+        на серию) — после pip install опыт с экраном падал на ModuleNotFoundError."""
+        import ast
+        root_mods, und_mods = self._wheel_modules(), self._wheel_modules("SS_UND_MODULES")
+        packages = ("synchrotronsim", "control")
+        und_dir = os.path.join(self.ROOT, "undulators")
+        project = {f[:-3] for d in (self.ROOT, und_dir) for f in os.listdir(d) if f.endswith(".py")}
+        files = [os.path.join(self.ROOT, m + ".py") for m in sorted(root_mods)]
+        files += [os.path.join(und_dir, m + ".py") for m in sorted(und_mods)]
+        for p in packages:
+            d = os.path.join(self.ROOT, p)
+            files += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".py")]
+        missing = {}
+        for path in files:
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [a.name.split(".")[0] for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    names = [node.module.split(".")[0]]
+                else:
+                    continue
+                for n in names:
+                    if n in project and n not in root_mods | und_mods and n not in self._OUTSIDE_WHEEL:
+                        missing.setdefault(n, []).append(f"{os.path.relpath(path, self.ROOT)}:{node.lineno}")
+        self.assertFalse(missing, f"импортируются, но вне колеса (CMakeLists.txt): {missing}")
+
     def test_machine_document_cli(self):
         import tempfile, shutil, io, contextlib
         from synchrotronsim import documents

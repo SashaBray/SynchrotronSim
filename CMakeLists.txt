@@ -62,18 +62,22 @@ option(SS_BUILD_PYTHON "Собрать Python-расширение synchrotronsi
 # коррекция и LOCO (orbit_correct, orbit_infer, loco), Тушек, ошибки установки, модель ондулятора; для опытов
 # (control/) — модель возмущений (disturbance); для паспорта — facility_report и его HTML-каркас (traj_analyzer →
 # matrix_traj_export → matrix_optimizer → lte_warmstart, _common). Все лёгкие при импорте (numpy, scipy, plotly
-# лениво/по месту); прочие модули корня — опыты и отчёты, в колесо не входят. Замер по факту — TestPackaging.
+# лениво/по месту); прочие модули корня — опыты и отчёты, в колесо не входят. Ленивые импорты внутри функций тоже
+# считаются: lens_field (линзы-пучки и встречный пучок в ring_cpp/ring_map), scan_field_maps (мягкий край диполей по
+# карте поля — точная карта экрана, sr_trace), elegant_diag (Beam.from_sdds, датчики по .lte). Замер по факту и по
+# тексту импортов — TestPackaging.
 set(SS_ROOT_MODULES
     ring_cpp.py ring_analysis.py ring_matrix.py ring_map.py ring_response.py matrix_tracker.py
     beam_injection.py bip_matrix.py orbit_correct.py orbit_infer.py loco.py touschek.py errors.py undulator_sr.py
     disturbance.py facility_report.py traj_analyzer.py matrix_traj_export.py matrix_optimizer.py lte_warmstart.py
-    _common.py)
+    _common.py lens_field.py scan_field_maps.py elegant_diag.py)
 list(TRANSFORM SS_ROOT_MODULES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
 # Модули undulators/ для экранов СИ опыта (control/screens, рекордеры): кладутся в site-packages/undulators — туда же,
 # куда их ищет control (папка рядом с ним); сами они ставят родительскую папку в sys.path (модули корня).
+# build_screens — геометрия экранов у диполей (bend_screen, цепочки диполей в карте экрана на серию).
 set(SS_UND_MODULES
     screen_analysis.py screen_spectrum.py screen_multi.py undulator_field.py bend_screen.py bend_sr.py
-    electron_source.py lattice_optics.py sr_trace.py)
+    electron_source.py lattice_optics.py sr_trace.py build_screens.py)
 list(TRANSFORM SS_UND_MODULES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/undulators/)
 if(SS_BUILD_PYTHON)
     find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)

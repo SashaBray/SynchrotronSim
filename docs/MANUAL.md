@@ -4029,12 +4029,16 @@ python -m synchrotronsim.selfcheck sila26.ssmachine   # + кольцо из до
 - **Сборка.** `pyproject.toml` — scikit-build-core + nanobind (pip подтягивает их сам). scikit-build-core задаёт
   `SKBUILD`, и `CMakeLists.txt` собирает только модуль расширения (исполняемые `MatrixTracker` и др. — нет). Обычная
   сборка MinGW (`build/`, `build-py/`) не изменилась.
-- **Что ставится.** Пакет `synchrotronsim` (без собранного `.pyd` и кэша) и модули корня, на которых он стоит
-  (`SS_ROOT_MODULES` в `CMakeLists.txt`): `ring_cpp`, `ring_analysis`, `ring_matrix`, `ring_map`, `ring_response`,
-  `matrix_tracker`, `beam_injection`, `bip_matrix`, `orbit_correct`, `orbit_infer`, `loco`, `touschek`, `errors`,
-  `undulator_sr`. Замер: в живом сценарии (кольцо, оптика, отклики, связь, RDT, излучение) грузятся только они и
-  numpy/scipy. Опыты, отчёты, кокпит и `control/` в установку не входят — их запускают из клона репозитория.
-  Тест `TestPackaging` следит, чтобы список покрывал импорты библиотеки.
+- **Что ставится.** Пакеты `synchrotronsim` и `control` (без кэша), модули корня, на которых они стоят
+  (`SS_ROOT_MODULES` в `CMakeLists.txt`: ядро кольца и аналитика — `ring_cpp`, `ring_analysis`, `ring_matrix`,
+  `ring_map`, `ring_response`, `matrix_tracker`, `beam_injection`, `bip_matrix`, `orbit_correct`, `orbit_infer`,
+  `loco`, `touschek`, `errors`; модель ондулятора `undulator_sr`, возмущения `disturbance`, паспорт `facility_report`
+  с HTML-каркасом; линзы-пучки `lens_field`, карты поля `scan_field_maps`, чтение SDDS `elegant_diag`), и модули
+  экранов СИ в `undulators/` (`SS_UND_MODULES`: `screen_analysis`, `sr_trace`, `bend_screen`, `build_screens` и др.).
+  Опыты, отчёты и кокпит в установку не входят — их запускают из клона репозитория. Тест `TestPackaging` сверяет
+  список двумя способами: по факту (какие модули загрузили живой опыт с экраном, паспорт и сцена) и по тексту
+  импортов, включая ленивые внутри функций. Второй ловит ветви, которые живой опыт не прошёл: так из колеса выпадал
+  `build_screens`, нужный цепочкам диполей в карте экрана на серию.
 - **Данные машины.** Таблиц решётки в репозитории нет (`lattice_configs.csv` генерируется и в `.gitignore`), поэтому
   машину передают **файлом-документом** (zip: `document.json` + `arrays.npz`, отпечаток сверяется при чтении, у реш. 26
   — 0,23 МБ): `python -m synchrotronsim.documents export 26 sila26.ssmachine` на своём компьютере,
