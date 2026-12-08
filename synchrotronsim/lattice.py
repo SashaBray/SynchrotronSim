@@ -1690,13 +1690,13 @@ def _write_device_placements(path: str, placements: Sequence[dict], header: Sequ
 
 
 _SCREEN_COLS = ("screen_id", "source", "mode", "dist_m", "los_h_mrad", "los_v_mrad", "tilt_h_mrad", "tilt_v_mrad",
-                "roll_mrad", "width_mm", "height_mm", "gx", "gy", "gz", "extract_mrad")
+                "roll_mrad", "width_mm", "height_mm", "gx", "gy", "gz", "extract_mrad", "offset_m")
 
 
 def _read_screens(path: str) -> List[Screen]:
     """Манифест экранов (CSV «;», десятичная запятая или точка, «#» — комментарий; формат undulators/screens.csv):
     screen_id;source;mode;dist_m;los_h_mrad;los_v_mrad;tilt_h_mrad;tilt_v_mrad;roll_mrad;width_mm;height_mm;gx;gy;gz;
-    extract_mrad. Обязательны screen_id, source, mode; пустые поля — по умолчанию (см. Screen)."""
+    extract_mrad[;offset_m]. Обязательны screen_id, source, mode; пустые поля — по умолчанию (см. Screen)."""
     import csv
     with io.open(path, encoding="utf-8-sig") as fh:
         rows = [r for r in csv.reader(fh, delimiter=";") if r and r[0].strip() and not r[0].lstrip().startswith("#")]
@@ -1732,7 +1732,8 @@ def _write_screens(path: str, screens: Sequence[Screen], header: Sequence[str] =
                 num(s.los_h_mrad), num(s.los_v_mrad), num(s.tilt_h_mrad), num(s.tilt_v_mrad), num(s.roll_mrad),
                 num(s.width_mm), num(s.height_mm),
                 *("" if v is None else num(v) for v in (s.gx, s.gy, s.gz)),
-                "" if s.extract_mrad is None else num(s.extract_mrad)]
+                "" if s.extract_mrad is None else num(s.extract_mrad),
+                "" if s.offset_m is None else num(s.offset_m)]
         lines.append(";".join(vals))
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -1777,12 +1778,17 @@ def set_undulator_gaps(ring, gaps, names: Optional[Sequence[str]] = None) -> Dic
 @dataclasses.dataclass
 class Screen:
     """Фотонный экран (не элемент трека — таблица screens). Режимы:
-      axis   — source: ондулятор (имя из манифеста / группы Undulator(name=…) или und_NN); центр — dist_m вдоль его
-               оси от середины ондулятора (± увод линии визирования los_h/los_v);
-      bend   — source: изгиб — «ИМЯ» (первое вхождение), «ИМЯ[k]» (k-е по ходу пучка, с 1) или instance_id; точка
-               дуги под углом отбора extract_mrad от входа (None — середина), центр — dist_m по касательной;
+      orbit  — ОБЩИЙ: source — любой объект решётки: элемент (адрес SP05.D1, SP05.B.1; «ИМЯ[k]» — k-й по ходу пучка;
+               имя или тип, если он один; instance_id магнита) — дрейф, диполь, линза…; вставка DeviceType (имя
+               экземпляра); ондулятор (имя или und_NN). Точка привязки — на опорной орбите на offset_m (м) ПО ОРБИТЕ
+               от входного края объекта (None — середина; у диполя — точка дуги, у вставки и ондулятора — на их оси),
+               свет — по касательной там; центр экрана — dist_m вдоль неё (± увод los_h/los_v). Источники света
+               ищутся сами (ондуляторы, вставки, диполи — все, кто достаёт экран): объект — только место;
+      axis   — прежняя запись orbit у ондулятора без offset_m: центр — dist_m вдоль его оси от середины;
+      bend   — прежняя запись orbit у изгиба: source — «ИМЯ» (первое вхождение), «ИМЯ[k]» или instance_id; точка
+               дуги под углом отбора extract_mrad от входа (None — середина);
       global — source: ондулятор; центр — явно (gx, gy, gz), м, в рамке решётки (геодезия), dist_m не нужен.
-    Экран смотрит на источник (± наклон tilt_h/tilt_v, крен roll). Как undulators/build_screens.py."""
+    Экран смотрит на точку привязки (± наклон tilt_h/tilt_v, крен roll). Как undulators/build_screens.py."""
     name: str
     source: str
     dist_m: float = 0.0
@@ -1798,10 +1804,19 @@ class Screen:
     gx: Optional[float] = None
     gy: Optional[float] = None
     gz: Optional[float] = None
+    offset_m: Optional[float] = None
 
     def __post_init__(self):
-        if self.mode not in ("axis", "bend", "global"):
-            raise ValueError(f"экран {self.name}: mode axis | bend | global")
+        if self.mode not in ("orbit", "axis", "bend", "global"):
+            raise ValueError(f"экран {self.name}: mode orbit | axis | bend | global")
+        if self.offset_m is not None:
+            if self.mode != "orbit":
+                raise ValueError(f"экран {self.name}: offset_m (сдвиг по орбите от входа) — у mode='orbit'")
+            if not float(self.offset_m) >= 0.0:
+                raise ValueError(f"экран {self.name}: offset_m ≥ 0 — от входного края объекта по ходу пучка")
+        if self.mode == "orbit" and self.extract_mrad is not None:
+            raise ValueError(f"экран {self.name}: у mode='orbit' место на дуге — offset_m (м по орбите от входа), "
+                             f"extract_mrad — у прежнего mode='bend'")
         if self.mode == "global":
             if None in (self.gx, self.gy, self.gz):
                 raise ValueError(f"экран {self.name}: mode=global — нужны gx, gy, gz (м)")
@@ -1827,6 +1842,7 @@ class ScreenPose:
     width_mm: float
     height_mm: float
     extract_mrad: float = 0.0
+    offset_m: float = 0.0
 
 
 def _rotv(vec, axis, ang):
@@ -2173,7 +2189,8 @@ class Lattice:
                                   source_ref=d["source_ref"], source_kind=d["source_kind"],
                                   mode=d["mode"], center=v3("c"), normal=v3("n"), u=v3("u"), v=v3("v"),
                                   dist_m=float(d["dist_m"]), width_mm=float(d["width_mm"]),
-                                  height_mm=float(d["height_mm"]), extract_mrad=float(d["extract_mrad"])))
+                                  height_mm=float(d["height_mm"]), extract_mrad=float(d["extract_mrad"]),
+                                  offset_m=float(d.get("offset_m") or 0.0)))
         return out
 
     def add_girder(self, members, name: Optional[str] = None) -> "Lattice":
@@ -2595,11 +2612,12 @@ class Lattice:
                                                  "gap_ref_mm", "energy_mev", "gap_mm", "gap_B0_T", "group_ids"],
                                       "rows": rows_t}
         if self.screens:
+            dframes = self.device_frames() if any(sc.mode == "orbit" for sc in self.screens) else {}
             out["screens"] = {"header": ["lattice_id", "screen_id", "source_ref", "source_kind", "cx", "cy", "cz", "nx",
                                          "ny", "nz", "ux", "uy", "uz", "vx", "vy", "vz", "width_mm", "height_mm", "mode",
                                          "dist_m", "extract_mrad", "los_h_mrad", "los_v_mrad", "tilt_h_mrad",
-                                         "tilt_v_mrad", "roll_mrad"],
-                              "rows": [self._screen_row(sc, groups, iid_of, geo, lid) for sc in self.screens]}
+                                         "tilt_v_mrad", "roll_mrad", "offset_m"],
+                              "rows": [self._screen_row(sc, groups, iid_of, geo, lid, dframes) for sc in self.screens]}
         from .machines import COLUMNS as M_COLS, _PROBES, particle_cell   # паспорт (энергия, ВЧ, порталы линии,
         ps = self.passport()                                # частица) — строка machines: без неё write_tables → open_db
         out["machines"] = {"header": list(M_COLS), "rows": [[   # давали машину без паспорта
@@ -2649,7 +2667,8 @@ class Lattice:
                 yaw_g, pitch_g, roll_g = pose_angles(ax, uh)
                 row = [gid, lid, "undulator", *(repr(float(c)) for c in piv), repr(yaw_g), repr(pitch_g),
                        repr(roll_g), "|".join(str(iid_of[k]) for k in ks)]
-            out.append(dict(gid=gid, name=gname, row=row, pivot=piv, axis=ax, uhat=uh, vhat=vh))
+            out.append(dict(gid=gid, name=gname, row=row, pivot=piv, axis=ax, uhat=uh, vhat=vh,
+                            length=float(np.linalg.norm(d))))
         return out
 
     def _girder_rows(self, iid_of, geo, lid, chains=None, kind="girder"):
@@ -2685,12 +2704,80 @@ class Lattice:
                          repr(roll_g), "|".join(ids)])
         return rows
 
-    def _screen_row(self, sc, groups, iid_of, geo, lid):
+    def _screen_anchor(self, src, groups, iid_of, dframes):
+        """Объект привязки экрана mode=orbit: ("undulator", группа) | ("device", рамка вставки) | ("element", k)."""
+        s = str(src).strip()
+        g = next((g for g in groups if s in (g["gid"], g["name"])), None)
+        if g is not None:
+            return "undulator", g
+        if s in dframes:
+            return "device", dframes[s]
+        ks = [k for k, i in iid_of.items() if str(i) == s] if s.isdigit() else []
+        if not ks:
+            try:
+                ks = self.find(s)
+            except ValueError:
+                ks = []
+        if len(ks) != 1:
+            raise ValueError(f"экран: объект привязки {s!r} — " + (
+                f"{len(ks)} элементов; нужен один: адрес (SP05.D1), «ИМЯ[k]», instance_id, имя ондулятора или вставки"
+                if ks else "не найден (адрес элемента, «ИМЯ[k]», instance_id, имя ондулятора или вставки)"))
+        return "element", ks[0]
+
+    def _orbit_point(self, sc, groups, iid_of, dframes):
+        """Точка привязки экрана mode=orbit на опорной орбите: (точка, касательная, поперечная, верх, источник в
+        машине, вид, угол отбора у изгиба, рад, длина объекта, сдвиг от входа)."""
+        import numpy as np
+        kind, obj = self._screen_anchor(sc.source, groups, iid_of, dframes)
+        if kind == "undulator":
+            L = float(obj["length"])
+            a, u, v = obj["axis"], obj["uhat"], obj["vhat"]
+            off = 0.5 * L if sc.offset_m is None else float(sc.offset_m)
+            P = obj["pivot"] if sc.offset_m is None else obj["pivot"] + (off - 0.5 * L) * a
+            ref, ext = obj["gid"], 0.0
+        elif kind == "device":
+            L = float(obj["L"])
+            a, u, v = obj["A"], obj["U"], obj["V"]
+            off = 0.5 * L if sc.offset_m is None else float(sc.offset_m)
+            P = obj["C"] if sc.offset_m is None else obj["P_in"] + off * a
+            ref, ext = str(sc.source).strip(), 0.0
+        else:
+            k = obj
+            e = self.elements[k]
+            L = float(e.L)
+            off = 0.5 * L if sc.offset_m is None else float(sc.offset_m)
+            P0, (a, u, v), _ = self._walk(upto=k)
+            a, u, v = (np.asarray(x, float) for x in (a, u, v))
+            th = float(e.angle)
+            if th and L > 0:                                # точка дуги в своей (повёрнутой на TILT) плоскости
+                psi = TILT_SIGN * float(e.tilt)
+                ue, ve = _rotv(u, a, psi), _rotv(v, a, psi)
+                rho, ths = L / th, th * off / L
+                P = P0 + rho * (math.sin(ths) * a - (1.0 - math.cos(ths)) * ue)
+                a, u, v = (_rotv(w, ve, -ths) for w in (a, u, v))
+                ext = abs(ths)
+            else:
+                P, ext = P0 + off * a, 0.0
+            kind = "bend" if (th and e.kind == "dipole") else "element"
+            ref = str(iid_of[k]) if k in iid_of else self.addresses()[k]
+        if not -1e-12 * max(L, 1.0) <= off <= L * (1.0 + 1e-12):
+            raise ValueError(f"экран {sc.name}: offset_m = {off:g} м вне объекта {sc.source} (длина {L:g} м)")
+        return np.asarray(P, float), np.asarray(a, float), np.asarray(u, float), np.asarray(v, float), ref, kind, ext, \
+            L, off
+
+    def _screen_row(self, sc, groups, iid_of, geo, lid, dframes=None):
         import numpy as np
         f = lambda v: repr(float(v))
         up = np.array([0.0, 0.0, 1.0])
         dist = float(sc.dist_m)
-        if sc.mode in ("axis", "global"):
+        off_m = 0.0
+        if sc.mode == "orbit":
+            P, t, ur, vr, src, skind, extract, _, off_m = self._orbit_point(sc, groups, iid_of, dframes or {})
+            ut = np.cross(vr, t); ut /= np.linalg.norm(ut)
+            d = _rotv(_rotv(t, vr, sc.los_h_mrad * 1e-3), ut, sc.los_v_mrad * 1e-3)
+            C = P + sc.dist_m * d
+            extract *= 1e3
+        elif sc.mode in ("axis", "global"):
             g = next((g for g in groups if sc.source in (g["gid"], g["name"])), None)
             if g is None:
                 raise ValueError(f"экран {sc.name}: нет ондулятора {sc.source!r} (есть: "
@@ -2755,7 +2842,7 @@ class Lattice:
         us, vs = _screen_frame(n, sc.roll_mrad * 1e-3)
         return [lid, sc.name, src, skind, *(f(x) for x in C), *(f(x) for x in n), *(f(x) for x in us),
                 *(f(x) for x in vs), f(sc.width_mm), f(sc.height_mm), sc.mode, f(dist), f(extract),
-                f(sc.los_h_mrad), f(sc.los_v_mrad), f(sc.tilt_h_mrad), f(sc.tilt_v_mrad), f(sc.roll_mrad)]
+                f(sc.los_h_mrad), f(sc.los_v_mrad), f(sc.tilt_h_mrad), f(sc.tilt_v_mrad), f(sc.roll_mrad), f(off_m)]
 
     def is_line(self) -> bool:
         """Открытая линия (порталы) или кольцо: явно `Lattice(..., line=True/False)`, иначе по геометрии
@@ -4199,6 +4286,8 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
                 iid_new[k] = cnt
         for sc in getattr(machine, "screens", ()) or ():   # экраны: ондулятор — по группе, изгиб — по новому id
             src = str(sc.source_ref)
+            if sc.mode == "orbit" and src in j_of and j_of[src] in el_of_j:   # магнит — по новому id
+                src = str(iid_new[el_of_j[j_of[src]]])
             if sc.mode == "bend":
                 j = j_of.get(src)
                 if j is None or j not in el_of_j:
@@ -4208,6 +4297,7 @@ def from_machine(machine, name: Optional[str] = None, nsl: int = 8) -> "Lattice"
             lat.screen(sc.screen_id, src, float(sc.dist), width_mm=float(sc.width) * 1e3,
                        height_mm=float(sc.height) * 1e3, mode=sc.mode,
                        extract_mrad=float(sc.extract) * 1e3 if sc.mode == "bend" else None,
+                       offset_m=float(getattr(sc, "offset", 0.0)) if sc.mode == "orbit" else None,
                        los_h_mrad=float(sc.los_h) * 1e3, los_v_mrad=float(sc.los_v) * 1e3,
                        tilt_h_mrad=float(sc.tilt_h) * 1e3, tilt_v_mrad=float(sc.tilt_v) * 1e3,
                        roll_mrad=float(sc.roll) * 1e3,

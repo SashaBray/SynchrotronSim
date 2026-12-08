@@ -447,6 +447,12 @@ class ScreenSet:
     def names(self) -> List[str]:
         return [s.name for s in self.screens]
 
+    def add(self, *screens) -> "ScreenSet":
+        """Новый набор с добавленными экранами (lt.Screen; имена не повторяются); исходный не меняется."""
+        if not screens:
+            raise ValueError("экраны: add — хотя бы один lt.Screen")
+        return ScreenSet(self.screens + list(screens))
+
     def remove(self, name: str) -> "ScreenSet":
         """Новый набор без экранов name (имя или шаблон fnmatch: "SCR_U05", "SCR_SP01_*"); исходный не меняется."""
         drop = [s.name for s in self.screens if fnmatch.fnmatchcase(s.name, str(name))]

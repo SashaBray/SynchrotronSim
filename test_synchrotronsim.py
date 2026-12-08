@@ -18824,9 +18824,12 @@ class TestStcResults(_StcBase):
             b.screen_map("NOPE")
 
     def test_screen_by_series_beam(self):
-        """Карта экрана по пучку серии: пучок на проектной орбите ≡ карта по проекту; центр и угол пучка у
-        ондулятора сдвигают пятно на x + D·x′ (по строкам на входе/выходе); размер пучка размывает карту (дисперсии
-        складываются); экран у диполя — карта по траектории, сдвиг по центру пучка у диполя."""
+        """Карта экрана на серию — сумма всех источников, каждый по своему пучку: пучок на проектной орбите ≡ карта по
+        проекту; центр и угол пучка у ондулятора сдвигают его пятно на x + D·x′ (доля его мощности в центре карты);
+        размер пучка размывает (дисперсии складываются); экран у диполя — точная карта по траектории, сдвиг по
+        пучку у модуля отбора."""
+        from control.screens import _sa
+        sa = _sa()
         scr = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SB", "B[5]", 5.0, mode="bend")])
         f = _stc_fac(und=True, cav=False, screens=scr)
         sim = self.sim(f, **_STC_OFF)
@@ -18839,40 +18842,118 @@ class TestStcResults(_StcBase):
         mb = z.screen_map("SC1", mesh=41)
         np.testing.assert_allclose(mb["heatmap"], m0["heatmap"], rtol=1e-12, atol=1e-15)
         self.assertGreater(m0["peak"], 0.0)
-        # центр и угол пучка: корректор перед ондулятором
+        self.assertGreater(m0["und_W"], 0.0)
+        # пучок только у ондулятора: пятно ондулятора сдвигается на x + D·x′ (в центре карты — с долей его мощности)
+        M = f.machine()
+        c = sa.series_context(M, "SC1", 41)
+        gid = next(iter(c["groups"]))
+        und = {str(i) for i in c["groups"][gid]}
+        P, axis, u, v = c["frames"][gid]
+        gaps = {gid: 6.0}
+        for sh in (dict(x=1e-4, xp=2e-5, y=-5e-5, yp=1e-5, cxx=0.0, cyy=0.0, cxy=0.0),
+                   dict(x=0.0, xp=0.0, y=0.0, yp=0.0, cxx=4e-8, cyy=1e-8, cxy=0.0)):
+            fn = lambda insts, D: sh if {str(i) for i in insts} == und else None
+            r0 = sa.series_power_map(M, "SC1", gaps, None, 41, None)
+            r1 = sa.series_power_map(M, "SC1", gaps, None, 41, fn)
+            D = float(np.linalg.norm(c["scr"]["C"] - P))
+            frac = r0["und_W"] / r0["total"]
+            if sh["cxx"] == 0.0:
+                du, dv = sa._on_screen(c["scr"], axis, (sh["x"] + D * sh["xp"]) * u + (sh["y"] + D * sh["yp"]) * v)
+                np.testing.assert_allclose([r1["cu"] - r0["cu"], r1["cv"] - r0["cv"]],
+                                           [du * 1e3 * frac, dv * 1e3 * frac], rtol=0.02, atol=1e-6)
+            else:                                                       # дисперсии складываются (у ондулятора)
+                self.assertAlmostEqual((r1["ru"] ** 2 - r0["ru"] ** 2) / (sh["cxx"] * 1e6 * frac), 1.0, delta=0.05)
+                self.assertLess(r1["peak"], r0["peak"])
+        # сквозь доску: корректор перед ондулятором — пучок серии у ондулятора и пятно сдвигаются
         b.request("SP01.CH.hkick", 3e-5)
         b.request("SP01.CH.vkick", -2e-5)
         st, b = sim.run(b, np.zeros((1, 6)), 1)
         m1 = b.screen_map("SC1", mesh=41)
-        g = next(iter(m1["beam"]))
-        sb = m1["beam"][g]
-        D = m1["D"]
-        frac = m1["und_W"] / m1["total"]                                   # веера диполей — по проекту, не двигаются
-        want = math.hypot(sb["x"] + D * sb["xp"], sb["y"] + D * sb["yp"]) * 1e3 * frac   # мм
-        got = math.hypot(m1["centroid"][0] - m0["centroid"][0], m1["centroid"][1] - m0["centroid"][1])
-        self.assertGreater(want, 0.05)
-        self.assertAlmostEqual(got / want, 1.0, delta=0.02)
-        # размер пучка: дисперсии складываются
-        b2 = lt.Board(f).compute("averages")
-        S = _stc_beam(400, seed=5, sx=2e-4, sy=1e-4)
-        st, b2 = sim.run(b2, S, 3)
-        m2 = b2.screen_map("SC1", mesh=81)
-        m2p = b2.screen_map("SC1", mesh=81, beam=False)
-        g = next(iter(m2["beam"]))
-        cxx, cyy = m2["beam"][g]["cxx"], m2["beam"][g]["cyy"]
-        self.assertGreater(cxx, 0.0)
-        var = lambda m, k: m["rms"][k] ** 2                                              # мм²
-        fr2 = m2["und_W"] / m2["total"]                                    # веера — без размера пучка
-        self.assertAlmostEqual((var(m2, 0) - var(m2p, 0)) / (cxx * 1e6 * fr2), 1.0, delta=0.1)
-        self.assertLess(m2["peak"], m2p["peak"])
+        self.assertIn("pose", b.last)
+        sb = m1["beam"][gid]
+        self.assertGreater(abs(sb["y"]) + abs(sb["yp"]), 0.0)
+        self.assertGreater(abs(m1["centroid"][1] - m0["centroid"][1]), 0.0)
         # экран у диполя: карта есть, вертикальный центр пучка сдвигает её
         mb0 = b.screen_map("SB", mesh=41, beam=False)
         self.assertGreater(mb0["peak"], 0.0)
+        self.assertGreater(mb0["bend_W"], 0.0)
         mb1 = b.screen_map("SB", mesh=41)
-        sbb = next(iter(mb1["beam"].values()))
-        self.assertIsNotNone(sbb)
-        dv = mb1["centroid"][1] - mb0["centroid"][1]
-        self.assertGreater(abs(dv), 0.0)
+        self.assertTrue(any(v is not None for v in mb1["beam"].values()))
+        self.assertGreater(abs(mb1["centroid"][1] - mb0["centroid"][1]), 0.0)
+
+    def test_screen_tilted_source_spot_stays(self):
+        """Наклонённый ондулятор (класс и вставка, неточность 0,2 мрад) при пучке, идущем прямо, пятно не двигает:
+        средние ядра — в рамках сдвинутых элементов, доска переводит их в номинальные (по положениям серии)."""
+        lat = _stc_lat(False)
+        E = lat.energy_mev
+        ud = lt.DeviceType("UD", lt.Lattice("seg", _STC_CPMU.elements(E, group="", set_model=False), energy_mev=E,
+                                            line=True))
+        cases = (("U1", dict(undulators=_und_set([_STC_CPMU], [dict(name="U1", type="CPMU18", straight="S02",
+                                                                     offset="center", gap=6.0)]))),
+                 ("U1D", dict(devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP02.DS.2",
+                                                                              offset="center")])]))))
+        for name, d in cases:
+            cen = []
+            for err in (None, lt.Errors({name: {"dpitch": 2e-4, "dyaw": -1e-4, "exact": True}})):
+                f = lt.Facility(lat, errors=err, screens=lt.ScreenSet([lt.Screen("S", name, 10.0, mode="orbit")]), **d)
+                sim = self.sim(f, **_STC_OFF)
+                b = lt.Board(f).compute("averages")
+                st, b = sim.run(b, np.zeros((1, 6)), 2)
+                cen.append(b.screen_map("S", mesh=61)["centroid"])
+                if err is not None:
+                    b.last.pop("pose")                                  # без положений — центр в рамках железа
+                    raw = b.screen_map("S", mesh=61)["centroid"]
+            self.assertLess(float(np.abs(np.subtract(cen[1], cen[0])).max()), 1e-3)          # мм
+            self.assertGreater(float(np.abs(np.subtract(raw, cen[0])).max()), 0.1)
+
+    def test_screen_on_insert(self):
+        """Экран у вставки-ондулятора (DeviceType из полюсов): быстрая карта (свёртка следов направлений с ядром
+        Льенара) ≡ эталону по траектории; мощность при field ∝ field² (жёсткий край); field — с доски; пучок у
+        вставки сдвигает её пятно на x + D·x′."""
+        from control.screens import _sa
+        sa = _sa()
+        lat = _stc_lat(False)
+        E = lat.energy_mev
+        ud = lt.DeviceType("UD", lt.Lattice("seg", _STC_CPMU.elements(E, group="", set_model=False), energy_mev=E,
+                                            line=True))
+        f = lt.Facility(lat, devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP02.DS.2",
+                                                                              offset="center")])]),
+                        screens=lt.ScreenSet([lt.Screen("SI", "U1D", 10.0, mode="orbit", width_mm=20.0,
+                                                        height_mm=20.0),
+                                              lt.Screen("ST", "U1D", 10.0, mode="orbit", width_mm=20.0,
+                                                        height_mm=20.0, tilt_h_mrad=600.0, los_h_mrad=0.2)]))
+        M = f.machine()
+        for sid in ("SI", "ST"):
+            c = sa.series_context(M, sid, 61)
+            Sf, Se = sa.insert_map(c, "U1D", 1.0), sa.insert_map_trace(c, "U1D", 1.0)
+            self.assertAlmostEqual(Sf.sum() / Se.sum(), 1.0, delta=1e-4)
+            self.assertLess(np.abs(Sf - Se).max() / Se.max(), 0.012)
+            self.assertAlmostEqual(sa.insert_map(c, "U1D", 0.5).sum() / Sf.sum(), 0.25, delta=1e-3)
+            self.assertIsNone(sa.insert_map(c, "U1D", 0.0))
+        tr = sa._insert_trace(c, "U1D", 1.0)                            # экран перехватывает почти всё
+        import sr_trace as srt
+        self.assertAlmostEqual(Sf.sum() * 1e6 * c["cell"] / srt.trace_power(tr, c["g"], c["I"]), 1.0, delta=0.02)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("averages")
+        st, b = sim.run(b, np.zeros((1, 6)), 1)
+        m1 = b.screen_map("SI", mesh=61, beam=False)
+        self.assertEqual(m1["inserts"], [("U1D", 1.0)])
+        b.request("U1D.field", 0.5)
+        st, b = sim.run(b, st, 1)
+        m5 = b.screen_map("SI", mesh=61, beam=False)
+        self.assertEqual(m5["inserts"], [("U1D", 0.5)])
+        self.assertAlmostEqual((m5["und_W"]) / m1["und_W"], 0.25, delta=1e-3)
+        c = sa.series_context(M, "SI", 61)
+        d = c["ins"]["U1D"]
+        sh = dict(x=1e-4, xp=-2e-5, y=5e-5, yp=1e-5, cxx=0.0, cyy=0.0, cxy=0.0)
+        fn = lambda insts, D: sh if {str(i) for i in insts} == d["insts"] else None
+        r0 = sa.series_power_map(M, "SI", {}, {"U1D": 1.0}, 61, None)
+        r1 = sa.series_power_map(M, "SI", {}, {"U1D": 1.0}, 61, fn)
+        D = float(np.dot(c["scr"]["C"] - d["C"], d["A"]))
+        du, dv = sa._on_screen(c["scr"], d["A"], (sh["x"] + D * sh["xp"]) * d["U"] + (sh["y"] + D * sh["yp"]) * d["V"])
+        frac = r0["und_W"] / r0["total"]
+        np.testing.assert_allclose([r1["cu"] - r0["cu"], r1["cv"] - r0["cv"]], [du * 1e3 * frac, dv * 1e3 * frac],
+                                   rtol=0.02, atol=1e-6)
 
 
 # ============================================================================================ чёрный ящик
@@ -19850,6 +19931,58 @@ class TestDeviceType(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(s4.run(b4, _MDL_X.copy(), 5)[0].particles),
                                       np.asarray(s5.run(lt.Board(f), _MDL_X.copy(), 5)[0].particles))
 
+    def test_screen_orbit_anchor(self):
+        """Экран mode=orbit у ЛЮБОГО объекта: точка на опорной орбите на offset_m от входного края, свет по
+        касательной: у ондулятора ≡ axis, у изгиба ≡ bend (offset = доля дуги), у дрейфа — по прямой, у вставки — по
+        её оси от центра; конец дуги ≡ входу следующего элемента; .ssmachine и манифест туда-обратно; ошибки."""
+        th = abs(_MDL_TH)
+        und = _und_set([_MDL_CPMU], [dict(name="U1", type="CPMU18", straight="S02", offset="center", gap=6.0)])
+        dev = lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(name="L1", at="SP03.DS.1", offset=0.75)])])
+        scr = lt.ScreenSet([
+            lt.Screen("A_AX", "U1", 10.0), lt.Screen("A_OR", "U1", 10.0, mode="orbit"),
+            lt.Screen("B_BE", "B[5]", 5.0, mode="bend", extract_mrad=0.3 * th * 1e3),
+            lt.Screen("B_OR", "B[5]", 5.0, mode="orbit", offset_m=0.3 * 1.5),
+            lt.Screen("D_OR", "SP04.D2.1", 3.0, mode="orbit", offset_m=0.1),
+            lt.Screen("L_OR", "L1", 7.0, mode="orbit"),
+            lt.Screen("E_OR", "B[5]", 4.0, mode="orbit", offset_m=1.5, los_v_mrad=1.0, tilt_h_mrad=5.0)])
+        f = lt.Facility(self.lat, undulators=und, devices=dev, screens=scr)
+        b = f.build()
+        P = {p.name: p for p in b.screen_positions()}
+        for x, y in (("A_AX", "A_OR"), ("B_BE", "B_OR")):
+            for k in ("center", "normal", "u", "v"):
+                np.testing.assert_allclose(getattr(P[y], k), getattr(P[x], k), rtol=0, atol=1e-12)
+        self.assertEqual((P["B_OR"].source_kind, P["D_OR"].source_kind, P["L_OR"].source_kind, P["A_OR"].source_kind),
+                         ("bend", "element", "device", "undulator"))
+        self.assertEqual((P["D_OR"].source_ref, P["L_OR"].source_ref), ("SP04.D2.1", "L1"))
+        fr = b.device_frames()["L1"]
+        np.testing.assert_allclose(P["L_OR"].center, fr["C"] + 7.0 * fr["A"], rtol=0, atol=1e-12)
+        k = b.find("SP04.D2.1")[0]
+        P0, (a, u, v), _ = b._walk(upto=k)
+        np.testing.assert_allclose(P["D_OR"].center, P0 + 3.1 * a, rtol=0, atol=1e-12)
+        kb = b.find("B[5]")[0]
+        P1, (a1, _, _), _ = b._walk(upto=kb + 1)                         # конец дуги — вход следующего, касательная
+        C1 = P1 + 4.0 * lt._rotv(lt._rotv(a1, np.array([0.0, 0.0, 1.0]), 0.0), np.cross([0.0, 0.0, 1.0], a1) /
+                                 np.linalg.norm(np.cross([0.0, 0.0, 1.0], a1)), 1e-3)
+        np.testing.assert_allclose(P["E_OR"].center, C1, rtol=0, atol=1e-11)
+        self.assertEqual({s.screen_id: s.offset for s in f.machine().screens}["D_OR"], 0.1)
+        with tempfile.TemporaryDirectory() as d:
+            bb = lt.Lattice.load(b.save(os.path.join(d, "b.ssmachine")))
+            PP = {q.name: q for q in bb.screen_positions()}
+            for n in P:
+                np.testing.assert_allclose(PP[n].center, P[n].center, rtol=0, atol=1e-12)
+            scr.save(os.path.join(d, "s.csv"))
+            self.assertEqual([repr(x) for x in lt.ScreenSet.load(os.path.join(d, "s.csv"))], [repr(x) for x in scr])
+        for src, kw, msg in (("B[5]", dict(offset_m=1.6), "вне объекта"), ("QF", dict(offset_m=0.1), "нужен один"),
+                             ("NOPE", {}, "не найден")):
+            with self.assertRaises(ValueError) as cm:
+                lt.Facility(self.lat, screens=lt.ScreenSet([lt.Screen("Z", src, 3.0, mode="orbit", **kw)])).build(
+                ).screen_positions()
+            self.assertIn(msg, str(cm.exception))
+        with self.assertRaises(ValueError):
+            lt.Screen("Z", "U1", 3.0, offset_m=0.1)                     # offset_m — только у orbit
+        with self.assertRaises(ValueError):
+            lt.Screen("Z", "B[5]", 3.0, mode="orbit", extract_mrad=1.0)
+
     def test_screenset_remove(self):
         s = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend"),
                           lt.Screen("SC3", "B[6]", 5.0, mode="bend")])
@@ -19858,6 +19991,12 @@ class TestDeviceType(unittest.TestCase):
         self.assertEqual(s.names, ["SC1", "SC2", "SC3"])            # исходный не меняется
         with self.assertRaises(ValueError):
             s.remove("NOPE")
+        self.assertEqual(s.add(lt.Screen("SC4", "U1", 5.0, mode="orbit")).names, ["SC1", "SC2", "SC3", "SC4"])
+        self.assertEqual(s.names, ["SC1", "SC2", "SC3"])
+        with self.assertRaises(ValueError):
+            s.add(lt.Screen("SC1", "U1", 5.0))                        # имя уже есть
+        with self.assertRaises(TypeError):
+            s.add("SC5")
 
     def test_manifest(self):
         with tempfile.TemporaryDirectory() as d:

@@ -379,6 +379,7 @@ class Screen:
     tilt_h: float
     tilt_v: float
     roll: float
+    offset: float = field(default=0.0, metadata={"fingerprint": "nondefault"})   # м по орбите от входа (mode orbit)
 
 
 @dataclass(frozen=True)

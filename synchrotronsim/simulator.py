@@ -154,6 +154,7 @@ class Simulator:
         self._rf0 = {}                # проект ВЧ кольца модели: rf.volt, rf.phase, rf.<резонатор>.volt|phase
         self._gap_knobs = {}
         self._rows = {}               # (DX…DROLL, j) → положение элемента в ядре сейчас (неточность + доска + вставка)
+        self._pose_tab = None         # положения элементов (не нулевые) для средних серии — кэш, пока не менялись
         self._fac_fp = None           # отпечаток установки — один раз (установка в симуляторе не меняется)
 
     @property
@@ -176,6 +177,7 @@ class Simulator:
         self._ring = None
         self._applied = {}
         self._rows = {}
+        self._pose_tab = None
 
     def __enter__(self):
         return self
@@ -214,7 +216,7 @@ class Simulator:
             board._bind_rf(self._rf0)
         prev = self._beam_in(beam, board)
         plan, dist_last = board._plan(turns, extra=self._applied.keys())
-        sched, steps, newapp, rowcmds, rowlast = self._schedule(plan)
+        sched, steps, newapp, rowcmds, rowlast, rowmean = self._schedule(plan)
         need = board.needs
         mon = cat.monitors
         all_rows = "averages" in need or "losses" in need
@@ -231,9 +233,13 @@ class Simulator:
         out = ring.track_accum(prev.particles, turns, rows=rows, what=what, every=board.every, turn0=board.turn,
                                ref="auto", tbt_rows=tbt_rows or None, schedule=sched or None)
         self._applied.update(newapp)
-        self._rows.update(rowlast)
+        if rowlast:
+            self._rows.update(rowlast)
+            self._pose_tab = None
         new = self._beam_out(prev, out, turns)
         res = self._results(need, out, rows, mon, tbt_addr, prev, new, board.turn, turns, board.every)
+        if "averages" in need:                           # средние — в рамках элементов; экранам нужны их положения
+            res["pose"] = self._pose_table(rowmean)
         if self._fac_fp is None:                         # строковый отпечаток 10⁴ элементов — ~0,1 с: не на каждой серии
             self._fac_fp = facility_fingerprint(self.facility)
         ctx = {"model": self.model.to_dict(), "backend": self.backend, "facility": self._fac_fp,
@@ -316,14 +322,29 @@ class Simulator:
                 vals = x
             sched.append((p.cmd, p.target, np.ascontiguousarray(vals, float)))
             newapp[a] = float(x[-1])
-        rows, rowcmds, rowlast = self._pose_rows(pose, dev) if (pose or dev) else ([], [], {})
-        return sched + rows, steps, newapp, rowcmds, rowlast
+        rows, rowcmds, rowlast, rowmean = self._pose_rows(pose, dev) if (pose or dev) else ([], [], {}, {})
+        return sched + rows, steps, newapp, rowcmds, rowlast, rowmean
+
+    def _pose_table(self, means):
+        """Положения элементов в ядре (неточность + доска + вставка целиком) — у кого не нули: {"rows": j, "pose":
+        (n, 6) dx…droll}; меняющиеся в серии — среднее за серию (как средние пучка). Средние пучка на строке j — в
+        рамке элемента j: по положению их переводят в его номинальную рамку (экраны: свет летит по пространству)."""
+        if not means and self._pose_tab is not None:
+            return self._pose_tab
+        js = sorted({j for (c, j) in self._base if c in POSE_CMD} | {j for (_, j) in self._rows})
+        cur = lambda c, j: means.get((c, j), self._rows.get((c, j), float(self._base.get((c, j), 0.0))))
+        P = np.array([[cur(c, j) for c in POSE_CMD] for j in js], float).reshape(-1, 6)
+        keep = np.any(P != 0.0, axis=1)
+        tab = {"rows": np.asarray(js, np.int64)[keep], "pose": P[keep]}
+        if not means:
+            self._pose_tab = tab
+        return tab
 
     def _pose_rows(self, pose, dev):
         """Положения элементов DX…DROLL: в ядре = неточность (после сборки) + значение доски элемента; у элементов
         вставки с положением на доске — затем вставка целиком (жёстко, facility._rigid_compose). Меняется в серии —
         строки расписания; постоянно — команда до серии (только если отличается от того, что в ядре). Возврат
-        (строки, команды, положения после серии)."""
+        (строки, команды, положения после серии, средние за серию у меняющихся)."""
         from .facility import _rigid_compose
         cat = self._cat
         base = lambda c, j: float(self._base.get((c, j), 0.0))
@@ -345,7 +366,7 @@ class Simulator:
             for i, j in enumerate(js):
                 for k, c in enumerate(POSE_CMD):
                     tot[(c, j)] = out[i, k] if T > 1 else float(out[i, k, 0])
-        rows, cmds, last = [], [], {}
+        rows, cmds, last, mean = [], [], {}, {}
         for (c, j), x in tot.items():
             x = np.asarray(x, float)
             if x.ndim and np.all(x == x[0]):
@@ -353,12 +374,13 @@ class Simulator:
             if x.ndim:
                 rows.append((c, int(j), np.ascontiguousarray(x)))
                 last[(c, j)] = float(x[-1])
+                mean[(c, j)] = float(np.mean(x))
                 continue
             v = float(x)
             if v != self._rows.get((c, j), base(c, j)):
                 cmds.append((c, int(j), v))
             last[(c, j)] = v
-        return rows, cmds, last
+        return rows, cmds, last, mean
 
     def _gap_knob(self, name):
         gid = self._cat.und_gid[name]

@@ -493,7 +493,7 @@ class Repository:
                 v=_vec(t, r, ("vx", "vy", "vz")), width=g("width_mm") * mm, height=g("height_mm") * mm,
                 mode=t.cell(r, "mode"), dist=g("dist_m"), extract=g("extract_mrad") * mrad,
                 los_h=g("los_h_mrad") * mrad, los_v=g("los_v_mrad") * mrad, tilt_h=g("tilt_h_mrad") * mrad,
-                tilt_v=g("tilt_v_mrad") * mrad, roll=g("roll_mrad") * mrad))
+                tilt_v=g("tilt_v_mrad") * mrad, roll=g("roll_mrad") * mrad, offset=g("offset_m")))
         return tuple(out)
 
     def _meta(self, lat: int) -> Optional[MachineMeta]:

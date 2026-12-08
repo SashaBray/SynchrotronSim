@@ -65,11 +65,13 @@ dx…droll (элементов и вставок целиком), fse, зазо�
 РЕЗУЛЬТАТЫ — только последней серии и только выбранные (compute ∪ нужды подключённых ящиков): bpm (показания
 датчиков: центр пучка за серию в СОБСТВЕННОЙ рамке датчика — строка ядра у сдвинутого датчика уже в его рамке; sum —
 сколько частиц в среднем за оборот прошло датчик, «сумма сигнала»), averages (средние x, y, σx, σy, cov_xy на выходе
-каждого элемента и в плоскости старта, по живым частицам и оборотам серии), losses (alive — частиц на строке в
-среднем за оборот, lost — потери серии по элементам), beam (сводка пучка в начале и в конце серии), tbt:<адреса>
+каждого элемента и в плоскости старта, по живым частицам и оборотам серии — в рамке элемента; вместе с ними pose —
+положения сдвинутых элементов {rows, pose (n, 6)}, у меняющихся — среднее за серию), losses (alive — частиц на строке
+в среднем за оборот, lost — потери серии по элементам), beam (сводка пучка в начале и в конце серии), tbt:<адреса>
 (центры по оборотам выбранных строк), disturb (значения возмущений на последнем обороте серии: {адрес: {имя:
-значение}}). Экран — screen_map(имя) по запросу: по пучку последней серии (центр, угол и размер пучка у источника —
-из средних серии) и зазорам на доске. Истории доска не хранит:
+значение}}). Экран — screen_map(имя) по запросу: сумма всех источников, чей свет его достаёт (ондуляторы, вставки,
+диполи), каждый — по пучку последней серии у себя (центр, угол и размер — из средних серии, в номинальных рамках),
+зазоры и множители поля вставок — с доски. Истории доска не хранит:
 следующая серия перезаписывает результаты — память не растёт.
 
 ДОКУМЕНТ ДОСКИ (to_dict / from_dict; save / load — файлом): чистые данные (JSON; массивы — synchrotronsim.jsonwire,
@@ -782,17 +784,20 @@ class Board:
     # ---- экраны
     def screen_map(self, name: str, quantity: str = "power", mesh: int = 61, point=(0.0, 0.0), beam: bool = True,
                    spectrum: bool = False) -> dict:
-        """Тепловая карта фотонного экрана установки — на каждую серию: quantity "power" (Вт/мм², быстрый режим:
-        Льенар ондуляторов + веера диполей; у экрана диполя — точная карта по траектории) | "flux" (поток на E₁
-        ондулятора, без пучка); mesh — сетка; зазоры ондуляторов — их значения на доске.
+        """Тепловая карта фотонного экрана установки — на каждую серию: quantity "power" (Вт/мм²) — сумма ВСЕХ
+        источников, чей свет достаёт экран (любой экран, к чему бы ни был привязан): ондуляторы-класс (Льенар, зазоры
+        на доске), вставки DeviceType с изгибами (Льенар по траектории через их полюса при <экземпляр>.field на доске;
+        кэш по field), диполи (точные карты по траектории с мягким краем — один раз на экран) | "flux" (у диполя —
+        поток по траектории на ε_c, у ондулятора — на E₁, без пучка); mesh — сетка.
         beam=True — по ПУЧКУ ПОСЛЕДНЕЙ СЕРИИ (нужны средние: board.compute("averages"); самописец со screen: заказывает
-        их сам): центр и угол пучка у источника (по строкам на входе и выходе устройства) сдвигают и поворачивают
-        источник, размер пучка на экране (подгонка σ²(s) по строкам полюсов, продолженная дрейфом до экрана)
-        размывает карту ондулятора (у экрана диполя — только сдвиг по центру пучка); beam=False — проектная орбита,
-        точечный пучок. Геометрия экранов и рамки устройств — из кэша (первый вызов на машину — дольше).
+        их сам): каждый источник — по своему пучку: центр и угол (по строкам на входе и выходе источника, в
+        номинальных рамках — сдвинутый магнит пятно не двигает, двигает пучок) сдвигают источник, размер пучка
+        (подгонка σ²(s) по строкам источника, продолженная дрейфом до экрана) размывает карты ондуляторов и вставок
+        (веер диполя ≫ пучка — без размытия); beam=False — проектная орбита, точечный пучок. Первый вызов на экран —
+        дольше (карты диполей по траектории), дальше — сдвиги и свёртки (мс).
         spectrum=True — ещё и спектр в точке point (мм). Возврат dict: heatmap (Вт/мм²), extent (мм), peak, total,
-        und_W, bend_W, n_bend, centroid (мм), rms (мм), D, kind, beam {источник: что взято у пучка}[, spectrum].
-        Экрана нет / не посчитать — ValueError."""
+        und_W (ондуляторы и вставки), bend_W, n_bend, centroid (мм), rms (мм), D, kind, illuminators, inserts,
+        chains, beam {источник: что взято у пучка}[, spectrum]. Экрана нет / не посчитать — ValueError."""
         from control.screens import _sa
         scr = self._fac.screens
         names = [x.name for x in scr] if scr is not None else []
@@ -808,18 +813,18 @@ class Board:
         m = self._cat.machine
         src = self._beam_at if beam else None
         gaps = {gid: float(self.value(f"undulator.{nm}.gap")) for nm, gid in self._cat.und_gid.items()}
-        fr = sa.beam_bend_map(m, name, int(mesh), src, quantity)
-        if fr is None:
-            if quantity == "power":
-                fr = sa.beam_power_map(m, name, gaps, int(mesh), src)
-            else:
-                fr = self._flux_map(name, int(mesh), point, gaps)
+        fields = {d: float(self.value(f"{d}.field")) for d in self._cat.dev_bends}
+        if quantity == "power":
+            fr = sa.series_power_map(m, name, gaps, fields, int(mesh), src)
+        else:                                               # поток: у диполя — по траектории, у ондулятора — E₁
+            fr = sa.bend_view(m, name, int(mesh), "flux")
+            fr = self._flux_map(name, int(mesh), point, gaps) if fr is None else dict(fr, kind="bend")
         if fr is None:
             raise ValueError(f"экран {name}: карту не построить (нет источника на машине)")
         out = {"heatmap": np.asarray(fr["S"], float), "extent": [float(e) for e in fr["extent"]],
                "mesh": int(mesh), "quantity": quantity, "kind": fr.get("kind", "bend" if "ec" in fr else "axis"),
                "D": fr.get("D"), "beam": fr.get("beam", {})}
-        for k in ("peak", "total", "und_W", "bend_W", "n_bend", "illuminators", "ec"):
+        for k in ("peak", "total", "und_W", "bend_W", "n_bend", "illuminators", "inserts", "chains", "ec"):
             if k in fr:
                 out[k] = fr[k]
         if "cu" in fr:
@@ -845,7 +850,9 @@ class Board:
         r0 = j0 if j0 >= 0 else n
         s0 = s[r0] if j0 >= 0 else 0.0
         L = float(s[j1] - s0)
-        x, y = np.asarray(av["x"], float), np.asarray(av["y"], float)
+        x, y = np.array(av["x"], float), np.array(av["y"], float)
+        for r in (r0, j1):                                   # центр — из рамки элемента в его номинальную
+            x[r], y[r] = self._nominal_xy(r, x[r], y[r])
         if not L > 0 or not np.all(np.isfinite([x[r0], x[j1], y[r0], y[j1]])):
             return None
         st = {"x": 0.5 * float(x[r0] + x[j1]), "xp": float(x[j1] - x[r0]) / L,
@@ -863,6 +870,27 @@ class Board:
                 st["cyy"] = max(f(sy ** 2), 0.0)
                 st["cxy"] = f(cxy)
         return st
+
+    def _nominal_xy(self, j, x, y):
+        """Центр пучка на строке j (выход элемента j; средние ядра — в рамке элемента, сдвинутого неточностью или
+        доской) → в НОМИНАЛЬНОЙ рамке элемента: экран стоит на полу, свет летит по пространству (сдвинутый магнит
+        без увода пучка пятно не двигает). Положение элемента — средние серии (results "pose"); нет — как есть."""
+        pt = self.last.get("pose")
+        if not pt or j >= self._cat.n_mag or not np.isfinite(x) or not np.isfinite(y):
+            return x, y
+        hit = np.nonzero(np.asarray(pt["rows"]) == j)[0]
+        if not len(hit):
+            return x, y
+        import matrix_tracker as mt
+        from .facility import _turn
+        E = self._cat.machine.elements
+        p = np.asarray(pt["pose"], float)[hit[0]]
+        a0, u0, v0 = (np.asarray(w, float) for w in mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j])))
+        a1, u1, v1 = (w[0] for w in _turn(a0[None], u0[None], v0[None], p[3:4], p[4:5], p[5:6]))
+        h = 0.5 * float(E.eff_length[j]) * a0                # центр → выход (номинально)
+        R = lambda w: float(w @ a0) * a1 + float(w @ u0) * u1 + float(w @ v0) * v1
+        q = p[0] * u0 + p[1] * v0 + p[2] * a0 + R(h) - h + float(x) * u1 + float(y) * v1   # от номинального выхода
+        return float(q @ u0), float(q @ v0)
 
     def _flux_map(self, name, mesh, point, gaps):
         """Поток на E₁ ондулятора (интерференционная картина, control.screens) — без пучка серии."""
@@ -882,7 +910,7 @@ class Board:
         sa = _sa()
         m = self._cat.machine
         c = sa.live_context(m, name)
-        if c is not None and c["scr"].get("mode") == "bend":
+        if c is not None and "bend" in (c["scr"].get("mode"), c["scr"].get("kind")):
             sp = sa.bend_spectrum(m, name, float(point[0]), float(point[1]))
             return {"E_keV": np.asarray(sp["E_keV"], float).tolist(), "flux": np.asarray(sp["flux"], float).tolist(),
                     "u_mm": float(point[0]), "v_mm": float(point[1])}
