@@ -19725,6 +19725,131 @@ class TestDeviceType(unittest.TestCase):
             lt.Board(lt.Facility(self.lat, devices=lt.DeviceSet([lt.DeviceGroup(self.lens, [dict(
                 name="L1", at="SP06.DS.1")])]))).request("L1.field", 0.5)
 
+    def _lens_fac(self, errors=None):
+        """Две вставки-линзы (QX, датчик, QY) — у них есть повороты внутри (неточность целиком)."""
+        lens = lt.DeviceType("LENS2", self.seg([lt.Drift(0.05, "DL"), lt.Quad("QX", 0.2, 0.8), lt.Monitor("BPMX"),
+                                                lt.Quad("QY", 0.2, -0.8), lt.Drift(0.15, "DL")]))
+        grp = lt.DeviceGroup(lens, [dict(name="L1", at="SP03.DS.1", offset=0.75), dict(name="L2", at="SP06.DS.2")])
+        return lt.Facility(self.lat, devices=lt.DeviceSet([grp]), errors=errors)
+
+    def test_insert_errors_rigid_and_own(self):
+        """Неточность вставки: по имени экземпляра — жёсткое тело вокруг центра (середина входа и выхода по опорной
+        орбите, рамка входа), поверх — свои ошибки элементов (адрес, тип в машине); вид элемента и «*» внутрь не
+        заходят («*» двигает вставку целиком); шаблон, совпавший с именем вставки, поштучно второй раз не действует;
+        запись global — в рамке вставки; table — вставка по имени и свои ошибки элементов."""
+        import errors as er
+        import matrix_tracker as mt
+        from synchrotronsim import facility as fm
+        f = self._lens_fac()
+        b = f.build()
+        M = f.machine()
+        E = M.elements
+        fr = b.device_frames()
+        self.assertEqual(sorted(fr), ["L1", "L2"])
+        self.assertAlmostEqual(fr["L1"]["L"], 0.6, places=14)
+        self.assertAlmostEqual(float(np.linalg.norm(fr["L1"]["P_out"] - fr["L1"]["P_in"])), 0.6, places=12)
+        jm = _err_mag_j(b, M)
+        js = [jm[a] for a in ("L1.QX", "L1.BPMX", "L1.QY")]
+        pose = [2e-5, -1e-5, 3e-5, 1e-4, -2e-4, 3e-4]
+        g = fr["L1"]
+        el = fm._nominal_frames(E, js, mt)
+        rig = fm._rigid_compose(el, np.zeros((3, 6, 1)), np.array(pose)[:, None], g["C"], g["A"], g["U"], g["V"])
+        C, A, U, V = fm._device_frame(E, js, mt)                       # та же арифметика, что у ондулятора-класса
+        ref = fm._rigid_compose(el, np.zeros((3, 6, 1)), np.array(pose)[:, None], C, A, U, V)[:, :, 0]
+        np.testing.assert_allclose(ref, fm._rigid_poses(E, js, pose, mt, er), rtol=0, atol=1e-18)
+        e = lt.Errors({"L1": dict(zip(("dx", "dy", "dz", "dyaw", "dpitch", "droll"), pose), exact=True),
+                       "L1.QY": {"dy": 5e-5, "field": 1e-3, "exact": True}, "quad": {"dx": 1e-5}}, seed=3)
+        v = e.realize(b)
+        P = {a: p for a, p in zip(v.addresses, v.pose)}
+        Fd = {a: x for a, x in zip(v.addresses, v.field)}
+        np.testing.assert_allclose(P["L1.QX"], rig[0, :, 0], rtol=0, atol=1e-18)
+        np.testing.assert_allclose(P["L1.BPMX"], rig[1, :, 0], rtol=0, atol=1e-18)
+        own = fm._rigid_compose(el[2:], np.array([0, 5e-5, 0, 0, 0, 0.0])[None, :, None], np.array(pose)[:, None],
+                                g["C"], g["A"], g["U"], g["V"])[0, :, 0]
+        np.testing.assert_allclose(P["L1.QY"], own, rtol=0, atol=1e-18)
+        self.assertEqual(Fd["L1.QY"], 1e-3)
+        self.assertFalse(any(a.startswith("L2") for a in P))            # «quad» внутрь вставок не заходит
+        self.assertEqual(sum(a.startswith("SP") for a in P), 16)        # а у кольца — все квадруполи
+        tb = e.table(b)
+        self.assertEqual(tb["L1"], dict(zip(("dx", "dy", "dz", "dyaw", "dpitch", "droll"), pose)))
+        self.assertEqual(tb["L1.QY"], {"dy": 5e-5, "field": 1e-3})
+        self.assertNotIn("L1.QX", tb)
+        # «*» и вид device — вставка целиком; шаблон по именам вставок — один раз
+        for tol in ({"*": {"dx": 1e-5, "exact": True}}, {"device": {"dx": 1e-5, "exact": True}},
+                    {"L*": {"dx": 1e-5, "exact": True}}):
+            v = lt.Errors(tol).realize(b)
+            P = {a: p for a, p in zip(v.addresses, v.pose)}
+            for a in ("L1.QX", "L1.BPMX", "L2.QY"):
+                np.testing.assert_allclose(P[a], [1e-5, 0, 0, 0, 0, 0], rtol=0, atol=1e-14)   # округление координат зала
+        v = lt.Errors({"L1.*": {"dx": 1e-5, "exact": True}}).realize(b)  # шаблон по адресам — поштучно
+        self.assertEqual(sorted(a for a in v.addresses), ["L1.BPMX", "L1.QX", "L1.QY"])
+        # global — в рамке вставки (ось A, поперечные U, V входа)
+        D = np.array([2e-5, -1e-5, 3e-5])
+        tg = lt.Errors({"L1": {"frame": "global", "dX": D[0], "dY": D[1], "dZ": D[2], "exact": True}}).table(b)["L1"]
+        np.testing.assert_allclose([tg.get(k, 0.0) for k in ("dx", "dy", "dz")], [D @ g["U"], D @ g["V"], D @ g["A"]],
+                                   rtol=0, atol=1e-20)
+
+    def test_insert_pose_on_board(self):
+        """Положение вставки целиком на доске (<экз>.dx…droll): постоянное ≡ той же неточности вставки (Errors) в
+        ядре; поверх статической неточности — жёстко; вибрация по оборотам ≡ по одному обороту на серию бит в бит;
+        вставка на месте (поза 0) ≡ без доски бит в бит."""
+        from synchrotronsim import waveforms as wf
+        f = self._lens_fac()
+        b = lt.Board(f)
+        self.assertEqual(b.parameters("L1.d*"), ["L1.dx", "L1.dy", "L1.dz", "L1.dyaw", "L1.dpitch", "L1.droll"])
+        self.assertEqual(b.design("L1.dpitch"), 0.0)
+        pose = {"dx": 3e-5, "dyaw": -1e-4, "dpitch": 2e-4}
+        sim = lt.Simulator(f, lt.Model(nsl=4))
+        self.addCleanup(sim.close)
+        for k, x in pose.items():
+            b.request(f"L1.{k}", x)
+        st, b = sim.run(b, _MDL_X.copy(), 2)
+        lat = f.build()
+        v = lt.Errors({"L1": dict(pose, exact=True)}).realize(lat)
+        jm = _err_mag_j(lat, f.machine())
+        cmds = ("DX", "DY", "DZ", "DYAW", "DPITCH", "DROLL")
+        for a, p in zip(v.addresses, v.pose):
+            np.testing.assert_allclose([sim._rows[(c, jm[a])] for c in cmds], p, rtol=0, atol=1e-18)
+        # поверх статической неточности вставки
+        f2 = self._lens_fac(lt.Errors({"L1": {"droll": 3e-4, "exact": True}}))
+        sim2 = lt.Simulator(f2, lt.Model(nsl=4))
+        self.addCleanup(sim2.close)
+        b2 = lt.Board(f2)
+        b2.request("L1.dpitch", 2e-4)
+        sim2.run(b2, _MDL_X.copy(), 1)
+        from synchrotronsim import facility as fm
+        cat = sim2._cat
+        g = cat.dev_geo("L1")
+        js = cat.dev_rows["L1"]
+        st0 = np.array([[sim2._base.get((c, j), 0.0) for c in cmds] for j in js])[:, :, None]
+        want = fm._rigid_compose(g["el"], st0, np.array([0, 0, 0, 0, 2e-4, 0.0])[:, None], g["C"], g["A"], g["U"],
+                                 g["V"])[:, :, 0]
+        np.testing.assert_array_equal([[sim2._rows[(c, j)] for c in cmds] for j in js], want)
+        self.assertGreater(np.abs(st0[:, 5, 0]).min(), 0.0)              # статика у всех элементов вставки
+        # вибрация: разрезка на серии ответ не меняет
+        res = []
+        for chunks in ((12,), (1,) * 12, (5, 7)):
+            s3 = lt.Simulator(f, lt.Model(nsl=4))
+            b3 = lt.Board(f)
+            b3.disturb("L1.dpitch", wf.tone(5e-4, 30e3), name="vib")
+            b3.disturb(["L1.dx", "L1.QX.dy"], [wf.tone(5e-5, 17e3), wf.tone(3e-5, 11e3)], name="vib")
+            X = _MDL_X.copy()
+            for n in chunks:
+                st3, b3 = s3.run(b3, X, n)
+                X = np.asarray(st3.particles)
+            res.append(X)
+            s3.close()
+        for r in res[1:]:
+            np.testing.assert_array_equal(r, res[0])
+        # на месте — бит в бит без доски
+        s4, s5 = lt.Simulator(f, lt.Model(nsl=4)), lt.Simulator(f, lt.Model(nsl=4))
+        self.addCleanup(s4.close)
+        self.addCleanup(s5.close)
+        b4 = lt.Board(f)
+        b4.request("L1.dx", 0.0)
+        np.testing.assert_array_equal(np.asarray(s4.run(b4, _MDL_X.copy(), 5)[0].particles),
+                                      np.asarray(s5.run(lt.Board(f), _MDL_X.copy(), 5)[0].particles))
+
     def test_screenset_remove(self):
         s = lt.ScreenSet([lt.Screen("SC1", "U1", 10.0), lt.Screen("SC2", "B[5]", 5.0, mode="bend"),
                           lt.Screen("SC3", "B[6]", 5.0, mode="bend")])

@@ -39,6 +39,10 @@ SP05.QF1A, SP05.BPM.3, QF1A[12]):
 Магниты не двигаются, ось за устройством та же (суммарный угол устройства — ноль); внутри полюса опорная дуга идёт
 за полем. Ондулятор-вставка: field = GapLaw.scale(зазор) — тот же расчёт, что у UndulatorType (бит в бит). fse —
 другое: ошибка поля ОДНОГО изгиба при неподвижной опорной дуге (малые ошибки, основные диполи: FSE elegant).
+Положение вставки ЦЕЛИКОМ: <экземпляр>.dx, dy, dz (м), dyaw, dpitch, droll (рад) — жёсткое тело вокруг центра вставки
+(середина входа и выхода по опорной орбите) в рамке входа (как неточность вставки в Errors): каждый её элемент
+переносится и поворачивается вместе с ней поверх своего положения (неточность + своё значение доски) — вибрация
+вставки на общей опоре.
 Проектное значение (design) — из решётки (k1, k2, k3, hkick, vkick), манифеста ондуляторов (зазор; не задан —
 опорный зазор типа), нули у положений и fse; у ВЧ — из кольца модели (синхронная фаза зависит от модели расчёта:
 доска узнаёт их при первой серии симулятора, до неё design ВЧ — None).
@@ -56,7 +60,7 @@ SP05.QF1A, SP05.BPM.3, QF1A[12]):
       разрезка на серии ответ не меняет). Скорость изменений симулятор НЕ ограничивает: как источник доводит поле —
       модель внешних систем (актёр; готовая — SupplyModel), её отклик — сигнал уставки.
 Все параметры меняются ВНУТРИ серии, оборот за оборотом (расписание ядра): k1, k2, k3, hkick, vkick, rf.*, положения
-dx…droll, fse, зазоры ондуляторов, множители поля вставок <экземпляр>.field.
+dx…droll (элементов и вставок целиком), fse, зазоры ондуляторов, множители поля вставок <экземпляр>.field.
 
 РЕЗУЛЬТАТЫ — только последней серии и только выбранные (compute ∪ нужды подключённых ящиков): bpm (показания
 датчиков: центр пучка за серию в СОБСТВЕННОЙ рамке датчика — строка ядра у сдвинутого датчика уже в его рамке; sum —
@@ -144,6 +148,9 @@ class Catalog:
         self.j_of: Dict[str, int] = {}
         self.elem_of: Dict[str, object] = {}
         self.dev_bends: Dict[str, List[int]] = {}           # экземпляр DeviceType → изгибы (ручка <экз>.field)
+        self.dev_rows: Dict[str, List[int]] = {}            # экземпляр DeviceType → все его элементы ядра (положение)
+        self._dev_geo: Dict[str, dict] = {}
+        self._lat = lat
         self.dev_field = {str(d["name"]): float(d.get("field", 1.0))   # начальный множитель (проект ручки)
                           for d in getattr(lat, "devices", []) or []}
         first_pole: Dict[str, int] = {}
@@ -163,6 +170,8 @@ class Catalog:
                 self.j_of[a] = j
                 self.elem_of[a] = e
             inst = getattr(els[0], "_device", None) if els else None
+            if inst is not None:
+                self.dev_rows.setdefault(inst, []).append(j)
             if inst is not None and self.kind_of[j] in ("dipole", "dq"):
                 self.dev_bends.setdefault(inst, []).append(j)
         self.addr_of.append("plane")
@@ -213,6 +222,8 @@ class Catalog:
         if p == "field" and obj in self.dev_bends:          # множитель поля изгибов устройства (BSCALE)
             return Param(s, "field", "dfield", "BSCALE", tuple(self.dev_bends[obj]), self.dev_field.get(obj, 1.0),
                          UNITS["field"], "device")
+        if p in POSE and obj in self.dev_rows:              # положение вставки целиком (жёсткое тело)
+            return Param(s, p, "dpose", None, obj, 0.0, UNITS[p], "device")
         j = self.j_of.get(obj)
         if j is None:
             raise ValueError(f"доска: {s!r} — нет элемента {obj!r} (адрес параметра — «<адрес элемента>.<параметр>»: "
@@ -237,7 +248,20 @@ class Catalog:
         out += [f"rf.{c}.{p}" for c in self.cavities for p in ("volt", "phase")]
         out += [f"undulator.{u}.gap" for u in self.und_gid]
         out += [f"{d}.field" for d in self.dev_bends]
+        out += [f"{d}.{p}" for d in self.dev_rows for p in POSE]
         return out if pattern is None else [a for a in out if fnmatch.fnmatchcase(a, pattern)]
+
+    def dev_geo(self, inst: str) -> dict:
+        """Геометрия вставки для её положения целиком: центр C и рамка входа (A, U, V) по опорной орбите
+        (Lattice.device_frames), номинальные рамки её элементов ядра el (кэш)."""
+        g = self._dev_geo.get(inst)
+        if g is None:
+            import matrix_tracker as mt
+            from .facility import _nominal_frames
+            fr = self._lat.device_frames()[inst]
+            g = self._dev_geo[inst] = dict(C=fr["C"], A=fr["A"], U=fr["U"], V=fr["V"],
+                                           el=_nominal_frames(self.machine.elements, self.dev_rows[inst], mt))
+        return g
 
     def row(self, addr: str) -> int:
         """Строка ядра по адресу элемента (выход элемента j); "plane" — плоскость старта (строка n_mag)."""

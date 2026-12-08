@@ -468,6 +468,12 @@ class Errors:
     """Неточности установки: допуски {селектор: {dx, dy, dz (м), dyaw, dpitch, droll (рад), field (отн.)
     [, "exact": True]}} + зерно seed + обрезка cutoff (в σ). Запись с "frame": "global" — dX, dY, dZ (м), rX, rY, rZ
     (рад) в системе зала (шапка модуля). Селекторы и порядок — в шапке модуля; "girder": {"dx": σ, "dy": σ} — опоры.
+    Вставка DeviceType — жёсткое тело (как ондулятор): селектор по имени экземпляра ("U06I"), типу устройства, шаблону
+    имён ("U0*I"), виду "device" или «*» сдвигает и поворачивает её ЦЕЛИКОМ вокруг центра (середина входа и выхода
+    по опорной орбите) в рамке входа; поверх — свои ошибки элементов вставки ПОШТУЧНО: адрес ("U06I.QX"), тип
+    элемента в машине ("LENS_QX") или шаблон по ним ("U06I.*") — элемент сначала на своём месте во вставке, затем
+    вставка целиком (field — множители перемножаются). Вид элемента ("quad", "dipole") и «*» внутрь вставок не
+    заходят: вставка — одно целое (её полюса и линзы не разбрасываются допусками кольца).
     Резонаторы — по имени из манифеста (RF1), типу (RF350), шаблону или виду "cavity"; «*» их не задевает (шапка
     модуля: действуют dz, dyaw, dpitch, field). Разыгрываются на собранной решётке установки (realize) при
     Facility.ring. Геодезия: survey — точные значения по адресам (Errors.read_survey(путь) — таблица измерений;
@@ -637,20 +643,25 @@ class Errors:
             out.append(v)
         return out
 
-    def _resolve(self, addr: str, dev: str, kind: str, names: Sequence[str] = ()):
+    def _resolve(self, addr: str, dev: str, kind: str, names: Sequence[str] = (), inner: bool = False,
+                 skip: Optional[str] = None):
         """Спецификация элемента по уровням: адрес → тип → шаблон (длиннейший) → вид → «*». names — имена для
-        шаблонов (адрес, тип; у ондулятора — имя и тип). «*» не задевает датчики, метки и резонаторы. Возврат
-        (селектор, спец) или (None, None)."""
+        шаблонов (адрес, тип; у ондулятора — имя и тип). «*» не задевает датчики, метки и резонаторы. inner —
+        элемент вставки: только адрес, тип, шаблон (вид и «*» — у вставки целиком); skip — селектор, уже взятый
+        вставкой целиком (шаблон, совпавший и с её именем, второй раз поштучно не действует). Возврат (селектор,
+        спец) или (None, None)."""
         T = self.tolerances
         if addr in T:
             return addr, T[addr]
         if dev in T:
             return dev, T[dev]
-        pats = [p for p in T if p not in ("*", "girder") and any(ch in p for ch in "*?[")
+        pats = [p for p in T if p not in ("*", "girder") and p != skip and any(ch in p for ch in "*?[")
                 and any(fnmatch.fnmatchcase(n, p) for n in (addr, dev, *names))]
         if pats:
             p = sorted(pats, key=len)[-1]
             return p, T[p]
+        if inner:
+            return None, None
         if kind in T:
             return kind, T[kind]
         if "*" in T and kind not in ("monitor", "marker", "cavity"):
@@ -664,7 +675,8 @@ class Errors:
         return self._realize(lattice, lattice_id, machine)[0]
 
     def _realize(self, lattice: Lattice, lattice_id: int = 900, machine=None):
-        """(MachineVariant, {ондулятор: поза устройства в его рамке (6) + field}) — realize и table."""
+        """(MachineVariant, {ондулятор | вставка: поза устройства в его рамке (6) + field}, {адрес элемента вставки:
+        его своя ошибка (6 + field) — до движения вставки целиком}) — realize и table."""
         import warnings
         import errors as _er
         import matrix_tracker as mt
@@ -696,11 +708,15 @@ class Errors:
             gmove = MachineVariant._girder_moves(M, girders_of(M), gsig,
                                                  np.random.default_rng([int(self.seed or 0), 0x6172]), self.cutoff)
         poles: Dict[str, List[int]] = {}
+        devs: Dict[str, List[int]] = {}
         for j in range(len(E)):
             iid0 = str(M.instances.instance_id[E.members(j)][0])
             e = el_of[iid0]
             if e.group and e.group in unds:                         # полюс ондулятора — устройство целиком ниже
                 poles.setdefault(e.group, []).append(j)
+                continue
+            if getattr(e, "_device", None) is not None:             # элемент вставки — ниже, со вставкой
+                devs.setdefault(str(e._device), []).append(j)
                 continue
             a = amap[iid0]
             sel, spec = self._resolve(a, str(E.device_type[j]), str(E.kind[j]))
@@ -728,6 +744,43 @@ class Errors:
             dev[name] = v
             for j, p in zip(js, _rigid_poses(E, js, v[:6], mt, _er)):
                 put(j, p, v[6], name)
+        own_tab: Dict[str, List[float]] = {}
+        frames = lattice.device_frames() if devs else {}
+        for name, js in devs.items():                               # вставка — жёсткое тело + свои ошибки элементов
+            fr = frames[name]
+            sel_d, spec_d = self._resolve(name, fr["type"], "device")
+            vd = self._value(spec_d, name) if spec_d else [0.0] * 7
+            if sel_d:
+                used.add(sel_d)
+            if spec_d and spec_d.get("frame") == "global" and any(vd[:6]):
+                vd[:6] = _global_to_local(vd[:6], fr["A"], fr["U"], fr["V"])
+            if any(vd):
+                dev[name] = vd
+            own, fo, adrs = [], [], []
+            for j in js:
+                a = amap[str(M.instances.instance_id[E.members(j)][0])]
+                sel, spec = self._resolve(a, str(E.device_type[j]), str(E.kind[j]), inner=True, skip=sel_d)
+                v = self._value(spec, a) if spec else [0.0] * 7
+                if spec and spec.get("frame") == "global" and any(v[:6]):
+                    v[:6] = _global_to_local(v[:6], *mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j])))
+                if sel:
+                    used.add(sel)
+                if any(v):
+                    own_tab[a] = [float(x) for x in v]
+                p = v[:6]
+                if j in gmove:
+                    p = MachineVariant._compose(E, j, gmove[j], p)
+                own.append(p)
+                fo.append(v[6])
+                adrs.append(a)
+            if any(vd[:6]):
+                el = _nominal_frames(E, js, mt)
+                tot = _rigid_compose(el, np.asarray(own, float)[:, :, None], np.asarray(vd[:6], float)[:, None],
+                                     fr["C"], fr["A"], fr["U"], fr["V"])[:, :, 0]
+            else:
+                tot = own
+            for j, p, f, a in zip(js, tot, fo, adrs):
+                put(j, [float(x) for x in p], vd[6] + f + vd[6] * f, a)
         # резонаторы: по имени из манифеста (cavity_id машины), тип — из описи решётки или note «type=…»
         ctype = {str(c["name"]): str(c["type"]) for c in getattr(lattice, "cavities", []) or [] if c.get("type")}
         cerr, inert = {}, []
@@ -760,18 +813,20 @@ class Errors:
         meta = {"tolerances": self.tolerances, "cutoff": self.cutoff, "source": "facility.Errors"}
         return MachineVariant(int(M.lattice_id), self.seed, ids, np.asarray(pose, float).reshape(-1, 6),
                               np.asarray(fld, float), note=self.note, meta=meta, addresses=adr,
-                              cavities=cerr or None), dev
+                              cavities=cerr or None), dev, own_tab
 
     def table(self, lattice: Lattice, lattice_id: int = 900) -> Dict[str, dict]:
-        """Разыгранные значения по адресам (первая обмотка магнита; ондулятор — по имени, поза центра, field;
-        резонатор — по имени, в его рамке, и dx, dy, droll тоже — хранятся, хоть и не действуют):
-        {адрес: {dx…field}} только ненулевые, в рамке элемента (записи global — переведённые)."""
-        v, dev = self._realize(lattice, lattice_id)
+        """Разыгранные значения по адресам (первая обмотка магнита; ондулятор и вставка — по имени, поза центра,
+        field; элемент вставки — его своя ошибка, до движения вставки целиком; резонатор — по имени, в его рамке, и
+        dx, dy, droll тоже — хранятся, хоть и не действуют): {адрес: {dx…field}} только ненулевые, в рамке элемента
+        (записи global — переведённые)."""
+        v, dev, own = self._realize(lattice, lattice_id)
         unds = getattr(lattice, "undulators", []) or []
         names = {u["name"] for u in unds}
         amap = lattice.instance_addresses()
         ks = [k for k, e in enumerate(lattice.elements) if e.kind not in ("drift", "cavity", "srot")]
-        pole = {amap[str(i)] for i, k in enumerate(ks, 1) if lattice.elements[k].group in names}
+        pole = {amap[str(i)] for i, k in enumerate(ks, 1)
+                if lattice.elements[k].group in names or getattr(lattice.elements[k], "_device", None) is not None}
         out = {}
         for a, p, f in zip(v.addresses, v.pose, v.field):
             if a in out or a in pole:
@@ -783,6 +838,14 @@ class Errors:
             d = {k: float(x) for k, x in zip(_ERR_KEYS, dev.get(u["name"], ())) if x}
             if d:
                 out[u["name"]] = d
+        for d0 in getattr(lattice, "devices", []) or []:            # вставка: целиком (по имени) и свои элементов
+            d = {k: float(x) for k, x in zip(_ERR_KEYS, dev.get(str(d0["name"]), ())) if x}
+            if d:
+                out[str(d0["name"])] = d
+        for a, vals in own.items():
+            d = {k: float(x) for k, x in zip(_ERR_KEYS, vals) if x}
+            if d:
+                out[a] = d
         for name, vals in (v.cavities or {}).items():               # резонаторы — по имени
             d = {k: float(x) for k, x in zip(_ERR_KEYS, vals) if x}
             if d:
@@ -869,6 +932,72 @@ def _rigid_poses(E, js, p, mt, er):
         ry, rp, rr = er._angles_from_frame(Bp @ a1, Bp @ u1)
         dv = c1 - c0
         out.append([float(dv @ u0), float(dv @ v0), float(dv @ a0), float(ry), float(rp), float(rr)])
+    return out
+
+
+def _rot_v(vec, axis, ang):
+    """Поворот векторов vec вокруг единичных осей axis на углы ang (Родригес по массивам: (T, 3), (T, 3), (T,))."""
+    c, s = np.cos(ang)[:, None], np.sin(ang)[:, None]
+    return vec * c + np.cross(axis, vec) * s + axis * np.sum(axis * vec, axis=1)[:, None] * (1.0 - c)
+
+
+def _turn(a, u, v, yaw, pitch, roll):
+    """Тройка (a, u, v) (каждый (T, 3)) после рыскания вокруг v, тангажа вокруг u, крена вокруг оси — каждый по уже
+    повёрнутым осям (порядок MachineVariant, mt.frame)."""
+    a, u = _rot_v(a, v, yaw), _rot_v(u, v, yaw)
+    a, v = _rot_v(a, u, pitch), _rot_v(v, u, pitch)
+    u, v = _rot_v(u, a, roll), _rot_v(v, a, roll)
+    return a, u, v
+
+
+def _angles_v(a, u):
+    """(yaw, pitch, roll) по массивам тройки (ось a, поперечная u; (T, 3)) — как errors._angles_from_frame."""
+    yaw = np.arctan2(a[:, 1], a[:, 0])
+    pitch = -np.arcsin(np.clip(a[:, 2], -1.0, 1.0))
+    cy, sy, cp, sp = np.cos(yaw), np.sin(yaw), np.cos(pitch), np.sin(pitch)
+    uu = -u[:, 0] * sy + u[:, 1] * cy                               # u·u2, u2 = (−sin y, cos y, 0)
+    uv = u[:, 0] * cy * sp + u[:, 1] * sy * sp + u[:, 2] * cp       # u·v2, v2 = (cos y sin p, sin y sin p, cos p)
+    return yaw, pitch, np.arctan2(uv, uu)
+
+
+def _nominal_frames(E, js, mt):
+    """[(центр, ось, u, v)] номинальных рамок элементов ядра js (как mt.frame углов установки)."""
+    out = []
+    for j in js:
+        a, u, v = (np.asarray(x, float) for x in mt.frame(float(E.yaw[j]), float(E.pitch[j]), float(E.roll[j])))
+        out.append((np.array([float(E.x[j]), float(E.y[j]), float(E.z[j])]), a, u, v))
+    return out
+
+
+def _rigid_compose(el, own, dev, C, A, U, V):
+    """Позы элементов (в их номинальных рамках, как команды ядра DX…DROLL) после ЖЁСТКОГО движения устройства поверх
+    своих поз: el — [(центр, ось, u, v)] номинальных рамок элементов; own — (n, 6, T) свои позы (dx, dy, dz, dyaw,
+    dpitch, droll в номинальной рамке элемента); dev — (6, T) поза устройства в его рамке (A, U, V) вокруг центра C
+    (сдвиг dx·U + dy·V + dz·A, поворот рыскание вокруг V → тангаж вокруг U → крен вокруг оси, по повёрнутым осям).
+    Элемент сначала на своём месте в устройстве, затем устройство целиком. Возврат (n, 6, T); T — обороты (вибрация
+    устройства на доске) или 1 (неточность)."""
+    own = np.asarray(own, float)
+    dev = np.asarray(dev, float)
+    T = dev.shape[1]
+    C, A, U, V = (np.asarray(x, float) for x in (C, A, U, V))
+    Bd = np.vstack([A, U, V])
+    A1, U1, V1 = _turn(np.tile(A, (T, 1)), np.tile(U, (T, 1)), np.tile(V, (T, 1)), dev[3], dev[4], dev[5])
+    d = dev[0][:, None] * U + dev[1][:, None] * V + dev[2][:, None] * A
+
+    def R(w):                                                        # w (T, 3) в рамке устройства → повёрнутая рамка
+        k = w @ Bd.T
+        return k[:, 0:1] * A1 + k[:, 1:2] * U1 + k[:, 2:3] * V1
+
+    out = np.empty((len(el), 6, T))
+    for i, (c0, a0, u0, v0) in enumerate(el):
+        o = np.broadcast_to(own[i], (6, T))
+        ce = c0 + o[0][:, None] * u0 + o[1][:, None] * v0 + o[2][:, None] * a0
+        ae, ue, _ = _turn(np.tile(a0, (T, 1)), np.tile(u0, (T, 1)), np.tile(v0, (T, 1)), o[3], o[4], o[5])
+        c1 = C + d + R(ce - C)
+        dv = c1 - c0
+        B0 = np.vstack([a0, u0, v0])
+        out[i, 0], out[i, 1], out[i, 2] = dv @ u0, dv @ v0, dv @ a0
+        out[i, 3], out[i, 4], out[i, 5] = _angles_v(R(ae) @ B0.T, R(ue) @ B0.T)
     return out
 
 

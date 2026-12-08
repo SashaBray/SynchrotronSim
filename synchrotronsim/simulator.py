@@ -38,7 +38,7 @@ from typing import Iterable, Optional, Sequence
 
 import numpy as np
 
-from .board import Board, catalog
+from .board import POSE, Board, catalog
 
 BACKENDS = ("local",)
 COORDS = ("x", "px", "y", "py", "t", "delta")
@@ -120,6 +120,9 @@ def _summary(Z) -> dict:
     return {"n": int(len(Z)), "n_alive": int(ok.sum()), "mean": mean, "std": std}
 
 
+POSE_CMD = ("DX", "DY", "DZ", "DYAW", "DPITCH", "DROLL")
+
+
 def facility_fingerprint(fac) -> str:
     """Отпечаток установки ПО ФИЗИКЕ — 16 знаков sha256: машина ядра (решётка с устройствами, старт, резонаторы,
     экраны — Machine.physics_fingerprint: знак нуля не различается), режим ВЧ резонаторов, неточности, имя. От записи
@@ -150,6 +153,7 @@ class Simulator:
         self._base = {}               # (команда, j) → значение «задающей» команды после сборки (неточности)
         self._rf0 = {}                # проект ВЧ кольца модели: rf.volt, rf.phase, rf.<резонатор>.volt|phase
         self._gap_knobs = {}
+        self._rows = {}               # (DX…DROLL, j) → положение элемента в ядре сейчас (неточность + доска + вставка)
         self._fac_fp = None           # отпечаток установки — один раз (установка в симуляторе не меняется)
 
     @property
@@ -171,6 +175,7 @@ class Simulator:
             self._ring.close()
         self._ring = None
         self._applied = {}
+        self._rows = {}
 
     def __enter__(self):
         return self
@@ -209,7 +214,7 @@ class Simulator:
             board._bind_rf(self._rf0)
         prev = self._beam_in(beam, board)
         plan, dist_last = board._plan(turns, extra=self._applied.keys())
-        sched, steps, newapp = self._schedule(plan)
+        sched, steps, newapp, rowcmds, rowlast = self._schedule(plan)
         need = board.needs
         mon = cat.monitors
         all_rows = "averages" in need or "losses" in need
@@ -222,10 +227,11 @@ class Simulator:
                 if a not in tbt_addr:
                     tbt_addr.append(a)
                     tbt_rows.append(cat.row(a))
-        self._apply_steps(steps)                          # ступеньки — до серии (транзит ядра)
+        self._apply_steps(steps, rowcmds)                 # ступеньки — до серии (транзит ядра)
         out = ring.track_accum(prev.particles, turns, rows=rows, what=what, every=board.every, turn0=board.turn,
                                ref="auto", tbt_rows=tbt_rows or None, schedule=sched or None)
         self._applied.update(newapp)
+        self._rows.update(rowlast)
         new = self._beam_out(prev, out, turns)
         res = self._results(need, out, rows, mon, tbt_addr, prev, new, board.turn, turns, board.every)
         if self._fac_fp is None:                         # строковый отпечаток 10⁴ элементов — ~0,1 с: не на каждой серии
@@ -272,12 +278,21 @@ class Simulator:
         return float(p.design)
 
     def _schedule(self, plan):
-        """План доски → расписание ядра [(канал, цель, значения по оборотам)], ступеньки [(параметр, значение)] и
-        значения в ядре после серии."""
+        """План доски → расписание ядра [(канал, цель, значения по оборотам)], ступеньки [(параметр, значение)],
+        значения доски после серии, команды положений до серии [(DX…, j, значение)] и положения в ядре после серии."""
         cat = self._cat
         sched, steps, newapp = [], [], {}
+        pose, dev = {}, {}
         for a, (v0, arr) in plan.items():
             p = cat.param(a)
+            if p.mode == "dpose" or (p.mode == "step" and p.cmd in POSE_CMD):
+                x = v0 if arr is None else arr                 # положения — ниже, все вместе (вставка + элементы)
+                if p.mode == "dpose":
+                    dev.setdefault(p.target, {})[p.name] = x
+                else:
+                    pose[(p.cmd, int(p.target))] = x
+                newapp[a] = v0 if arr is None else float(arr[-1])
+                continue
             app = self._applied.get(a)
             if app is None:
                 app = self._design0(p)
@@ -301,7 +316,49 @@ class Simulator:
                 vals = x
             sched.append((p.cmd, p.target, np.ascontiguousarray(vals, float)))
             newapp[a] = float(x[-1])
-        return sched, steps, newapp
+        rows, rowcmds, rowlast = self._pose_rows(pose, dev) if (pose or dev) else ([], [], {})
+        return sched + rows, steps, newapp, rowcmds, rowlast
+
+    def _pose_rows(self, pose, dev):
+        """Положения элементов DX…DROLL: в ядре = неточность (после сборки) + значение доски элемента; у элементов
+        вставки с положением на доске — затем вставка целиком (жёстко, facility._rigid_compose). Меняется в серии —
+        строки расписания; постоянно — команда до серии (только если отличается от того, что в ядре). Возврат
+        (строки, команды, положения после серии)."""
+        from .facility import _rigid_compose
+        cat = self._cat
+        base = lambda c, j: float(self._base.get((c, j), 0.0))
+        tot = {key: base(*key) + x for key, x in pose.items()}
+        for inst, d in dev.items():
+            vals = [d.get(k, 0.0) for k in POSE]
+            if not any(np.any(np.asarray(x) != 0.0) for x in vals):
+                for j in cat.dev_rows[inst]:                   # вставка на месте — у элементов только своё
+                    for c in POSE_CMD:
+                        tot.setdefault((c, j), base(c, j))
+                continue
+            js = cat.dev_rows[inst]
+            g = cat.dev_geo(inst)
+            T = max(int(np.size(x)) for x in vals + [tot.get((c, j), 0.0) for j in js for c in POSE_CMD])
+            devp = np.array([np.broadcast_to(np.asarray(x, float), (T,)) for x in vals])
+            own = np.array([[np.broadcast_to(np.asarray(tot.get((c, j), base(c, j)), float), (T,)) for c in POSE_CMD]
+                            for j in js])
+            out = _rigid_compose(g["el"], own, devp, g["C"], g["A"], g["U"], g["V"])
+            for i, j in enumerate(js):
+                for k, c in enumerate(POSE_CMD):
+                    tot[(c, j)] = out[i, k] if T > 1 else float(out[i, k, 0])
+        rows, cmds, last = [], [], {}
+        for (c, j), x in tot.items():
+            x = np.asarray(x, float)
+            if x.ndim and np.all(x == x[0]):
+                x = x[0]
+            if x.ndim:
+                rows.append((c, int(j), np.ascontiguousarray(x)))
+                last[(c, j)] = float(x[-1])
+                continue
+            v = float(x)
+            if v != self._rows.get((c, j), base(c, j)):
+                cmds.append((c, int(j), v))
+            last[(c, j)] = v
+        return rows, cmds, last
 
     def _gap_knob(self, name):
         gid = self._cat.und_gid[name]
@@ -325,8 +382,8 @@ class Simulator:
         base = float(self._base.get((p.cmd, int(p.target)), 0.0))
         return [(p.cmd, int(p.target), base + arr)]
 
-    def _apply_steps(self, steps):
-        cmds = []
+    def _apply_steps(self, steps, rowcmds=()):
+        cmds = list(rowcmds)
         for p, v in steps:
             if p.mode == "gap":
                 self._gap_knob(p.target).set(float(v))

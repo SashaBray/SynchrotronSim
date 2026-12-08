@@ -2252,18 +2252,47 @@ class Lattice:
         """Плоская решётка: ни один изгиб не повёрнут (TILT = 0) и нет плоскостей поворота — формула step."""
         return not any((e.angle and e.tilt) or (e.kind == "srot" and e.tilt) for e in self.elements)
 
+    def device_frames(self) -> Dict[str, dict]:
+        """Рамки экземпляров устройств DeviceType по опорной орбите (один обход): {экземпляр: {type, ks (индексы
+        элементов), P_in, P_out (точки входа и выхода, м), C (центр — середина), A (ось — направление входа; выход
+        коллинеарен), U, V (поперечные входа: U — горизонтальная, V — верх), L (длина по пути)}}. Вставка — жёсткое
+        тело: неточность и положение «вставки целиком» — сдвиг и поворот вокруг C в рамке (A, U, V)."""
+        import numpy as np
+        ks: Dict[str, List[int]] = {}
+        for k, e in enumerate(self.elements):
+            nm = getattr(e, "_device", None)
+            if nm is not None:
+                ks.setdefault(str(nm), []).append(k)
+        if not ks:
+            return {}
+        for nm, v in ks.items():
+            if v[-1] - v[0] + 1 != len(v):
+                raise ValueError(f"устройство {nm}: элементы не подряд (плоскость старта внутри устройства?)")
+        rec = self._walk(marks={k for v in ks.values() for k in (v[0], v[-1] + 1)})
+        out = {}
+        for nm, v in ks.items():
+            P0, (a, u, w) = rec[v[0]]
+            P1 = rec[v[-1] + 1][0]
+            out[nm] = dict(type=str(getattr(self.elements[v[0]], "_device_type", "") or ""), ks=list(v),
+                           P_in=np.asarray(P0, float), P_out=np.asarray(P1, float), C=0.5 * (P0 + P1),
+                           A=np.asarray(a, float), U=np.asarray(u, float), V=np.asarray(w, float),
+                           L=float(sum(float(self.elements[k].L) for k in v)))
+        return out
+
     def survey(self) -> List[Pose]:
         """Позы элементов по опорной орбите от (0, 0, 0) вдоль X (см. шапку модуля). У решётки со сдвинутым стартом
         (Facility(start=…)) обход начинается в позе плоскости старта по чистой решётке — координаты зала те же."""
         return self._walk()[0]
 
-    def _walk(self, upto: Optional[int] = None):
+    def _walk(self, upto: Optional[int] = None, marks=None):
         """(позы, точка конца, рамка конца (ось, поперечная, верх)). upto — индекс элемента: вернуть
-        (точка, рамка, θ) у его ВХОДА (θ — накопленный угол плоской решётки, у неплоской — None). Начало обхода —
-        начало координат или поза плоскости старта (_origin решётки со сдвинутым стартом)."""
+        (точка, рамка, θ) у его ВХОДА (θ — накопленный угол плоской решётки, у неплоской — None). marks — набор
+        индексов: вернуть {k: (точка, рамка)} у входа каждого (k = число элементов — конец решётки) за один обход.
+        Начало обхода — начало координат или поза плоскости старта (_origin решётки со сдвинутым стартом)."""
         import numpy as np
         out: List[Pose] = []
         org = getattr(self, "_origin", None)
+        rec = {} if marks is not None else None
         if self.planar:
             x = y = th = s = 0.0
             if org is not None:
@@ -2273,6 +2302,9 @@ class Lattice:
                 if k_el == upto:
                     a = np.array([math.cos(th), math.sin(th), 0.0])
                     return np.array([x, y, 0.0]), (a, np.cross(up, a), up), th
+                if rec is not None and k_el in marks:
+                    a = np.array([math.cos(th), math.sin(th), 0.0])
+                    rec[k_el] = (np.array([x, y, 0.0]), (a, np.cross(up, a), up.copy()))
                 xc, yc, yaw, x, y, th = step(x, y, th, e.L, e.angle)
                 a = np.array([math.cos(yaw), math.sin(yaw), 0.0])
                 out.append(Pose(e, s, np.array([xc, yc, 0.0]), a, np.cross(up, a), up, yaw, 0.0,
@@ -2281,6 +2313,10 @@ class Lattice:
             a = np.array([math.cos(th), math.sin(th), 0.0])
             if upto is not None:
                 return np.array([x, y, 0.0]), (a, np.cross(up, a), up), th
+            if rec is not None:
+                if len(self.elements) in marks:
+                    rec[len(self.elements)] = (np.array([x, y, 0.0]), (a, np.cross(up, a), up.copy()))
+                return rec
             return out, np.array([x, y, 0.0]), (a, np.cross(up, a), up)
         P = np.zeros(3)
         a, u, v = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
@@ -2291,6 +2327,8 @@ class Lattice:
         for k_el, e in enumerate(self.elements):
             if k_el == upto:
                 return P.copy(), (a.copy(), u.copy(), v.copy()), None
+            if rec is not None and k_el in marks:
+                rec[k_el] = (P.copy(), (a.copy(), u.copy(), v.copy()))
             psi = TILT_SIGN * float(e.tilt)
             L, th = float(e.L), float(e.angle)
             if e.kind == "srot":                                # плоскость поворота: рамка вокруг оси пучка
@@ -2319,6 +2357,10 @@ class Lattice:
             s += L
         if upto is not None:
             return P.copy(), (a.copy(), u.copy(), v.copy()), None
+        if rec is not None:
+            if len(self.elements) in marks:
+                rec[len(self.elements)] = (P.copy(), (a.copy(), u.copy(), v.copy()))
+            return rec
         return out, P, (a, u, v)
 
     def closure(self) -> dict:
