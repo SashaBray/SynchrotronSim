@@ -184,7 +184,14 @@ def map_profile(device_type):
     точка y=z=0, компонента с наибольшим |B|. Полукарта (minX = 0) зеркалится. Возврат dict(x, f, cum, half,
     integral) или None (нет карты)."""
     path = _DEV_MAPS[device_type] if device_type in _DEV_MAPS else _map_paths().get(device_type)
-    if not path or not os.path.exists(path):
+    if not path:
+        return None                                                # карта не назначена — жёсткий край штатно
+    if not os.path.exists(path):
+        # Карта назначена, но файла нет: эффект «fringe» молча превращался в жёсткий край (мощность вееров
+        # не менялась). Кэш по типу — предупреждение один раз на тип устройства.
+        import warnings
+        warnings.warn(f"{device_type}: карта {path} не найдена — мягкий край заменён жёстким", RuntimeWarning,
+                      stacklevel=2)
         return None
     import scan_field_maps as sfm
     h, F = sfm.read_field(path)

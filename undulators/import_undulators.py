@@ -20,7 +20,10 @@ import os, sys, csv, argparse
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import s2lattice_to_db as s2
+try:
+    import s2lattice_to_db as s2
+except ModuleNotFoundError:                                # перенесён в архив (конвейер БД)
+    s2 = None
 import matrix_tracker as mt
 
 TB = os.path.join("workspace", "tables")
@@ -107,6 +110,9 @@ def main():
     ap.add_argument("--prefix", default="und_", help="префикс устройств (уникальный, без коллизий)")
     ap.add_argument("--n-slices", type=int, default=5)
     a = ap.parse_args()
+
+    if s2 is None:
+        raise SystemExit("import_undulators: s2lattice_to_db перенесён в SynchrotronSim_archive/legacy/db")
 
     cfg_dir = os.path.join("workspace", "lte", a.config)
     lte = os.path.join(cfg_dir, "sila2026_und.lte")

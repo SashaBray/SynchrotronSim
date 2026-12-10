@@ -15,7 +15,6 @@ envelope_decay), как в текущих сериях.
 import argparse, re, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import continuation_tuner as ct
 
 
 def parse_finish(s: str) -> float:
@@ -26,6 +25,10 @@ def parse_finish(s: str) -> float:
 
 
 def main() -> None:
+    try:
+        import continuation_tuner as ct
+    except ModuleNotFoundError:                            # перенесён в архив (диффур/оптимизатор)
+        raise SystemExit("tune.py: continuation_tuner перенесён в SynchrotronSim_archive/legacy/diffur")
     ap = argparse.ArgumentParser(description="Оптимизация с рубежом-аргументом (Nsp), без плодения конфигов.")
     ap.add_argument("--finish", type=parse_finish, required=True,
                     help="РУБЕЖ в супериодах: '1sp', '2.5sp'. Финиш-плоскость на gid=round(N*69).")

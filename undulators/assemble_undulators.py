@@ -23,7 +23,10 @@ import os, sys, argparse, re, csv
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import lte_flatten as lf
+try:
+    import lte_flatten as lf
+except ModuleNotFoundError:                                # перенесён в архив (конвейер БД)
+    lf = None
 import undulator_sr as sr
 import matrix_tracker as mt
 
@@ -33,6 +36,8 @@ DEFAULT_LTE = os.path.join("workspace", "lte", "configuration_v5_sila2026", "sil
 
 def read_device(path):
     """(elems, line_tokens, L_dev, B0) устройства (линия: торцевые маркеры, полюса, промежутки)."""
+    if lf is None:
+        raise SystemExit("assemble_undulators: lte_flatten перенесён в SynchrotronSim_archive/legacy/db")
     elems, lines, order = lf.read(path)
     line = lines[order[-1]]                           # единственная LINE устройства
     L_dev = sum(elems[t].get("L", 0.0) for t in line)

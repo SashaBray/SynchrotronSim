@@ -21,7 +21,10 @@ from pathlib import Path  # noqa: F401 — используется в discover_
 from . import paths
 
 sys.path.insert(0, str(paths.ROOT))
-import load_config as lc                                    # noqa: E402 — детект форматов .lte (единый источник)
+try:                                                       # load_config перенесён в архив (конвейер БД)
+    import load_config as lc                               # noqa: E402 — детект форматов .lte (единый источник)
+except ModuleNotFoundError:
+    lc = None
 
 REGISTRY = paths.CONFIGS / "gui_projects.json"
 
@@ -43,7 +46,7 @@ class Project:
         return f"{self.name}  —  решётка {self.lattice}, опыт {self.exp}"
 
     def describe(self) -> str:
-        fmt = lc.FMT_RU.get(self.fmt, self.fmt)
+        fmt = lc.FMT_RU.get(self.fmt, self.fmt) if lc else self.fmt
         s = [f"Проект:        {self.name}",
              f"Решётка (.lte): {self.path}"]
         if self.line:
@@ -161,7 +164,7 @@ def next_free(ids, start: int = 1) -> int:
 
 def discover_configs() -> list[dict]:
     """Конфигурации в `workspace/lte/` (делегируем детект самому load_config)."""
-    return lc.discover()
+    return lc.discover() if lc is not None else []
 
 
 # --- решётки, уже лежащие в базе, как готовые проекты ------------------------
@@ -278,6 +281,8 @@ def discover_projects(known: list[Project] | None = None) -> list[Project]:
 
 def config_from_path(path: str, line: str = "") -> dict:
     """Путь (папка или файл) → описание конфигурации; SystemExit от load_config → ValueError."""
+    if lc is None:
+        raise ValueError("load_config перенесён в SynchrotronSim_archive/legacy/db — разбор .lte недоступен")
     try:
         return lc.from_path(path, line or None)
     except SystemExit as e:

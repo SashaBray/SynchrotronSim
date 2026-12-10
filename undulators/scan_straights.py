@@ -23,7 +23,10 @@ import os, sys, argparse, re
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import lte_flatten as lf
+try:
+    import lte_flatten as lf
+except ModuleNotFoundError:                                # перенесён в архив (конвейер БД)
+    lf = None
 
 MAGNET = {"CSBEND", "KQUAD", "KSEXT", "KOCT"}        # «настоящие» магниты для классификации
 DEFAULT_LTE = os.path.join("workspace", "lte", "configuration_v5_sila2026", "sila2026.lte")
@@ -35,6 +38,8 @@ def is_injection(name):
 
 
 def scan(lte_path, beamline="RING", min_len=3.0):
+    if lf is None:
+        raise SystemExit("scan_straights: lte_flatten перенесён в SynchrotronSim_archive/legacy/db")
     elems, lines, order = lf.read(lte_path)
     if beamline not in lines:
         beamline = order[-1]

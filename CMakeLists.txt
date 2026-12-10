@@ -34,11 +34,11 @@ endif()
 # --- Бинарники ---
 # Все реализации в *.h, поэтому здесь только .cpp с main().
 if(SS_BUILD_TOOLS)
-    add_executable(SynchrotronTracker   src/main.cpp)
-    add_executable(SynchrotronOptimizer src/optimizer.cpp)
+    # SynchrotronTracker и SynchrotronOptimizer (диффурное ядро Boris по картам поля) перенесены
+    # в SynchrotronSim_archive/legacy/diffur/ — их цели и исходники из сборки убраны.
     add_executable(MatrixTracker        src/matrix_tracker_main.cpp)   # матричное ядро (matrix_core.h)
 
-    foreach(target SynchrotronTracker SynchrotronOptimizer MatrixTracker)
+    foreach(target MatrixTracker)
         target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries     (${target} PUBLIC OpenMP::OpenMP_CXX)
 
@@ -117,7 +117,7 @@ endif()
 
 message(STATUS "OpenMP found: ${OpenMP_CXX_FOUND}")
 if(SS_BUILD_TOOLS)
-    message(STATUS "Targets: SynchrotronTracker, SynchrotronOptimizer, MatrixTracker")
+    message(STATUS "Targets: MatrixTracker")
 endif()
 
 # workspace/ остаётся в корне проекта; .exe находит его сам через

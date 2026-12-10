@@ -84,11 +84,11 @@ def jacobian4(fn, base, h=1e-7):
 # ================================================================== 1. импорты
 class TestImportsSmoke(unittest.TestCase):
     """Все продакшн-модули импортируются (ловит синтаксис и битые импорты)."""
+    # конвейер БД (lte_ring, load_config, lte_to_lattice, assemble_lattice_configs, build_matrix_db,
+    # warmstart_ring, db_snapshot, design_orbit) перенесён в SynchrotronSim_archive/legacy/db.
     PROD = ["matrix_tracker", "track3", "traj_compare", "beam_injection", "bip_matrix",
             "ring_analysis", "ring_matrix", "ring_response", "elegant_diag",
-            "lte_ring", "load_config", "lte_to_lattice", "assemble_lattice_configs",
-            "build_matrix_db", "warmstart_ring", "lte_warmstart", "db_snapshot",
-            "matrix_optimizer", "design_orbit"]
+            "lte_warmstart", "matrix_optimizer"]
 
     def test_all_import(self):
         for mod in self.PROD:
@@ -20599,6 +20599,154 @@ class TestDeviceGroups(_FacReset):
             h = lt.Facility.load(os.path.join(d, "pass"))
             self.assertEqual(h.undulators.placements, f.undulators.placements)
 
+
+# --- перенос в архив: условные пропуски (v1)
+
+def _module_gone(name: str) -> bool:
+    import importlib.util
+    return importlib.util.find_spec(name) is None
+
+
+def _mark_skip(cls_name: str, method: str, why: str) -> None:
+    cls = globals().get(cls_name)
+    if cls is None:
+        return
+    if method == "*":
+        cls.__unittest_skip__ = True
+        cls.__unittest_skip_why__ = why
+    else:
+        fn = getattr(cls, method, None)
+        if fn is not None:
+            fn.__unittest_skip__ = True
+            fn.__unittest_skip_why__ = why
+
+
+_DB_WHY = "БД (workspace/tables) вынесена в SynchrotronSim_archive/legacy/db"
+_MOVED_WHY = "модуль перенесён в SynchrotronSim_archive/legacy"
+
+# Тесты, требующие БД (workspace/tables).
+_DB_SKIP = [
+    ("TestAnalyticCpp", "test_chromaticity_equals_exact_map"),
+    ("TestAnalyticCpp", "test_engine_switch"),
+    ("TestAnalyticCpp", "test_siberia_cpp_equals_py_and_pipe"),
+    ("TestAnalyticCpp", "test_sila26_fast"),
+    ("TestAnalyticCpp", "test_unstable_and_unsupported_fall_back"),
+    ("TestApertures", "test_blades_collimators_and_knob"),
+    ("TestBeamBeam6D", "test_round_trip_knob_checks"),
+    ("TestBpmMoments", "test_moments_match_full_tbt"),
+    ("TestCavityErrorsPhysics", "test_ext_equals_pipe"),
+    ("TestCavityOwnParams", "test_own_equals_shared_kick_knob_persistence"),
+    ("TestCavityOwnParams", "test_ring_ending_with_bend_closes"),
+    ("TestCockpitOnExperiment", "test_experiment_dialog_form"),
+    ("TestCockpitOnExperiment", "test_load_experiment_json_and_fb"),
+    ("TestCodeDocuments", "test_builtin_loop_from_store_equals_builtin"),
+    ("TestCodeDocuments", "test_code_over_network"),
+    ("TestCodeDocuments", "test_experiment_loop_by_code_and_bundle"),
+    ("TestCodeDocuments", "test_pack_put_load_trust"),
+    ("TestCorrectorModel", "*"),
+    ("TestCoupledOptics", "*"),
+    ("TestCrabCavity", "test_backends_documents_round_trip"),
+    ("TestEdgeOrder2", "test_cpp_python_parity_and_reset"),
+    ("TestEdgeOrder2", "test_vertical_chromaticity_matches_madx"),
+    ("TestExchange", "*"),
+    ("TestExperimentToml", "test_roundtrip_and_hand_written"),
+    ("TestExperimentWithoutDb", "test_from_machine_roundtrip"),
+    ("TestExperimentWithoutDb", "test_save_load_store_setup"),
+    ("TestGuiShell", "test_discover_projects_from_db"),
+    ("TestHarmonicCavityKernel", "test_cpp_python_parity"),
+    ("TestIBS", "*"),
+    ("TestKickBodyDistributed", "test_kick_continuous_in_ks_and_matches_python"),
+    ("TestKickMap", "test_kernel_element_parity_reset_and_remove"),
+    ("TestKickMap", "test_map_dormant_while_element_has_field"),
+    ("TestKickMapElement", "test_machine_element_backends_documents_pyat"),
+    ("TestKnobs", "*"),
+    ("TestLatticeBuilder", "test_csv_folder_equals_machine_and_lte_parsing"),
+    ("TestLatticeBuilder", "test_siberia_lte_equals_db"),
+    ("TestLenses", "test_pipe_backend_matches_ext"),
+    ("TestLifetimeSila26", "test_sila26_acceptance_and_budget"),
+    ("TestLocoAnalytic", "test_analytic_matches_fd"),
+    ("TestLocoAnalytic", "test_loco_with_analytic_jacobian"),
+    ("TestMachineVariant", "test_variant_equals_workspace_and_fse"),
+    ("TestMatter", "test_analytic_twins_and_backends"),
+    ("TestModels3D", "test_files_pack_and_experiment_forms"),
+    ("TestModels3D", "test_from_machine_db_and_budget"),
+    ("TestMultipoles", "*"),
+    ("TestNonPlanarLattice", "test_tilt_column_document_and_planar_tables"),
+    ("TestPackaging", "test_machine_document_cli"),
+    ("TestPaperBenchmarks", "test_adts_tbt"),
+    ("TestPaperBenchmarks", "test_orbit_existence"),
+    ("TestPaperBenchmarks", "test_petra4_id_damping"),
+    ("TestParticleKernel", "test_backends_and_python_reference"),
+    ("TestParticleMachine", "test_canon_and_fingerprint"),
+    ("TestParticleMachine", "test_lattice_machine_roundtrip"),
+    ("TestParticleRadiationEnv", "test_env_vs_cpp"),
+    ("TestPassportTableAndOrder", "test_passport_table"),
+    ("TestRadiation", "test_radiation_table_rule"),
+    ("TestRadiation", "test_rf_spec_types"),
+    ("TestRadiationIntegrals", "*"),
+    ("TestRamp", "test_adiabatic_ramp_and_nu_s"),
+    ("TestRamp", "test_chain_transfer_and_storage"),
+    ("TestRamp", "test_eddy_chromaticity_and_envelope_equilibrium"),
+    ("TestRamp", "test_energy_on_the_fly_bitwise"),
+    ("TestRamp", "test_fse_uniform_and_quad_mistrack"),
+    ("TestRdtEngine", "*"),
+    ("TestResponse", "*"),
+    ("TestRingCpp", "*"),
+    ("TestRingMap", "test_chromaticity_matches_tracking"),
+    ("TestRingMap", "test_normal_form_matches_tracking"),
+    ("TestRingMap", "test_slices_body_equals_integrator"),
+    ("TestRingMap", "test_slices_normal_form_matches_coarse_tracking"),
+    ("TestRingMap", "test_slices_tunes_match_cpp_tracker"),
+    ("TestRingMapCpp", "test_siberia_orders_slices_and_pipe"),
+    ("TestRingMapCpp", "test_tracking_unchanged"),
+    ("TestRingMatrix", "test_bend_matches_kernel_body"),
+    ("TestScreenVideo", "test_runner_takes_ready_frames_once"),
+    ("TestScreenVideo", "test_simulation_records_frames_and_gif"),
+    ("TestSeparator", "test_analytic_twins_knobs_round_trip"),
+    ("TestSolenoidMatrixFringe", "test_solenoid_params_live_reset_clone_backends_documents"),
+    ("TestSpin", "test_invariant_field_and_quaternions"),
+    ("TestSpin", "test_spin_tune_and_st"),
+    ("TestStbAccumBitwise", "test_ext_equals_pipe"),
+    ("TestSymplecticity", "test_dipole_sector"),
+    ("TestSymplecticity", "test_dq_sector"),
+    ("TestSymplecticity", "test_octupole"),
+    ("TestSymplecticity", "test_quad_defocus"),
+    ("TestSymplecticity", "test_quad_focus"),
+    ("TestSymplecticity", "test_sextupole"),
+    ("TestUndulatorGap", "test_screen_recorder_reads_live_gap"),
+]
+# Тесты, требующие перенесённых модулей.
+_MV_SKIP = [
+    ("TestCouplingTable", "test_matrix_table_roundtrip"),
+    ("TestCouplingTable", "test_pm_fixed_rows"),
+    ("TestCouplingTable", "test_upsert_preserves_others"),
+    ("TestDesignCurrents", "test_attach_devices"),
+    ("TestDesignCurrents", "test_label_and_base_mapping"),
+    ("TestDesignCurrents", "test_load_coupling_roundtrip"),
+    ("TestDesignCurrents", "test_staleness_uses_input_fingerprint"),
+    ("TestDipoleFringe", "test_importer_edge_effects_off"),
+    ("TestGuiShell", "test_interrupted_run_recovers_tables"),
+    ("TestMecSigma", "test_kick_accuracy_holds"),
+    ("TestMecSigma", "test_kick_reach_coverage"),
+    ("TestMecSigma", "test_weights_table_roundtrip"),
+    ("TestMecSigma", "test_zero_current_gives_zero_kick"),
+    ("TestMultipolesAnyKind", "test_flatten_kquse_and_lost"),
+    ("TestMultipolesAnyKind", "test_importer_fractional_multipoles"),
+    ("TestMultipolesAnyKind", "test_importer_multipoles_any_type"),
+    ("TestMultipolesAnyKind", "test_importer_parse_comments_and_skipped"),
+    ("TestMultipolesAnyKind", "test_importer_reports_unused"),
+]
+
+if not os.path.isdir(os.path.join(ROOT, "workspace", "tables")):
+    for _c, _m in _DB_SKIP:
+        _mark_skip(_c, _m, _DB_WHY)
+
+if any(_module_gone(_x) for _x in (
+        "element_compare", "design_currents", "mec_sigma", "s2lattice_to_db",
+        "lte_flatten", "branch_network", "linear_coupling", "saturation_solve",
+        "continuation_tuner")):
+    for _c, _m in _MV_SKIP:
+        _mark_skip(_c, _m, _MOVED_WHY)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
