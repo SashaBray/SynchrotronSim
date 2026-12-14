@@ -25,8 +25,10 @@
   "spectrum:<имя>[@u,v]"  спектр в точке экрана (мм; по умолчанию центр карты) — канал kind=spectrum: x — энергия
                    (кэВ), значение — поток (ф/с/мм²). Карта для него не нужна (board.screen_spectrum — миллисекунды),
                    поэтому спектр пишется на каждую серию дёшево; разные точки — разные каналы (spectrum:SC1@5,-2).
-                   У диполя спектр сплошной по траектории, у ондулятора-класса — гармоники по зазору на доске,
-                   у вставки DeviceType своего маршрута пока нет (запасная модель — как у screen_map(spectrum=True))
+                   У диполя спектр сплошной по траектории (статический), у ондулятора-класса — гармоники по зазору на
+                   доске, у вставки DeviceType — по траектории её полюсов при field на доске. Для ондулятора/вставки
+                   спектр идёт ПО ПУЧКУ СЕРИИ (ящик заказывает averages и beam: центр/угол/ковариация + σδ) — тот же
+                   пучок, что и у карты; средних нет — модельный пучок undulator_sr.P
   "tbt:<адреса>"   tbt:<адреса>.x, .y — центры по оборотам серии (матрица оборот × строка)
 КОГДА: every — каждый every-й вызов write (прореживание); on_change — канал пишется, только если значение
 изменилось; trigger(board) → bool — на диск пишется, только пока триггер истинен, а в момент срабатывания — и
@@ -149,8 +151,10 @@ class Recorder:
         """Что доска должна считать в сериях для этого ящика."""
         out = {_NEED[w] for w in self.watch if w in _NEED}
         out |= {w for w in self.watch if w.startswith("tbt:")}
-        if any(w.startswith("screen:") for w in self.watch):
-            out.add("averages")                          # карта экрана — по пучку серии (центр, угол, размер у источника)
+        if any(w.startswith(("screen:", "spectrum:")) for w in self.watch):
+            out.add("averages")                          # карта и спектр — по пучку серии (центр, угол, ковариация)
+        if any(w.startswith("spectrum:") for w in self.watch):
+            out.add("beam")                              # спектру нужен σδ пучка серии (beam_end.std)
         return out
 
     def attach(self, board) -> "Recorder":
@@ -271,7 +275,7 @@ class Recorder:
                 out.append((w, val, {"kind": "map", "unit": unit, "axes": {"x": "u, мм", "y": "v, мм"}}))
             elif head == "spectrum":
                 scr_name, at = _spectrum_arg(arg)
-                sp = board.screen_spectrum(scr_name, at)
+                sp = board.screen_spectrum(scr_name, at, beam=True)
                 out.append((w, {"x": sp["E_keV"], "y": sp["flux"]},
                             {"kind": "spectrum", "unit": "ф/с/мм²",
                              "axes": {"x": "E, кэВ", "y": "ф/с/мм²", "point_mm": [at[0], at[1]]}}))

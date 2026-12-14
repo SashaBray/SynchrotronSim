@@ -19092,6 +19092,34 @@ class TestStcResults(_StcBase):
         np.testing.assert_allclose([r1["cu"] - r0["cu"], r1["cv"] - r0["cv"]], [du * 1e3 * frac, dv * 1e3 * frac],
                                    rtol=0.02, atol=1e-6)
 
+    def test_spectrum_insert_and_beam(self):
+        """Спектр точки у вставки DeviceType: по траектории ЕЁ полюсов при field с доски (не запасная модель) —
+        период/число периодов/K из полюсов, E1 растёт при уменьшении field; по пучку серии (live_beam=True) спектр
+        отличается от модельного (beam=False)."""
+        lat = _stc_lat(False); E = lat.energy_mev
+        u5 = lt.UndulatorType("CPMU18", 0.018, 5, 1.1, 5.0)              # короткий (5 периодов) — тест быстрый
+        ud = lt.DeviceType("UD5", lt.Lattice("seg", u5.elements(E, group="", set_model=False), energy_mev=E,
+                                             line=True))
+        f = lt.Facility(lat, devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP02.DS.2",
+                                                                              offset="center")])]),
+                        screens=lt.ScreenSet([lt.Screen("SI", "U1D", 10.0, mode="orbit", width_mm=20.0,
+                                                        height_mm=20.0)]))
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("averages", "beam")
+        st, b = sim.run(b, _stc_beam(2), 2)
+        sp0 = b.screen_spectrum("SI", beam=False)
+        self.assertEqual((sp0["kind"], sp0["source"]), ("device", "U1D"))
+        self.assertGreater(max(sp0["flux"]), 0.0)
+        self.assertFalse(sp0.get("live_beam"))
+        sp_live = b.screen_spectrum("SI")
+        self.assertTrue(sp_live.get("live_beam"))
+        self.assertFalse(np.allclose(sp_live["flux"], sp0["flux"], rtol=1e-6))    # пучок серии меняет спектр
+        e1 = sp0["E1"]
+        b.request("U1D.field", 0.5)
+        st, b = sim.run(b, st, 2)
+        sp_half = b.screen_spectrum("SI", beam=False)
+        self.assertGreater(sp_half["E1"], e1 * 1.5)                      # K вдвое меньше — гармоники выше
+
 
 # ============================================================================================ чёрный ящик
 _STC_CHILD = r'''
@@ -19221,21 +19249,27 @@ class TestStcRecorder(_StcBase):
                 self.assertEqual(R.channel("bpm.x")["value"].shape, (len(want), 16))
 
     def test_spectrum_channel_from_screen(self):
-        """Канал спектра: spectrum:<экран>[@u,v] — поток в точке экрана на каждую серию. Карта для него не нужна
-        (board.screen_spectrum), точка задаётся в мм (по умолчанию центр), разные точки — разные каналы; в прогоне
-        у канала есть ось x (энергия, кэВ) и метаданные точки; кривой аргумент и чужой экран — ошибка."""
+        """Канал спектра: spectrum:<экран>[@u,v] — поток в точке экрана на каждую серию. Считается ПО ПУЧКУ СЕРИИ
+        (ящик заказывает averages и beam — тот же пучок, что у карты): точка задаётся в мм (по умолчанию центр),
+        разные точки — разные каналы; beam=False — модельный пучок; в прогоне у канала есть ось x (энергия, кэВ) и
+        метаданные точки; кривой аргумент и чужой экран — ошибка."""
         f = _stc_fac(und=True, cav=False)
         sim = self.sim(f, **_STC_OFF)
-        b = lt.Board(f)
+        b = lt.Board(f).compute("averages", "beam")
         st, b = sim.run(b, _stc_beam(2), 2)
-        sp0 = b.screen_spectrum("SC1")                                  # только спектр, без карты
+        sp_mod = b.screen_spectrum("SC1", beam=False)                   # модельный пучок undulator_sr.P
+        sp0 = b.screen_spectrum("SC1")                                  # по пучку серии
         sp1 = b.screen_spectrum("SC1", (3.0, -1.0))                     # точка на краю пятна
+        self.assertTrue(sp0.get("live_beam"))
+        self.assertFalse(sp_mod.get("live_beam"))
         self.assertGreater(len(sp0["E_keV"]), 10)
         self.assertEqual([sp0["u_mm"], sp0["v_mm"]], [0.0, 0.0])
         self.assertEqual([sp1["u_mm"], sp1["v_mm"]], [3.0, -1.0])
         self.assertFalse(np.allclose(sp0["flux"], sp1["flux"], rtol=1e-6))   # в угле (u/D, v/D) спектр другой
+        self.assertFalse(np.allclose(sp0["flux"], sp_mod["flux"], rtol=1e-6))   # пучок серии сдвигает/размывает
         with tempfile.TemporaryDirectory() as d:
             rec = lt.Recorder(["spectrum:SC1", "spectrum:SC1@3,-1", "time"], path=os.path.join(d, "r"))
+            self.assertTrue({"averages", "beam"} <= rec.needs())         # спектру нужны средние и σδ серии
             rec.attach(b)
             st, b = sim.run(b, st, 2)
             rec.write(b)
@@ -19243,10 +19277,12 @@ class TestStcRecorder(_StcBase):
             self.assertEqual(R.channels()["spectrum:SC1"]["kind"], "spectrum")
             self.assertEqual(R.channels()["spectrum:SC1"]["axes"]["point_mm"], [0.0, 0.0])
             c = R.channel("spectrum:SC1")
-            np.testing.assert_allclose(c["value"][0], np.asarray(sp0["flux"], float), rtol=1e-12)
-            np.testing.assert_allclose(c["x"][0], np.asarray(sp0["E_keV"], float), rtol=1e-12)
+            sp_now = b.screen_spectrum("SC1")                           # то же состояние доски, что видел ящик
+            sp_now1 = b.screen_spectrum("SC1", (3.0, -1.0))
+            np.testing.assert_allclose(c["value"][0], np.asarray(sp_now["flux"], float), rtol=1e-12)
+            np.testing.assert_allclose(c["x"][0], np.asarray(sp_now["E_keV"], float), rtol=1e-12)
             c1 = R.channel("spectrum:SC1@3,-1")                         # другая точка — свой канал
-            np.testing.assert_allclose(c1["value"][0], np.asarray(sp1["flux"], float), rtol=1e-12)
+            np.testing.assert_allclose(c1["value"][0], np.asarray(sp_now1["flux"], float), rtol=1e-12)
             self.assertEqual(R.channels()["spectrum:SC1@3,-1"]["axes"]["point_mm"], [3.0, -1.0])
         with self.assertRaises(ValueError):
             lt.Recorder(["spectrum:SC1@bad"])                           # точка — «u,v» в мм

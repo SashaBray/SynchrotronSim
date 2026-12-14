@@ -39,6 +39,10 @@
 DeviceType с изгибами (Льенар по траектории через полюса; при множителе поля — свёртка следов направлений с ядром
 точки, insert_map; эталон — insert_map_trace), цепочки диполей (точные карты по траектории, кэш на экран); каждый
 источник сдвигается и размывается по своему пучку серии.
+СПЕКТР ТОЧКИ ЭКРАНА НА СЕРИЮ (series_point_spectrum; доска — board.screen_spectrum): по источнику экрана —
+ондулятор-класс (гармоники по зазору, идеальная синусоида) или вставка DeviceType (по траектории её полюсов при
+field с доски); по пучку серии, как карта: центр/угол у источника из averages, размытие — ковариацией изображения
+пучка/D² и σδ (beam_end); без пучка — модельный undulator_sr.P. Диполь — сплошной спектр по траектории (статический).
 
 ЗАПУСК
   py -3.14 undulators/screen_analysis.py --lattice 27 --gap 5
@@ -819,6 +823,140 @@ def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, 
     return _summary(S, scr, dict(und_W=und_W, bend_W=bend_W, n_bend=len(c["chains"]), illuminators=ill,
                                  inserts=inl, chains=[ch["name"] for ch in c["chains"]], src=scr["src"], D=D,
                                  kind=scr.get("mode", "axis"), beam=used))
+
+
+# ─────────────────────────── спектр точки экрана по пучку серии ───────────────────────────
+def _insert_spectrum_model(c, inst, field, g, E, ppp=64, per_period=32.0):
+    """Одноэлектронный спектр вставки DeviceType по траектории её полюсов при множителе field:
+    (tr, scale, E1, K_eff, p) или None. Период и число периодов — из геометрии полюсов (плоский ондулятор:
+    знаки изгибов чередуются), K_eff = γ·max|наклон|; шкала — калибровка идеальной траектории с теми же K_eff,
+    λ_u, N (единица «сырого» интеграла), поэтому «пила» и концевые полюса остаются в форме спектра."""
+    from types import SimpleNamespace
+    from undulator_field import trajectory, calibrate
+    d = c["ins"][inst]
+    mods = d["mods"]
+    if len(mods) < 4:
+        return None
+    signs = np.sign([float(m["theta0"]) for m in mods])
+    if np.any(signs == 0.0) or np.any(signs[1:] * signs[:-1] >= 0.0):
+        return None                                               # не плоский знакопеременный ондулятор
+    Cc = np.array([m["C"] for m in mods], float)
+    s = (Cc - Cc[0]) @ np.asarray(d["A"], float)
+    n_poles = len(mods)
+    lam_u = float(2.0 * (s[-1] - s[0]) / (n_poles - 1))
+    N = int(n_poles // 2)
+    if not (lam_u > 0.0 and N > 0):
+        return None
+    trc = _insert_trace(c, inst, field)
+    if trc is None or not len(trc.get("r", ())) or "nstep" not in trc:
+        return None
+    Aaxis = np.asarray(d["A"], float)
+    U = np.asarray(d["U"], float); V = np.asarray(d["V"], float)
+    M = np.stack([U, V, Aaxis], axis=0)                           # строки — локальные оси (x — плоскость колебаний)
+    T_all = np.asarray(trc["t_all"], float)
+    K_eff = float(g * np.max(np.abs(T_all @ U)))
+    if not (K_eff > 0.0):
+        return None
+    nstep, ds = int(trc["nstep"]), float(trc["ds"])
+    stride = max(1, int(round((lam_u / ds) / float(per_period))))    # ~per_period точек на период
+    idx = np.arange(0, nstep, stride)
+    beta = math.sqrt(1.0 - 1.0 / g ** 2)
+    dt1 = ds / (beta * 299792458.0)
+    Rg = np.asarray(trc["r_all"], float)[idx] - np.asarray(d["C"], float)
+    tr = dict(r=Rg @ M.T, beta=(T_all[idx] @ M.T) * beta,
+              t=(idx + 0.5 * stride) * dt1, w=np.full(idx.size, stride * dt1), periodic=False,
+              K=K_eff, gamma=g, N=N, lam_u=lam_u, L=lam_u * N)
+    p = SimpleNamespace(**{k: getattr(sr.P, k) for k in vars(sr.P) if not k.startswith("_")})
+    p.lam_u, p.N, p.L, p.E = lam_u, N, lam_u * N, float(E)         # E machine_E — ГэВ
+    scale, E1 = calibrate(trajectory(K_eff, lam_u, N, g, ppp), p)
+    return tr, float(scale), float(E1), K_eff, p
+
+
+def series_point_spectrum(lattice, screen_id, u_mm, v_mm, gaps, fields=None, beam=None, sigE=None,
+                          n=600, ppp=64, mesh=31, nang=5, nsig=2.5):
+    """Спектр в точке экрана (u, v мм) на СЕРИЮ — по ИСТОЧНИКУ экрана (ондулятор-класс или вставка DeviceType).
+
+    Источник — scr["src"]: у ондулятора-класса зазор из gaps, у вставки множитель поля из fields (при field=1 —
+    как в типе). Если задан beam(insts, D) → словарь пучка серии (x, xp, y, yp — центр и угол у источника,
+    cxx, cyy, cxy — ковариация изображения пучка на расстоянии D; как в series_power_map): направление на точку
+    берётся относительно СМЕЩЁННОГО и ПОВЁРНУТОГО по пучку источника, размытие — ковариацией пучка/D² и σδ
+    (sigE; None — модельный p.sig_E). Без beam (или beam(...) → None) — модельный пучок, как раньше
+    (undulator_sr.P: β, связь, σδ). Возврат dict(E_keV, flux, u_mm, v_mm, E1_keV, source, kind, live_beam,
+    sxp, syp, sigE) или None — источник не ондулятор/вставка (тогда доска идёт прежним маршрутом ScreenRecorder)."""
+    from undulator_field import trajectory, amplitude, calibrate, _dirs
+    from screen_spectrum import energy_smear, beam_params
+    c = series_context(lattice, screen_id, int(mesh))
+    if c is None:
+        return None
+    scr = c["scr"]; g = float(c["g"]); E = machine_E(lattice)
+    src = str(scr.get("src") or "")
+    if src in c["frames"]:
+        P, axis, U, V = (np.asarray(w, float) for w in c["frames"][src])
+        insts = c["groups"][src]
+        p = und_params(lattice, src)
+        gap = float((gaps or {}).get(src, 5.0))
+        K_use = float(sr.K_of_B0(sr.B0_of_gap(gap, p), p))
+        tr = trajectory(K_use, p.lam_u, p.N, sr.gamma(p), ppp)
+        scale, E1 = calibrate(tr, p)
+        kind = "undulator"
+        D = float(np.linalg.norm(scr["C"] - P))
+    else:
+        ins = c["ins"].get(src)
+        if ins is None:
+            return None
+        P, axis, U, V = (np.asarray(ins[k], float) for k in ("C", "A", "U", "V"))
+        insts = ins["insts"]
+        f = float((fields or {}).get(src, 1.0))
+        if abs(f) < 1e-12:
+            return None                                           # поле выключено — спектра нет
+        got = _insert_spectrum_model(c, src, f, g, E, ppp)
+        if got is None:
+            return None
+        tr, scale, E1, K_use, p = got
+        kind = "device"
+        D = float(np.dot(scr["C"] - ins["C"], ins["A"]))
+    st = beam(insts, D) if beam is not None else None
+    if st is not None:
+        P = P + float(st["x"]) * U + float(st["y"]) * V
+        axis = _unit(axis + float(st["xp"]) * U + float(st["yp"]) * V)
+        U = _unit(U - float(np.dot(U, axis)) * axis)
+        V = np.cross(axis, U)
+        cov = np.array([[st["cxx"], st["cxy"]], [st["cxy"], st["cyy"]]], float) / max(D * D, 1e-12)
+        sE = float(sigE) if sigE is not None else float(p.sig_E)
+    else:
+        bp = beam_params(p, p.beta_x, p.beta_y, p.kappa, p.sig_E)
+        cov = np.diag([bp["sxp"] ** 2, bp["syp"] ** 2])
+        sE = float(bp["sigE"])
+    Q = scr["C"] + (u_mm * 1e-3) * scr["u"] + (v_mm * 1e-3) * scr["v"]
+    d = Q - P
+    dn = float(d @ axis)
+    if abs(dn) < 1e-9:
+        return None
+    thx, thy = float((d @ U) / dn), float((d @ V) / dn)
+    gam = sr.gamma(p)
+    k2 = 1.0 + 0.5 * K_use ** 2
+    e_top = float(sr.harmonic_energy_keV(9, K_use, 0.0, p)) * 1.05
+    Es = np.linspace(0.3 * E1, max(e_top, 1.5 * E1), int(n))
+    offs = np.linspace(-nsig, nsig, int(nang))
+    Z = np.array([(ax, ay) for ax in offs for ay in offs], float)
+    w = np.exp(-0.5 * np.sum(Z * Z, axis=1))
+    try:
+        L = np.linalg.cholesky(cov + 1e-30 * np.eye(2))
+    except np.linalg.LinAlgError:
+        L = np.diag(np.sqrt(np.maximum(np.diag(cov), 0.0)))
+    acc = np.zeros_like(Es)
+    for wi, (dx, dy) in zip(w, Z @ L.T):
+        tx, ty = thx - dx, thy - dy
+        # выше энергии, где при этом угле номер гармоники > 9.45, интеграл не считаем (иначе «частокол»
+        # из высоких гармоник при большом угле не разрешить конечным числом точек на период → алиасинг)
+        sel = Es <= e_top * k2 / (k2 + (gam * tx) ** 2 + (gam * ty) ** 2)
+        if np.any(sel):
+            acc[sel] += wi * amplitude(tr, Es[sel], _dirs(tx, ty)[None, :])[0]
+    flux = energy_smear(Es, acc / float(w.sum()) * scale, 2.0 * sE)
+    return dict(E_keV=Es.tolist(), flux=np.asarray(flux, float).tolist(), u_mm=float(u_mm), v_mm=float(v_mm),
+                E1_keV=float(E1), source=src, kind=kind, live_beam=bool(st is not None),
+                sxp=float(np.sqrt(max(cov[0, 0], 0.0))), syp=float(np.sqrt(max(cov[1, 1], 0.0))),
+                sigE=float(sE))
 
 
 _TRACE_CTX = {}               # решётка → контекст sr_trace (модули, цепочки, кэш траекторий)

@@ -795,7 +795,9 @@ class Board:
         (подгонка σ²(s) по строкам источника, продолженная дрейфом до экрана) размывает карты ондуляторов и вставок
         (веер диполя ≫ пучка — без размытия); beam=False — проектная орбита, точечный пучок. Первый вызов на экран —
         дольше (карты диполей по траектории), дальше — сдвиги и свёртки (мс).
-        spectrum=True — ещё и спектр в точке point (мм). Возврат dict: heatmap (Вт/мм²), extent (мм), peak, total,
+        spectrum=True — ещё и спектр в точке point (мм): у ондулятора-класса/вставки по источнику с ВКЛАДОМ ПУЧКА
+        серии, если beam=True (центр/угол/ковариация — как в карте, плюс σδ из beam_end), при beam=False — по
+        модельному пучку; у диполя — по траектории. Возврат dict: heatmap (Вт/мм²), extent (мм), peak, total,
         und_W (ондуляторы и вставки), bend_W, n_bend, centroid (мм), rms (мм), D, kind, illuminators, inserts,
         chains, beam {источник: что взято у пучка}[, spectrum]. Экрана нет / не посчитать — ValueError."""
         from control.screens import _sa
@@ -831,22 +833,25 @@ class Board:
             out["centroid"] = [fr["cu"], fr["cv"]]
             out["rms"] = [fr.get("ru"), fr.get("rv")]
         if spectrum:
-            out["spectrum"] = self._screen_spectrum(name, point, gaps)
+            out["spectrum"] = self._screen_spectrum(name, point, gaps, fields, beam)
         return out
 
-    def screen_spectrum(self, name: str, point=(0.0, 0.0)) -> dict:
-        """Спектр в точке экрана point (мм) — то же, что даёт screen_map(..., spectrum=True), но БЕЗ карты: у диполя
-        сплошной по траектории с локальной ε_c, у ондулятора-класса гармоники по зазору на доске в угле (u/D, v/D);
-        у вставки DeviceType своего маршрута пока нет (запасная модель ондулятора, как и в карте). Считается за
-        миллисекунды (у карты — секунды), поэтому годится для записи на каждую серию:
-        lt.Recorder(["spectrum:<экран>[@u,v]"]). Возврат {E_keV, flux, u_mm, v_mm, E1}; экрана нет — ValueError."""
+    def screen_spectrum(self, name: str, point=(0.0, 0.0), beam: bool = True) -> dict:
+        """Спектр в точке экрана point (мм) — то же, что даёт screen_map(..., spectrum=True), но БЕЗ карты.
+        У диполя — сплошной по траектории с локальной ε_c (статический). У ондулятора-класса — гармоники по зазору
+        на доске, у вставки DeviceType — по траектории её полюсов при множителе field на доске (без запасной модели).
+        beam=True (по умолчанию): если в последней серии посчитаны средние по строкам (board.compute('averages') или
+        самописец со screen:/spectrum:), точка считается по пучку серии — центр и угол у источника, ковариация
+        изображения и σδ (beam_end); средних нет — как beam=False. beam=False: модельный пучок undulator_sr.P.
+        Возврат {E_keV, flux, u_mm, v_mm, E1[, source, kind, live_beam, sxp, syp, sigE]}; экрана нет — ValueError."""
         scr = self._fac.screens
         names = [x.name for x in scr] if scr is not None else []
         if name not in names:
             raise ValueError(f"доска: экрана {name!r} у установки нет (есть: {', '.join(names[:8]) or 'нет'}"
                              f"{'…' if len(names) > 8 else ''})")
         gaps = {gid: float(self.value(f"undulator.{nm}.gap")) for nm, gid in self._cat.und_gid.items()}
-        return self._screen_spectrum(name, point, gaps)
+        fields = {d: float(self.value(f"{d}.field")) for d in self._cat.dev_bends}
+        return self._screen_spectrum(name, point, gaps, fields, beam)
 
     def _beam_at(self, insts, D):
         """Пучок последней серии у источника (обмотки insts): центр и угол у центра источника в осях ядра (по
@@ -917,8 +922,10 @@ class Board:
         e = fr["extent"]
         return {"S": np.asarray(fr["heatmap"], float), "extent": e, "kind": "axis", "D": fr.get("D")}
 
-    def _screen_spectrum(self, name, point, gaps):
-        """Спектр в точке экрана (мм): у диполя — сплошной по траектории, у ондулятора — гармоники (без пучка)."""
+    def _screen_spectrum(self, name, point, gaps, fields=None, beam=True):
+        """Спектр в точке экрана (мм). У диполя — сплошной по траектории (статический). У ондулятора-класса и
+        вставки DeviceType — по источнику (зазор / field на доске): при beam=True и наличии средних последней серии —
+        по пучку серии (центр, угол, ковариация, σδ), иначе по модельному пучку; вставка — по траектории её полюсов."""
         from types import SimpleNamespace
         from control.screens import _sa, _spectrum_dict
         sa = _sa()
@@ -928,6 +935,24 @@ class Board:
             sp = sa.bend_spectrum(m, name, float(point[0]), float(point[1]))
             return {"E_keV": np.asarray(sp["E_keV"], float).tolist(), "flux": np.asarray(sp["flux"], float).tolist(),
                     "u_mm": float(point[0]), "v_mm": float(point[1])}
+        bfun, sigE = None, None
+        if beam and self.last.get("averages"):
+            bfun = self._beam_at
+            be = self.last.get("beam_end") or {}
+            std = be.get("std")
+            if std is not None and len(std) > 5:
+                try:
+                    sigE = float(std[5])
+                except (TypeError, ValueError, IndexError):
+                    sigE = None
+        sp = sa.series_point_spectrum(m, name, float(point[0]), float(point[1]), gaps, fields,
+                                      beam=bfun, sigE=sigE)
+        if sp is not None:
+            out = _spectrum_dict(sp)
+            for k in ("source", "kind", "live_beam", "sxp", "syp", "sigE"):
+                if k in sp:
+                    out[k] = sp[k]
+            return out
         from control.recorders import ScreenRecorder
         st = SimpleNamespace(observables={}, undulators={g: SimpleNamespace(gap_mm=v) for g, v in gaps.items()})
         rec = ScreenRecorder(params=name, mesh=61, point=tuple(point), machine=m)

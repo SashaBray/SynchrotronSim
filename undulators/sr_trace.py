@@ -317,7 +317,8 @@ def chain_trace(chain, g, et=None, fringe=True, profiles=None, step_frac=8.0):
                 r=R[keep], t=T[keep], acc=beta ** 2 * _C * A[keep], dt=np.full(int(keep.sum()), ds / (beta * _C)),
                 vhat=vmean, exit_r=np.array(r), exit_t=np.array(t), ds=ds,
                 soft=[pr is not None for pr in prof], iids=[m["iid"] for m in chain],
-                int_B2=float(np.sum(np.linalg.norm(om, axis=1) ** 2) * ds))   # ∫κ²ds (→ ∫B²ds·(1/Bρ)²)
+                int_B2=float(np.sum(np.linalg.norm(om, axis=1) ** 2) * ds),   # ∫κ²ds (→ ∫B²ds·(1/Bρ)²)
+                r_all=R, t_all=T, keep=keep, nstep=nstep)   # весь след (с прямыми участками) — для спектра
 
 
 # ─────────────────────────── проекция на экран ───────────────────────────
