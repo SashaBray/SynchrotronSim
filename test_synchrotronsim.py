@@ -20936,5 +20936,53 @@ if any(_module_gone(_x) for _x in (
     for _c, _m in _MV_SKIP:
         _mark_skip(_c, _m, _MOVED_WHY)
 
+# ------------------------------------------------------------------ вставка как источник света и ручка отклика
+class TestInsertDeviceAsUndulator(unittest.TestCase):
+    """Вставка (lt.DeviceType) вместо специального класса ондулятора:
+    * экран mode="axis" может быть привязан к вставке (источник — имя экземпляра, не ондулятор-класс);
+    * ручка отклика device.<экземпляр>.field работает на кольце, собранном через Facility.ring;
+    * ScreenSet.with_sources переадресует экраны с класса на вставку, не трогая имена и геометрию."""
+
+    def _fac(self):
+        lat = _stc_lat()
+        # симметричный набор полюсов (+θ, −2θ, +θ): вставка обязана вернуть орбиту на ось дрейфа
+        seg = lt.Lattice("SEG", [lt.Drift(0.02), lt.Bend("BP", 0.05, 5e-5), lt.Drift(0.02),
+                                 lt.Bend("BP", 0.05, -1e-4), lt.Drift(0.02),
+                                 lt.Bend("BP", 0.05, 5e-5), lt.Drift(0.02)], energy_mev=3000.0)
+        dev = lt.DeviceType("INS", seg, field=1.0)
+        group = lt.DeviceGroup(dev, [dict(name="U01I", at="S02", offset="center")])
+        screens = lt.ScreenSet([lt.Screen("SCR_U01", "U01I", 10.0),
+                                lt.Screen("SCR_U01_orb", "U01I", 10.0, mode="orbit")])
+        return lt.Facility(lat, devices=lt.DeviceSet([group]), screens=screens)
+
+    def test_screen_axis_on_insert(self):
+        """axis-экран на вставке: кольцо собирается, у вставки есть изгибы (её поле — BSCALE)."""
+        fac = self._fac()
+        ring = fac.ring(lt.Model(**_STC_OFF))
+        self.assertIn("U01I", ring.device_bends)
+        self.assertTrue(len(ring.device_bends["U01I"]) >= 2)
+
+    def test_device_field_knob(self):
+        """device.<имя>.field — столбец отклика; поле вставки растит потерю энергии на оборот."""
+        import synchrotronsim.response as rs
+        ring = self._fac().ring(lt.Model(**_STC_OFF))
+        self.assertEqual(rs.expand(ring, "device.U01I.field"), ["device.U01I.field"])
+        R = rs.response(ring, ["device.U01I.field"], ["rad.U0"], method="central")
+        self.assertEqual(R.matrix.shape, (1, 1))
+        self.assertGreater(float(R.matrix[0, 0]), 0.0)          # больше поле → больше U0
+        bare = lt.Facility(_stc_lat()).ring(lt.Model(**_STC_OFF))   # кольцо без вставок
+        with self.assertRaises(ValueError):                         # ручка без описи вставок — понятная ошибка
+            rs.expand(bare, "device.U01I.field")
+
+    def test_screen_with_sources(self):
+        """with_sources: старые источники → новые (U01 → U01I), имена и геометрия не меняются."""
+        s = lt.ScreenSet([lt.Screen("A", "U01", 10.0),
+                          lt.Screen("B", "SP05.DR_06.1", 5.0, mode="orbit")])
+        m = s.with_sources({"U01": "U01I"})
+        self.assertEqual(m.names, ["A", "B"])
+        self.assertEqual([x.source for x in m], ["U01I", "SP05.DR_06.1"])
+        self.assertEqual([x.source for x in s], ["U01", "SP05.DR_06.1"])   # исходный набор не меняется
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

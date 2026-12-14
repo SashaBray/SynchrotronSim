@@ -2612,7 +2612,7 @@ class Lattice:
                                                  "gap_ref_mm", "energy_mev", "gap_mm", "gap_B0_T", "group_ids"],
                                       "rows": rows_t}
         if self.screens:
-            dframes = self.device_frames() if any(sc.mode == "orbit" for sc in self.screens) else {}
+            dframes = self.device_frames() if self.screens else {}   # экраны на вставках тоже нужны (axis/orbit)
             out["screens"] = {"header": ["lattice_id", "screen_id", "source_ref", "source_kind", "cx", "cy", "cz", "nx",
                                          "ny", "nz", "ux", "uy", "uz", "vx", "vy", "vz", "width_mm", "height_mm", "mode",
                                          "dist_m", "extract_mrad", "los_h_mrad", "los_v_mrad", "tilt_h_mrad",
@@ -2778,23 +2778,36 @@ class Lattice:
             C = P + sc.dist_m * d
             extract *= 1e3
         elif sc.mode in ("axis", "global"):
-            g = next((g for g in groups if sc.source in (g["gid"], g["name"])), None)
-            if g is None:
-                raise ValueError(f"экран {sc.name}: нет ондулятора {sc.source!r} (есть: "
-                                 f"{', '.join(g['gid'] + '/' + g['name'] for g in groups) or 'нет'})")
-            axis = g["axis"]; uhat = np.cross(up, axis) if g["vhat"][2] == 1.0 else g["uhat"]
-            vup = up if g["vhat"][2] == 1.0 else g["vhat"]
-            if sc.mode == "global":                        # центр задан явно; экран смотрит на середину ондулятора
+            # Источник в режимах axis/global — ондулятор-класс ИЛИ экземпляр вставки DeviceType (она жёсткое тело:
+            # ось входа A, центр C, поперечные U/V из device_frames). Проекция — вдоль оси источника, как у
+            # ондулятора; отличие только в том, что у вставки нет зазора, а поле задаётся ручкой <экземпляр>.field.
+            try:
+                kind, obj = self._screen_anchor(sc.source, groups, iid_of, dframes or {})
+            except ValueError as e:
+                raise ValueError(f"экран {sc.name}: {e}") from None
+            if kind == "undulator":
+                axis, uhat0, vhat, pivot = obj["axis"], obj["uhat"], obj["vhat"], obj["pivot"]
+                src, skind = obj["gid"], "undulator"
+            elif kind == "device":
+                axis, uhat0, vhat, pivot = obj["A"], obj["U"], obj["V"], obj["C"]
+                src, skind = str(sc.source).strip(), "device"
+            else:
+                raise ValueError(f"экран {sc.name}: режим {sc.mode!r} — источник должен быть ондулятором или "
+                                 f"вставкой, а {sc.source!r} — один элемент (для элемента берите mode='orbit')")
+            axis = np.asarray(axis, float); vhat = np.asarray(vhat, float)
+            uhat = np.cross(up, axis) if vhat[2] == 1.0 else np.asarray(uhat0, float)
+            vup = up if vhat[2] == 1.0 else vhat
+            if sc.mode == "global":                        # центр задан явно; экран смотрит на середину источника
                 C = np.array([float(sc.gx), float(sc.gy), float(sc.gz)])
-                d = C - g["pivot"]
+                d = C - pivot
                 dist = float(np.linalg.norm(d))
                 if not dist > 0:
-                    raise ValueError(f"экран {sc.name}: центр совпадает с серединой ондулятора")
+                    raise ValueError(f"экран {sc.name}: центр совпадает с серединой источника")
                 d = d / dist
             else:
                 d = _rotv(_rotv(axis, vup, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
-                C = g["pivot"] + sc.dist_m * d
-            src, skind, extract = g["gid"], "undulator", 0.0
+                C = pivot + sc.dist_m * d
+            extract = 0.0
         else:
             src_s = str(sc.source).strip()
             m_k = re.fullmatch(r"(.+?)\[(\d+)\]", src_s)

@@ -23,6 +23,7 @@
   rf.<cavity_id>.volt | .phase | .harmonic             один резонатор (свои параметры, CppRing.set_cavity)
   beam.delta                                           импульс частицы: орбита и оптика при δ (только dims=4)
   undulator.<und_NN>.gap (мм) | .field (отн.)          зазор / поле полюсов ондулятора (модель undulator_sr)
+  device.<экземпляр>.field (отн.)                      поле полюсов вставки DeviceType (BSCALE её изгибов)
   design.<instance_id>.<mat_G|mat_Gv|mat_S|mat_O>      проектная сила обмотки (ячейка БД): Δk = QP·Δполе, QP — как ядро
   Knob(name, apply, step, unit)                        своя ручка: apply(ring, v) докладывает отклонение v
 
@@ -665,8 +666,29 @@ def _knob_from_addr(s, ring, idx, mags, sv, step, out):
             def ap(r, v, j=j, cmd=cmd, qp=qp):
                 r.push_perturb([(cmd, j, qp * v)])
             out.append(Knob(s, ap, _step(step, s, attr, d0), unit))
+        elif area in ("device", "insert"):
+            # Вставка (DeviceType) — жёсткое тело из полюсов-диполей: её «поле» — это BSCALE всех её изгибов,
+            # как у ондулятора-класса, только без зазора (зазор → множитель поля делает lt.GapLaw, а в ручку
+            # идёт уже множитель). Имя — экземпляр из манифеста мест (U01I), адрес на доске — <экземпляр>.field.
+            if attr != "field":
+                raise ValueError(f"{s}: ручка вставки — device.<экземпляр>.field (множитель поля её изгибов)")
+            bends_map = getattr(ring, "device_bends", None)
+            if not bends_map:
+                raise ValueError(f"{s}: у кольца нет описи вставок — стройте его через Facility.ring(...), "
+                                 f"тогда device.<экземпляр>.field работает")
+            if obj not in bends_map:
+                raise ValueError(f"{s}: нет вставки {obj!r} (есть: {', '.join(sorted(bends_map)[:6]) or 'нет'})")
+            bends = [int(j) for j in bends_map[obj]]
+            if not bends:
+                raise ValueError(f"{s}: у вставки {obj!r} нет изгибов — поле масштабировать нечего")
+            base = {j: sv.get(("BSCALE", j), 1.0) for j in bends}
+            nm = f"device.{obj}.field"
+            ap = (lambda r, v, bends=bends, base=base:
+                  r.push_perturb([("BSCALE", j, base[j] + v) for j in bends]))
+            out.append(Knob(nm, ap, _step(step, nm, "field", 1e-3), "отн."))
         else:
-            raise ValueError(f"ручка {s!r}: область {area!r} не поддержана (element, rf, beam.delta, undulator, design)")
+            raise ValueError(f"ручка {s!r}: область {area!r} не поддержана (element, rf, beam.delta, undulator, "
+                             f"device, design)")
 
 
 # ============================================================================== наблюдаемые

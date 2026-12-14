@@ -507,8 +507,14 @@ class FacilityScene:
             pivot, axis = None, None
             if src in gframes:
                 pivot, axis = gframes[src]
-            else:                                        # элемент по имени/адресу/вставке
-                for key in (src, self._by_device.get(src), self._by_addr.get(src)):
+            elif src in self._by_device:                 # вставка (DeviceType): центр — по её элементам, ось — среднего
+                ks_dev = [k for k, e in enumerate(self._lat.elements)
+                          if str(getattr(e, "_device", "")) == src]
+                if ks_dev:
+                    pivot = np.mean([np.asarray(poses[k].center, float) for k in ks_dev], axis=0)
+                    axis = _unit(np.asarray(poses[ks_dev[len(ks_dev) // 2]].axis, float))
+            else:                                        # элемент по имени/адресу
+                for key in (src, self._by_addr.get(src)):
                     if not key:
                         continue
                     for k, e in enumerate(self._lat.elements):

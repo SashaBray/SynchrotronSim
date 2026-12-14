@@ -432,6 +432,14 @@ class ScreenSet:
     def load(cls, path: str) -> "ScreenSet":
         return cls(_read_screens(os.fspath(path)))
 
+    def with_sources(self, mapping: dict) -> "ScreenSet":
+        """Новый набор, где у экранов источник заменён по словарю {старое имя: новое} (чего нет в словаре —
+        остаётся). Нужно при переходе установки с ондуляторов-классов на вставки: имена источников меняются
+        (U01 → U01I), а имена экранов и их геометрия — нет."""
+        import dataclasses
+        m = {str(k): str(v) for k, v in dict(mapping).items()}
+        return type(self)([dataclasses.replace(s, source=m[s.source]) if s.source in m else s for s in self.screens])
+
     def save(self, path: str, header: Optional[Sequence[str]] = None) -> str:
         """Манифест экранов (CSV «;»; читается ScreenSet.load); header — строки комментария в шапке файла."""
         return _write_screens(os.fspath(path), self.screens,
@@ -1674,6 +1682,12 @@ class Facility:
             lat.set_undulator_gaps(ring)
         if getattr(lat, "devices", None):                  # начальные множители поля изгибов устройств (BSCALE)
             lat.set_device_fields(ring)
+            # Опись вставок на самом кольце: {экземпляр: [строки изгибов]}. Нужна движку отклика
+            # (ручка device.<экземпляр>.field): в машине имён экземпляров нет, а js кольца — есть.
+            try:
+                ring.device_bends = lat.device_bends()
+            except Exception:
+                pass
         return ring
 
     # ---- паспорт установки
