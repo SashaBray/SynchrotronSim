@@ -513,6 +513,22 @@ class FacilityScene:
                 if ks_dev:
                     pivot = np.mean([np.asarray(poses[k].center, float) for k in ks_dev], axis=0)
                     axis = _unit(np.asarray(poses[ks_dev[len(ks_dev) // 2]].axis, float))
+            elif any(str(getattr(e, "parent", "") or "") == src for e in self._lat.elements):
+                # исходный дрейф, разрезанный устройством (куски с parent = адрес дрейфа): центр и ось —
+                # по первому куску (как в Lattice._screen_anchor): начало куска = его центр минус
+                # (смещение куска в дрейфе + полдлины куска), середина дрейфа — начало + полдлины дрейфа
+                ks_pc = [k for k, e in enumerate(self._lat.elements)
+                         if str(getattr(e, "parent", "") or "") == src]
+                k0 = ks_pc[0]
+                e0 = self._lat.elements[k0]
+                p0 = poses[k0]
+                ax = _unit(np.asarray(p0.axis, float))
+                L_par = float(getattr(e0, "_parent_len", 0.0) or 0.0)
+                if L_par > 0.0:
+                    off = float(getattr(e0, "_parent_off", 0.0) or 0.0)
+                    start = np.asarray(p0.center, float) - (off + 0.5 * float(e0.L)) * ax
+                    pivot = start + 0.5 * L_par * ax
+                    axis = ax
             else:                                        # элемент по имени/адресу
                 for key in (src, self._by_addr.get(src)):
                     if not key:

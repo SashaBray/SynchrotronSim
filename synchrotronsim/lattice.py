@@ -1810,8 +1810,9 @@ class Screen:
         if self.mode not in ("orbit", "axis", "bend", "global"):
             raise ValueError(f"экран {self.name}: mode orbit | axis | bend | global")
         if self.offset_m is not None:
-            if self.mode != "orbit":
-                raise ValueError(f"экран {self.name}: offset_m (сдвиг по орбите от входа) — у mode='orbit'")
+            if self.mode not in ("orbit", "axis"):
+                raise ValueError(f"экран {self.name}: offset_m (сдвиг от входа источника вдоль его оси) — "
+                                 f"у mode='orbit' или 'axis'")
             if not float(self.offset_m) >= 0.0:
                 raise ValueError(f"экран {self.name}: offset_m ≥ 0 — от входного края объекта по ходу пучка")
         if self.mode == "orbit" and self.extract_mrad is not None:
@@ -2806,18 +2807,22 @@ class Lattice:
                 raise ValueError(f"экран {sc.name}: {e}") from None
             if kind == "undulator":
                 axis, uhat0, vhat, pivot = obj["axis"], obj["uhat"], obj["vhat"], obj["pivot"]
+                L_src = float(obj["length"])
                 src, skind = obj["gid"], "undulator"
             elif kind == "device":
                 axis, uhat0, vhat, pivot = obj["A"], obj["U"], obj["V"], obj["C"]
+                L_src = float(obj["L"])
                 src, skind = str(sc.source).strip(), "device"
             elif kind == "drift":                          # исходный дрейф (разрезан устройством — по кускам)
                 axis, uhat0, vhat = obj["axis"], obj["uhat"], obj["vhat"]
-                pivot = np.asarray(obj["P"], float) + 0.5 * float(obj["length"]) * np.asarray(axis, float)
+                L_src = float(obj["length"])
+                pivot = np.asarray(obj["P"], float) + 0.5 * L_src * np.asarray(axis, float)
                 src, skind = obj["ref"], "drift"
             else:                                          # один элемент — рамка в его середине
                 k = int(obj)
                 e = self.elements[k]
                 L = float(e.L)
+                L_src = L
                 P0, (a, u, v), _ = self._walk(upto=k)
                 a, u, v = (np.asarray(x, float) for x in (a, u, v))
                 th = float(e.angle)
@@ -2841,6 +2846,8 @@ class Lattice:
                     raise ValueError(f"экран {sc.name}: центр совпадает с серединой источника")
                 d = d / dist
             else:
+                if sc.offset_m is not None:                # как в orbit: смещение от ВХОДА источника вдоль его оси
+                    pivot = np.asarray(pivot, float) + (float(sc.offset_m) - 0.5 * L_src) * axis
                 d = _rotv(_rotv(axis, vup, sc.los_h_mrad * 1e-3), uhat, sc.los_v_mrad * 1e-3)
                 C = pivot + sc.dist_m * d
             extract = 0.0

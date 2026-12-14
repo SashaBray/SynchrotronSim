@@ -21041,6 +21041,23 @@ class TestInsertDeviceAsUndulator(unittest.TestCase):
             lt.Facility(lat, devices=lt.DeviceSet([grp2])).build()
         self.assertIn("не помещается", str(cm.exception))
 
+    def test_screen_axis_offset_from_entry(self):
+        """offset_m в mode='axis': сдвиг от входа источника вдоль его оси (None — середина);
+        для global и остальных — по-прежнему ValueError."""
+        lat = _stc_lat()
+        a = lat.addresses()[0]                                 # дрейф SP01.DS.1, L = 1.5 м
+        L = float(lat.elements[0].L)
+        s_mid = lt.Screen("S_MID", a, dist_m=10.0)
+        s_ent = lt.Screen("S_ENT", a, dist_m=10.0, offset_m=0.0)
+        fac = lt.Facility(lat, screens=lt.ScreenSet([s_mid, s_ent]))
+        fac.ring(lt.Model(**_STC_OFF))
+        pos = {p.name: p for p in fac.build().screen_positions()}
+        d = pos["S_MID"].center - pos["S_ENT"].center
+        self.assertAlmostEqual(float(np.linalg.norm(d)), L / 2.0, places=9)   # от входа до середины
+        self.assertAlmostEqual(float(np.dot(d, pos["S_MID"].normal)), -L / 2.0, places=9)  # сдвиг вдоль оси
+        with self.assertRaises(ValueError):                    # offset_m вне axis/orbit не разрешён
+            lt.Screen("S_G", None, dist_m=10.0, mode="global", gx=0.0, gy=0.0, gz=0.0, offset_m=0.0)
+
     def test_screen_with_sources(self):
         """with_sources: старые источники → новые (U01 → U01I), имена и геометрия не меняются."""
         s = lt.ScreenSet([lt.Screen("A", "U01", 10.0),
