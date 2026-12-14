@@ -4688,6 +4688,7 @@ def _from_lte(path: str, line: Optional[str] = None, energy_mev: float = 6000.0,
 from .facility import (CavityGroup, CavitySet, DeviceGroup, DeviceSet, Errors, Facility, Model,  # noqa: E402,F401
                        ScreenSet, StartPlane, UndulatorGroup, UndulatorSet,
                        bpm_reading)
+from .facility_viz import FacilityScene  # noqa: E402,F401
 from .supply import SupplyModel, SupplyResponse  # noqa: E402,F401
 from .beam import Beam  # noqa: E402,F401
 # доска, симулятор, чёрный ящик, актёры (docs/SIMULATOR_ARCHITECTURE.md, этап В)
