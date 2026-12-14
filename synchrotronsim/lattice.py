@@ -2778,9 +2778,9 @@ class Lattice:
             C = P + sc.dist_m * d
             extract *= 1e3
         elif sc.mode in ("axis", "global"):
-            # Источник в режимах axis/global — ондулятор-класс ИЛИ экземпляр вставки DeviceType (она жёсткое тело:
-            # ось входа A, центр C, поперечные U/V из device_frames). Проекция — вдоль оси источника, как у
-            # ондулятора; отличие только в том, что у вставки нет зазора, а поле задаётся ручкой <экземпляр>.field.
+            # Источник в режимах axis/global — ондулятор-класс, экземпляр вставки DeviceType (жёсткое тело: ось
+            # входа A, центр C, поперечные U/V из device_frames) ИЛИ один элемент (его номинальная рамка: ось и
+            # касательная в середине, с поворотом на TILT, как в _orbit_point). Проекция — вдоль оси источника.
             try:
                 kind, obj = self._screen_anchor(sc.source, groups, iid_of, dframes or {})
             except ValueError as e:
@@ -2791,9 +2791,22 @@ class Lattice:
             elif kind == "device":
                 axis, uhat0, vhat, pivot = obj["A"], obj["U"], obj["V"], obj["C"]
                 src, skind = str(sc.source).strip(), "device"
-            else:
-                raise ValueError(f"экран {sc.name}: режим {sc.mode!r} — источник должен быть ондулятором или "
-                                 f"вставкой, а {sc.source!r} — один элемент (для элемента берите mode='orbit')")
+            else:                                          # один элемент — рамка в его середине
+                k = int(obj)
+                e = self.elements[k]
+                L = float(e.L)
+                P0, (a, u, v), _ = self._walk(upto=k)
+                a, u, v = (np.asarray(x, float) for x in (a, u, v))
+                th = float(e.angle)
+                if th and L > 0:                           # середина дуги и её касательная (плоскость повёрнута TILT)
+                    psi = TILT_SIGN * float(e.tilt)
+                    ue, ve = _rotv(u, a, psi), _rotv(v, a, psi)
+                    ths = 0.5 * th
+                    pivot = P0 + (L / th) * (math.sin(ths) * a - (1.0 - math.cos(ths)) * ue)
+                    axis, uhat0, vhat = (_rotv(w, ve, -ths) for w in (a, u, v))
+                else:
+                    pivot, axis, uhat0, vhat = P0 + 0.5 * L * a, a, u, v
+                src, skind = str(sc.source).strip(), "element"
             axis = np.asarray(axis, float); vhat = np.asarray(vhat, float)
             uhat = np.cross(up, axis) if vhat[2] == 1.0 else np.asarray(uhat0, float)
             vup = up if vhat[2] == 1.0 else vhat

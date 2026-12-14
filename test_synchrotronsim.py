@@ -20974,6 +20974,16 @@ class TestInsertDeviceAsUndulator(unittest.TestCase):
         with self.assertRaises(ValueError):                         # ручка без описи вставок — понятная ошибка
             rs.expand(bare, "device.U01I.field")
 
+    def test_screen_axis_on_element(self):
+        """axis-экран на одиночном элементе: его рамка (ось и середина) берётся из решётки, как у orbit."""
+        lat = _stc_lat()
+        addr = lat.addresses()[0]                              # первый элемент решётки (SP01.…)
+        fac = lt.Facility(lat, screens=lt.ScreenSet([lt.Screen("SCR_EL", addr, 10.0)]))
+        fac.ring(lt.Model(**_STC_OFF))                        # кольцо собирается (строка экрана считается)
+        row = fac.build().tables()["screens"]
+        k = row["header"].index("source_kind")
+        self.assertEqual(row["rows"][0][k], "element")
+
     def test_screen_with_sources(self):
         """with_sources: старые источники → новые (U01 → U01I), имена и геометрия не меняются."""
         s = lt.ScreenSet([lt.Screen("A", "U01", 10.0),
