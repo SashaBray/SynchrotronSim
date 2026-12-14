@@ -20984,6 +20984,63 @@ class TestInsertDeviceAsUndulator(unittest.TestCase):
         k = row["header"].index("source_kind")
         self.assertEqual(row["rows"][0][k], "element")
 
+    @staticmethod
+    def _ins(drift_len=0.02, L=None):
+        """Вставка из симметричных полюсов (+θ, −2θ, +θ); L — длина дрейфов между полюсами (для теста «не влезает»)."""
+        d = 0.02 if L is None else float(L)
+        seg = lt.Lattice("SEG", [lt.Drift(d), lt.Bend("BP", 0.05, 5e-5), lt.Drift(d),
+                                 lt.Bend("BP", 0.05, -1e-4), lt.Drift(d),
+                                 lt.Bend("BP", 0.05, 5e-5), lt.Drift(d)], energy_mev=3000.0)
+        return lt.DeviceType("INS", seg, field=1.0)
+
+    def test_screen_on_drift_survives_insert(self):
+        """Экран, привязанный к ДРЕЙФУ, не ломается оттого, что в дрейф поставили вставку: дрейф режется на
+        куски с parent, а привязка восстанавливает исходный дрейф — геометрия экрана прежняя."""
+        lat = _stc_lat()
+        addr = lat.addresses()[0]                             # первый элемент STC — дрейф SP01.DS.1
+        fac0 = lt.Facility(lat, screens=lt.ScreenSet([lt.Screen("SC_DS", addr, 10.0)]))
+        fac0.ring(lt.Model(**_STC_OFF))
+        tb0 = fac0.build().tables()["screens"]
+        cx0 = tb0["rows"][0][tb0["header"].index("cx")]
+        grp = lt.DeviceGroup(self._ins(), [dict(name="U01I", at=addr, offset="center")])
+        fac1 = lt.Facility(lat, devices=lt.DeviceSet([grp]),
+                           screens=lt.ScreenSet([lt.Screen("SC_DS", addr, 10.0)]))
+        fac1.ring(lt.Model(**_STC_OFF))                        # раньше здесь падало «объект привязки не найден»
+        tb1 = fac1.build().tables()["screens"]
+        h = tb1["header"]
+        self.assertAlmostEqual(float(tb1["rows"][0][h.index("cx")]), float(cx0), places=9)
+        self.assertEqual(tb1["rows"][0][h.index("source_kind")], "drift")
+
+    def test_two_inserts_in_one_drift(self):
+        """Две вставки в одном дрейфе: помещаются — собираются; перекрываются — ValueError с именами."""
+        lat = _stc_lat()
+        addr = lat.addresses()[0]
+        dev = self._ins()                                     # длина ~0.23 м
+        ok = lt.DeviceGroup(dev, [dict(name="U01I", at=addr, offset=0.2), dict(name="U02I", at=addr, offset=1.0)])
+        fac = lt.Facility(lat, devices=lt.DeviceSet([ok]))
+        self.assertEqual(len(fac.build().elements) > len(lat.elements), True)
+        bad = lt.DeviceGroup(dev, [dict(name="U01I", at=addr, offset=0.2), dict(name="U02I", at=addr, offset=0.3)])
+        with self.assertRaises(ValueError) as cm:
+            lt.Facility(lat, devices=lt.DeviceSet([bad])).build()
+        self.assertIn("U01I", str(cm.exception)); self.assertIn("U02I", str(cm.exception))
+
+    def test_insert_straddles_two_drifts(self):
+        """Сдвоенные дрейфы: вставка выходит за границу дрейфа, а там свободный соседний дрейф — ошибки нет;
+        не влезает в оба — ошибка про пустой участок."""
+        lat = _stc_lat()
+        els = lat.elements
+        k = next(i for i in range(len(els) - 1) if els[i].kind == "drift" and els[i + 1].kind == "drift")
+        a, La, Lb = lat.addresses()[k], float(els[k].L), float(els[k + 1].L)   # стык двух дрейфов (пустой участок)
+        dev = self._ins()
+        grp = lt.DeviceGroup(dev, [dict(name="U01I", at=a, offset=La)])        # центр на стыке двух дрейфов
+        fac = lt.Facility(lat, devices=lt.DeviceSet([grp]))
+        self.assertTrue(len(fac.build().elements) > len(lat.elements))
+        big = self._ins(L=0.75 * (La + Lb))                   # длина ~1.5·(La+Lb) > пустого участка
+        grp2 = lt.DeviceGroup(big, [dict(name="U01I", at=a, offset=La)])
+        with self.assertRaises(ValueError) as cm:
+            lt.Facility(lat, devices=lt.DeviceSet([grp2])).build()
+        self.assertIn("не помещается", str(cm.exception))
+
     def test_screen_with_sources(self):
         """with_sources: старые источники → новые (U01 → U01I), имена и геометрия не меняются."""
         s = lt.ScreenSet([lt.Screen("A", "U01", 10.0),

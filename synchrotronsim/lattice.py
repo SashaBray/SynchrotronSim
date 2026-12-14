@@ -2705,7 +2705,8 @@ class Lattice:
         return rows
 
     def _screen_anchor(self, src, groups, iid_of, dframes):
-        """Объект привязки экрана mode=orbit: ("undulator", группа) | ("device", рамка вставки) | ("element", k)."""
+        """Объект привязки экрана: ("undulator", группа) | ("device", рамка вставки) | ("drift", исходный дрейф,
+        разрезанный устройством — по его кускам parent) | ("element", k)."""
         s = str(src).strip()
         g = next((g for g in groups if s in (g["gid"], g["name"])), None)
         if g is not None:
@@ -2718,6 +2719,18 @@ class Lattice:
                 ks = self.find(s)
             except ValueError:
                 ks = []
+        if not ks:
+            # Исходный дрейф, разрезанный устройством (куски с parent = его адрес): экран, привязанный к дрейфу,
+            # не должен ломаться оттого, что в дрейф поставили вставку или убрали её. Кадр восстанавливаем от
+            # первого куска: его начало, смещение в исходном дрейфе и исходная длина.
+            pieces = [k for k, e in enumerate(self.elements) if str(getattr(e, "parent", "") or "") == s]
+            if pieces and float(getattr(self.elements[pieces[0]], "_parent_len", 0.0) or 0.0) > 0.0:
+                import numpy as np
+                e0 = self.elements[pieces[0]]
+                P0, (a, u, v), _ = self._walk(upto=pieces[0])
+                a = np.asarray(a, float); u = np.asarray(u, float); v = np.asarray(v, float)
+                P = np.asarray(P0, float) - float(getattr(e0, "_parent_off", 0.0) or 0.0) * a
+                return "drift", dict(P=P, axis=a, uhat=u, vhat=v, length=float(e0._parent_len), ref=s)
         if len(ks) != 1:
             raise ValueError(f"экран: объект привязки {s!r} — " + (
                 f"{len(ks)} элементов; нужен один: адрес (SP05.D1), «ИМЯ[k]», instance_id, имя ондулятора или вставки"
@@ -2741,6 +2754,12 @@ class Lattice:
             off = 0.5 * L if sc.offset_m is None else float(sc.offset_m)
             P = obj["C"] if sc.offset_m is None else obj["P_in"] + off * a
             ref, ext = str(sc.source).strip(), 0.0
+        elif kind == "drift":                             # исходный дрейф, разрезанный устройством
+            L = float(obj["length"])
+            a, u, v = obj["axis"], obj["uhat"], obj["vhat"]
+            off = 0.5 * L if sc.offset_m is None else float(sc.offset_m)
+            P = obj["P"] + off * a
+            ref, ext = obj["ref"], 0.0
         else:
             k = obj
             e = self.elements[k]
@@ -2791,6 +2810,10 @@ class Lattice:
             elif kind == "device":
                 axis, uhat0, vhat, pivot = obj["A"], obj["U"], obj["V"], obj["C"]
                 src, skind = str(sc.source).strip(), "device"
+            elif kind == "drift":                          # исходный дрейф (разрезан устройством — по кускам)
+                axis, uhat0, vhat = obj["axis"], obj["uhat"], obj["vhat"]
+                pivot = np.asarray(obj["P"], float) + 0.5 * float(obj["length"]) * np.asarray(axis, float)
+                src, skind = obj["ref"], "drift"
             else:                                          # один элемент — рамка в его середине
                 k = int(obj)
                 e = self.elements[k]
@@ -3481,22 +3504,25 @@ class Lattice:
                 continue
             mine = []                                      # куски этого дрейфа — по ним граница супериода (устройство
 
-            def piece(L, name):                            # на стыке супериодов — вне обоих, как прежде)
+            def piece(L, name, p0):                        # на стыке супериодов — вне обоих, как прежде)
                 pc = Drift(L, name)
                 pc.parent, pc._parent_dev = A_old[k], e.dev
+                pc._parent_len = float(e.L)                # исходный дрейф: длина (для экранов, привязанных к
+                pc._parent_off = float(p0 - ent0)          # дрейфу) и смещение куска от его начала
                 mine.append(len(new))
                 new.append(pc)
             prev = cont[-1] if cont else None
             for d in homed:
                 gap = d["lo"] - ent0 if prev is None else d["lo"] - (prev["lo"] + prev["Ld"])
                 if gap > 0:
-                    piece(gap, f"{d['name']}_DA" if prev is None else f"{prev['name']}_DB")
+                    piece(gap, f"{d['name']}_DA" if prev is None else f"{prev['name']}_DB",
+                          ent0 if prev is None else prev["lo"] + prev["Ld"])
                 new.extend(d["els"])
                 prev = d
             if prev is not None and prev["lo"] + prev["Ld"] <= ent1 + prev["tol"]:
                 tail = ent1 - prev["c"] - prev["Ld"] / 2.0
                 if tail > 0:
-                    piece(tail, f"{prev['name']}_DB")
+                    piece(tail, f"{prev['name']}_DB", prev["lo"] + prev["Ld"])
             if len(mine) == 1 and abs(new[mine[0]].L - e.L) <= ds[0]["tol"]:
                 new[mine[0]] = e                           # дрейф цел (устройство нулевой длины на его краю) —
             if mine:                                       # остаётся сам собой: имя и адрес прежние
