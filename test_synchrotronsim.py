@@ -2447,6 +2447,105 @@ class TestFacilityState(unittest.TestCase):
         self.assertAlmostEqual(mv.field("d0")["theta0"], 0.01)    # без применённой Δ — номинал
 
 
+class TestFacilityScene(unittest.TestCase):
+    """Визуализация установки: FacilityScene строит геометрию из Lattice.survey() собранной решётки (без pyvista,
+    без кольца ядра). Проверяем состав примитивов, кромки диполей, опорную орбиту и поиск элементов."""
+
+    def _facility(self):
+        from synchrotronsim import lattice as lt, particles as pt
+        sup = [lt.Drift(0.6), lt.Monitor("BPM"), lt.Quad("QF", 0.3, 1.2), lt.Monitor("BPM_L", 0.2), lt.Drift(0.2),
+               lt.Bend("B", 1.5, 2 * math.pi / 8, e1=0.1, e2=0.05),
+               lt.Drift(0.4), lt.Quad("QD", 0.3, -1.2), lt.Drift(0.5)]
+        lat = lt.Lattice("ring", 8 * sup, energy_mev=1000.0, particle=pt.ELECTRON)
+        return lat, lt.Facility(lat, name="test")
+
+    def test_scene_geometry(self):
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        scene = lt.FacilityScene(fac)
+        self.assertEqual(len(scene.elements), len(fac.build().elements))
+        kinds = {m["kind"] for m in scene._meshes}
+        self.assertIn("quad", kinds)
+        self.assertIn("dipole", kinds)
+        self.assertIn("monitor", kinds)                            # BPM_L (L > 0) — бруском
+        planekinds = {m["kind"] for m in scene._planes}
+        self.assertIn("monitor", planekinds)                       # BPM (L = 0) — плоскостью
+        self.assertTrue(scene._edge_planes)                        # e1/e2 диполей — плашки кромок (один меш)
+        self.assertEqual(len(scene._edge_planes), 1)
+        self.assertIsNotNone(scene._orbit)
+        self.assertTrue(scene._closed)                             # кольцо замкнуто
+        self.assertEqual(len(scene._orbit), len(scene.elements) + 1)   # + точка замыкания
+
+    def test_element_lookup_and_params(self):
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        scene = lt.FacilityScene(fac)
+        qf = scene.find_elements("QF*")
+        self.assertTrue(qf)
+        self.assertTrue(all(e.kind == "quad" for e in qf))
+        self.assertAlmostEqual(qf[0].params.get("k1", 0.0), 1.2, places=9)
+        dip = [e for e in scene.elements if e.kind == "dipole"][0]
+        self.assertAlmostEqual(dip.params.get("e1", 0.0), 0.1, places=9)
+        # поиск по s и по ближайшей точке
+        self.assertEqual(scene.element_at(dip.s_in + 1e-3).address, dip.address)
+        near = scene.nearest(*dip.center)
+        self.assertEqual(near.kind, "dipole")
+
+    def test_picking_text_and_errors(self):
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        scene = lt.FacilityScene(fac)
+        info = scene.elements[0]
+        self.assertIn(info.address, info.text())
+        self.assertIn("центр", info.text())
+
+    def test_screens_and_beams(self):
+        from synchrotronsim import lattice as lt
+        lat, _ = self._facility()
+        fac = lt.Facility(lat, screens=lt.ScreenSet([lt.Screen("SCR", "B", dist_m=15.0, mode="orbit")]),
+                          name="test")
+        scene = lt.FacilityScene(fac)
+        self.assertEqual(len(scene._screens), 1)
+        s = scene._screens[0]
+        self.assertAlmostEqual(s["dist_m"], 15.0, places=6)
+        self.assertIsNotNone(s["source_point"])
+        self.assertTrue(scene.show_screen_beams)
+
+    def test_labels_selection(self):
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        scene = lt.FacilityScene(fac, labels="Q*", label_max=100)    # имена висят над элементами постоянно
+        pts, names = scene._label_data()
+        self.assertTrue(pts)
+        self.assertEqual(len(pts), len(names))
+        self.assertTrue(all(n.startswith("Q") for n in names))       # подписи — имена квадруполей
+        self.assertTrue(all(p[2] > 0 for p in pts))                  # подписи подняты над элементами (z > 0)
+        off = lt.FacilityScene(fac, labels=False)                    # подписи можно выключить
+        self.assertEqual(off._label_data(), ([], []))
+
+    def test_projection_matches_vtk(self):
+        """_project_centers должна совпадать с vtkRenderer.WorldToDisplay (это основа наведения по центру)."""
+        try:
+            import pyvista  # noqa: F401
+        except Exception:
+            self.skipTest("pyvista недоступна")
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        sc = lt.FacilityScene(fac, labels=False)
+        pl = sc.plotter(off_screen=True, window_size=(800, 600), legend=False)
+        pl.reset_camera(); pl.view_xy(); pl.render()
+        ren = pl.renderer
+        xy, w = sc._project_centers(pl, sc._centers)
+        for i, e in enumerate(sc.elements):
+            c = e.center
+            ren.SetWorldPoint(float(c[0]), float(c[1]), float(c[2]), 1.0)
+            ren.WorldToDisplay()
+            ref = ren.GetDisplayPoint()
+            self.assertAlmostEqual(float(xy[i, 0]), float(ref[0]), places=3)
+            self.assertAlmostEqual(float(xy[i, 1]), float(ref[1]), places=3)
+        pl.close()
+
+
 class TestImperativeLoop(unittest.TestCase):
     """Императивный контур (wants_ctl): читает из доски, пишет в СВОЙ слот через ctl — без возврата словаря.
     Планировщик обнуляет слот перед update и суммирует слоты после → ctl.set доходит до state.actual."""
@@ -19120,6 +19219,95 @@ class TestStcRecorder(_StcBase):
                 self.assertEqual(R.manifest["status"], status, pr.stderr.decode("utf-8", "replace")[-2000:])
                 self.assertEqual(R.channel("time.turn")["step"].tolist(), want)
                 self.assertEqual(R.channel("bpm.x")["value"].shape, (len(want), 16))
+
+    def test_spectrum_channel_from_screen(self):
+        """Канал спектра: spectrum:<экран>[@u,v] — поток в точке экрана на каждую серию. Карта для него не нужна
+        (board.screen_spectrum), точка задаётся в мм (по умолчанию центр), разные точки — разные каналы; в прогоне
+        у канала есть ось x (энергия, кэВ) и метаданные точки; кривой аргумент и чужой экран — ошибка."""
+        f = _stc_fac(und=True, cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f)
+        st, b = sim.run(b, _stc_beam(2), 2)
+        sp0 = b.screen_spectrum("SC1")                                  # только спектр, без карты
+        sp1 = b.screen_spectrum("SC1", (3.0, -1.0))                     # точка на краю пятна
+        self.assertGreater(len(sp0["E_keV"]), 10)
+        self.assertEqual([sp0["u_mm"], sp0["v_mm"]], [0.0, 0.0])
+        self.assertEqual([sp1["u_mm"], sp1["v_mm"]], [3.0, -1.0])
+        self.assertFalse(np.allclose(sp0["flux"], sp1["flux"], rtol=1e-6))   # в угле (u/D, v/D) спектр другой
+        with tempfile.TemporaryDirectory() as d:
+            rec = lt.Recorder(["spectrum:SC1", "spectrum:SC1@3,-1", "time"], path=os.path.join(d, "r"))
+            rec.attach(b)
+            st, b = sim.run(b, st, 2)
+            rec.write(b)
+            R = rec.close()
+            self.assertEqual(R.channels()["spectrum:SC1"]["kind"], "spectrum")
+            self.assertEqual(R.channels()["spectrum:SC1"]["axes"]["point_mm"], [0.0, 0.0])
+            c = R.channel("spectrum:SC1")
+            np.testing.assert_allclose(c["value"][0], np.asarray(sp0["flux"], float), rtol=1e-12)
+            np.testing.assert_allclose(c["x"][0], np.asarray(sp0["E_keV"], float), rtol=1e-12)
+            c1 = R.channel("spectrum:SC1@3,-1")                         # другая точка — свой канал
+            np.testing.assert_allclose(c1["value"][0], np.asarray(sp1["flux"], float), rtol=1e-12)
+            self.assertEqual(R.channels()["spectrum:SC1@3,-1"]["axes"]["point_mm"], [3.0, -1.0])
+        with self.assertRaises(ValueError):
+            lt.Recorder(["spectrum:SC1@bad"])                           # точка — «u,v» в мм
+        with self.assertRaises(ValueError):
+            lt.Recorder(["spectrum:"])                                  # нужно имя экрана
+        with self.assertRaises(ValueError):
+            lt.Recorder(["spectrum:NOPE"]).attach(b)                    # экрана нет у установки
+        with self.assertRaises(ValueError):
+            b.screen_spectrum("NOPE")
+
+    def test_screen_history_frames_from_run(self):
+        """История кадра экрана из прогона чёрного ящика: ScreenFrames.from_run читает канал screen: (+spectrum:,
+        зазор), кадры с общей шкалой цвета пишутся как PNG и GIF (MP4 — если есть кодировщик)."""
+        from control.screens import ScreenFrames
+        f = _stc_fac(und=True, cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f)
+        b.compute("averages")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run")
+            rec = lt.Recorder(["time", "screen:SC1", "spectrum:SC1", "field:undulator.U1.gap"], path=p,
+                              screen=dict(mesh=21, beam=True))
+            rec.attach(b)
+            st = _stc_beam(4)
+            for k in range(3):
+                b.request("undulator.U1.gap", 7.0 - k)
+                st, b = sim.run(b, st, 2)
+                rec.write(b)
+            R = rec.close()
+            fr = ScreenFrames.from_run(R)
+            self.assertEqual(fr.sid, "SC1")
+            self.assertEqual(len(fr.frames), 3)
+            self.assertEqual(fr.frames[0]["I"].shape, (21, 21))
+            self.assertTrue(np.isfinite(fr.frames[0]["peak"]))
+            self.assertTrue(np.isfinite(fr.frames[0]["total"]))
+            self.assertEqual(fr.frames[0]["turn"], int(R.channel("screen:SC1")["turn"][0]))
+            fr_gap = ScreenFrames.from_run(R, gap_channel="field:undulator.U1.gap")
+            self.assertAlmostEqual(fr_gap.frames[0]["gap"], 7.0, places=9)
+            if not fr.images():                                   # нет matplotlib/Pillow — рисовать нечем
+                self.skipTest("нет matplotlib/Pillow")
+            out = fr.save(os.path.join(d, "hist"), fps=2, mp4=False)
+            self.assertEqual(len(out["png"]), 3)
+            self.assertTrue(all(os.path.getsize(x) > 0 for x in out["png"]))
+            self.assertTrue(out["gif"] and os.path.getsize(out["gif"]) > 0)
+            self.assertIsNone(out["mp4"])
+            vid = R.screen_video(screen="SC1", path=os.path.join(d, "vid"), name="hist", fps=2,
+                                 png=True, gif=True, mp4=False)          # встроенная анимация из прогона
+            self.assertEqual(vid["screen"], "SC1")
+            self.assertEqual(vid["name"], "hist")
+            self.assertEqual(vid["frames"], 3)
+            self.assertEqual(len(vid["png"]), 3)
+            self.assertTrue(vid["gif"] and os.path.getsize(vid["gif"]) > 0)
+            self.assertIsNone(vid["mp4"])
+            dflt = R.screen_video(screen="SC1", mp4=False)              # по умолчанию — папка прогона
+            self.assertEqual(os.path.dirname(dflt["gif"]), os.path.abspath(p))
+            self.assertEqual(dflt["name"], "screen_SC1")
+            named = R.screen_video(screen="SC1", path=os.path.join(d, "one.gif"), mp4=False)
+            self.assertEqual(named["name"], "one")                      # имя взято из пути
+            self.assertTrue(named["gif"].endswith("one.gif"))
+        with self.assertRaises(ValueError):
+            ScreenFrames.from_run(R, screen="NOPE")
 
 
 # ─── Супериоды в .lte и опорная частица одним файлом (particles.Reference) ───

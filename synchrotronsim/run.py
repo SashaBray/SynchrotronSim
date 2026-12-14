@@ -533,6 +533,34 @@ class Run(_read_mixin()):
         from .recording import export
         return export(self, path, overwrite=overwrite)
 
+    def screen_video(self, screen: Optional[str] = None, path: Optional[str] = None, name: Optional[str] = None,
+                     fps: float = 2.0, png: bool = False, gif: bool = True, mp4: bool = True,
+                     gap_channel: Optional[str] = None) -> Dict[str, Any]:
+        """Анимация истории экрана из прогона: кадры канала `screen:<экран>` (общая шкала цвета; в подписи — серия,
+        оборот, время, зазор, пик и полная мощность) → GIF и/или MP4, по желанию кадры PNG.
+
+        screen=None — единственный канал `screen:` в прогоне. Куда: path=None — в ПАПКУ ПРОГОНА, имя
+        `screen_<экран>`; path — папка (имя то же либо `name`) или полный путь к файлу `.gif`/`.mp4` (тогда имя
+        берётся из него); name — имя без расширения. Возврат {"gif", "mp4", "png", "name", "screen", "frames",
+        "dir"}. MP4 без кодировщика (imageio-ffmpeg) не пишется: mp4=None, GIF при этом есть. Рисование кадра —
+        ~0,2–0,4 с, поэтому для сотен серий это минуты: заказывать осознанно."""
+        from control.screens import ScreenFrames                  # ленивый импорт: control тянет synchrotronsim
+        frames = ScreenFrames.from_run(self, screen=screen, gap_channel=gap_channel)
+        stem = str(name or f"screen_{frames.sid}")
+        p = None if path is None else os.fspath(path)
+        if p is None:
+            if not self.path:
+                raise ValueError("Run.screen_video: прогон в памяти — укажите path (куда писать анимацию)")
+            out_dir = os.path.abspath(self.path)
+        elif p.lower().endswith((".gif", ".mp4")):
+            out_dir = os.path.dirname(os.path.abspath(p)) or os.getcwd()
+            stem = os.path.splitext(os.path.basename(p))[0]
+        else:
+            out_dir = os.path.abspath(p)
+        written = frames.save(out_dir, fps=float(fps), png=bool(png), gif=bool(gif), mp4=bool(mp4), name=stem)
+        written.update(frames=len(frames.frames), screen=frames.sid, dir=out_dir)
+        return written
+
     def series(self, name: str):
         """(step, t, value) ряда по адресу (псевдонимы приводятся) или своему имени; тяжёлый канал — стеком."""
         key = AD.canonical(name) if AD.is_address(name) else name

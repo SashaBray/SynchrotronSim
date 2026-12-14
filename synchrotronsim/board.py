@@ -834,6 +834,20 @@ class Board:
             out["spectrum"] = self._screen_spectrum(name, point, gaps)
         return out
 
+    def screen_spectrum(self, name: str, point=(0.0, 0.0)) -> dict:
+        """Спектр в точке экрана point (мм) — то же, что даёт screen_map(..., spectrum=True), но БЕЗ карты: у диполя
+        сплошной по траектории с локальной ε_c, у ондулятора-класса гармоники по зазору на доске в угле (u/D, v/D);
+        у вставки DeviceType своего маршрута пока нет (запасная модель ондулятора, как и в карте). Считается за
+        миллисекунды (у карты — секунды), поэтому годится для записи на каждую серию:
+        lt.Recorder(["spectrum:<экран>[@u,v]"]). Возврат {E_keV, flux, u_mm, v_mm, E1}; экрана нет — ValueError."""
+        scr = self._fac.screens
+        names = [x.name for x in scr] if scr is not None else []
+        if name not in names:
+            raise ValueError(f"доска: экрана {name!r} у установки нет (есть: {', '.join(names[:8]) or 'нет'}"
+                             f"{'…' if len(names) > 8 else ''})")
+        gaps = {gid: float(self.value(f"undulator.{nm}.gap")) for nm, gid in self._cat.und_gid.items()}
+        return self._screen_spectrum(name, point, gaps)
+
     def _beam_at(self, insts, D):
         """Пучок последней серии у источника (обмотки insts): центр и угол у центра источника в осях ядра (по
         строкам на входе и выходе устройства) и ковариация изображения пучка на расстоянии D (подгонка σ²(s) по
@@ -917,7 +931,11 @@ class Board:
         from control.recorders import ScreenRecorder
         st = SimpleNamespace(observables={}, undulators={g: SimpleNamespace(gap_mm=v) for g, v in gaps.items()})
         rec = ScreenRecorder(params=name, mesh=61, point=tuple(point), machine=m)
-        return _spectrum_dict(rec.point_spectrum(float(rec._live_gap(st))))
+        sp = rec.point_spectrum(float(rec._live_gap(st)))
+        if sp is None:
+            raise ValueError(f"экран {name}: спектр в точке {tuple(point)} не посчитать (нет модели ондулятора-"
+                             f"источника)")
+        return _spectrum_dict(sp)
 
     # ---- план серии (симулятор) и запись результатов
     def _bind_rf(self, values: Dict[str, float]) -> None:

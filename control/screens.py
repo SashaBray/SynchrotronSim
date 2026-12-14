@@ -275,10 +275,16 @@ class ScreenFrames:
             fig.colorbar(im, ax=ax, label=unit)
             ax.set_xlabel("u, мм"); ax.set_ylabel("v, мм")
             bits = [f"шаг {f['step']}", f"t = {f['t'] * 1e3:.3f} мс"]
-            if np.isfinite(f["gap"]):
+            if np.isfinite(f.get("turn", np.nan)) and f["turn"] >= 0:
+                bits.append(f"оборот {int(f['turn'])}")
+            if np.isfinite(f.get("gap", np.nan)):
                 bits.append(f"зазор {f['gap']:.2f} мм")
-            if np.isfinite(f["e1"]):
+            if np.isfinite(f.get("e1", np.nan)):
                 bits.append(f"E₁ {f['e1']:.2f} кэВ")
+            if np.isfinite(f.get("peak", np.nan)):
+                bits.append(f"пик {f['peak']:.1f}")
+            if np.isfinite(f.get("total", np.nan)):
+                bits.append(f"всего {f['total']:.0f} Вт")
             ax.set_title(f"{self.sid}: " + ", ".join(bits), fontsize=8)
             fig.tight_layout()
             fig.canvas.draw()
@@ -306,3 +312,92 @@ class ScreenFrames:
         if v:
             run.attach(f"screen_{self.sid}.mp4", v, meta=f"видео экрана {self.sid} ({n} кадров, H.264)")
         return rel
+
+    # ---- история из прогона чёрного ящика (lt.Recorder) ------------------------------------------
+    @classmethod
+    def from_run(cls, run, screen: Optional[str] = None, gap_channel: Optional[str] = None) -> "ScreenFrames":
+        """Кадры экрана ИЗ ПРОГОНА чёрного ящика (`lt.Recorder` + `write` в папку, чтение `lt.Recorder.read`):
+        канал `screen:<экран>` (value — карты (n, сетка, сетка), extent — границы кадра) и, если он писался,
+        `spectrum:<экран>` (x — энергия, value — поток). gap_channel — любой канал с зазором
+        (`field:undulator.U06.gap`), тогда он попадёт в подпись кадра. screen=None — взять единственный
+        канал screen: в прогоне. Пик и полная мощность кадра считаются из карты и extent."""
+        names = run.channels()
+        if screen is None:
+            cand = [n for n in names if n.startswith("screen:")]
+            if len(cand) != 1:
+                raise ValueError(f"в прогоне {len(cand)} каналов screen: — укажите экран: "
+                                 f"{', '.join(cand) or 'нет'}")
+            ch = cand[0]
+        else:
+            ch = str(screen) if str(screen).startswith("screen:") else f"screen:{screen}"
+            if ch not in names:
+                raise ValueError(f"в прогоне нет канала {ch} (есть: {', '.join(sorted(names))})")
+        c = run.channel(ch)
+        I = np.asarray(c["value"], float)
+        if I.ndim != 3 or not I.size:
+            raise ValueError(f"канал {ch}: кадры карты должны быть (n, сетка, сетка), а не {I.shape}")
+        n = len(I)
+        ext = np.asarray(c.get("extent", np.full((n, 4), np.nan)), float)
+        if ext.ndim != 2 or ext.shape[1] != 4:
+            ext = np.full((n, 4), np.nan)
+        step = np.asarray(c.get("step", np.arange(n)), float)
+        t = np.asarray(c.get("t", np.zeros(n)), float)
+        turn = np.asarray(c.get("turn", np.full(n, -1)), float)
+        unit = str((run.channels().get(ch) or {}).get("unit", ""))
+        q = "power" if "Вт" in unit else "flux"
+        sid = ch.split(":", 1)[1]
+        sp_E = sp_F = None
+        if f"spectrum:{sid}" in names:
+            s = run.channel(f"spectrum:{sid}")
+            sp_E, sp_F = np.asarray(s["x"], float), np.asarray(s["value"], float)
+        gap = np.full(n, np.nan)
+        if gap_channel is not None:
+            g = np.asarray(run.channel(gap_channel)["value"], float).ravel()
+            if g.size == n:
+                gap = g
+        out = cls(sid, {"quantity": q})
+        for k in range(n):
+            e = np.asarray(ext[k], float)
+            area = (abs(float(e[1] - e[0]) * float(e[3] - e[2])) / max((I.shape[2] - 1) * (I.shape[1] - 1), 1)
+                    if np.all(np.isfinite(e)) else np.nan)
+            out.frames.append({"step": int(step[k]), "t": float(t[k]), "turn": int(turn[k]),
+                               "I": I[k].astype(np.float32), "extent": e[:4], "gap": float(gap[k]),
+                               "e1": np.nan,
+                               "peak": float(np.nanmax(I[k])) if np.isfinite(I[k]).any() else np.nan,
+                               "total": float(np.nansum(I[k]) * area) if np.isfinite(area) else np.nan,
+                               "quantity": q,
+                               "E": np.asarray(sp_E[k], float) if sp_E is not None else np.asarray([], float),
+                               "F": np.asarray(sp_F[k], float) if sp_F is not None else np.asarray([], float)})
+        return out
+
+    def save(self, path: str, fps: float = 4.0, png: bool = True, gif: bool = True, mp4: bool = True,
+             name: Optional[str] = None) -> dict:
+        """История кадров в папку path: `<имя>_0001.png…` (png=True), `<имя>.gif`, `<имя>.mp4` (MP4 — если
+        установлен кодировщик imageio-ffmpeg). name — имя без расширения (по умолчанию — имя экрана).
+        Возврат {"png": [пути], "gif": путь|None, "mp4": путь|None, "name": имя}."""
+        os.makedirs(path, exist_ok=True)
+        stem = str(name or self.sid)
+        out = {"png": [], "gif": None, "mp4": None, "name": stem}
+        imgs = self.images()
+        if not imgs:
+            return out
+        if png:
+            for k, im in enumerate(imgs):
+                p = os.path.join(path, f"{stem}_{k + 1:04d}.png")
+                im.save(p)
+                out["png"].append(p)
+        if gif:
+            data = self.gif(fps)
+            if data:
+                out["gif"] = os.path.join(path, f"{stem}.gif")
+                with open(out["gif"], "wb") as fh:
+                    fh.write(data)
+        if mp4:
+            from synchrotronsim.viz import mp4_available
+            if mp4_available():
+                data = self.mp4(fps)
+                if data:
+                    out["mp4"] = os.path.join(path, f"{stem}.mp4")
+                    with open(out["mp4"], "wb") as fh:
+                        fh.write(data)
+        return out

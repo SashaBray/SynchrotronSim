@@ -22,6 +22,11 @@
   "disturb:<адрес>" возмущения параметра на последнем обороте серии: disturb:<адрес>:<имя> (числа)
   "screen:<имя>"   тепловая карта экрана по пучку серии (board.screen_map; настройки — screen=dict(quantity, mesh,
                    point, beam)); ящик сам заказывает доске средние по строкам (averages)
+  "spectrum:<имя>[@u,v]"  спектр в точке экрана (мм; по умолчанию центр карты) — канал kind=spectrum: x — энергия
+                   (кэВ), значение — поток (ф/с/мм²). Карта для него не нужна (board.screen_spectrum — миллисекунды),
+                   поэтому спектр пишется на каждую серию дёшево; разные точки — разные каналы (spectrum:SC1@5,-2).
+                   У диполя спектр сплошной по траектории, у ондулятора-класса — гармоники по зазору на доске,
+                   у вставки DeviceType своего маршрута пока нет (запасная модель — как у screen_map(spectrum=True))
   "tbt:<адреса>"   tbt:<адреса>.x, .y — центры по оборотам серии (матрица оборот × строка)
 КОГДА: every — каждый every-й вызов write (прореживание); on_change — канал пишется, только если значение
 изменилось; trigger(board) → bool — на диск пишется, только пока триггер истинен, а в момент срабатывания — и
@@ -49,10 +54,33 @@ import numpy as np
 
 FORMAT = "synchrotronsim.blackbox/1"
 WATCH = ("bpm", "averages", "losses", "beam", "time")
-PREFIX = ("field:", "param:", "disturb:", "screen:", "tbt:")
+PREFIX = ("field:", "param:", "disturb:", "screen:", "spectrum:", "tbt:")
 _NEED = {"bpm": "bpm", "averages": "averages", "losses": "losses", "beam": "beam"}
 _COORD_LABELS = ["x", "px", "y", "py", "t", "δ"]
 _LIVE: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def _plain(value):
+    """Значение канала → float-массив: карта — heatmap, спектр — поток (y), гистограмма — counts."""
+    if isinstance(value, dict):
+        value = value.get("heatmap", value.get("y", value.get("counts")))
+    return np.asarray(value, float)
+
+
+def _spectrum_arg(arg: str):
+    """Аргумент канала спектра «экран[@u,v]» → (экран, (u, v) мм); точка по умолчанию — центр карты (0, 0)."""
+    name, _, pt = str(arg).partition("@")
+    name = name.strip()
+    if not name:
+        raise ValueError("Recorder: канал spectrum: — нужно имя экрана: spectrum:<экран>[@u,v]")
+    if not pt.strip():
+        return name, (0.0, 0.0)
+    u, _, v = pt.partition(",")
+    try:
+        return name, (float(u), float(v))
+    except ValueError:
+        raise ValueError(f"Recorder: spectrum:{arg} — точка задаётся «u,v» в мм, "
+                         f"например spectrum:{name}@0,0") from None
 
 
 def _check_watch(watch) -> List[str]:
@@ -64,6 +92,8 @@ def _check_watch(watch) -> List[str]:
         if not (w in WATCH or any(w.startswith(p) and len(w) > len(p) for p in PREFIX)):
             raise ValueError(f"Recorder: watch {w!r} — допустимы {', '.join(WATCH)}, "
                              f"{', '.join(p + '<…>' for p in PREFIX)}")
+        if w.startswith("spectrum:"):
+            _spectrum_arg(w[len("spectrum:"):])                 # точка — сразу: кривой аргумент виден до серии
         if w not in out:
             out.append(w)
     return out
@@ -134,6 +164,8 @@ class Recorder:
                 board.param(arg)
             elif head == "screen" and arg not in names:
                 raise ValueError(f"Recorder: экрана {arg!r} у установки нет")
+            elif head == "spectrum" and _spectrum_arg(arg)[0] not in names:
+                raise ValueError(f"Recorder: экрана {_spectrum_arg(arg)[0]!r} у установки нет")
         return self
 
     # ---- запись
@@ -149,7 +181,7 @@ class Recorder:
         items = []
         for name, value, meta in self._sample(board):
             if self.on_change:
-                cur = np.asarray(value["heatmap"] if isinstance(value, dict) else value, float)
+                cur = _plain(value)
                 old = self._prev.get(name)
                 if old is not None and old.shape == cur.shape and np.array_equal(old, cur, equal_nan=True):
                     continue
@@ -237,6 +269,12 @@ class Recorder:
                 val = {"heatmap": np.asarray(fr["heatmap"], float), "extent": list(fr.get("extent") or [])[:4]}
                 unit = "Вт/мм²" if str(self.screen.get("quantity", "power")) == "power" else "ф/с/мм²"
                 out.append((w, val, {"kind": "map", "unit": unit, "axes": {"x": "u, мм", "y": "v, мм"}}))
+            elif head == "spectrum":
+                scr_name, at = _spectrum_arg(arg)
+                sp = board.screen_spectrum(scr_name, at)
+                out.append((w, {"x": sp["E_keV"], "y": sp["flux"]},
+                            {"kind": "spectrum", "unit": "ф/с/мм²",
+                             "axes": {"x": "E, кэВ", "y": "ф/с/мм²", "point_mm": [at[0], at[1]]}}))
             elif head == "tbt":
                 r = board.last.get("tbt")
                 if r is None:
@@ -326,9 +364,9 @@ class Recorder:
         items = list(dq)
         val = [it[3] for it in items]
         try:
-            v = np.asarray([np.asarray(x["heatmap"] if isinstance(x, dict) else x, float) for x in val])
+            v = np.asarray([_plain(x) for x in val])
         except ValueError:
-            v = np.array([np.asarray(x, float) for x in val], dtype=object)
+            v = np.array([_plain(x) for x in val], dtype=object)
         return {"step": np.array([it[0] for it in items], np.int64), "t": np.array([it[1] for it in items]),
                 "turn": np.array([it[2] for it in items], np.int64), "value": v}
 
