@@ -946,9 +946,17 @@ class OrbitLoop:                                        # актёр: живёт
   для сотен серий заказывать осознанно. Слои: `control.screens.ScreenFrames` (кадры) → `synchrotronsim.viz`
   (`save_frames`: GIF через Pillow, MP4 через imageio-ffmpeg). Команда для готового прогона —
   `py -3.14 screen_history.py workspace/runs/settle_A [--screen SCR_A_U06] [--out папка|файл.gif] [--name имя]
-  [--gap field:undulator.U06.gap] [--fps 2] [--no-png|--no-gif|--no-mp4] [--list]`; спектры в кадры не входят
-  (они отдельным каналом; инструмент для истории спектров — отдельно). Тесты —
-  `TestStcRecorder.test_screen_history_frames_from_run`.
+  [--gap field:undulator.U06.gap] [--fps 2] [--no-png|--no-gif|--no-mp4] [--spectrum КАНАЛ] [--list]`;
+  `--spectrum` рисует историю спектра (см. ниже) вместо карт. Тесты —
+  `TestStcRecorder.test_screen_history_frames_from_run`, `test_spectrum_history_gif_from_run`.
+  **История спектра из прогона → GIF / видео** — `Run.spectrum_video(channel=None, path=None, name=None,
+  fps=2.0, png=False, gif=True, mp4=True)`: читает канал `spectrum:<экран>[@u,v]` (x — энергия, кэВ; value —
+  поток, ф/с/мм²) и рисует поток(E) от серии к серии с ОБЩИМИ шкалами энергии и потока; в подписи — серия, оборот,
+  время, точка (из `axes["point_mm"]`) и пик (значение и энергия). `channel` — имя канала (префикс `spectrum:`
+  можно опустить) или None — единственный спектральный канал прогона. Куда/имя — как у `screen_video`; имя по
+  умолчанию `spectrum_<экран>[_u_v]` (напр. `spectrum_SCR_A_U06_5_-2`), `path=None` — в папку прогона. Возврат
+  `{gif, mp4, png, name, channel, frames, dir}`. Слои: `control.screens.SpectrumFrames` → `synchrotronsim.viz`.
+  Команда: `py -3.14 screen_history.py <прогон> --spectrum "SCR_A_U06@5,-2" [--out …] [--fps …] [--no-gif|…]`.
   Прежний самописец `synchrotronsim.recorder.Recorder` остаётся для `Simulation`/`Experiment`.
 - **`Run.create(…, stream=True)`** — потоковый прогон: скаляры и векторы тоже частями (не в памяти до finish);
   `tables/signals.csv` — при завершении.

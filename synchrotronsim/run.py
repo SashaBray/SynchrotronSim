@@ -561,6 +561,34 @@ class Run(_read_mixin()):
         written.update(frames=len(frames.frames), screen=frames.sid, dir=out_dir)
         return written
 
+    def spectrum_video(self, channel: Optional[str] = None, path: Optional[str] = None, name: Optional[str] = None,
+                       fps: float = 2.0, png: bool = False, gif: bool = True, mp4: bool = True) -> Dict[str, Any]:
+        """Анимация истории СПЕКТРА из прогона: кадры канала `spectrum:<экран>[@u,v]` (x — энергия, кэВ; value —
+        поток, ф/с/мм²) — поток(E) от серии к серии, шкалы энергии и потока общие на всю историю; в подписи —
+        серия, оборот, время, точка и пик.
+
+        channel — имя канала (можно без префикса `spectrum:`, напр. `SCR_A_U06@5,-2`); None — единственный канал
+        spectrum: в прогоне. Куда: path=None — в ПАПКУ ПРОГОНА, имя `spectrum_<экран>[_u_v]`; path — папка (имя то же
+        либо `name`) или полный путь к файлу `.gif`/`.mp4` (тогда имя берётся из него); name — имя без расширения.
+        Возврат {"gif", "mp4", "png", "name", "channel", "frames", "dir"}. MP4 без кодировщика (imageio-ffmpeg) не
+        пишется: mp4=None, GIF при этом есть. Рисование кадра ~0,15–0,3 с — для сотен серий заказывать осознанно."""
+        from control.screens import SpectrumFrames               # ленивый импорт: control тянет synchrotronsim
+        frames = SpectrumFrames.from_run(self, channel=channel)
+        stem = frames.stem(name)
+        p = None if path is None else os.fspath(path)
+        if p is None:
+            if not self.path:
+                raise ValueError("Run.spectrum_video: прогон в памяти — укажите path (куда писать анимацию)")
+            out_dir = os.path.abspath(self.path)
+        elif p.lower().endswith((".gif", ".mp4")):
+            out_dir = os.path.dirname(os.path.abspath(p)) or os.getcwd()
+            stem = os.path.splitext(os.path.basename(p))[0]
+        else:
+            out_dir = os.path.abspath(p)
+        written = frames.save(out_dir, fps=float(fps), png=bool(png), gif=bool(gif), mp4=bool(mp4), name=stem)
+        written.update(frames=len(frames.frames), channel=frames.channel, dir=out_dir)
+        return written
+
     def series(self, name: str):
         """(step, t, value) ряда по адресу (псевдонимы приводятся) или своему имени; тяжёлый канал — стеком."""
         key = AD.canonical(name) if AD.is_address(name) else name

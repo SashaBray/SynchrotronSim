@@ -19345,6 +19345,57 @@ class TestStcRecorder(_StcBase):
         with self.assertRaises(ValueError):
             ScreenFrames.from_run(R, screen="NOPE")
 
+    def test_spectrum_history_gif_from_run(self):
+        """История спектра из прогона: SpectrumFrames.from_run читает канал spectrum:<экран>[@u,v] (x — энергия,
+        value — поток), кадры рисуют поток(E) с общими шкалами; Run.spectrum_video пишет GIF/PNG (MP4 — если есть
+        кодировщик), имя по умолчанию — spectrum_<экран>[_u_v]; канал выбирается, без выбора при двух — ошибка."""
+        from control.screens import SpectrumFrames
+        f = _stc_fac(und=True, cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("averages", "beam")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run")
+            rec = lt.Recorder(["time", "spectrum:SC1", "spectrum:SC1@2,-1"], path=p)
+            rec.attach(b)
+            st = _stc_beam(4)
+            for k in range(3):
+                st, b = sim.run(b, st, 2)
+                rec.write(b)
+            R = rec.close()
+            self.assertEqual(R.channels()["spectrum:SC1"]["axes"]["point_mm"], [0.0, 0.0])
+            with self.assertRaises(ValueError):
+                SpectrumFrames.from_run(R)                              # два канала — надо выбрать
+            sf = SpectrumFrames.from_run(R, "SC1")
+            self.assertEqual(sf.channel, "spectrum:SC1")
+            self.assertEqual(sf.axes["point_mm"], [0.0, 0.0])
+            self.assertEqual(len(sf.frames), 3)
+            self.assertEqual(sf.frames[0]["E"].shape, sf.frames[0]["F"].shape)
+            self.assertGreater(float(np.nanmax(sf.frames[0]["F"])), 0.0)
+            sf1 = SpectrumFrames.from_run(R, "spectrum:SC1@2,-1")
+            self.assertEqual(sf1.axes["point_mm"], [2.0, -1.0])
+            if not sf.images():                                   # нет matplotlib/Pillow — рисовать нечем
+                self.skipTest("нет matplotlib/Pillow")
+            out = sf.save(os.path.join(d, "hist"), fps=2, mp4=False)
+            self.assertEqual(len(out["png"]), 3)
+            self.assertTrue(out["gif"] and os.path.getsize(out["gif"]) > 0)
+            self.assertIsNone(out["mp4"])
+            vid = R.spectrum_video("spectrum:SC1", path=os.path.join(d, "vid"), name="spec", fps=2,
+                                   png=True, gif=True, mp4=False)
+            self.assertEqual(vid["channel"], "spectrum:SC1")
+            self.assertEqual(vid["name"], "spec")
+            self.assertEqual(vid["frames"], 3)
+            self.assertEqual(len(vid["png"]), 3)
+            self.assertTrue(vid["gif"] and os.path.getsize(vid["gif"]) > 0)
+            self.assertIsNone(vid["mp4"])
+            dflt = R.spectrum_video("SC1@2,-1", mp4=False)               # по умолчанию — папка прогона и своё имя
+            self.assertEqual(os.path.dirname(dflt["gif"]), os.path.abspath(p))
+            self.assertEqual(dflt["name"], "spectrum_SC1_2_-1")
+            named = R.spectrum_video("spectrum:SC1", path=os.path.join(d, "one.gif"), mp4=False)
+            self.assertEqual(named["name"], "one")                      # имя взято из пути
+            self.assertTrue(named["gif"].endswith("one.gif"))
+        with self.assertRaises(ValueError):
+            R.spectrum_video("spectrum:NOPE")
+
 
 # ─── Супериоды в .lte и опорная частица одним файлом (particles.Reference) ───
 from synchrotronsim import particles as _ltc_pt               # noqa: E402

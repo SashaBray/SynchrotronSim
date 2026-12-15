@@ -401,3 +401,163 @@ class ScreenFrames:
                     with open(out["mp4"], "wb") as fh:
                         fh.write(data)
         return out
+
+
+# ---------------------------------------------------------------------------------------------- история спектра
+class SpectrumFrames:
+    """Кадры одного канала `spectrum:<экран>[@u,v]` за прогон чёрного ящика: поток(E) от серии к серии — и их
+    запись в GIF/MP4/PNG. Шкалы энергии и потока общие на всю историю (сравнимы между кадрами), в подписи —
+    серия, оборот, время, точка и пик."""
+
+    def __init__(self, channel: str, axes: Optional[dict] = None):
+        self.channel = str(channel)
+        self.axes = dict(axes or {})
+        self.frames: List[dict] = []
+
+    def stem(self, name: Optional[str] = None) -> str:
+        """Имя файлов без расширения: name или `спектр`-имя канала (spectrum:<экран>[@u,v] → spectrum_<экран>[_u_v])."""
+        if name:
+            return str(name)
+        tail = self.channel[len("spectrum:"):] if self.channel.startswith("spectrum:") else self.channel
+        from synchrotronsim.recording import safe_name
+        return "spectrum_" + safe_name(tail)
+
+    @classmethod
+    def from_run(cls, run, channel: Optional[str] = None) -> "SpectrumFrames":
+        """Кадры спектра ИЗ ПРОГОНА (`lt.Recorder` + `write`, чтение `lt.Recorder.read`): канал
+        `spectrum:<экран>[@u,v]` (x — энергия, кэВ; value — поток, ф/с/мм²; оси и точка — из axes канала).
+        channel — имя канала (можно без префикса `spectrum:`); None — единственный канал spectrum: в прогоне."""
+        names = run.channels()
+        cand = [n for n in names if n.startswith("spectrum:")]
+        if channel is None:
+            if len(cand) != 1:
+                raise ValueError(f"в прогоне {len(cand)} каналов spectrum: — укажите канал: "
+                                 f"{', '.join(cand) or 'нет'}")
+            ch = cand[0]
+        else:
+            ch = str(channel) if str(channel).startswith("spectrum:") else f"spectrum:{channel}"
+            if ch not in names:
+                raise ValueError(f"в прогоне нет канала {ch} (есть: {', '.join(sorted(names))})")
+        c = run.channel(ch)
+        E = np.asarray(c.get("x", []), float)
+        F = np.asarray(c.get("value", []), float)
+        if E.ndim != 2 or F.ndim != 2 or not F.size or E.shape != F.shape:
+            raise ValueError(f"канал {ch}: кадры спектра должны быть (n, nE) одного размера, "
+                             f"а не x {E.shape}, value {F.shape}")
+        n = len(F)
+        step = np.asarray(c.get("step", np.arange(n)), float)
+        t = np.asarray(c.get("t", np.zeros(n)), float)
+        turn = np.asarray(c.get("turn", np.full(n, -1)), float)
+        out = cls(ch, (names.get(ch) or {}).get("axes") or {})
+        for k in range(n):
+            out.frames.append({"step": int(step[k]), "t": float(t[k]), "turn": int(turn[k]),
+                               "E": E[k], "F": F[k]})
+        return out
+
+    def gif(self, fps: float = 4.0) -> Optional[bytes]:
+        """Анимация кадров (общие шкалы E и потока) — байты GIF; нет matplotlib/Pillow или кадров — None."""
+        imgs = self.images()
+        if not imgs:
+            return None
+        out = io.BytesIO()
+        imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:], duration=int(1000 / max(fps, 0.1)),
+                     loop=0)
+        return out.getvalue()
+
+    def mp4(self, fps: float = 4.0) -> Optional[bytes]:
+        """Те же кадры видео H.264 (MP4); нет кодировщика (imageio-ffmpeg) или кадров — None."""
+        from synchrotronsim.viz import mp4_available, video_bytes
+        if not mp4_available():
+            return None
+        imgs = self.images()
+        return video_bytes(imgs, fps) if imgs else None
+
+    def images(self):
+        """Кадры анимации (PIL.Image, общие шкалы); нет matplotlib/Pillow или кадров — []."""
+        if not self.frames:
+            return []
+        try:
+            from matplotlib.figure import Figure
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from PIL import Image
+        except Exception:                                  # noqa: BLE001 — анимация опционально
+            return []
+        E_all = np.concatenate([np.asarray(f["E"], float).ravel() for f in self.frames])
+        F_all = np.concatenate([np.asarray(f["F"], float).ravel() for f in self.frames])
+        e_ok = np.isfinite(E_all)
+        xmin, xmax = (float(E_all[e_ok].min()), float(E_all[e_ok].max())) if e_ok.any() else (0.0, 1.0)
+        if xmax <= xmin:
+            xmax = xmin + 1.0
+        ymax = float(np.nanmax(F_all[np.isfinite(F_all)])) if np.isfinite(F_all).any() else 1.0
+        if not np.isfinite(ymax) or ymax <= 0.0:
+            ymax = 1.0
+        unit = str(self.axes.get("y") or "ф/с/мм²")
+        xlab = str(self.axes.get("x") or "E, кэВ")
+        pt = self.axes.get("point_mm")
+        imgs = []
+        for f in self.frames:
+            E = np.asarray(f["E"], float)
+            F = np.asarray(f["F"], float)
+            ok = np.isfinite(E) & np.isfinite(F)
+            fig = Figure(figsize=(5.8, 4.0), dpi=90)
+            FigureCanvasAgg(fig)
+            ax = fig.add_subplot(111)
+            if ok.any():
+                ax.plot(E[ok], F[ok], lw=1.0)
+            ax.set_xlim(xmin, xmax)
+            ax.set_ylim(0.0, ymax * 1.08)
+            ax.set_xlabel(xlab)
+            ax.set_ylabel(unit)
+            ax.grid(alpha=0.3)
+            bits = [f"шаг {f['step']}", f"t = {f['t'] * 1e3:.3f} мс"]
+            if np.isfinite(f.get("turn", np.nan)) and f["turn"] >= 0:
+                bits.append(f"оборот {int(f['turn'])}")
+            tail = self.channel.split(":", 1)[1] if self.channel.startswith("spectrum:") else self.channel
+            title = f"{tail} — " + ", ".join(bits)
+            bits2 = []
+            if pt is not None and len(pt) >= 2:
+                bits2.append(f"точка ({float(pt[0]):.2f}, {float(pt[1]):.2f}) мм")
+            if ok.any():
+                Fm = np.where(ok, F, -np.inf)
+                j = int(np.argmax(Fm))
+                bits2.append(f"пик {F[j]:.3g} на {E[j]:.2f} кэВ")
+            if bits2:
+                title += "\n" + ", ".join(bits2)
+            ax.set_title(title, fontsize=8)
+            fig.tight_layout()
+            fig.canvas.draw()
+            buf = np.asarray(fig.canvas.buffer_rgba())
+            imgs.append(Image.fromarray(buf[..., :3].copy()))
+        return imgs
+
+    def save(self, path: str, fps: float = 4.0, png: bool = True, gif: bool = True, mp4: bool = True,
+             name: Optional[str] = None) -> dict:
+        """История спектра в папку path: `<имя>_0001.png…` (png=True), `<имя>.gif`, `<имя>.mp4` (MP4 — если
+        установлен кодировщик imageio-ffmpeg). name — имя без расширения (по умолчанию `spectrum_<канал>`).
+        Возврат {"png": [пути], "gif": путь|None, "mp4": путь|None, "name": имя}."""
+        os.makedirs(path, exist_ok=True)
+        stem = self.stem(name)
+        out = {"png": [], "gif": None, "mp4": None, "name": stem}
+        imgs = self.images()
+        if not imgs:
+            return out
+        if png:
+            for k, im in enumerate(imgs):
+                p = os.path.join(path, f"{stem}_{k + 1:04d}.png")
+                im.save(p)
+                out["png"].append(p)
+        if gif:
+            data = self.gif(fps)
+            if data:
+                out["gif"] = os.path.join(path, f"{stem}.gif")
+                with open(out["gif"], "wb") as fh:
+                    fh.write(data)
+        if mp4:
+            from synchrotronsim.viz import mp4_available
+            if mp4_available():
+                data = self.mp4(fps)
+                if data:
+                    out["mp4"] = os.path.join(path, f"{stem}.mp4")
+                    with open(out["mp4"], "wb") as fh:
+                        fh.write(data)
+        return out
