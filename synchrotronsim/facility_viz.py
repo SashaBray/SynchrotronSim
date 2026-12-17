@@ -20,7 +20,8 @@
   — датчик положения пучка (monitor): плоскость при нулевой длине, брусок — при ненулевой;
   — резонатор (cavity): так же (плоскость / брусок по длине);
   — фотонный экран (Screen): плоскость (поза из спеки экрана и поз survey — та же схема, что у Machine.screens);
-  — опорная орбита: ломаная по центрам элементов (замкнута для кольца);
+  — опорная орбита: точная ломаная по входу/выходу элементов и дугам изгибов (в изгибе — не меньше
+    `orbit_min_segments` сегментов, дальше пропорционально углу поворота; замкнута для кольца);
   — луч «элемент → экран»: отрезок от источника экрана до его центра.
 Плоскости кромок диполей (e1/e2) — наклонённые плоскости на входе/выходе, на 10% крупнее диполя (иначе сливаются
 с телом). Оформление сцены —
@@ -69,6 +70,8 @@ ORBIT_COLOR = "#1a5fb4"
 BEAM_LINE_COLOR = "#ff8c00"
 DEFAULT_OPACITY = 0.55
 DRIFT_OPACITY = 0.35
+ORBIT_MIN_SEGMENTS = 6          # минимум сегментов опорной орбиты на один изгиб (точек n+1)
+ORBIT_STEP_DEG = 0.5            # шаг по углу поворота для орбиты: n ∝ |θ|, но не меньше ORBIT_MIN_SEGMENTS
 PICK_PIXELS = 30                # наведение/клик: элемент берём, если его ЦЕНТР ближе курса, чем на столько пикселей
 MIN_ELEMENT_LENGTH = 0.002      # короче — элемент плоский: рисуем ПЛОСКОСТЬЮ (экран/датчик/резонатор); иначе —
 #                                 брусок В НАТУРАЛЬНУЮ длину (так виден состав LTE: полюса ондулятора и дрейфы между ними)
@@ -253,14 +256,15 @@ def _element_params(e) -> Dict[str, float]:
 
 # -------------------------------------------------------------------------------------------------- сцена
 class FacilityScene:
-    """Визуализация Facility на PyVista (геометрия — Lattice.survey() собранной решётки)."""
+    """Визуализация Facility на PyVista (геометрия и опорная орбита — Lattice.survey() собранной решётки)."""
 
     def __init__(self, facility: "Facility", model: Optional["Model"] = None, lattice_id: int = 900,
                  opacity: float = DEFAULT_OPACITY, show_drifts: bool = True, arc_segments: int = 6,
                  show_edges: bool = True, show_orbit: bool = True, show_screen_beams: bool = True,
                  show_screens: bool = True, show_edge_planes: bool = True,
                  labels=True, label_height: float = 0.1, label_size: int = 16, label_max: int = 20000,
-                 label_attr: str = "name", label_full: bool = False, label_coverage: float = 1.0):
+                 label_attr: str = "name", label_full: bool = False, label_coverage: float = 1.0,
+                 orbit_min_segments: int = ORBIT_MIN_SEGMENTS, orbit_step_deg: float = ORBIT_STEP_DEG):
         """
         facility — установка (Facility).
         model — зарезервировано (совместимость; геометрия от модели не зависит).
@@ -282,6 +286,10 @@ class FacilityScene:
         label_coverage — доля экрана, которую VTK разрешает подписям занять (0…1). **VTK по умолчанию 0.05
             (5%) — остальные подписи СПРЯТАНЫ**; по умолчанию здесь 1.0 (весь экран, прячутся только реально
             пересекающиеся текст-блоки). Меньше — показывать меньше подписей.
+        orbit_min_segments, orbit_step_deg — число сегментов опорной орбиты на изгиб:
+            n = max(orbit_min_segments, ceil(|θ| / radians(orbit_step_deg))), точек n+1. Так орбита внутри
+            диполя идёт по дуге (пропорционально углу, но не грубее минимума), а не по центрам элементов.
+            orbit_step_deg должна быть > 0.
         """
         self.facility = facility
         self.model = model
@@ -291,6 +299,10 @@ class FacilityScene:
         self.arc_segments = int(arc_segments)
         self._show_edges = bool(show_edges)
         self.show_orbit = bool(show_orbit)
+        self.orbit_min_segments = max(1, int(orbit_min_segments))
+        self.orbit_step_deg = float(orbit_step_deg)
+        if not (self.orbit_step_deg > 0.0):
+            raise ValueError("FacilityScene: orbit_step_deg должна быть > 0")
         self.show_screen_beams = bool(show_screen_beams)
         self.show_screens = bool(show_screens)
         self.show_edge_planes = bool(show_edge_planes)
@@ -570,13 +582,39 @@ class FacilityScene:
         self._scr_corners = (np.array(corn, float) if corn else None)
 
     def _build_orbit(self, poses):
-        """Опорная орбита — ломаная по центрам элементов (замкнута для кольца)."""
-        pts = [np.asarray(p.center, float) for p in poses]
+        """Опорная орбита — точная ломаная по входу/выходу элементов и дугам изгибов (замкнута для кольца).
+        В изгибе число сегментов n = max(orbit_min_segments, ceil(|θ| / radians(orbit_step_deg))): орбита
+        следует дуге и не выглядит «пилой» из центров диполей."""
+        pts = []
+
+        def add(p):
+            p = np.asarray(p, float)
+            if not pts or float(np.linalg.norm(p - pts[-1])) > 1e-10 * max(1.0, float(np.max(np.abs(p)))):
+                pts.append(p)
+
+        for pose in poses:
+            e = pose.element
+            L, th = float(e.L), float(e.angle)
+            if L <= 0.0:                                      # датчик/маркер нулевой длины
+                add(pose.center)
+                continue
+            (Pin, ae, ue, v), (Pout, _, _, _) = _element_ends(pose)
+            if abs(th) < 1e-12:                               # прямой элемент — отрезок по оси
+                add(Pin)
+                add(Pout)
+                continue
+            n = max(self.orbit_min_segments,
+                    int(math.ceil(abs(th) / math.radians(self.orbit_step_deg))))
+            rho = L / th
+            for q in range(n + 1):
+                t = th * q / n
+                add(Pin + rho * (math.sin(t) * ae - (1.0 - math.cos(t)) * ue))
         if not pts:
             self._orbit = None
             return
         arr = np.array(pts, float)
-        if self._closed:
+        if self._closed and len(arr) > 1 and float(np.linalg.norm(arr[-1] - arr[0])) > 1e-10 * max(
+                1.0, float(np.max(np.abs(arr[0])))):
             arr = np.vstack([arr, arr[:1]])
         self._orbit = arr
 

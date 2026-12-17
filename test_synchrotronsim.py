@@ -2474,7 +2474,21 @@ class TestFacilityScene(unittest.TestCase):
         self.assertEqual(len(scene._edge_planes), 1)
         self.assertIsNotNone(scene._orbit)
         self.assertTrue(scene._closed)                             # кольцо замкнуто
-        self.assertEqual(len(scene._orbit), len(scene.elements) + 1)   # + точка замыкания
+        self.assertGreater(len(scene._orbit), len(scene.elements) + 1)   # дуги изгибов разбиты, не только центры
+        np.testing.assert_allclose(scene._orbit[0], scene._orbit[-1], rtol=0, atol=1e-9)
+
+    def test_orbit_arc_tessellation(self):
+        """Опорная орбита в изгибе — дуга: n = max(orbit_min_segments, ceil(|θ|/orbit_step_deg)) сегментов."""
+        from synchrotronsim import lattice as lt
+        for ang_deg, min_seg, step_deg in ((0.25, 4, 1.0), (10.0, 4, 1.0), (45.0, 6, 0.5)):
+            lat = lt.Lattice("line", [lt.Drift(0.5), lt.Bend("B", 1.0, math.radians(ang_deg)), lt.Drift(0.5)],
+                             energy_mev=1000.0)
+            sc = lt.FacilityScene(lt.Facility(lat), orbit_min_segments=min_seg, orbit_step_deg=step_deg)
+            nseg = max(min_seg, int(math.ceil(ang_deg / step_deg)))
+            self.assertEqual(len(sc._orbit), nseg + 3)             # входной дрейф (2) + дуга (n+1) + выход (1)
+            self.assertEqual(sc._orbit.shape[1], 3)
+        with self.assertRaises(ValueError):
+            lt.FacilityScene(lt.Facility(lt.Lattice("l", [lt.Drift(1.0)], energy_mev=1000.0)), orbit_step_deg=0.0)
 
     def test_element_lookup_and_params(self):
         from synchrotronsim import lattice as lt
