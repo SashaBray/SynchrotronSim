@@ -176,6 +176,7 @@ lat.closure()        # {'gap_m', 'angle_sum', 'turns', 'angle_err', 'length', 'p
 m = lat.machine(900) # Machine (номер решётки — любой свободный); lat.save("x.ssmachine") — документ
 ring = ring_cpp.CppRing(machine=m, nsl_dev=lat.nsl_dev())   # N_SLICES из .lte — срезами по типам
 lat.write_tables("ws_new")                           # рабочая папка CSV: CppRing(lattice=900, ws="ws_new/")
+lat.save_text("workspace/lattices/x_text")           # два несжатых файла: x_text.json + x_text.csv (таблицы, ';')
 lat.to_lte("workspace/lattices/x.lte")               # запись .lte elegant; read_lte + Lattice — та же решётка
 
 # набор руками: силы — нормированные (MAD-X/elegant) при проектной энергии
@@ -186,6 +187,14 @@ lat = lt.Lattice("FODO", cell * 8, energy_mev=1000, rf=(0.5, 100))
 lat.add(lt.Multipole("M4", 0.0, knl={4: 120.0}, ksl={2: 0.3}))     # мультиполи любого порядка (§3), тонкий/толстый
 lat.add(lt.Kicker("HC", 0.1, hkick=1e-5), lt.Monitor("BPM"), lt.Cavity("RF", volt_mv=0.5))
 ```
+
+- **Текстовый экспорт документа без сжатия.** `lat.save_text(путь)` / `documents.save_machine_text(m, путь)` пишет
+  два файла: `<путь>.json` (конверт документа) и `<путь>.csv` (все таблицы машины). CSV — разделитель `;`, кодировка
+  UTF-8 с BOM (Excel видит кириллицу), первая колонка `table` — имя таблицы (`instances`, `elements`, `multipoles`,
+  `params`, `tilts`), остальные колонки — столбцы таблиц; пустые клетки — колонки, которых у таблицы нет. Обратное
+  чтение — `documents.load_machine_text(путь)` (отпечаток сверяется). Для готового `.ssmachine`:
+  `python -m synchrotronsim.documents unpack file.ssmachine prefix` → `prefix.json` + `prefix.csv`. Тесты —
+  `TestMachineTextExport`.
 
 **Супериоды и адреса элементов** — `lt.Cell`.
 

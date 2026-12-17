@@ -15,9 +15,11 @@
 """
 from __future__ import annotations
 
+import csv
 import io
 import json
 import math
+import os
 import typing
 import zipfile
 from dataclasses import fields, is_dataclass
@@ -237,6 +239,183 @@ def machine_from_bytes(data: bytes, **kw) -> Machine:
     return machine_from_document(*unpack(data), **kw)
 
 
+# ---------------------------------------------------------------------------------------------- текстовый экспорт
+_CSV_TABLE_COL = "table"
+
+
+def _table_layout(keys):
+    """Ключи столбцов arrays → {таблица: {колонка: ключ}} и общий порядок колонок CSV.
+
+    Ключ «instances.x» — таблица instances, колонка x; ключ без точки (tilts) — таблица и колонка с тем же именем.
+    """
+    tables = {}
+    for key in keys:
+        if "." in key:
+            table, col = key.split(".", 1)
+        else:
+            table, col = key, key
+        tables.setdefault(table, {})[col] = key
+    cols = []
+    for cols_map in tables.values():
+        for col in cols_map:
+            if col not in cols:
+                cols.append(col)
+    return tables, cols
+
+
+def _csv_cell(v) -> str:
+    """Значение столбца → текст CSV (float — repr с полной точностью, nan/inf — текстом)."""
+    if v is None:
+        return ""
+    if isinstance(v, (bool, np.bool_)):
+        return "True" if bool(v) else "False"
+    if isinstance(v, (np.integer, int)):
+        return str(int(v))
+    if isinstance(v, (np.floating, float)):
+        x = float(v)
+        if math.isnan(x):
+            return "nan"
+        if math.isinf(x):
+            return "inf" if x > 0 else "-inf"
+        return repr(x)
+    return str(v)
+
+
+def _arrays_to_csv(env: Dict[str, Any], arrays: Dict[str, np.ndarray]) -> str:
+    """Столбцы документа → один CSV (разделитель «;»): колонка table + колонки всех таблиц.
+
+    Для машины это таблицы instances/elements (и, если есть, multipoles/params/tilts); строки разных таблиц
+    различаются колонкой table, лишние для таблицы колонки пусты. Формат рассчитан на Excel и обратное чтение.
+    """
+    tables, cols = _table_layout(arrays.keys())
+    if _CSV_TABLE_COL in cols:
+        raise DocumentError(f"текстовый экспорт: колонка {_CSV_TABLE_COL!r} уже занята именами таблиц")
+    buf = io.StringIO(newline="")
+    w = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+    w.writerow([_CSV_TABLE_COL] + cols)
+    for table, cols_map in tables.items():
+        if not cols_map:
+            continue
+        n = len(arrays[next(iter(cols_map.values()))])
+        if any(len(arrays[k]) != n for k in cols_map.values()):
+            raise DocumentError(f"текстовый экспорт: столбцы таблицы {table} разной длины")
+        for i in range(n):
+            row = [table]
+            for col in cols:
+                key = cols_map.get(col)
+                row.append(_csv_cell(arrays[key][i]) if key is not None else "")
+            w.writerow(row)
+    return buf.getvalue()
+
+
+def _parse_csv_column(vals, dt):
+    """Значения CSV-колонки → numpy-массив типа dt (как в dtypes документа)."""
+    if dt == "str":
+        return np.asarray(vals, dtype=object)
+    d = np.dtype(dt)
+    if d.kind == "b":
+        return np.asarray([str(v).strip().lower() in ("1", "true", "yes", "да") for v in vals], dtype=bool)
+    if d.kind in ("i", "u"):
+        return np.asarray([int(str(v).strip()) for v in vals], dtype=d)
+    if d.kind == "f":
+        out = []
+        for v in vals:
+            s = str(v).strip()
+            out.append(np.nan if s == "" else float(s))
+        return np.asarray(out, dtype=d)
+    return np.asarray(vals, dtype=d)
+
+
+def _arrays_from_csv(env: Dict[str, Any], text: str) -> Dict[str, np.ndarray]:
+    """CSV (table + колонки) → словарь столбцов для machine_from_document."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    dtypes = (env.get("content") or {}).get("dtypes") or {}
+    if not dtypes:
+        raise DocumentError("текстовый экспорт: в JSON нет content.dtypes")
+    tables = {}
+    for key in dtypes:
+        if "." in key:
+            table, col = key.split(".", 1)
+        else:
+            table, col = key, key
+        tables.setdefault(table, []).append((col, key))
+    rd = csv.DictReader(io.StringIO(text), delimiter=";")
+    fields = rd.fieldnames or []
+    if _CSV_TABLE_COL not in fields:
+        raise DocumentError(f"CSV: нет колонки {_CSV_TABLE_COL!r} — это не выгрузка документа")
+    rows_by = {t: [] for t in tables}
+    for row in rd:
+        t = row.get(_CSV_TABLE_COL)
+        if t in rows_by:
+            rows_by[t].append(row)
+    arrays = {}
+    for table, cols in tables.items():
+        trows = rows_by[table]
+        for col, key in cols:
+            if col not in fields:
+                raise DocumentError(f"CSV: нет колонки {col!r} таблицы {table}")
+            vals = [r.get(col, "") for r in trows]
+            try:
+                arrays[key] = _parse_csv_column(vals, dtypes[key])
+            except (TypeError, ValueError) as exc:
+                raise DocumentError(f"CSV: таблица {table}, колонка {col}: {exc}") from None
+    return arrays
+
+
+def machine_text(m: Machine, **kw) -> Tuple[str, str]:
+    """Machine → два текста без сжатия: (JSON-конверт, CSV таблиц с разделителем «;»)."""
+    env, arrays = machine_document(m, **kw)
+    js = json.dumps(env, ensure_ascii=False, allow_nan=False, indent=1) + "\n"
+    return js, _arrays_to_csv(env, arrays)
+
+
+def machine_from_text(json_text: str, csv_text: str, source: str = "", verify: bool = True) -> Machine:
+    """(JSON-конверт, CSV таблиц) → Machine; отпечаток сверяется, как у .ssmachine."""
+    env = json.loads(json_text)
+    return machine_from_document(env, _arrays_from_csv(env, csv_text), source=source, verify=verify)
+
+
+def _text_paths(path) -> Tuple[str, str]:
+    """Общий префикс/файл .json/.csv/.ssmachine → (путь .json, путь .csv)."""
+    p = os.fspath(path)
+    low = p.lower()
+    if low.endswith(".json"):
+        base, jp = p[:-5], p
+    elif low.endswith(".csv"):
+        base, jp = p[:-4], p[:-4] + ".json"
+    elif low.endswith(".ssmachine"):
+        base, jp = p[:-9], p[:-9] + ".json"
+    else:
+        base, jp = p, p + ".json"
+    return jp, base + ".csv"
+
+
+def save_machine_text(m: Machine, path: str, **kw) -> Tuple[str, str]:
+    """Выгрузить машину в ДВА несжатых текстовых файла: <путь>.json (конверт) и <путь>.csv (таблицы).
+
+    path — общий префикс, либо имя .json/.csv/.ssmachine (расширение заменяется парой .json + .csv).
+    CSV: разделитель «;», кодировка UTF-8 с BOM (Excel), первая колонка table — имя таблицы
+    (instances/elements/...), остальные колонки — столбцы таблиц. Возврат (путь_json, путь_csv)."""
+    jp, cp = _text_paths(path)
+    js, cs = machine_text(m, **kw)
+    with open(jp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(js)
+    with open(cp, "w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(cs)
+    return jp, cp
+
+
+def load_machine_text(path: str, verify: bool = True) -> Machine:
+    """Прочитать машину из пары <путь>.json + <путь>.csv (path — префикс или любой из двух файлов)."""
+    jp, cp = _text_paths(path)
+    with open(jp, encoding="utf-8") as fh:
+        js = fh.read()
+    with open(cp, encoding="utf-8-sig", newline="") as fh:
+        cs = fh.read()
+    return machine_from_text(js, cs, source=f"text:{os.path.basename(jp)}", verify=verify)
+
+
 def save_machine(m: Machine, path: str, **kw) -> str:
     with open(path, "wb") as f:
         f.write(machine_to_bytes(m, **kw))
@@ -251,7 +430,8 @@ def load_machine(path: str, verify: bool = True) -> Machine:
 def main(argv=None):
     """Выгрузка машины из хранилища в файл-документ (для блокнотов, Colab, другой машины):
 
-        python -m synchrotronsim.documents export 26 sila26.ssmachine [--rev <ревизия>]
+        python -m synchrotronsim.documents export 26 sila26.ssmachine [--rev <ревизия>] [--text]
+        python -m synchrotronsim.documents unpack sila26.ssmachine sila26_text
         python -m synchrotronsim.documents info sila26.ssmachine
     """
     import argparse
@@ -259,18 +439,30 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("export", help="машина хранилища → файл-документ")
     e.add_argument("machine", help="номер решётки (id машины в хранилище)")
-    e.add_argument("out", help="путь файла (.ssmachine)")
+    e.add_argument("out", help="путь файла (.ssmachine) или префикс при --text")
     e.add_argument("--rev", default=None, help="ревизия хранилища (по умолчанию — текущая)")
+    e.add_argument("--text", action="store_true", help="вместо .ssmachine — два текстовых файла <out>.json + <out>.csv")
+    u = sub.add_parser("unpack", help=".ssmachine → два текстовых файла (.json + .csv без сжатия)")
+    u.add_argument("src", help="входной .ssmachine")
+    u.add_argument("out", help="префикс/путь будущих .json и .csv")
     i = sub.add_parser("info", help="что в файле-документе")
     i.add_argument("path")
     a = ap.parse_args(argv)
     if a.cmd == "export":
         from .store import open_store
         m = open_store().machine(a.machine, rev=a.rev)
-        save_machine(m, a.out)
-        import os
-        print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → {a.out} "
-              f"({os.path.getsize(a.out) / 1e6:.2f} МБ)")
+        if a.text:
+            jp, cp = save_machine_text(m, a.out)
+            print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → "
+                  f"{jp} + {cp}")
+        else:
+            save_machine(m, a.out)
+            print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → {a.out} "
+                  f"({os.path.getsize(a.out) / 1e6:.2f} МБ)")
+    elif a.cmd == "unpack":
+        m = load_machine(a.src)
+        jp, cp = save_machine_text(m, a.out)
+        print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → {jp} + {cp}")
     else:
         m = load_machine(a.path)
         print(f"машина {m.lattice_id}: {len(m.elements)} элементов, обмоток {len(m.instances)}, "

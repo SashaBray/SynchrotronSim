@@ -3241,6 +3241,17 @@ class Lattice:
                              f"Facility.save (чистая решётка + плоскость старта)")
         return save_machine(self.machine(lattice_id), path, **kw)
 
+    def save_text(self, path: str, lattice_id: int = 900, **kw):
+        """Два несжатых текстовых файла вместо .ssmachine: <path>.json (конверт) и <path>.csv (таблицы).
+        CSV — разделитель «;», UTF-8 с BOM для Excel, колонка table (instances/elements/…). Возврат
+        (путь json, путь csv); читается обратно documents.load_machine_text(путь)."""
+        from .documents import save_machine_text
+        if getattr(self, "_addr_fixed", None) is not None:
+            raise ValueError(f"{self.name}: решётка со сдвинутым стартом (Facility(start=…)) в документ не пишется — "
+                             f"адреса и ячейки чистой решётки в нём потерялись бы; сохраняйте установку "
+                             f"Facility.save (чистая решётка + плоскость старта)")
+        return save_machine_text(self.machine(lattice_id), path, **kw)
+
     def write_tables(self, folder: str, lattice_id: int = 900) -> str:
         """Таблицы решётки CSV-файлами в folder/tables (рабочая папка: CppRing(ws=folder + os.sep), сервер,
         open_db(overlay=folder/tables)). Возврат пути к tables."""

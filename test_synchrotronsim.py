@@ -21347,5 +21347,69 @@ class TestParticleRadiation(unittest.TestCase):
         self.assertGreater(ce["g"], 1000.0)
 
 
+class TestMachineTextExport(unittest.TestCase):
+    """Текстовый экспорт машины без сжатия: <имя>.json + <имя>.csv (разделитель «;», колонка table)."""
+
+    def _lat(self):
+        return lt.Lattice("test", [lt.Drift(0.5), lt.Quad("Q", 0.3, 1.0, knl={2: 0.1}, params={"fringe": 2},
+                                                                  tilt=0.02),
+                                   lt.Bend("B", 1.0, math.pi), lt.Drift(0.5)], energy_mev=1000.0)
+
+    def test_two_files_csv_and_roundtrip(self):
+        import csv, tempfile
+        from synchrotronsim import documents as dc
+        m = self._lat().machine()
+        with tempfile.TemporaryDirectory() as d:
+            prefix = os.path.join(d, "m")
+            jp, cp = dc.save_machine_text(m, prefix)
+            self.assertEqual(sorted(os.listdir(d)), ["m.csv", "m.json"])
+            self.assertEqual(os.path.exists(jp), True)
+            self.assertEqual(os.path.exists(cp), True)
+            self.assertTrue(open(cp, "rb").read(3) == b"\xef\xbb\xbf")       # BOM для Excel
+            env = json.load(open(jp, encoding="utf-8"))
+            self.assertEqual(env["format"], dc.MACHINE_FORMAT)
+            with open(cp, encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter=";")
+                rows = list(reader)
+            self.assertIn(";", ";".join(reader.fieldnames or []))
+            self.assertEqual((reader.fieldnames or [None])[0], "table")
+            tables = {r["table"] for r in rows}
+            self.assertTrue({"instances", "elements", "multipoles", "params", "tilts"} <= tables)
+            n = len(m.instances.instance_id) + len(m.elements.instance_id)
+            n += len(m.multipoles.instance_id) + len(m.params.instance_id) + len(m.tilts)
+            self.assertEqual(len(rows), n)
+            for path in (prefix, jp, cp):
+                m2 = dc.load_machine_text(path)
+                self.assertEqual(m2.fingerprint, m.fingerprint)
+                for tn in ("instances", "elements"):
+                    A, B = getattr(m, tn), getattr(m2, tn)
+                    for c in A.column_names():
+                        a, b = getattr(A, c), getattr(B, c)
+                        self.assertEqual(a.dtype, b.dtype, (path, tn, c))
+                        if np.asarray(a).dtype.kind == "f":
+                            self.assertTrue(np.array_equal(a, b, equal_nan=True), (path, tn, c))
+                        else:
+                            self.assertTrue((a == b).all(), (path, tn, c))
+            # расширение .json/.csv задаёт ту же пару имён
+            jp2, cp2 = dc.save_machine_text(m, os.path.join(d, "alt.json"))
+            self.assertEqual((jp2, cp2), (os.path.join(d, "alt.json"), os.path.join(d, "alt.csv")))
+        with tempfile.TemporaryDirectory() as d:
+            jp, cp = self._lat().save_text(os.path.join(d, "lat"))
+            self.assertEqual((os.path.basename(jp), os.path.basename(cp)), ("lat.json", "lat.csv"))
+            self.assertEqual(dc.load_machine_text(cp).fingerprint, self._lat().machine().fingerprint)
+
+    def test_cli_unpack_two_text_files(self):
+        import tempfile
+        from synchrotronsim import documents as dc
+        m = self._lat().machine()
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src.ssmachine")
+            dc.save_machine(m, src)
+            out = os.path.join(d, "out")
+            self.assertEqual(dc.main(["unpack", src, out]), 0)
+            self.assertEqual(sorted(os.listdir(d)), ["out.csv", "out.json", "src.ssmachine"])
+            self.assertEqual(dc.load_machine_text(out).fingerprint, m.fingerprint)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
