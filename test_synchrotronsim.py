@@ -21358,13 +21358,14 @@ class TestMachineTextExport(unittest.TestCase):
     def test_two_files_csv_and_roundtrip(self):
         import csv, tempfile
         from synchrotronsim import documents as dc
-        m = self._lat().machine()
+        lat = self._lat()
+        m = lat.machine()
         with tempfile.TemporaryDirectory() as d:
-            prefix = os.path.join(d, "m")
-            jp, cp = dc.save_machine_text(m, prefix)
+            jp = os.path.join(d, "m.json")
+            cp = os.path.join(d, "m.csv")
+            self.assertEqual(lat.save_json(jp), jp)
+            self.assertEqual(lat.save_csv(cp), cp)
             self.assertEqual(sorted(os.listdir(d)), ["m.csv", "m.json"])
-            self.assertEqual(os.path.exists(jp), True)
-            self.assertEqual(os.path.exists(cp), True)
             self.assertTrue(open(cp, "rb").read(3) == b"\xef\xbb\xbf")       # BOM для Excel
             env = json.load(open(jp, encoding="utf-8"))
             self.assertEqual(env["format"], dc.MACHINE_FORMAT)
@@ -21378,25 +21379,21 @@ class TestMachineTextExport(unittest.TestCase):
             n = len(m.instances.instance_id) + len(m.elements.instance_id)
             n += len(m.multipoles.instance_id) + len(m.params.instance_id) + len(m.tilts)
             self.assertEqual(len(rows), n)
-            for path in (prefix, jp, cp):
-                m2 = dc.load_machine_text(path)
-                self.assertEqual(m2.fingerprint, m.fingerprint)
-                for tn in ("instances", "elements"):
-                    A, B = getattr(m, tn), getattr(m2, tn)
-                    for c in A.column_names():
-                        a, b = getattr(A, c), getattr(B, c)
-                        self.assertEqual(a.dtype, b.dtype, (path, tn, c))
-                        if np.asarray(a).dtype.kind == "f":
-                            self.assertTrue(np.array_equal(a, b, equal_nan=True), (path, tn, c))
-                        else:
-                            self.assertTrue((a == b).all(), (path, tn, c))
-            # расширение .json/.csv задаёт ту же пару имён
-            jp2, cp2 = dc.save_machine_text(m, os.path.join(d, "alt.json"))
-            self.assertEqual((jp2, cp2), (os.path.join(d, "alt.json"), os.path.join(d, "alt.csv")))
-        with tempfile.TemporaryDirectory() as d:
-            jp, cp = self._lat().save_text(os.path.join(d, "lat"))
-            self.assertEqual((os.path.basename(jp), os.path.basename(cp)), ("lat.json", "lat.csv"))
-            self.assertEqual(dc.load_machine_text(cp).fingerprint, self._lat().machine().fingerprint)
+            with open(jp, encoding="utf-8") as fh:
+                js = fh.read()
+            with open(cp, encoding="utf-8-sig", newline="") as fh:
+                cs = fh.read()
+            m2 = dc.machine_from_text(js, cs)
+            self.assertEqual(m2.fingerprint, m.fingerprint)
+            for tn in ("instances", "elements"):
+                A, B = getattr(m, tn), getattr(m2, tn)
+                for c in A.column_names():
+                    a, b = getattr(A, c), getattr(B, c)
+                    self.assertEqual(a.dtype, b.dtype, (tn, c))
+                    if np.asarray(a).dtype.kind == "f":
+                        self.assertTrue(np.array_equal(a, b, equal_nan=True), (tn, c))
+                    else:
+                        self.assertTrue((a == b).all(), (tn, c))
 
     def test_cli_unpack_two_text_files(self):
         import tempfile
@@ -21408,7 +21405,11 @@ class TestMachineTextExport(unittest.TestCase):
             out = os.path.join(d, "out")
             self.assertEqual(dc.main(["unpack", src, out]), 0)
             self.assertEqual(sorted(os.listdir(d)), ["out.csv", "out.json", "src.ssmachine"])
-            self.assertEqual(dc.load_machine_text(out).fingerprint, m.fingerprint)
+            with open(out + ".json", encoding="utf-8") as fh:
+                js = fh.read()
+            with open(out + ".csv", encoding="utf-8-sig", newline="") as fh:
+                cs = fh.read()
+            self.assertEqual(dc.machine_from_text(js, cs).fingerprint, m.fingerprint)
 
     def test_separate_json_and_csv_methods(self):
         import tempfile
@@ -21435,10 +21436,13 @@ class TestMachineTextExport(unittest.TestCase):
     def test_pack_two_text_files_to_ssmachine(self):
         import tempfile
         from synchrotronsim import documents as dc
-        m = self._lat().machine()
+        lat = self._lat()
+        m = lat.machine()
         with tempfile.TemporaryDirectory() as d:
             prefix = os.path.join(d, "m")
-            jp, cp = dc.save_machine_text(m, prefix)
+            jp, cp = prefix + ".json", prefix + ".csv"
+            lat.save_json(jp)
+            lat.save_csv(cp)
             out = os.path.join(d, "packed.ssmachine")
             self.assertEqual(dc.pack_machine_text(prefix, out), out)
             self.assertEqual(dc.load_machine(out).fingerprint, m.fingerprint)
@@ -21456,7 +21460,8 @@ class TestMachineTextExport(unittest.TestCase):
             self.assertEqual(dc.main(["pack", jp2, cp2, "--out", out3]), 0)
             self.assertEqual(dc.load_machine(out3).fingerprint, m.fingerprint)
             prefix2 = os.path.join(d, "second")
-            dc.save_machine_text(m, prefix2)
+            lat.save_json(prefix2 + ".json")
+            lat.save_csv(prefix2 + ".csv")
             self.assertEqual(dc.main(["pack", prefix2, "-o", out4]), 0)   # префикс берёт парный .csv
             self.assertEqual(dc.load_machine(out4).fingerprint, m.fingerprint)
             with self.assertRaises(SystemExit):                       # не .json + .csv — понятная ошибка

@@ -192,11 +192,12 @@ lat.add(lt.Kicker("HC", 0.1, hkick=1e-5), lt.Monitor("BPM"), lt.Cavity("RF", vol
 - **Текстовый экспорт документа без сжатия.** Два отдельных метода с явными путями:
   `lat.save_json(путь_json)` / `documents.save_machine_json(m, путь_json)` — JSON-конверт документа;
   `lat.save_csv(путь_csv)` / `documents.save_machine_csv(m, путь_csv)` — все таблицы машины в CSV.
-  (Краткая форма `lat.save_text(префикс)` / `documents.save_machine_text(m, префикс)` пишет пару
-  `<префикс>.json` + `<префикс>.csv`.) CSV — разделитель `;`, кодировка
+  CSV — разделитель `;`, кодировка
   UTF-8 с BOM (Excel видит кириллицу), первая колонка `table` — имя таблицы (`instances`, `elements`, `multipoles`,
   `params`, `tilts`), остальные колонки — столбцы таблиц; пустые клетки — колонки, которых у таблицы нет. Обратное
-  чтение — `documents.load_machine_text(путь)` (отпечаток сверяется). Для готового `.ssmachine`:
+  чтение — прочитать JSON и CSV по отдельности и собрать машину `documents.machine_from_text(json_text, csv_text)`
+  (отпечаток сверяется) либо `documents.pack_machine_text(путь_json, out, csv_path=путь_csv)` — сразу `.ssmachine`.
+  Для готового `.ssmachine`:
   `python -m synchrotronsim.documents unpack file.ssmachine prefix` → `prefix.json` + `prefix.csv`. Обратно —
   `python -m synchrotronsim.documents pack prefix --out file.ssmachine` (или
   `pack prefix.json prefix.csv --out file.ssmachine`), а из Python — `documents.pack_machine_text(prefix, out)`.
