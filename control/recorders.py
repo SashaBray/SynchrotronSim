@@ -185,6 +185,18 @@ class ScreenRecorder(Recorder):
             p = m.undulator_params(self._screen_source(self.params))
             if p is not None:
                 return p
+        if m is not None:                                    # машина без типов: её энергия и частица, не 6 ГэВ/электрон
+            import types
+            p = types.SimpleNamespace(**{k: getattr(sr.P, k) for k in vars(sr.P) if not k.startswith("_")})
+            meta = getattr(m, "meta", None)
+            e = getattr(meta, "design_energy_mev", None) if meta is not None else None
+            if e:
+                p.E = float(e) / 1000.0
+            try:
+                p.particle = m.particle
+            except Exception:                                # noqa: BLE001
+                p.particle = None
+            return p
         return sr.P
 
     def spectrum_at(self, tr, scale, beam, D, K, n=600, p=None):
@@ -215,7 +227,7 @@ class ScreenRecorder(Recorder):
         p = self._und_p()
         K = sr.K_of_B0(sr.B0_of_gap(gap_mm, p), p)
         try:
-            tr = trajectory(K, p.lam_u, p.N, sr.gamma(p), 64); scale, _ = calibrate(tr)
+            tr = trajectory(K, p.lam_u, p.N, sr.gamma(p), 64); scale, _ = calibrate(tr, p)
             return self.spectrum_at(tr, scale, beam_params(p, BETA_X, BETA_Y, p.kappa, p.sig_E), D, K, p=p)
         except Exception:
             return None
@@ -290,7 +302,7 @@ class ScreenRecorder(Recorder):
 
         def pattern_at(gap_mm, ax_, ay_):
             K = sr.K_of_B0(sr.B0_of_gap(gap_mm, p), p)
-            tr = trajectory(K, p.lam_u, p.N, g, 64); scale, _ = calibrate(tr)
+            tr = trajectory(K, p.lam_u, p.N, g, 64); scale, _ = calibrate(tr, p)
             E0 = float(sr.harmonic_energy_keV(1, K, 0.0, p)); srp = float(sr.sigma_photon(E0, p)[1])
             window = max(8.0 * srp, 4.0 * math.hypot(ax_, ay_) + 1e-12)
             b = dict(beam0); b["sxp"] = math.hypot(beam0["sxp"], ax_); b["syp"] = math.hypot(beam0["syp"], ay_)

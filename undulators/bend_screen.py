@@ -34,7 +34,7 @@ def load_lattice(lattice, ws):
     return ci, byid
 
 
-def dipole_arc(r, ci, E):
+def dipole_arc(r, ci, E, particle=None):
     """Геометрия диполя-строки: центр, рамка, θ0, ρ, B, ε_c, P_tot. None если не изгибает."""
     if r[ci["kind"]].strip() not in ("dipole", "dq"):
         return None
@@ -45,10 +45,10 @@ def dipole_arc(r, ci, E):
     C = np.array([float(r[ci[a]] or 0) for a in ("x", "y", "z")])
     axis, uhat, vhat = (np.asarray(v, float) for v in
                         mt.frame(*(float(r[ci[c]] or 0) for c in ("yaw", "pitch", "roll"))))
-    rho, B, ec = bsr.bend_geom(th, L, E)
+    rho, B, ec = bsr.bend_geom(th, L, E, particle)
     return dict(C=C, axis=axis, uhat=uhat, vhat=vhat, theta0=th, rho=rho, B=B, ec=ec,
-                Ptot=bsr.total_power_kW(B, L, E, 0.2) * 1e3, L=L, dev=r[ci["device_type_id"]],
-                iid=r[ci["instance_id"]])
+                Ptot=bsr.total_power_kW(B, L, E, 0.2, particle) * 1e3, L=L, dev=r[ci["device_type_id"]],
+                iid=r[ci["instance_id"]], particle=particle)
 
 
 def illuminates(d, Cs, gamma, nfan=8.0):

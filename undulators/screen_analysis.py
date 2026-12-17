@@ -140,6 +140,23 @@ def machine_E(lattice) -> float:
     return float(e) / 1e3 if e else float(sr.P.E)
 
 
+def machine_particle(lattice):
+    """Частица пучка машины/решётки (synchrotronsim.particles.Particle; None — электрон)."""
+    p = getattr(lattice, "particle", None)
+    if p is None and is_machine(lattice):
+        try:
+            p = lattice.particle
+        except Exception:                                      # noqa: BLE001
+            p = None
+    return p
+
+
+def particle_q_rel(particle) -> float:
+    """|q|/e частицы (1 — электрон) — для мощности/потока (число частиц/с = I/(|q|e), мощность ∝ q²)."""
+    from synchrotronsim import particles as _pt
+    return abs(float(_pt.get(particle).charge))
+
+
 def load_groups(lattice):
     """{group_id: set(instance_ids)} ОНДУЛЯТОРОВ решётки (или документа машины): группы вида undulator — у машины из
     конструктора есть и другие (супериоды cell, опоры girder, устройства device:…), их полюсами считать нельзя
@@ -210,12 +227,22 @@ def emitter_frame(insts, ci, byid):
 
 def und_params(lattice, gid):
     """Параметры модели излучения ондулятора gid: тип ЭТОГО ондулятора, если документ машины несёт типы
-    (конструктор, with_undulators), иначе общая модель undulator_sr.P (решётки БД — как прежде)."""
+    (конструктор, with_undulators), иначе общая модель undulator_sr.P; в копии подставляются энергия и частица
+    решётки/машины (а не молчаливые 6 ГэВ и электрон)."""
     if is_machine(lattice) and getattr(lattice, "undulator_types", ()):
         p = lattice.undulator_params(gid)
         if p is not None:
             return p
-    return sr.P
+    import types as _types
+    p = _types.SimpleNamespace(**{k: getattr(sr.P, k) for k in vars(sr.P) if not k.startswith("_")})
+    try:
+        e = machine_E(lattice)
+        p.E = float(e)
+    except Exception:                                          # noqa: BLE001
+        pass
+    part = machine_particle(lattice)
+    p.particle = part
+    return p
 
 
 def power_params(gap, p=None):
@@ -269,17 +296,18 @@ def find_illuminators(scr, emit, cone_cut=6.0):
     return found
 
 
-def find_bends(scr, ci, byid, exclude, E=None, et=None):
+def find_bends(scr, ci, byid, exclude, E=None, et=None, particle=None):
     """Веера диполей, достающие экран (полюса ИД — exclude — не считаются: они в эмиттере ИД).
     et — веер по ОРБИТЕ электрона (смещение и поворот касательной в точке отбора), иначе по дуге железа."""
     import bend_screen as bs                                 # ленивый импорт: bend_screen импортирует этот модуль
+    from synchrotronsim import energy as _en
     E = sr.P.E if E is None else E
-    g = E / sr.MC2
+    g = float(_en.gamma(float(E) * 1e3, particle))
     out = []
     for iid, r in byid.items():
         if iid in exclude:
             continue
-        d = bs.dipole_arc(r, ci, E)
+        d = bs.dipole_arc(r, ci, E, particle)
         if d is None or not bs.reaches_screen(d, scr, g):
             continue
         em = bs.emitter_geom(d, scr["C"], g)
@@ -300,7 +328,7 @@ def _grid(scr, mesh):
     return hw, hh, UU, VV, cell, pts
 
 
-def footprint(scr, emitters, mesh, bends=None, E=None, I=None):
+def footprint(scr, emitters, mesh, bends=None, E=None, I=None, particle=None):
     """Карта плотности мощности на плоскости экрана [Вт/мм²] + сводка. emitters — эмиттеры ИД (make_emitters),
     bends — веера диполей (find_bends) или None. Ондуляторы и диполи складываются по мощности."""
     hw, hh, UU, VV, cell, pts = _grid(scr, mesh)
@@ -322,8 +350,9 @@ def footprint(scr, emitters, mesh, bends=None, E=None, I=None):
     bend_W = 0.0
     if bends:
         import bend_screen as bs
+        from synchrotronsim import energy as _en
         E = sr.P.E if E is None else E; I = sr.P.I if I is None else I
-        Sb = bs.footprint(scr, bends, E / sr.MC2, I, mesh)["S"] * 1e6   # Вт/мм² → Вт/м²
+        Sb = bs.footprint(scr, bends, float(_en.gamma(float(E) * 1e3, particle)), I, mesh)["S"] * 1e6   # Вт/мм² → Вт/м²
         bend_W = float(Sb.sum() * cell)
         S = S + Sb
     tot = float(S.sum() * cell)                              # Вт (перехвачено)
@@ -447,8 +476,9 @@ def live_context(lattice, screen_id, bends=True):
         if scr is None:
             return None
         poles = set().union(*groups.values()) if groups else set()
-        c = dict(ci=ci, byid=byid, groups=groups, scr=scr,
-                 fans=find_bends(scr, ci, byid, poles, E=machine_E(lattice)) if bends else [])
+        part = machine_particle(lattice)
+        c = dict(ci=ci, byid=byid, groups=groups, scr=scr, particle=part,
+                 fans=find_bends(scr, ci, byid, poles, E=machine_E(lattice), particle=part) if bends else [])
         _LIVE[key] = c
     return c
 
@@ -467,7 +497,7 @@ def live_power_map(lattice, screen_id, gaps, mesh=121, default_gap=5.0, bends=Tr
         em = make_emitters({gid: insts}, c["ci"], c["byid"], gap, p=und_params(lattice, gid))
         if gid in em and find_illuminators(scr, em):
             ems.append(em[gid]); ill.append((gid, gap))
-    fp = footprint(scr, ems, int(mesh), c["fans"])
+    fp = footprint(scr, ems, int(mesh), c["fans"], particle=c.get("particle"))
     if scr.get("mode") == "bend":
         D = float(scr["D"]) if scr.get("D") else None
     else:
@@ -556,13 +586,18 @@ _SERIES = {}                  # (решётка, экран, сетка) → и�
 _INS_KEEP = 16                # карт вставки на разные field в кэше экрана (рампа поля — новая карта на серию)
 
 
-def series_context(lattice, screen_id, mesh=61, cull=40.0):
+def series_context(lattice, screen_id, mesh=61, cull=40.0, profiles=None):
     """Всё для карты экрана на серию, что не зависит от серии (один раз на машину, экран и сетку): геометрия экрана,
     рамки ондуляторов-класса, вставки DeviceType с изгибами (полюса — модули траектории), цепочки диполей, достающие
     экран, — их ТОЧНЫЕ карты (Льенар по траектории: протяжённый источник, мягкий край по картам поля, sr_trace) с
-    точкой отбора и рамкой модуля там. None — экран не построить."""
+    точкой отбора и рамкой модуля там. profiles — {источник (und_NN | экземпляр вставки): FieldProfile} — профиль
+    поля источника; None — модель по умолчанию. None — экран не построить."""
     import sr_trace as st
-    key = (lat_key(lattice), str(screen_id), int(mesh))
+    from synchrotronsim import energy as _en
+    pkey = None
+    if profiles:
+        pkey = tuple(sorted((str(k), None if v is None else (v.kind, v.key())) for k, v in profiles.items()))
+    key = (lat_key(lattice), str(screen_id), int(mesh), pkey)
     c = _SERIES.get(key)
     if c is not None:
         return c
@@ -572,22 +607,39 @@ def series_context(lattice, screen_id, mesh=61, cull=40.0):
     if scr is None:
         return None
     E = machine_E(lattice)
-    g, I = E / sr.MC2, sr.P.I
+    particle = machine_particle(lattice)
+    q_rel = particle_q_rel(particle)
+    g, I = float(_en.gamma(float(E) * 1e3, particle)), sr.P.I
+    profiles = dict(profiles or {})
     hw, hh, UU, VV, cell, pts3 = _grid(scr, int(mesh))
     pts = pts3.reshape(-1, 3)
+    frames = device_frames(lattice, groups, ci, byid)
     ins = {}
     for gr in (lattice.groups if is_machine(lattice) else ()):       # вставки DeviceType с изгибами
         if not str(gr.kind).startswith("device:"):
             continue
         ids = {str(i) for i in gr.instance_ids}
-        mods = sorted(st.bend_modules(ci, {i: byid[i] for i in ids if i in byid}, E), key=lambda m: int(m["iid"]))
+        mods = sorted(st.bend_modules(ci, {i: byid[i] for i in ids if i in byid}, E, particle=particle),
+                      key=lambda m: int(m["iid"]))
         if not mods:
             continue
         A, U, V = (np.asarray(w, float) for w in mt.frame(float(gr.yaw), float(gr.pitch), float(gr.roll)))
-        ins[str(gr.group_id)] = dict(insts=ids, mods=mods, C=np.asarray(gr.pivot, float), A=A, U=U, V=V, maps={})
+        ins[str(gr.group_id)] = dict(insts=ids, mods=mods, C=np.asarray(gr.pivot, float), A=A, U=U, V=V, maps={},
+                                     profile=profiles.get(str(gr.group_id)))
+    for gid, ids in groups.items():                                   # ондулятор-класс с профилем поля
+        prof = profiles.get(str(gid))
+        if prof is None or prof.kind == "hard_edge" or gid not in frames:
+            continue
+        mods = sorted(st.bend_modules(ci, {i: byid[i] for i in ids if i in byid}, E, particle=particle),
+                      key=lambda m: int(m["iid"]))
+        if not mods:
+            continue
+        P, axis, U, V = (np.asarray(w, float) for w in frames[gid])
+        ins[str(gid)] = dict(insts=set(ids), mods=mods, C=P, A=axis, U=U, V=V, maps={}, profile=prof,
+                             cls=str(gid))
     excl = dict(groups)                                  # полюса ондуляторов и изгибы вставок — свои источники
-    excl.update({"device:" + k: d["insts"] for k, d in ins.items()})
-    ctx = st.make_context(lattice, None, None, 5.0, E=E, I=I, ci=ci, byid=byid, groups=excl)
+    excl.update({"device:" + k: d["insts"] for k, d in ins.items() if not d.get("cls")})
+    ctx = st.make_context(lattice, None, None, 5.0, E=E, I=I, ci=ci, byid=byid, groups=excl, particle=particle)
     chains = []
     for ic in st._chain_candidates(ctx, scr, cull):
         tr = st._chain_trace(ctx, ic, True)
@@ -596,25 +648,37 @@ def series_context(lattice, screen_id, mesh=61, cull=40.0):
             continue
         sub = dict(tr, **{k: tr[k][m] for k in ("r", "t", "acc", "dt")})
         point, tdir = st.extraction_point(sub, scr["C"])
-        S = st.power_on_screen(sub, pts, scr["n"], g, I).reshape(int(mesh), int(mesh)) * 1e-6     # Вт/мм²
+        S = st.power_on_screen(sub, pts, scr["n"], g, I, charge=q_rel).reshape(int(mesh), int(mesh)) * 1e-6  # Вт/мм²
         mod = min(ctx["chains"][ic], key=lambda q: float(np.linalg.norm(np.asarray(q["C"]) - point)))
         r = byid[mod["iid"]]
         _, uh, vh = mt.frame(*(float(r[ci[k]] or 0) for k in ("yaw", "pitch", "roll")))
         chains.append(dict(name=tr["name"], S=S, iid=str(mod["iid"]), P=np.asarray(point, float),
                            t=np.asarray(tdir, float), u=np.asarray(uh, float), v=np.asarray(vh, float),
                            D=float(np.dot(scr["C"] - point, tdir))))
-    c = dict(scr=scr, ci=ci, byid=byid, groups=groups, frames=device_frames(lattice, groups, ci, byid), ins=ins,
-             chains=chains, g=g, I=I, pts=pts, cell=cell, mesh=int(mesh), cull=float(cull))
+    c = dict(scr=scr, ci=ci, byid=byid, groups=groups, frames=frames, ins=ins,
+             chains=chains, g=g, I=I, pts=pts, cell=cell, mesh=int(mesh), cull=float(cull),
+             particle=particle, q_rel=q_rel)
     _SERIES[key] = c
     return c
 
 
 def _insert_trace(c, inst, field):
-    """Траектория электрона через изгибы вставки при множителе поля field: поле и кривизна ×field, жёсткий край,
-    грани неподвижны (как BSCALE ядра); старт — опорный вход первого изгиба (sr_trace.chain_trace)."""
+    """Траектория электрона через изгибы вставки при множителе поля field: поле и кривизна ×field, профиль поля —
+    из FieldProfile типа (hard_edge — как раньше; sine/table — гладкое поле по полюсам), грани неподвижны (как
+    BSCALE ядра); старт — опорный вход первого изгиба (sr_trace.chain_trace)."""
     import sr_trace as st
+    d = c["ins"][inst]
     f = float(field)
-    mods = [dict(m, theta0=m["theta0"] * f, rho=m["rho"] / f) for m in c["ins"][inst]["mods"]]
+    mods = [dict(m, theta0=m["theta0"] * f, rho=m["rho"] / f) for m in d["mods"]]
+    prof = d.get("profile")
+    if prof is not None and prof.kind != "hard_edge":
+        Cc = np.array([m["C"] for m in mods], float)
+        s = (Cc - Cc[0]) @ np.asarray(d["A"], float)
+        lam = 2.0 * float(s[-1] - s[0]) / (len(mods) - 1) if len(mods) > 1 else 0.0
+        if lam > 0.0:
+            profs = prof.module_profiles(mods, lam, d["C"], d["A"])
+            if profs is not None:
+                return st.chain_trace(mods, c["g"], None, fringe=True, profiles=profs)
     return st.chain_trace(mods, c["g"], None, fringe=False)
 
 
@@ -629,7 +693,8 @@ def insert_map_trace(c, inst, field):
     if not m.any():
         return None
     sub = dict(tr, **{k: tr[k][m] for k in ("r", "t", "acc", "dt")})
-    return st.power_on_screen(sub, c["pts"], c["scr"]["n"], c["g"], c["I"]).reshape(c["mesh"], c["mesh"]) * 1e-6
+    return st.power_on_screen(sub, c["pts"], c["scr"]["n"], c["g"], c["I"], charge=c.get("q_rel", 1.0)).reshape(
+        c["mesh"], c["mesh"]) * 1e-6
 
 
 def _insert_setup(c, inst):
@@ -670,7 +735,8 @@ def _insert_setup(c, inst):
                                                                               bool(np.any(ax * ay)))):
             if need:
                 one = dict(r=C[None, :], t=A[None, :], acc=vec[None, :], dt=np.ones(1))
-                ker[name] = box(st.power_on_screen(one, pts, scr["n"], c["g"], c["I"]).reshape(
+                ker[name] = box(st.power_on_screen(one, pts, scr["n"], c["g"], c["I"],
+                                                   charge=c.get("q_rel", 1.0)).reshape(
                     (2 * m - 1) * nu, (2 * m - 1) * nv))
         if "pp" in ker:                                              # смешанное: (2·G(U+V)/√2 − G_UU − G_VV)/2
             ker["uv"] = ker.pop("pp") - 0.5 * (ker["uu"] + ker["vv"])
@@ -755,7 +821,8 @@ def _beam_shift(S, scr, axis, u, v, st, D):
     return S
 
 
-def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, default_gap=5.0, cull=40.0):
+def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, default_gap=5.0, cull=40.0,
+                     profiles=None):
     """Карта ПЛОТНОСТИ МОЩНОСТИ любого экрана на СЕРИЮ (доска): сумма всех источников, чей свет достаёт экран, —
       ондуляторы-класс: точечный эмиттер с угловой мощностью Льенара по их зазорам gaps {gid: мм};
       вставки DeviceType с изгибами: Льенар по траектории через их полюса при field из fields {экземпляр: f}
@@ -767,7 +834,7 @@ def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, 
     размываются размером пучка (у диполей веер ≫ пучка — без размытия). Возврат — сводка (S Вт/мм², extent, peak,
     total, und_W — ондуляторы и вставки, bend_W, n_bend, cu, cv, ru, rv) + illuminators [(gid, зазор)], inserts
     [(экземпляр, field)], chains, D, kind, beam {источник: что взято у пучка}; None — экран не построить."""
-    c = series_context(lattice, screen_id, mesh, cull)
+    c = series_context(lattice, screen_id, mesh, cull, profiles=profiles)
     if c is None:
         return None
     scr = c["scr"]
@@ -777,6 +844,19 @@ def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, 
     for gid, (P, axis, u, v) in c["frames"].items():          # ондуляторы-класс
         gap = float(gaps.get(gid, default_gap))
         p = und_params(lattice, gid)
+        din = c["ins"].get(gid)
+        if din is not None and din.get("profile") is not None and din["profile"].kind != "hard_edge":
+            # класс с профилем поля: как вставка — траектория по полюсам и профилю (амплитуда × масштаб зазора)
+            F = float(sr.B0_of_gap(gap, p) / float(p.B0_ref))
+            Si = insert_map(c, gid, F)
+            if Si is None:
+                continue
+            D = float(np.dot(scr["C"] - din["C"], din["A"]))
+            sb = beam(din["insts"], D) if beam is not None else None
+            S += _beam_shift(Si, scr, din["A"], din["U"], din["V"], sb, D)
+            ill.append((gid, gap))
+            used[gid] = sb
+            continue
         B0, K, P_tot, Pd0, sig = power_params(gap, p)
         em = dict(gid=gid, P=P, axis=axis, u=u, v=v, tab=sr.angular_power_cached(K, p), Pd0=Pd0, sig=sig)
         if not find_illuminators(scr, {gid: em}):
@@ -797,6 +877,8 @@ def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, 
         ill.append((gid, gap))
         used[gid] = st
     for inst, d in c["ins"].items():                      # вставки DeviceType с изгибами
+        if d.get("cls"):                                  # ондулятор-класс с профилем — уже посчитан выше
+            continue
         f = float((fields or {}).get(inst, 1.0))
         Si = insert_map(c, inst, f)
         if Si is None:
@@ -826,7 +908,7 @@ def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, 
 
 
 # ─────────────────────────── спектр точки экрана по пучку серии ───────────────────────────
-def _insert_spectrum_model(c, inst, field, g, E, ppp=64, per_period=32.0):
+def _insert_spectrum_model(c, inst, field, g, E, ppp=64, per_period=32.0, particle=None):
     """Одноэлектронный спектр вставки DeviceType по траектории её полюсов при множителе field:
     (tr, scale, E1, K_eff, p) или None. Период и число периодов — из геометрии полюсов (плоский ондулятор:
     знаки изгибов чередуются), K_eff = γ·max|наклон|; шкала — калибровка идеальной траектории с теми же K_eff,
@@ -868,12 +950,13 @@ def _insert_spectrum_model(c, inst, field, g, E, ppp=64, per_period=32.0):
               K=K_eff, gamma=g, N=N, lam_u=lam_u, L=lam_u * N)
     p = SimpleNamespace(**{k: getattr(sr.P, k) for k in vars(sr.P) if not k.startswith("_")})
     p.lam_u, p.N, p.L, p.E = lam_u, N, lam_u * N, float(E)         # E machine_E — ГэВ
+    p.particle = particle
     scale, E1 = calibrate(trajectory(K_eff, lam_u, N, g, ppp), p)
     return tr, float(scale), float(E1), K_eff, p
 
 
 def series_point_spectrum(lattice, screen_id, u_mm, v_mm, gaps, fields=None, beam=None, sigE=None,
-                          n=600, ppp=64, mesh=31, nang=5, nsig=2.5):
+                          n=600, ppp=64, mesh=31, nang=5, nsig=2.5, profiles=None):
     """Спектр в точке экрана (u, v мм) на СЕРИЮ — по ИСТОЧНИКУ экрана (ондулятор-класс или вставка DeviceType).
 
     Источник — scr["src"]: у ондулятора-класса зазор из gaps, у вставки множитель поля из fields (при field=1 —
@@ -885,12 +968,28 @@ def series_point_spectrum(lattice, screen_id, u_mm, v_mm, gaps, fields=None, bea
     sxp, syp, sigE) или None — источник не ондулятор/вставка (тогда доска идёт прежним маршрутом ScreenRecorder)."""
     from undulator_field import trajectory, amplitude, calibrate, _dirs
     from screen_spectrum import energy_smear, beam_params
-    c = series_context(lattice, screen_id, int(mesh))
+    c = series_context(lattice, screen_id, int(mesh), profiles=profiles)
     if c is None:
         return None
     scr = c["scr"]; g = float(c["g"]); E = machine_E(lattice)
     src = str(scr.get("src") or "")
-    if src in c["frames"]:
+    ins_c = c["ins"].get(src) if src in c["frames"] else None
+    if src in c["frames"] and ins_c is not None and ins_c.get("cls"):
+        # ондулятор-класс с профилем поля: траектория по полюсам и профилю (амплитуда × масштаб зазора)
+        P, axis, U, V = (np.asarray(ins_c[k], float) for k in ("C", "A", "U", "V"))
+        insts = ins_c["insts"]
+        p = und_params(lattice, src)
+        gap = float((gaps or {}).get(src, 5.0))
+        f = float(sr.B0_of_gap(gap, p) / float(p.B0_ref))
+        if abs(f) < 1e-12:
+            return None
+        got = _insert_spectrum_model(c, src, f, g, E, ppp, particle=c.get("particle"))
+        if got is None:
+            return None
+        tr, scale, E1, K_use, p = got
+        kind = "undulator"
+        D = float(np.dot(scr["C"] - ins_c["C"], ins_c["A"]))
+    elif src in c["frames"]:
         P, axis, U, V = (np.asarray(w, float) for w in c["frames"][src])
         insts = c["groups"][src]
         p = und_params(lattice, src)
@@ -909,7 +1008,7 @@ def series_point_spectrum(lattice, screen_id, u_mm, v_mm, gaps, fields=None, bea
         f = float((fields or {}).get(src, 1.0))
         if abs(f) < 1e-12:
             return None                                           # поле выключено — спектра нет
-        got = _insert_spectrum_model(c, src, f, g, E, ppp)
+        got = _insert_spectrum_model(c, src, f, g, E, ppp, particle=c.get("particle"))
         if got is None:
             return None
         tr, scale, E1, K_use, p = got

@@ -209,7 +209,7 @@ def map_profile(device_type):
     return dict(x=x, f=f, cum=cum, half=float(x[-1]), integral=float(cum[-1]), path=path)
 
 
-def bend_modules(ci, byid, E, exclude=()):
+def bend_modules(ci, byid, E, exclude=(), particle=None):
     """Изгибающие модули машины (dipole/dq с θ≠0, без полюсов ИД): геометрия дуги + точки и касательные входа/выхода."""
     import bend_screen as bs
     from build_screens import _rot
@@ -217,7 +217,7 @@ def bend_modules(ci, byid, E, exclude=()):
     for iid, r in byid.items():
         if iid in exclude:
             continue
-        d = bs.dipole_arc(r, ci, E)
+        d = bs.dipole_arc(r, ci, E, particle)
         if d is None:
             continue
         O = d["C"] + d["rho"] * d["uhat"]; th = d["theta0"]
@@ -368,9 +368,10 @@ def _power_chunk(r, t, a, dt, px, py, pz, nrm, beta, omb, g2):
     return dt @ br
 
 
-def power_on_screen(tr, pts, nrm, g, I, chunk=400_000, threads=None):
+def power_on_screen(tr, pts, nrm, g, I, chunk=400_000, threads=None, charge=1.0):
     """Плотность мощности [Вт/м²] в точках pts (M,3) плоскости с нормалью nrm от траектории tr (Льенар, ближняя
-    зона). Пачки точек траектории считаются параллельно потоками (numpy отпускает GIL в поэлементных операциях)."""
+    зона). Пачки точек траектории считаются параллельно потоками (numpy отпускает GIL в поэлементных операциях).
+    charge = |q|/e частицы (1 — электрон); ток I — ампер, число частиц/с = I/(|q|e), мощность ∝ q² → ×charge."""
     M = pts.shape[0]; K = tr["r"].shape[0]
     if K == 0:
         return np.zeros(M)
@@ -387,14 +388,15 @@ def power_on_screen(tr, pts, nrm, g, I, chunk=400_000, threads=None):
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=nth) as ex:
             parts = list(ex.map(lambda j: _power_chunk(*j, px, py, pz, nrm, beta, omb, g2), jobs))
-    return np.sum(parts, axis=0) * (I / _E_CH) * _LW
+    return np.sum(parts, axis=0) * (float(charge) * I / _E_CH) * _LW
 
 
-def trace_power(tr, g, I):
+def trace_power(tr, g, I, charge=1.0):
     """Полная излучаемая мощность траектории [Вт] (релятивистский Лармор при β̇ ⟂ β: e²γ⁴|β̇|²/(6πε₀c) на
-    электрон, × I/e) — эталон для интеграла карты по экрану, перекрывающему весь свет."""
+    электрон, × I/e) — эталон для интеграла карты по экрану, перекрывающему весь свет. charge — |q|/e частицы."""
     a2 = np.einsum("kj,kj->k", tr["acc"], tr["acc"])
-    return float((I / _E_CH) * _E_CH ** 2 * g ** 4 / (6 * math.pi * _EPS0 * _C) * np.dot(tr["dt"], a2))
+    return float(float(charge) * (I / _E_CH) * _E_CH ** 2 * g ** 4 / (6 * math.pi * _EPS0 * _C)
+                 * np.dot(tr["dt"], a2))
 
 
 def collapse(tr, point):
@@ -456,26 +458,37 @@ def register_machine_maps(machine):
         _DEV_MAPS[d] = os.path.join(FIELDS_BIN, pth) if pth and pth != "-" else None
 
 
-def make_context(lattice, ws=None, et=None, gap=5.0, E=None, I=None, ppp=128, ci=None, byid=None, groups=None):
+def make_context(lattice, ws=None, et=None, gap=5.0, E=None, I=None, ppp=128, ci=None, byid=None, groups=None,
+                 particle=None):
     """Всё, что не зависит от экрана: таблицы машины, модули и цепочки диполей, кэши траекторий и карт.
-    lattice — номер решётки (таблицы) или документ машины (synchrotronsim.model.Machine)."""
+    lattice — номер решётки (таблицы) или документ машины (synchrotronsim.model.Machine). particle — частица
+    (None — из машины/решётки; электрон по умолчанию)."""
     import screen_analysis as sa
+    from synchrotronsim import particles as _pt, energy as _en
     if sa.is_machine(lattice):
         register_machine_maps(lattice)
     if ci is None or byid is None:
         ci, byid = sa.load_lattice(lattice, ws)
     groups = sa.load_groups(lattice) if groups is None else groups
     E = sr.P.E if E is None else E; I = sr.P.I if I is None else I
+    if particle is None:
+        particle = getattr(lattice, "particle", None)
+    qr = abs(float(_pt.get(particle).charge))
     poles = set().union(*groups.values()) if groups else set()
-    mods = bend_modules(ci, byid, E, poles)
+    mods = bend_modules(ci, byid, E, poles, particle)
     return dict(lattice=lattice, ws=ws, et=et, gap=gap, E=E, I=I, ppp=ppp, ci=ci, byid=byid, groups=groups,
-                g=E / sr.MC2, chains=link_chains(mods), tr_cache={}, optics_cache={})
+                particle=particle, q_rel=qr,
+                g=float(_en.gamma(float(E) * 1e3, particle)), chains=link_chains(mods), tr_cache={},
+                optics_cache={})
 
 
 def _und_trace(ctx, gid, poles):
     key = ("und", gid, poles)
     if key not in ctx["tr_cache"]:
-        p = sr.P if ctx["E"] == sr.P.E else type("Pe", (sr.P,), dict(E=ctx["E"]))
+        import types as _types
+        p = _types.SimpleNamespace(**{k: getattr(sr.P, k) for k in vars(sr.P) if not k.startswith("_")})
+        p.E = float(ctx["E"])
+        p.particle = ctx.get("particle")
         ctx["tr_cache"][key] = undulator_trace(gid, ctx["groups"][gid], ctx["ci"], ctx["byid"], ctx["gap"],
                                                ctx["et"], poles, ctx["ppp"], p)
     return ctx["tr_cache"][key]
@@ -484,7 +497,10 @@ def _und_trace(ctx, gid, poles):
 def _chain_trace(ctx, ic, fringe):
     key = ("bend", ic, fringe)
     if key not in ctx["tr_cache"]:
-        ctx["tr_cache"][key] = chain_trace(ctx["chains"][ic], ctx["g"], ctx["et"], fringe)
+        tr = chain_trace(ctx["chains"][ic], ctx["g"], ctx["et"], fringe)
+        tr.update(E=float(ctx["E"]), particle=ctx.get("particle"), q_rel=ctx.get("q_rel", 1.0), I=float(ctx["I"]),
+                  g=float(ctx["g"]))
+        ctx["tr_cache"][key] = tr
     return ctx["tr_cache"][key]
 
 
@@ -565,7 +581,7 @@ def footprint_accurate(scr, ctx, effects=None, mesh=161, cull=40.0, emit_x=None,
         if not var[0]:
             sub = collapse(sub, point)
         n_samp[0] += int(m.sum())
-        S = power_on_screen(sub, pts, scr["n"], g, I).reshape(mesh, mesh)
+        S = power_on_screen(sub, pts, scr["n"], g, I, charge=ctx.get("q_rel", 1.0)).reshape(mesh, mesh)
         raw[mk] = (S, dict(point=point, t=tdir, ex=ex, ey=ey, name=tr["name"], n=int(m.sum())))
         return raw[mk]
 
@@ -615,8 +631,14 @@ def stationary_points(tr, pts, chunk=2_000_000):
     if K < 2:
         return valid, psi, ec
     vh = np.asarray(tr["vhat"], float)
-    E = sr.P.E
-    ec_k = 0.665 * E ** 2 * (np.linalg.norm(acc, axis=1) / _C) * (E / 0.299792458)   # |β̇|/c ≈ |κ| (β≈1)
+    from synchrotronsim import energy as _en, particles as _pt
+    E = float(tr.get("E", sr.P.E))
+    part = tr.get("particle")
+    q = _pt.get(part)
+    inv = float(_pt.M_E_MEV) / float(q.mass_mev)
+    brho = float(_en.brho(E * 1e3, part))
+    # ε_c = 0.665·E_eff²·B, E_eff = E·(m_e/m), B = |κ|·Bρ; |β̇|/c ≈ |κ| (β≈1)
+    ec_k = 0.665 * (E * inv) ** 2 * (np.linalg.norm(acc, axis=1) / _C) * brho
     mc = max(1, int(chunk // (3 * K)))
     for i in range(0, M, mc):
         p = pts[i:i + mc]
@@ -644,16 +666,22 @@ def trace_flux_map(traces, scr, E_keV, mesh, I=None):
     мягкий край: у края поля ε_c падает → поток на фиксированной энергии плавно гаснет; стыков модулей нет)."""
     import screen_analysis as sa
     import bend_sr as bsr
-    I = sr.P.I if I is None else I
+    from synchrotronsim import energy as _en
+    if not len(traces):
+        return None
+    t0 = traces[0]
+    I = float(t0.get("I", sr.P.I)) if I is None else I
+    E = float(t0.get("E", sr.P.E))
+    part = t0.get("particle")
     hw, hh, UU, VV, cell, pts3 = sa._grid(scr, mesh)
     pts = pts3.reshape(-1, 3)
     S = np.zeros(pts.shape[0])
-    g = sr.gamma()
+    g = float(_en.gamma(E * 1e3, part))
     for tr in traces:
         ok, psi, ec = stationary_points(tr, pts)
         ok &= ec > 0
         if ok.any():
-            S[ok] += bsr.flux_angular(float(E_keV), psi[ok], ec[ok], sr.P.E, I, g)
+            S[ok] += bsr.flux_angular(float(E_keV), psi[ok], ec[ok], E, I, g, particle=part)
     S = S.reshape(mesh, mesh)
     return dict(S=S, extent=(-hw * 1e3, hw * 1e3, -hh * 1e3, hh * 1e3), peak=float(S.max()))
 
@@ -662,7 +690,11 @@ def trace_point_spectrum(traces, scr, u_mm, v_mm, n=400, I=None):
     """Сплошной спектр поворотного СИ в точке экрана (u, v мм) по траекториям: на каждую — участок, чья
     касательная смотрит на точку, со своей ε_c. Возврат dict(E_keV, flux [ф/с/мрад²/0.1%BW], ecs)."""
     import bend_sr as bsr
-    I = sr.P.I if I is None else I
+    from synchrotronsim import energy as _en
+    t0 = traces[0] if len(traces) else {}
+    I = float(t0.get("I", sr.P.I)) if I is None else I
+    E = float(t0.get("E", sr.P.E))
+    part = t0.get("particle")
     p = (scr["C"] + (u_mm * 1e-3) * scr["u"] + (v_mm * 1e-3) * scr["v"])[None, :]
     hits = []
     for tr in traces:
@@ -672,9 +704,9 @@ def trace_point_spectrum(traces, scr, u_mm, v_mm, n=400, I=None):
     ecs = [e for _, e in hits] or [float(scr.get("ec") or 10.0)]
     Es = np.geomspace(0.03 * min(ecs), 12.0 * max(ecs), int(n))
     F = np.zeros_like(Es)
-    g = sr.gamma()
+    g = float(_en.gamma(E * 1e3, part))
     for psi, e in hits:
-        F += bsr.flux_angular(Es, psi, e, sr.P.E, I, g)
+        F += bsr.flux_angular(Es, psi, e, E, I, g, particle=part)
     return dict(E_keV=Es, flux=F, ecs=ecs)
 
 

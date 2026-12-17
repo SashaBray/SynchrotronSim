@@ -650,10 +650,11 @@ class UndulatorTypeSpec:
     def B0_of_gap(self, gap_mm) -> float:
         return gap_law_B0(gap_mm, self.period, self.B0_ref, self.gap_ref, self.table)
 
-    def params(self, energy_mev: Optional[float] = None):
+    def params(self, energy_mev: Optional[float] = None, particle=None):
         """Параметры модели излучения этого типа — объект как undulator_sr.P (прочие поля — текущие общие P:
         ток, эмиттанс, β…): lam_u, N, L = λ_u·N, B0_ref, gap_ref, E (ГэВ — энергия машины energy_mev; None —
-        общая P.E); табличный закон — gap_law (g → B0) и gap_domain для undulator_sr.B0_of_gap."""
+        общая P.E), particle — частица пучка (None — электрон); табличный закон — gap_law (g → B0) и
+        gap_domain для undulator_sr.B0_of_gap."""
         import types
         usr = undulator_sr_module()
         p = types.SimpleNamespace(**{k: getattr(usr.P, k) for k in vars(usr.P)
@@ -663,6 +664,7 @@ class UndulatorTypeSpec:
         p.B0_ref, p.gap_ref = float(self.B0_ref), float(self.gap_ref)
         if energy_mev is not None:
             p.E = float(energy_mev) / 1000.0
+        p.particle = particle
         p.type_id = self.type_id
         if self.table:
             tab = self.table
@@ -764,7 +766,8 @@ class Machine:
         t = self.undulator_type(group_id)
         if t is None:
             return None
-        return t.params(self.meta.design_energy_mev if self.meta is not None else None)
+        return t.params(self.meta.design_energy_mev if self.meta is not None else None,
+                        self.particle if self.meta is not None else None)
 
     def element_param_dicts(self) -> List[Dict[str, float]]:
         """Параметры по магнитам: [{ключ: значение}] — все обмотки магнита по порядку (позже — сильнее)."""

@@ -19,7 +19,19 @@ sys.stdout.reconfigure(encoding="utf-8")
 import numpy as np
 from scipy.special import jv
 
-MC2 = 0.510998950e-3            # ГэВ, масса электрона
+from synchrotronsim import particles as _pt, energy as _en
+
+MC2 = 0.510998950e-3            # ГэВ, масса электрона (для электрона — константа; для других частиц — см. _pf)
+
+
+def _pf(p):
+    """(q_rel, m_rel, m_e/m): |q|/e, m/m_e и обратная масса — по частице p.particle (None — электрон).
+    Формулы ниже записаны для электрона; для другой частицы при той же энергии/токе: E → E·(m_e/m) у потоков/
+    мощности (умножается на (m_e/m)ⁿ) и множитель |q|/e (ток в частицах/с); геометрия Bρ — energy.brho."""
+    q = _pt.get(getattr(p, "particle", None))
+    qr = abs(float(q.charge))
+    mr = float(q.mass_mev) / float(_pt.M_E_MEV)
+    return qr, mr, 1.0 / mr
 
 # ───── параметры (ПРЕДПОЛОЖЕНИЯ для СИЛА, помечены) ─────
 class P:
@@ -50,11 +62,12 @@ def B0_of_gap(gap_mm, p=P):
 
 
 def K_of_B0(B0, p=P):
-    return 0.0934 * B0 * (p.lam_u * 1e3)       # K = 0.0934·B0[Т]·λ_u[мм]
+    qr, mr, inv = _pf(p)
+    return 0.0934 * B0 * (p.lam_u * 1e3) * qr * inv   # K = 0.0934·B0[Т]·λ_u[мм]·|q|/e·(m_e/m)
 
 
 def gamma(p=P):
-    return p.E / MC2
+    return float(_en.gamma(float(p.E) * 1e3, getattr(p, "particle", None)))
 
 
 def harmonic_energy_keV(n, K, theta=0.0, p=P):
@@ -90,13 +103,15 @@ def _Gpow(K):
 
 
 def flux_density_onaxis(n, K, p=P):
-    """Спектральная плотность потока на оси, ф/с/мрад²/0.1%BW."""
-    return 1.744e14 * p.N ** 2 * p.E ** 2 * p.I * _Fn(n, K)
+    """Спектральная плотность потока на оси, ф/с/мрад²/0.1%BW (для частицы p.particle)."""
+    qr, mr, inv = _pf(p)
+    return 1.744e14 * p.N ** 2 * (p.E * inv) ** 2 * p.I * qr * _Fn(n, K)
 
 
 def central_flux(n, K, p=P):
-    """Поток в центральном конусе n-й гармоники, ф/с/0.1%BW."""
-    return 1.431e14 * p.N * p.I * _Qn(n, K)
+    """Поток в центральном конусе n-й гармоники, ф/с/0.1%BW (для частицы p.particle)."""
+    qr, mr, inv = _pf(p)
+    return 1.431e14 * p.N * p.I * qr * _Qn(n, K)
 
 
 def sigma_photon(E_keV, p=P):
@@ -124,16 +139,19 @@ def brightness(n, K, p=P):
 
 
 def total_power_kW(B0, p=P):
-    return 0.633 * p.E ** 2 * B0 ** 2 * p.L * p.I
+    qr, mr, inv = _pf(p)
+    return 0.633 * (p.E * inv) ** 2 * B0 ** 2 * p.L * p.I * qr
 
 
 def power_density_onaxis(B0, K, p=P):
     """Плотность мощности на оси, кВт/мрад² (формула Кима 10.84·B0·E⁴·I·N·G(K) даёт Вт/мрад²)."""
-    return 10.84 * B0 * p.E ** 4 * p.I * p.N * _Gpow(K) / 1e3
+    qr, mr, inv = _pf(p)
+    return 10.84 * B0 * (p.E * inv) ** 4 * p.I * p.N * qr * _Gpow(K) / 1e3
 
 
 def critical_energy_keV(B0, p=P):
-    return 0.665 * p.E ** 2 * B0           # вигглерный предел (ε_c)
+    qr, mr, inv = _pf(p)
+    return 0.665 * (p.E * inv) ** 2 * B0           # вигглерный предел (ε_c)
 
 
 # ───── точное угловое распределение МОЩНОСТИ (тепловая карта) ─────
@@ -179,7 +197,8 @@ def angular_power_table(K, p=P, step=0.04, span=8.0):
         F[:, j], bzm = _lienard_avg(tx, y, K, g, nphi)
     F *= 1.0 / p.lam_u ** 2                                    # β̇ ∝ ω_u = 2πcβ̄z/λ_u → |β̇|² ∝ 1/λ_u²
     T = p.N * p.lam_u / (_C * bzm)
-    F *= (p.I / _E_CH) * T * _E_CH ** 2 / (16 * np.pi ** 2 * _EPS0 * _C)
+    qr, _, _ = _pf(p)                                          # заряд частицы: (I/(|q|e))·q²e² ~ (I/e)·e²·|q|/e
+    F *= qr * (p.I / _E_CH) * T * _E_CH ** 2 / (16 * np.pi ** 2 * _EPS0 * _C)
     # симметрия θx→−θx (сдвиг фазы на π), θy→−θy (движение в плоскости x–z): достраиваем квадранты
     txf = np.concatenate([-tx[:0:-1], tx]); tyf = np.concatenate([-ty[:0:-1], ty])
     Ff = np.concatenate([F[:0:-1, :], F], axis=0)
@@ -193,8 +212,9 @@ _TAB_CACHE_MAX = 32                                            # таблиц (~
 
 
 def angular_power_cached(K, p=P):
-    """angular_power_table с кэшем по (K, E, I, N, λ_u) — таблица одна на зазор."""
-    key = (round(float(K), 9), p.E, p.I, p.N, p.lam_u)
+    """angular_power_table с кэшем по (K, E, I, N, λ_u, частица) — таблица одна на зазор."""
+    qr, mr, inv = _pf(p)
+    key = (round(float(K), 9), p.E, p.I, p.N, p.lam_u, qr, mr)
     if key not in _TAB_CACHE:
         while len(_TAB_CACHE) >= _TAB_CACHE_MAX:              # живой зазор (кокпит) рождает новые K — не копить
             _TAB_CACHE.pop(next(iter(_TAB_CACHE)))

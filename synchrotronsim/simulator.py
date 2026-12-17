@@ -129,6 +129,15 @@ def facility_fingerprint(fac) -> str:
     мест не зависит (S05 или адрес дрейфа, center или число): паспорт установки туда-обратно — тот же отпечаток."""
     parts = [str(fac.machine().physics_fingerprint()), repr(sorted(fac.rf_mode.items())),
              repr(fac.errors._key()) if fac.errors is not None else "", str(fac.name)]
+    prof = []
+    for what in ("undulators", "devices"):
+        s = getattr(fac, what, None)
+        for g in (getattr(s, "groups", ()) or ()):
+            pr = getattr(g.type, "profile", None)
+            if pr is not None:
+                prof.append((what, g.type.name, pr.kind, pr.key()))
+    if prof:
+        parts.append(repr(sorted(prof)))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 

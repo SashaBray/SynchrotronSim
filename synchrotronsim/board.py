@@ -187,6 +187,19 @@ class Catalog:
             if g is None:
                 g = getattr(types.get(u.get("type")), "gap_ref", None)
             self.und_gap[u["name"]] = None if g is None else float(g)
+        # профили поля источника: источник (und_NN класса | экземпляр вставки) → FieldProfile типа
+        self.profiles = {}
+        for u in unds:
+            t = types.get(u.get("type"))
+            if t is not None and getattr(t, "profile", None) is not None:
+                gid = self.und_gid.get(u["name"])
+                if gid:
+                    self.profiles[gid] = t.profile
+        dev_types = getattr(lat, "device_types", {}) or {}
+        for d in (getattr(lat, "devices", []) or []):
+            t = dev_types.get(d.get("type"))
+            if t is not None and getattr(t, "profile", None) is not None:
+                self.profiles[str(d["name"])] = t.profile
         real = fac.rf_mode["kind"] == "sine"                # у идеальных резонаторов настраивать нечего
         self.cavities = [str(c["name"]) for c in (getattr(lat, "cavities", []) or [])] if real else []
         self.has_rf = bool(lat.rf) and real
@@ -817,7 +830,7 @@ class Board:
         gaps = {gid: float(self.value(f"undulator.{nm}.gap")) for nm, gid in self._cat.und_gid.items()}
         fields = {d: float(self.value(f"{d}.field")) for d in self._cat.dev_bends}
         if quantity == "power":
-            fr = sa.series_power_map(m, name, gaps, fields, int(mesh), src)
+            fr = sa.series_power_map(m, name, gaps, fields, int(mesh), src, profiles=self._cat.profiles)
         else:                                               # поток: у диполя — по траектории, у ондулятора — E₁
             fr = sa.bend_view(m, name, int(mesh), "flux")
             fr = self._flux_map(name, int(mesh), point, gaps) if fr is None else dict(fr, kind="bend")
@@ -946,7 +959,7 @@ class Board:
                 except (TypeError, ValueError, IndexError):
                     sigE = None
         sp = sa.series_point_spectrum(m, name, float(point[0]), float(point[1]), gaps, fields,
-                                      beam=bfun, sigE=sigE)
+                                      beam=bfun, sigE=sigE, profiles=self._cat.profiles)
         if sp is not None:
             out = _spectrum_dict(sp)
             for k in ("source", "kind", "live_beam", "sxp", "syp", "sigE"):

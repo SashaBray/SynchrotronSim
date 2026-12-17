@@ -17,27 +17,39 @@ import numpy as np
 from scipy.special import kv
 from scipy.integrate import quad
 
-MC2 = 0.510998950e-3            # ГэВ
+from synchrotronsim import particles as _pt, energy as _en
+
+MC2 = 0.510998950e-3            # ГэВ, масса электрона
 
 
-def brho(E):
-    return E / 0.299792458      # Т·м
+def _pf(particle=None):
+    """(q_rel, m_rel, m_e/m): |q|/e, m/m_e, обратная масса; формулы ниже электронные — другие частицы
+    масштабируются: E → E·(m_e/m) и |q|/e (ток в частицах/с), Bρ — energy.brho."""
+    q = _pt.get(particle)
+    qr = abs(float(q.charge)); mr = float(q.mass_mev) / float(_pt.M_E_MEV)
+    return qr, mr, 1.0 / mr
 
 
-def gamma(E):
-    return E / MC2
+def brho(E, particle=None):
+    return float(_en.brho(float(E) * 1e3, particle))      # Т·м
 
 
-def bend_geom(theta, L, E):
-    """ρ[м], B[Т], ε_c[кэВ] из геометрического угла θ и длины L при энергии E."""
+def gamma(E, particle=None):
+    return float(_en.gamma(float(E) * 1e3, particle))
+
+
+def bend_geom(theta, L, E, particle=None):
+    """ρ[м], B[Т], ε_c[кэВ] из геометрического угла θ и длины L при энергии E (частица particle)."""
+    qr, mr, inv = _pf(particle)
     rho = L / theta if theta else float("inf")
-    B = brho(E) / abs(rho) if rho and math.isfinite(rho) else 0.0
-    ec = 0.665 * E ** 2 * B
+    B = brho(E, particle) / abs(rho) if rho and math.isfinite(rho) else 0.0
+    ec = 0.665 * (E * inv) ** 2 * B
     return rho, B, ec
 
 
-def total_power_kW(B, L, E, I):
-    return 1.266 * E ** 2 * B ** 2 * L * I
+def total_power_kW(B, L, E, I, particle=None):
+    qr, mr, inv = _pf(particle)
+    return 1.266 * (E * inv) ** 2 * B ** 2 * L * I * qr
 
 
 @functools.lru_cache(maxsize=4096)
@@ -49,20 +61,22 @@ def _G1(y):
     return y * val
 
 
-def flux_horiz(E_keV, Ec, E_beam, I):
+def flux_horiz(E_keV, Ec, E_beam, I, particle=None):
     """Поток на 1 мрад ГОРИЗОНТА: ф/с/мрад/0.1%BW = 2.457e13·E·I·G1(E/Ec)."""
+    qr, mr, inv = _pf(particle)
     y = np.atleast_1d(E_keV) / Ec
     g = np.array([_G1(float(v)) for v in y])
-    return 2.457e13 * E_beam * I * g
+    return 2.457e13 * (E_beam * inv) * I * qr * g
 
 
-def flux_angular(E_keV, psi, Ec, E_beam, I, g):
+def flux_angular(E_keV, psi, Ec, E_beam, I, g, particle=None):
     """Угловая плотность потока на верт. угле ψ[рад]: ф/с/мрад²/0.1%BW (σ+π-компоненты)."""
+    qr, mr, inv = _pf(particle)
     y = np.atleast_1d(E_keV) / Ec
     X = g * psi
     xi = (y / 2.0) * (1 + X ** 2) ** 1.5
     K23 = kv(2.0 / 3.0, xi); K13 = kv(1.0 / 3.0, xi)
-    return 1.327e13 * E_beam ** 2 * I * y ** 2 * (1 + X ** 2) ** 2 * (K23 ** 2 + (X ** 2 / (1 + X ** 2)) * K13 ** 2)
+    return 1.327e13 * (E_beam * inv) ** 2 * I * qr * y ** 2 * (1 + X ** 2) ** 2 * (K23 ** 2 + (X ** 2 / (1 + X ** 2)) * K13 ** 2)
 
 
 def power_vprofile(psi, g):

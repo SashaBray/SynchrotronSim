@@ -49,6 +49,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("SS_SECTOR", "1")       # секторное тело изгибов у Python-эталона (как ядро C++ и response) — до matrix_tracker
 
+from .field_profile import FieldProfile
+
 KINDS = ("dipole", "quad", "sext", "oct", "multipole", "kicker", "monitor", "marker", "cavity", "drift", "srot",
          "solenoid", "matrix", "lens", "matter", "esep", "kickmap")
 _MATRIX_KEY = re.compile(r"C[1-6]|R[1-6]{2}|T[1-6]{3}")
@@ -683,10 +685,11 @@ def CrabCavity(name, volt_mv, harmonic, phase_deg=0.0, plane="x", L=0.0, **kw) -
 UND_HARD_EDGE = 8.0 / math.pi ** 2       # L'/(λ_u/2): полюс-эквивалент «жёсткий край» (∫B и ∫B² полупериода)
 
 
-def undulator_poles(period, n_periods, B0, energy_mev):
+def undulator_poles(period, n_periods, B0, energy_mev, particle=None):
     """Углы 2N полюсов (знакопеременные; концевые решены на замыкание I1 = Σθ = 0, I2 = Σiθ = 0), длина полюса L',
     промежуток, θ_full = B0·λ_u/(π·Bρ) = 2K/γ — модель undulators/build_undulator_lte.py (как ондуляторы БД)."""
-    brho = float(energy_mev) / 299.792458                                   # Т·м; energy_mev — p0c (как ядро)
+    from . import energy as _en
+    brho = float(_en.brho(float(energy_mev), particle))                     # Т·м; energy_mev — p0c (как ядро)
     ell = float(period) / 2.0
     th = float(B0) * float(period) / (math.pi * brho)
     M = 2 * int(n_periods)
@@ -704,7 +707,7 @@ def undulator_poles(period, n_periods, B0, energy_mev):
 
 
 def Undulator(period, n_periods, B0=None, K=None, energy_mev=6000.0, name="", n_slices=1, set_model=True,
-              gap_mm=None) -> List[Element]:
+              gap_mm=None, particle=None) -> List[Element]:
     """Планарный ондулятор: 2N полюсов-диполей «жёсткий край» (L' = (8/π²)·λ_u/2, поле (π/4)·B0, грани ANGLE/2,
     концевые — на замыкание), промежутки и полупромежутки по торцам — ровно модель ондуляторов БД. Поле — B0 (Т)
     или K (K = 0,0934·B0·λ_u[мм]). energy_mev — опорная энергия решётки (угол полюса ∝ 1/Bρ).
@@ -719,8 +722,10 @@ def Undulator(period, n_periods, B0=None, K=None, energy_mev=6000.0, name="", n_
     if (B0 is None) == (K is None):
         raise ValueError("ондулятор: задайте B0 (Т) или K")
     if B0 is None:
-        B0 = float(K) / (0.0934 * period * 1e3)
-    ang, Lp, gap, _ = undulator_poles(period, n_periods, B0, energy_mev)
+        from . import particles as pt
+        q = pt.get(particle)
+        B0 = float(K) / (0.0934 * period * 1e3 * abs(q.charge) / (q.mass_mev / pt.M_E_MEV))
+    ang, Lp, gap, _ = undulator_poles(period, n_periods, B0, energy_mev, particle)
     M = len(ang)
     grp = name or "und"
     els: List[Element] = [Drift(gap / 2.0, "und_UDH")]           # полупромежуток на торце, промежуток между полюсами
@@ -786,11 +791,55 @@ def undulator_model(period=None, n_periods=None, B0=None, gap_mm=None, energy_me
 
 
 _UTYPE_TAG = "! UNDULATOR_TYPE"
+
+
+def _particle_text(p) -> str:
+    """Частица в строку заголовка .lte (без пробелов): electron | имя пресета | JSON Particle."""
+    import json
+    from .model import particle_json
+    v = particle_json(p)
+    if v is None:
+        return "electron"
+    return v if isinstance(v, str) else json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+
+
+def _particle_parse(s):
+    """Строка заголовка .lte → частица (None — электрон)."""
+    import json
+    if s in (None, "", "electron"):
+        return None
+    if isinstance(s, str) and s.startswith("{"):
+        return json.loads(s)
+    return s
+
+
+def _profile_text(profile, base_path):
+    """Ключ profile= для заголовка типа: вид (sine/hard_edge) или имя sidecar .field.json (для table)."""
+    if profile is None:
+        return None
+    if profile.kind in ("hard_edge", "sine"):
+        return profile.kind
+    side = os.path.splitext(os.fspath(base_path))[0] + ".field.json"
+    profile.to_json(side)
+    return os.path.basename(side)
+
+
+def _profile_parse(value, lte_path):
+    """profile= из заголовка типа → FieldProfile (вид или путь к sidecar относительно файла типа)."""
+    if value is None:
+        return None
+    if value in ("hard_edge", "sine"):
+        return FieldProfile(value)
+    p = value if os.path.isabs(value) else os.path.join(os.path.dirname(os.path.abspath(lte_path)), value)
+    return FieldProfile.from_json(p)
+
+
 _ULAW_TAG = "! UNDULATOR_GAP_LAW"
 _UTYPE_RTOL = 1e-9          # согласие явно переданных λ_u/N/B0 с решёткой устройства (относительное)
 
 
-def undulator_lattice_params(poles: Sequence[Element], energy_mev: float, name: str = "") -> Tuple[float, int, float]:
+def undulator_lattice_params(poles: Sequence[Element], energy_mev: float, name: str = "",
+                             particle=None) -> Tuple[float, int, float]:
     """(λ_u, N, B0) из явной решётки ондулятора: N = число полюсов-изгибов / 2; λ_u = 2 × средний шаг между центрами
     соседних полюсов (по пути); B0 = θ·π·Bρ/λ_u, θ — средний |угол| средних полюсов (без концевых), Bρ = p/(c·e) при
     energy_mev (МэВ/c, как undulator_poles). Неравный шаг или неравные углы средних полюсов (разброс > 1e-9 отн.) —
@@ -823,7 +872,8 @@ def undulator_lattice_params(poles: Sequence[Element], energy_mev: float, name: 
         warnings.warn(f"{name}: углы средних полюсов неравные (разброс {th_spread:.3g} отн.) — B0 по среднему",
                       stacklevel=3)
     period = 2.0 * step
-    brho = float(energy_mev) / 299.792458
+    from . import energy as _en
+    brho = float(_en.brho(float(energy_mev), particle))
     return period, M // 2, th * math.pi * brho / period
 
 
@@ -873,9 +923,12 @@ class UndulatorType:
     poles: Optional[List[Element]] = None
     energy_mev: Optional[float] = None
     gap_law: object = None
+    particle: Optional[object] = None            # частица, для которой посчитаны углы полюсов (None — электрон)
+    profile: Optional[object] = None             # профиль поля источника (FieldProfile; None — модель по умолчанию)
 
     def __post_init__(self):
         from .model import check_gap_table
+        self.profile = FieldProfile.coerce(self.profile)
         self.gap_ref = float(self.gap_ref)
         if self.gap_law is not None and not callable(self.gap_law):
             self.gap_law = check_gap_table(self.gap_law, f"{self.name}: ")
@@ -891,7 +944,7 @@ class UndulatorType:
                 raise ValueError(f"{self.name}: в решётке ондулятора только изгибы и дрейфы, а есть {', '.join(bad)}")
             if sum(e.kind == "dipole" for e in self.poles) < 2:
                 raise ValueError(f"{self.name}: в решётке ондулятора меньше двух полюсов")
-            lam, N, B0 = undulator_lattice_params(self.poles, self.energy_mev, self.name)
+            lam, N, B0 = undulator_lattice_params(self.poles, self.energy_mev, self.name, self.particle)
             for attr, v in (("period", lam), ("B0_ref", B0)):
                 given = getattr(self, attr)
                 if given is None:
@@ -1002,7 +1055,19 @@ class UndulatorType:
 
     @property
     def K_ref(self) -> float:
-        return 0.0934 * float(self.B0_ref) * float(self.period) * 1e3
+        from . import particles as pt
+        q = pt.get(self.particle)
+        return (0.0934 * float(self.B0_ref) * float(self.period) * 1e3
+                * abs(q.charge) / (q.mass_mev / pt.M_E_MEV))
+
+    def rigidity_factor(self, energy_mev: float, particle=None) -> float:
+        """Множитель углов полюсов при переносе типа в решётку с опорой (energy_mev, particle): Bρ_типа/Bρ_решётки
+        со знаком заряда (поле магнитов то же) — как у DeviceType."""
+        from . import energy as en, particles as pt
+        q_t = pt.get(self.particle).charge
+        q_l = pt.get(particle).charge
+        f = en.brho(self.energy_mev or float(energy_mev), self.particle) / en.brho(float(energy_mev), particle)
+        return float(f) if q_t * q_l > 0 else -float(f)
 
     def set_model(self, energy_mev: float) -> None:
         """Общая модель undulator_sr.P по этому типу (прежний путь «один тип на процесс»)."""
@@ -1015,15 +1080,16 @@ class UndulatorType:
         return (lambda g: self._law_B0(g)), (self.table[0][0], self.table[0][-1]) if self.table else None
 
     def elements(self, energy_mev: float, group: str = "", set_model: bool = True,
-                 dev_suffix: str = "") -> List[Element]:
+                 dev_suffix: str = "", particle=None) -> List[Element]:
         """Полюса и промежутки устройства при опорном поле и энергии решётки energy_mev — новые объекты (свои у
         каждого вставленного ондулятора); group — имя ондулятора. set_model — поставить ОБЩУЮ модель
         undulator_sr.P по типу (прежний путь; with_undulators с несколькими типами её не трогает). dev_suffix —
         хвост типа устройства полюсов (und_UPP_2…: второй тип ондулятора в машине — свои длины полюсов; семейство
-        machines.family то же, und_UPP, — инструменты опознают полюса)."""
+        machines.family то же, und_UPP, — инструменты опознают полюса). particle — частица решётки (None —
+        электрон/частица типа); углы полюсов пересчитываются по Bρ, поле магнитов то же."""
         if self.poles is None:
             els = Undulator(self.period, self.n_periods, B0=self.B0_ref, energy_mev=energy_mev,
-                            name=group or self.name, gap_mm=self.gap_ref, set_model=False)
+                            name=group or self.name, gap_mm=self.gap_ref, set_model=False, particle=particle)
             if set_model:
                 self.set_model(energy_mev)
             if dev_suffix:
@@ -1031,7 +1097,7 @@ class UndulatorType:
             return els
         if set_model:
             self.set_model(energy_mev)
-        f = float(self.energy_mev) / float(energy_mev)
+        f = self.rigidity_factor(energy_mev, particle)
         dip = [k for k, e in enumerate(self.poles) if e.kind == "dipole"]
         out = []
         for k, e in enumerate(self.poles):
@@ -1055,6 +1121,12 @@ class UndulatorType:
         E = float(energy_mev if energy_mev is not None else (self.energy_mev or 6000.0))
         tag = (f"{_UTYPE_TAG} name={self.name} period={float(self.period)!r} n_periods={int(self.n_periods)} "
                f"B0_ref={float(self.B0_ref)!r} gap_ref={float(self.gap_ref)!r} energy_mev={E!r}")
+        from .model import particle_json
+        if particle_json(self.particle) is not None:
+            tag += f" particle={_particle_text(self.particle)}"
+        ptxt = _profile_text(self.profile, path)
+        if ptxt is not None:
+            tag += f" profile={ptxt}"
         info = (f"! ондулятор {self.name}: λ_u = {self.period * 1e3:g} мм, N = {self.n_periods}, L = {self.length:g} м, "
                 f"B0 = {self.B0_ref:g} Т при зазоре {self.gap_ref:g} мм (K = {self.K_ref:.4g}); зазор — множитель "
                 f"поля полюсов K(g)/K({self.gap_ref:g} мм), в линию не входит")
@@ -1062,7 +1134,7 @@ class UndulatorType:
         if self.table:
             j = lambda v: ",".join(repr(float(x)) for x in v)
             head.append(f"{_ULAW_TAG} gap_mm={j(self.table[0])} B0_T={j(self.table[1])}")
-        lat = Lattice(self.name, self.elements(E, set_model=False), energy_mev=E, line=True)
+        lat = Lattice(self.name, self.elements(E, set_model=False, particle=self.particle), energy_mev=E, line=True)
         return lat.to_lte(path, line=re.sub(r"[^A-Za-z0-9_]", "_", self.name).upper(), header=head + [info])
 
     @classmethod
@@ -1080,9 +1152,11 @@ class UndulatorType:
         if kv is None:
             raise ValueError(f"{path}: нет строки «{_UTYPE_TAG} …» — это не файл устройства UndulatorType.to_lte")
         E = float(kv.get("energy_mev", 6000.0))
+        part = _particle_parse(kv.get("particle"))
         dev = _from_lte(path, energy_mev=E)
         return cls(kv["name"], float(kv["period"]), int(kv["n_periods"]), float(kv["B0_ref"]),
-                   float(kv.get("gap_ref", 5.0)), poles=list(dev.elements), energy_mev=E, gap_law=law)
+                   float(kv.get("gap_ref", 5.0)), poles=list(dev.elements), energy_mev=E, gap_law=law,
+                   particle=part, profile=_profile_parse(kv.get("profile"), path))
 
 
 def _read_placements(path: str) -> List[dict]:
@@ -1509,7 +1583,7 @@ class DeviceType:
     экземпляров), адрес — <экземпляр>.<имя элемента> (повтор имени — .<k>): ручки, неточности, find — по нему
     (L1.QX.k1). Свой файл типа — to_lte/from_lte (участок + опора и field в шапке)."""
 
-    def __init__(self, name: str, segment: "Lattice", field: float = 1.0):
+    def __init__(self, name: str, segment: "Lattice", field: float = 1.0, profile=None):
         self.name = str(name).strip()
         if not _DEV_NAME.fullmatch(self.name):
             raise ValueError(f"DeviceType: имя {self.name!r} — буквы, цифры, _ (с буквы)")
@@ -1527,6 +1601,7 @@ class DeviceType:
         if cav:
             raise ValueError(f"DeviceType {self.name}: резонаторы {cav} — отдельным типом CavityType (CavityGroup)")
         self.field = _field_value(field, f"DeviceType {self.name}")
+        self.profile = FieldProfile.coerce(profile)           # профиль поля источника (None — жёсткий край)
         if self.field != 1.0 and not self.has_bends:
             raise ValueError(f"DeviceType {self.name}: field — множитель поля изгибов, а изгибов в устройстве нет")
         _device_axis_check(self.elements, self.name)
@@ -1537,8 +1612,9 @@ class DeviceType:
                        particle=self.particle, line=True)
 
     def _sig(self) -> str:
-        """Отпечаток содержимого (кэш установки): элементы, опора, field."""
-        return repr((self.name, [repr(e) for e in self.elements], self.energy_mev, repr(self.particle), self.field))
+        """Отпечаток содержимого (кэш установки): элементы, опора, field, профиль поля источника."""
+        return repr((self.name, [repr(e) for e in self.elements], self.energy_mev, repr(self.particle), self.field,
+                     None if self.profile is None else (self.profile.kind, self.profile.key())))
 
     @property
     def length(self) -> float:
@@ -1581,6 +1657,9 @@ class DeviceType:
         kv = [f"name={self.name}", f"line={self.name.upper()}", f"length={self.length!r}", f"field={self.field!r}",
               f"energy_mev={self.energy_mev!r}",
               f"particle={'electron' if pj is None else pj if isinstance(pj, str) else json.dumps(pj, separators=(',', ':'))}"]
+        ptxt = _profile_text(self.profile, os.fspath(path))
+        if ptxt is not None:
+            kv.append(f"profile={ptxt}")
         info = (f"! устройство {self.name}: {len(self.elements)} элементов, L = {self.length:g} м; вставка в дрейф — "
                 f"DeviceGroup(тип, места); силы и углы — при p0c = {self.energy_mev:g} МэВ/c (в решётке с другой опорой — "
                 f"пересчёт, поле то же)")
@@ -1588,9 +1667,10 @@ class DeviceType:
                                                                                       info])
 
     @classmethod
-    def from_lte(cls, path: str) -> "DeviceType":
-        """Тип из СВОЕГО файла (DeviceType.to_lte): имя, линия, опора и field — из строки «! DEVICE_TYPE». Чужой .lte —
-        участком: lt.DeviceType(имя, lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…, particle=…))."""
+    def from_lte(cls, path: str, profile=None) -> "DeviceType":
+        """Тип из СВОЕГО файла (DeviceType.to_lte): имя, линия, опора, field и profile — из строки «! DEVICE_TYPE».
+        Чужой .lte — участком: lt.DeviceType(имя, lt.Lattice(имя, lt.Lattice.read_lte(путь), energy_mev=…, particle=…)).
+        profile — явно задать/заменить профиль поля источника (None — из заголовка типа)."""
         import json
         kv = None
         with io.open(os.fspath(path), encoding="utf-8", errors="replace") as fh:
@@ -1607,7 +1687,8 @@ class DeviceType:
         part = None if p == "electron" else (json.loads(p) if p.startswith("{") else p)
         seg = _from_lte(os.fspath(path), line=kv.get("line", kv["name"].upper()), energy_mev=float(kv["energy_mev"]),
                        particle=part)
-        return cls(kv["name"], seg, field=float(kv.get("field", 1.0)))
+        prof = FieldProfile.coerce(profile) if profile is not None else _profile_parse(kv.get("profile"), path)
+        return cls(kv["name"], seg, field=float(kv.get("field", 1.0)), profile=prof)
 
     def __repr__(self):
         kinds = collections.Counter(e.kind for e in self.elements)
@@ -3436,7 +3517,7 @@ class Lattice:
                 elif kind == "und":
                     t = u_types[p["type"]]
                     dev = t.elements(self.energy_mev, group=p["name"], set_model=one_type,
-                                     dev_suffix=suffix[p["type"]])
+                                     dev_suffix=suffix[p["type"]], particle=self._particle)
                 else:
                     t = c_types[p["type"]]
                     own = p.get("phase") is not None

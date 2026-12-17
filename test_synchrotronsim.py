@@ -21155,5 +21155,183 @@ class TestInsertDeviceAsUndulator(unittest.TestCase):
         self.assertEqual([x.source for x in s], ["U01", "SP05.DR_06.1"])   # исходный набор не меняется
 
 
+class TestFieldProfile(unittest.TestCase):
+    """FieldProfile: форма поля источника (hard_edge/sine/table), JSON/CSV, привязка к типам и излучению."""
+
+    def test_kinds_json_csv_roundtrip(self):
+        import tempfile
+        from synchrotronsim.field_profile import FieldProfile
+        self.assertEqual(FieldProfile.hard_edge().kind, "hard_edge")
+        self.assertEqual(FieldProfile.sine().kind, "sine")
+        s = np.linspace(-0.018, 0.018, 201)
+        f = np.cos(np.pi * s / 0.018)
+        p = FieldProfile.from_table(s, f)
+        with tempfile.TemporaryDirectory() as d:
+            jp = os.path.join(d, "p.json")
+            p.to_json(jp)
+            self.assertTrue(os.path.exists(os.path.join(d, "p.csv")))
+            q = FieldProfile.from_json(jp)
+            self.assertEqual(q.kind, "table")
+            self.assertEqual(q.key(), p.key())                 # отпечаток — вид + форма, без метаданных
+            np.testing.assert_allclose(q.s, p.s)
+            np.testing.assert_allclose(q.f, p.f)
+            cp = os.path.join(d, "by.csv")
+            with open(cp, "w", encoding="utf-8") as fh:
+                fh.write("s_m;By_T\n")
+                for sv, bv in zip(s, 2.5 * f):
+                    fh.write(f"{float(sv)!r};{float(bv)!r}\n")
+            q2 = FieldProfile.from_csv(cp)
+            np.testing.assert_allclose(q2.f, f / np.max(np.abs(f)), atol=1e-12)
+        with self.assertRaises(ValueError):
+            FieldProfile("nope")
+        with self.assertRaises(ValueError):
+            FieldProfile("table", s, np.zeros_like(s))
+        with self.assertRaises(ValueError):
+            FieldProfile("table", s[::-1], f)
+
+    def test_profiles_serialize_with_types_and_facility(self):
+        import tempfile
+        from synchrotronsim.field_profile import FieldProfile
+        poles = lt.Undulator(0.018, 3, B0=1.1, energy_mev=3000.0)
+        prof = FieldProfile.from_poles_sine(poles, energy_mev=3000.0)
+        with tempfile.TemporaryDirectory() as d:
+            up = os.path.join(d, "u.lte")
+            ut = lt.UndulatorType("UT", gap_ref=5.0, poles=poles, energy_mev=3000.0, profile=prof)
+            ut.to_lte(up)
+            ut2 = lt.UndulatorType.from_lte(up)
+            self.assertEqual(ut2.profile.kind, "table")
+            self.assertEqual(ut2.profile.key(), prof.key())
+            seg = lt.Lattice("SEG", poles, energy_mev=3000.0)
+            dev = lt.DeviceType("UTI", seg, profile=prof)
+            dp = os.path.join(d, "dev.lte")
+            dev.to_lte(dp)
+            dev2 = lt.DeviceType.from_lte(dp)
+            self.assertEqual(dev2.profile.key(), prof.key())
+            self.assertEqual(lt.DeviceType.from_lte(dp, profile=FieldProfile.sine()).profile.kind, "sine")
+            upp = os.path.join(d, "up.lte")
+            utp = lt.UndulatorType("UTP", gap_ref=5.0, poles=poles, energy_mev=3000.0, particle="proton")
+            utp.to_lte(upp)
+            self.assertEqual(lt.UndulatorType.from_lte(upp).particle, "proton")
+        dev = lt.DeviceType("U1I", lt.Lattice("SEG", poles, energy_mev=3000.0), profile=prof)
+        fac = lt.Facility(_stc_lat(), devices=lt.DeviceSet([lt.DeviceGroup(
+            dev, [dict(name="U1I", at="S02", offset="center")])]),
+            screens=lt.ScreenSet([lt.Screen("SC1", "U1I", 10.0)]))
+        with tempfile.TemporaryDirectory() as d:
+            fac2 = lt.Facility.load(fac.save(d))
+            self.assertEqual(fac2.devices.groups[0].type.profile.key(), prof.key())
+        # отпечаток установки замечает профиль (кэш/паспорт)
+        from synchrotronsim.simulator import facility_fingerprint
+        dev0 = lt.DeviceType("U1I", lt.Lattice("SEG", poles, energy_mev=3000.0))
+        fac0 = lt.Facility(_stc_lat(), devices=lt.DeviceSet([lt.DeviceGroup(
+            dev0, [dict(name="U1I", at="S02", offset="center")])]),
+            screens=lt.ScreenSet([lt.Screen("SC1", "U1I", 10.0)]))
+        self.assertNotEqual(facility_fingerprint(fac), facility_fingerprint(fac0))
+
+    def _ins_fac(self, profile=None):
+        from synchrotronsim.field_profile import FieldProfile
+        poles = lt.Undulator(0.018, 4, B0=1.1, energy_mev=3000.0)
+        seg = lt.Lattice("SEG", poles, energy_mev=3000.0)
+        dev = lt.DeviceType("U1I", seg, profile=profile)
+        return lt.Facility(_stc_lat(), devices=lt.DeviceSet([lt.DeviceGroup(
+            dev, [dict(name="U1I", at="S02", offset="center")])]),
+            screens=lt.ScreenSet([lt.Screen("SC1", "U1I", 10.0)]))
+
+    def test_profile_changes_insert_spectrum(self):
+        from synchrotronsim.field_profile import FieldProfile
+        f0, f1 = self._ins_fac(), self._ins_fac(FieldProfile.sine())
+        sp0 = lt.Board(f0).screen_spectrum("SC1", beam=False)
+        sp1 = lt.Board(f1).screen_spectrum("SC1", beam=False)
+        self.assertIsNotNone(sp0)
+        self.assertIsNotNone(sp1)
+        a = np.asarray(sp0["flux"], float)
+        b = np.asarray(sp1["flux"], float)
+        self.assertTrue(np.all(np.isfinite(a)) and np.all(np.isfinite(b)))
+        self.assertGreater(float(np.max(a)), 0.0)
+        self.assertGreater(float(np.max(np.abs(a - b))), 1e-2 * float(np.max(a)))
+        from control.screens import _sa
+        sa = _sa()
+        bd = lt.Board(f1)
+        c = sa.series_context(bd._cat.machine, "SC1", 21, profiles=bd._cat.profiles)
+        key = next(iter(c["ins"]))
+        self.assertEqual(c["ins"][key]["profile"].kind, "sine")
+
+    def test_profile_on_class_radiation(self):
+        from synchrotronsim.field_profile import FieldProfile
+        t0 = lt.UndulatorType("CPMU18", 0.018, 4, 1.1, 5.0)
+        t1 = lt.UndulatorType("CPMU18", 0.018, 4, 1.1, 5.0, profile=FieldProfile.sine())
+        fac = []
+        for t in (t0, t1):
+            fac.append(lt.Facility(_stc_lat(), undulators=_und_set(
+                [t], [dict(name="U1", type="CPMU18", straight="S02", offset="center", gap=6.0)]),
+                screens=lt.ScreenSet([lt.Screen("SC1", "U1", 10.0)])))
+        s0 = lt.Board(fac[0]).screen_spectrum("SC1", beam=False)
+        s1 = lt.Board(fac[1]).screen_spectrum("SC1", beam=False)
+        self.assertIsNotNone(s0)
+        self.assertIsNotNone(s1)
+        a = np.asarray(s0["flux"], float)
+        b = np.asarray(s1["flux"], float)
+        self.assertTrue(np.all(np.isfinite(a)) and np.all(np.isfinite(b)))
+        self.assertGreater(float(np.max(np.abs(a - b))), 1e-4 * float(np.max(a)))
+
+
+class TestParticleRadiation(unittest.TestCase):
+    """Излучение движка по частице пучка (масса/заряд/импульс), а не молчаливые электронные константы."""
+
+    def _p(self, particle):
+        import types
+        import undulator_sr as sr
+        p = types.SimpleNamespace(**{k: getattr(sr.P, k) for k in vars(sr.P) if not k.startswith("_")})
+        p.particle = particle
+        return p
+
+    def test_undulator_formulas_use_particle(self):
+        import types
+        import undulator_sr as sr
+        from synchrotronsim import particles as pt, energy as en
+        pe, ppos, pprot = self._p(None), self._p("positron"), self._p("proton")
+        self.assertAlmostEqual(sr.gamma(pe), sr.gamma(ppos), places=12)
+        self.assertAlmostEqual(sr.K_of_B0(1.1, pe), sr.K_of_B0(1.1, ppos), places=15)
+        self.assertLess(sr.gamma(pprot), 10.0)
+        ratio = pt.M_E_MEV / pt.get("proton").mass_mev
+        self.assertAlmostEqual(sr.K_of_B0(1.1, pprot) / sr.K_of_B0(1.1, pe), ratio, places=12)
+        self.assertAlmostEqual(sr.total_power_kW(1.1, ppos) / sr.total_power_kW(1.1, pe), 1.0, places=12)
+        self.assertAlmostEqual(sr.total_power_kW(1.1, pprot) / sr.total_power_kW(1.1, pe), ratio ** 2, places=12)
+        self.assertAlmostEqual(sr.flux_density_onaxis(1, 1.5, ppos) / sr.flux_density_onaxis(1, 1.5, pe), 1.0,
+                               places=12)
+        self.assertAlmostEqual(sr.flux_density_onaxis(1, 1.5, pprot) / sr.flux_density_onaxis(1, 1.5, pe),
+                               ratio ** 2, places=12)
+        self.assertAlmostEqual(sr.power_density_onaxis(1.1, 1.5, pprot) / sr.power_density_onaxis(1.1, 1.5, pe),
+                               ratio ** 4, places=12)
+        self.assertAlmostEqual(sr.critical_energy_keV(1.1, pprot) / sr.critical_energy_keV(1.1, pe),
+                               ratio ** 2, places=12)
+        from synchrotronsim import model as md
+        spec = md.UndulatorTypeSpec("U", 0.018, 30, 1.1, 5.0, 3000.0)
+        p0 = spec.params(3000.0)
+        pp = spec.params(3000.0, "proton")
+        self.assertIsNone(p0.particle)
+        self.assertEqual(pp.particle, "proton")
+        self.assertAlmostEqual(sr.gamma(pp), float(en.gamma(3000.0, "proton")), places=9)
+        self.assertNotAlmostEqual(sr.gamma(pp), sr.gamma(p0), places=3)
+
+    def test_engine_context_uses_machine_particle(self):
+        from synchrotronsim import model as md, energy as en, particles as pt
+        from control.screens import _sa
+        m = _stc_fac(und=True, cav=False).machine()
+        mp = md.with_particle(m, "proton")
+        sa = _sa()
+        c = sa.series_context(mp, "SC1", 11)
+        self.assertIsNotNone(c)
+        self.assertEqual(str(c["particle"].name), "proton")
+        self.assertAlmostEqual(c["g"], float(en.gamma(3000.0, "proton")), places=9)
+        self.assertLess(c["g"], 10.0)
+        gid = next(iter(c["groups"]))
+        p = sa.und_params(mp, gid)
+        self.assertEqual(str(pt.get(p.particle).name), "proton")
+        self.assertEqual(sa.particle_q_rel(c["particle"]), 1.0)
+        ce = sa.series_context(m, "SC1", 11)
+        self.assertAlmostEqual(ce["g"], float(en.gamma(3000.0, None)), places=9)
+        self.assertGreater(ce["g"], 1000.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
