@@ -21410,6 +21410,36 @@ class TestMachineTextExport(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(d)), ["out.csv", "out.json", "src.ssmachine"])
             self.assertEqual(dc.load_machine_text(out).fingerprint, m.fingerprint)
 
+    def test_pack_two_text_files_to_ssmachine(self):
+        import tempfile
+        from synchrotronsim import documents as dc
+        m = self._lat().machine()
+        with tempfile.TemporaryDirectory() as d:
+            prefix = os.path.join(d, "m")
+            jp, cp = dc.save_machine_text(m, prefix)
+            out = os.path.join(d, "packed.ssmachine")
+            self.assertEqual(dc.pack_machine_text(prefix, out), out)
+            self.assertEqual(dc.load_machine(out).fingerprint, m.fingerprint)
+            # явные пути .json + .csv (имена могут быть разными)
+            jp2 = os.path.join(d, "meta.json")
+            cp2 = os.path.join(d, "rows.csv")
+            os.replace(jp, jp2)
+            os.replace(cp, cp2)
+            out2 = os.path.join(d, "packed2.ssmachine")
+            self.assertEqual(dc.pack_machine_text(jp2, out2, csv_path=cp2), out2)
+            self.assertEqual(dc.load_machine(out2).fingerprint, m.fingerprint)
+            # штатная CLI-команда pack (префикс и пара файлов)
+            out3 = os.path.join(d, "packed3.ssmachine")
+            out4 = os.path.join(d, "packed4.ssmachine")
+            self.assertEqual(dc.main(["pack", jp2, cp2, "--out", out3]), 0)
+            self.assertEqual(dc.load_machine(out3).fingerprint, m.fingerprint)
+            prefix2 = os.path.join(d, "second")
+            dc.save_machine_text(m, prefix2)
+            self.assertEqual(dc.main(["pack", prefix2, "-o", out4]), 0)   # префикс берёт парный .csv
+            self.assertEqual(dc.load_machine(out4).fingerprint, m.fingerprint)
+            with self.assertRaises(SystemExit):                       # не .json + .csv — понятная ошибка
+                dc.main(["pack", cp2, jp2, "--out", out3])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")

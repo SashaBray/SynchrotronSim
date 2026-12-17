@@ -193,8 +193,10 @@ lat.add(lt.Kicker("HC", 0.1, hkick=1e-5), lt.Monitor("BPM"), lt.Cavity("RF", vol
   UTF-8 с BOM (Excel видит кириллицу), первая колонка `table` — имя таблицы (`instances`, `elements`, `multipoles`,
   `params`, `tilts`), остальные колонки — столбцы таблиц; пустые клетки — колонки, которых у таблицы нет. Обратное
   чтение — `documents.load_machine_text(путь)` (отпечаток сверяется). Для готового `.ssmachine`:
-  `python -m synchrotronsim.documents unpack file.ssmachine prefix` → `prefix.json` + `prefix.csv`. Тесты —
-  `TestMachineTextExport`.
+  `python -m synchrotronsim.documents unpack file.ssmachine prefix` → `prefix.json` + `prefix.csv`. Обратно —
+  `python -m synchrotronsim.documents pack prefix --out file.ssmachine` (или
+  `pack prefix.json prefix.csv --out file.ssmachine`), а из Python — `documents.pack_machine_text(prefix, out)`.
+  Тесты — `TestMachineTextExport`.
 
 **Супериоды и адреса элементов** — `lt.Cell`.
 

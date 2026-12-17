@@ -416,6 +416,23 @@ def load_machine_text(path: str, verify: bool = True) -> Machine:
     return machine_from_text(js, cs, source=f"text:{os.path.basename(jp)}", verify=verify)
 
 
+def pack_machine_text(path: str, out: str, csv_path: Optional[str] = None, verify: bool = True) -> str:
+    """Собрать .ssmachine из двух текстовых файлов (JSON-конверт + CSV таблиц).
+
+    path — общий префикс пары (тогда csv_path не нужен) или путь к .json; csv_path — путь к .csv, если
+    файлы лежат отдельно/называются иначе. Отпечаток сверяется; возврат — путь записанного .ssmachine."""
+    if csv_path is None:
+        m = load_machine_text(path, verify=verify)
+    else:
+        jp, cp = os.fspath(path), os.fspath(csv_path)
+        with open(jp, encoding="utf-8") as fh:
+            js = fh.read()
+        with open(cp, encoding="utf-8-sig", newline="") as fh:
+            cs = fh.read()
+        m = machine_from_text(js, cs, source=f"text:{os.path.basename(jp)}", verify=verify)
+    return save_machine(m, os.fspath(out))
+
+
 def save_machine(m: Machine, path: str, **kw) -> str:
     with open(path, "wb") as f:
         f.write(machine_to_bytes(m, **kw))
@@ -432,6 +449,8 @@ def main(argv=None):
 
         python -m synchrotronsim.documents export 26 sila26.ssmachine [--rev <ревизия>] [--text]
         python -m synchrotronsim.documents unpack sila26.ssmachine sila26_text
+        python -m synchrotronsim.documents pack sila26_text --out sila26.ssmachine
+        python -m synchrotronsim.documents pack sila26_text.json sila26_text.csv --out sila26.ssmachine
         python -m synchrotronsim.documents info sila26.ssmachine
     """
     import argparse
@@ -445,6 +464,9 @@ def main(argv=None):
     u = sub.add_parser("unpack", help=".ssmachine → два текстовых файла (.json + .csv без сжатия)")
     u.add_argument("src", help="входной .ssmachine")
     u.add_argument("out", help="префикс/путь будущих .json и .csv")
+    p = sub.add_parser("pack", help="два текстовых файла (.json + .csv) → .ssmachine")
+    p.add_argument("inputs", nargs="+", help="общий префикс пары или файлы .json и .csv")
+    p.add_argument("--out", "-o", required=True, help="куда записать .ssmachine")
     i = sub.add_parser("info", help="что в файле-документе")
     i.add_argument("path")
     a = ap.parse_args(argv)
@@ -463,6 +485,18 @@ def main(argv=None):
         m = load_machine(a.src)
         jp, cp = save_machine_text(m, a.out)
         print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → {jp} + {cp}")
+    elif a.cmd == "pack":
+        if len(a.inputs) == 1:
+            out = pack_machine_text(a.inputs[0], a.out)
+        elif len(a.inputs) == 2:
+            if not (a.inputs[0].lower().endswith(".json") and a.inputs[1].lower().endswith(".csv")):
+                ap.error("pack: два входных файла — это .json и .csv (или укажите общий префикс одним аргументом)")
+            out = pack_machine_text(a.inputs[0], a.out, csv_path=a.inputs[1])
+        else:
+            ap.error("pack: нужен общий префикс пары или два файла .json и .csv")
+        m = load_machine(out)
+        print(f"машина {m.lattice_id}: {len(m.elements)} элементов, отпечаток {m.fingerprint[:12]}… → {out} "
+              f"({os.path.getsize(out) / 1e6:.2f} МБ)")
     else:
         m = load_machine(a.path)
         print(f"машина {m.lattice_id}: {len(m.elements)} элементов, обмоток {len(m.instances)}, "
