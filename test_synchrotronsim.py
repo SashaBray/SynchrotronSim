@@ -2528,7 +2528,7 @@ class TestFacilityScene(unittest.TestCase):
     def test_extra_plane(self):
         from synchrotronsim import lattice as lt
         lat, fac = self._facility()
-        scene = lt.FacilityScene(fac, labels=False)
+        scene = lt.FacilityScene(fac, labels=False, show_start_finish=False)
         scene.add_plane("START", (1.0, 2.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
                         width=2.0, height=1.0, color="#2ca02c", label_offset=(0.0, 0.0, 2.0))
         self.assertEqual(len(scene._extra_planes), 1)
@@ -2541,16 +2541,20 @@ class TestFacilityScene(unittest.TestCase):
     def test_start_finish_planes_from_engine(self):
         from synchrotronsim import lattice as lt
         lat, fac = self._facility()
-        scene = lt.FacilityScene(fac, labels=False)
-        info = scene.add_start_finish_planes(width=2.0, height=1.5)
+        scene = lt.FacilityScene(fac, labels=False)                          # плоскости включены по умолчанию
+        info = scene._start_finish
         self.assertFalse(info["line"])
         self.assertEqual([p["label"] for p in scene._extra_planes], ["START", "FINISH"])
+        self.assertTrue(all(p["color"] == "#d62728" for p in scene._extra_planes))   # красная заливка
+        self.assertEqual(scene._start_finish_label_size, 12)
         np.testing.assert_allclose(info["start"], info["finish"], atol=1e-9)   # кольцо: плоскости совпадают
         line = lt.Lattice("line", [lt.Bend("B", 1.0, 0.1)], energy_mev=1000.0, line=True)
         sc2 = lt.FacilityScene(lt.Facility(line), labels=False)
-        info2 = sc2.add_start_finish_planes()
+        info2 = sc2._start_finish
         self.assertTrue(info2["line"])                                         # открытая линия: между ними портал
         self.assertGreater(float(np.linalg.norm(info2["finish"] - info2["start"])), 0.0)
+        off = lt.FacilityScene(fac, labels=False, show_start_finish=False)
+        self.assertEqual(off._extra_planes, [])
 
     def test_labels_selection(self):
         from synchrotronsim import lattice as lt

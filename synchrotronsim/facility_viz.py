@@ -264,7 +264,8 @@ class FacilityScene:
                  show_screens: bool = True, show_edge_planes: bool = True,
                  labels=True, label_height: float = 0.1, label_size: int = 16, label_max: int = 20000,
                  label_attr: str = "name", label_full: bool = False, label_coverage: float = 1.0,
-                 orbit_min_segments: int = ORBIT_MIN_SEGMENTS, orbit_step_deg: float = ORBIT_STEP_DEG):
+                 orbit_min_segments: int = ORBIT_MIN_SEGMENTS, orbit_step_deg: float = ORBIT_STEP_DEG,
+                 show_start_finish: bool = True, start_finish_label_size: int = 12):
         """
         facility — установка (Facility).
         model — зарезервировано (совместимость; геометрия от модели не зависит).
@@ -290,6 +291,9 @@ class FacilityScene:
             n = max(orbit_min_segments, ceil(|θ| / radians(orbit_step_deg))), точек n+1. Так орбита внутри
             диполя идёт по дуге (пропорционально углу, но не грубее минимума), а не по центрам элементов.
             orbit_step_deg должна быть > 0.
+        show_start_finish — по умолчанию рисовать красные плоскости старта/финиша, которые движок
+            определяет по решётке (s=0 и s=C); у кольца они совпадают, у линии между ними портал.
+        start_finish_label_size — размер подписи START/FINISH (по умолчанию 12, без жирного шрифта).
         """
         self.facility = facility
         self.model = model
@@ -306,6 +310,9 @@ class FacilityScene:
         self.show_screen_beams = bool(show_screen_beams)
         self.show_screens = bool(show_screens)
         self.show_edge_planes = bool(show_edge_planes)
+        self.show_start_finish = bool(show_start_finish)
+        self._start_finish_label_size = int(start_finish_label_size)
+        self._start_finish = None
         self._labels = labels                       # False | True | "magnets" | шаблон | callable
         self._label_height = float(label_height)
         self._label_size = int(label_size)
@@ -330,6 +337,8 @@ class FacilityScene:
         self._orbit: Optional[np.ndarray] = None
         self._closed = False
         self._build()
+        if self.show_start_finish:
+            self.add_start_finish_planes()
 
     # ---------------------------------------------------------------------------------------------- построение
     def _build(self):
@@ -675,11 +684,11 @@ class FacilityScene:
             off = np.array([0.0, 0.0, self._label_height]) if label_offset is None else np.asarray(label_offset, float)
             self._extra_labels.append((c + off, name))
 
-    def add_start_finish_planes(self, width: float = 1.5, height: float = 1.5,
+    def add_start_finish_planes(self, width: float = 1.25, height: float = 0.9,
                                 start_label: str = "START", finish_label: str = "FINISH",
-                                start_color: str = "#2ca02c", finish_color: str = "#e15759",
+                                start_color: str = "#d62728", finish_color: str = "#d62728",
                                 opacity: float = 0.35, label_offsets=None) -> dict:
-        """Добавить плоскости старта и финиша, определённые движком по решётке (s = 0 и s = C).
+        """Добавить заполненные красные плоскости старта и финиша, определённые движком (s = 0 и s = C).
 
         Маркеры в решётку добавлять не нужно. У замкнутого кольца плоскости старта и финиша совпадают,
         поэтому подписи по умолчанию разведены в стороны; у открытой линии между ними — портал движка.
@@ -691,15 +700,16 @@ class FacilityScene:
         is_line = bool(self._lat.is_line())
         if label_offsets is None:
             if self._closed and not is_line:
-                label_offsets = (1.6 * np.asarray(u0, float) + 0.7 * np.asarray(v0, float),
-                                 -1.6 * np.asarray(u1, float) - 0.7 * np.asarray(v1, float))
+                label_offsets = (1.0 * np.asarray(u0, float) + 0.45 * np.asarray(v0, float),
+                                 -1.0 * np.asarray(u1, float) - 0.45 * np.asarray(v1, float))
             else:
                 label_offsets = (None, None)
         self.add_plane(start_label, p0, u0, v0, width=width, height=height,
                        color=start_color, opacity=opacity, label_offset=label_offsets[0])
         self.add_plane(finish_label, p1, u1, v1, width=width, height=height,
                        color=finish_color, opacity=opacity, label_offset=label_offsets[1])
-        return dict(start=np.asarray(p0, float), finish=np.asarray(p1, float), line=is_line)
+        self._start_finish = dict(start=np.asarray(p0, float), finish=np.asarray(p1, float), line=is_line)
+        return self._start_finish
 
     def plotter(self, off_screen: bool = False, window_size: Tuple[int, int] = (1400, 900),
                 background: str = "white", show_axes: bool = True, grid: bool = True,
@@ -810,36 +820,46 @@ class FacilityScene:
 
     def _refresh_labels(self, pl):
         """(Пере)рисовать подписи над элементами: набор — self._active_labels; у выбранного (self._picked) —
-        полное сведение, иначе имя/адрес. Экраны подписываются всегда (когда подписи включены)."""
-        try:
-            pl.remove_actor("labels")
-        except Exception:
-            pass
+        полное сведение, иначе имя/адрес. Экраны подписываются всегда (когда подписи включены). Подписи
+        поясняющих плоскостей (START/FINISH) рисуются отдельным маленьким не-жирным шрифтом."""
+        for actor_name in ("labels", "extra_labels"):
+            try:
+                pl.remove_actor(actor_name)
+            except Exception:
+                pass
         lp, ln = self._label_data(getattr(self, "_active_labels", None))
-        if self._extra_labels:                                  # подписи поясняющих плоскостей — всегда
-            for pt, text in self._extra_labels:
-                lp.append(np.asarray(pt, float))
-                ln.append(text)
         if getattr(self, "_active_labels", None) and self.show_screens and self._screens:
             for s in self._screens:                              # экраны — подписываем тоже
                 lp.append(np.asarray(s["center"], float) + np.array([0.0, 0.0, self._label_height]))
                 ln.append(str(s["name"]))
-        if not lp:
-            return
-        try:
-            actor = pl.add_point_labels(np.array(lp), ln, font_size=self._label_size, text_color="black",
-                                        shape=None, show_points=False, always_visible=True, name="labels")
-            # VTK по умолчанию разрешает подписям занять лишь 5% экрана и остальные ПРЯЧЕТ (label placement).
-            # Раздвигаем долю до label_coverage (по умолчанию весь экран) — видно максимум подписей,
-            # скрываются только реально пересекающиеся текст-блоки.
+        if lp:
             try:
-                mapper = actor.GetMapper()
-                mapper.SetMaximumLabelFraction(float(np.clip(self._label_coverage, 0.0, 1.0)))
-                mapper.SetUseDepthBuffer(False)          # подписи не прячутся за геометрией
+                actor = pl.add_point_labels(np.array(lp), ln, font_size=self._label_size, text_color="black",
+                                            shape=None, show_points=False, always_visible=True, name="labels")
+                # VTK по умолчанию разрешает подписям занять лишь 5% экрана и остальные ПРЯЧЕТ (label placement).
+                # Раздвигаем долю до label_coverage (по умолчанию весь экран) — видно максимум подписей,
+                # скрываются только реально пересекающиеся текст-блоки.
+                try:
+                    mapper = actor.GetMapper()
+                    mapper.SetMaximumLabelFraction(float(np.clip(self._label_coverage, 0.0, 1.0)))
+                    mapper.SetUseDepthBuffer(False)          # подписи не прячутся за геометрией
+                except Exception:
+                    pass
             except Exception:
                 pass
-        except Exception:
-            pass
+        if self._extra_labels:                                  # START/FINISH — маленькие, не жирные
+            try:
+                pts = [np.asarray(pt, float) for pt, _ in self._extra_labels]
+                txt = [str(text) for _, text in self._extra_labels]
+                actor = pl.add_point_labels(np.array(pts), txt, font_size=self._start_finish_label_size,
+                                            bold=False, italic=False, text_color="black", shape=None,
+                                            show_points=False, always_visible=True, name="extra_labels")
+                try:
+                    actor.GetMapper().SetUseDepthBuffer(False)
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
     def _label_data(self, labels=None):
         """(точки, подписи) для подписей над элементами; набор — labels (по умолчанию self._labels)."""
