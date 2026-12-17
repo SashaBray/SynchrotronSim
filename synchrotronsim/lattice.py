@@ -3241,6 +3241,25 @@ class Lattice:
                              f"Facility.save (чистая решётка + плоскость старта)")
         return save_machine(self.machine(lattice_id), path, **kw)
 
+    def save_json(self, path: str, lattice_id: int = 900, **kw) -> str:
+        """Сохранить JSON-конверт машины отдельным файлом (без сжатия). Возврат — путь файла."""
+        from .documents import save_machine_json
+        if getattr(self, "_addr_fixed", None) is not None:
+            raise ValueError(f"{self.name}: решётка со сдвинутым стартом (Facility(start=…)) в документ не пишется — "
+                             f"адреса и ячейки чистой решётки в нём потерялись бы; сохраняйте установку "
+                             f"Facility.save (чистая решётка + плоскость старта)")
+        return save_machine_json(self.machine(lattice_id), path, **kw)
+
+    def save_csv(self, path: str, lattice_id: int = 900, **kw) -> str:
+        """Сохранить CSV таблиц машины отдельным файлом (без сжатия; «;», UTF-8 BOM, колонка table).
+        Возврат — путь файла."""
+        from .documents import save_machine_csv
+        if getattr(self, "_addr_fixed", None) is not None:
+            raise ValueError(f"{self.name}: решётка со сдвинутым стартом (Facility(start=…)) в документ не пишется — "
+                             f"адреса и ячейки чистой решётки в нём потерялись бы; сохраняйте установку "
+                             f"Facility.save (чистая решётка + плоскость старта)")
+        return save_machine_csv(self.machine(lattice_id), path, **kw)
+
     def save_text(self, path: str, lattice_id: int = 900, **kw):
         """Два несжатых текстовых файла вместо .ssmachine: <path>.json (конверт) и <path>.csv (таблицы).
         CSV — разделитель «;», UTF-8 с BOM для Excel, колонка table (instances/elements/…). Возврат

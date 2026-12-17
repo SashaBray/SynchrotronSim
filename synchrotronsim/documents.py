@@ -363,11 +363,26 @@ def _arrays_from_csv(env: Dict[str, Any], text: str) -> Dict[str, np.ndarray]:
     return arrays
 
 
+def _json_text(env: Dict[str, Any]) -> str:
+    return json.dumps(env, ensure_ascii=False, allow_nan=False, indent=1) + "\n"
+
+
+def machine_json(m: Machine, **kw) -> str:
+    """Machine → JSON-конверт документа (один файл, без сжатия)."""
+    env, _ = machine_document(m, **kw)
+    return _json_text(env)
+
+
+def machine_csv(m: Machine, **kw) -> str:
+    """Machine → CSV таблиц (один файл, без сжатия; разделитель «;», первая колонка table)."""
+    env, arrays = machine_document(m, **kw)
+    return _arrays_to_csv(env, arrays)
+
+
 def machine_text(m: Machine, **kw) -> Tuple[str, str]:
     """Machine → два текста без сжатия: (JSON-конверт, CSV таблиц с разделителем «;»)."""
     env, arrays = machine_document(m, **kw)
-    js = json.dumps(env, ensure_ascii=False, allow_nan=False, indent=1) + "\n"
-    return js, _arrays_to_csv(env, arrays)
+    return _json_text(env), _arrays_to_csv(env, arrays)
 
 
 def machine_from_text(json_text: str, csv_text: str, source: str = "", verify: bool = True) -> Machine:
@@ -391,18 +406,33 @@ def _text_paths(path) -> Tuple[str, str]:
     return jp, base + ".csv"
 
 
+def save_machine_json(m: Machine, path: str, **kw) -> str:
+    """Сохранить JSON-конверт машины в отдельный файл (без сжатия). Возврат — путь файла."""
+    p = os.fspath(path)
+    with open(p, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(machine_json(m, **kw))
+    return p
+
+
+def save_machine_csv(m: Machine, path: str, **kw) -> str:
+    """Сохранить CSV таблиц машины в отдельный файл: «;», UTF-8 с BOM (Excel), колонка table.
+    Возврат — путь файла."""
+    p = os.fspath(path)
+    with open(p, "w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(machine_csv(m, **kw))
+    return p
+
+
 def save_machine_text(m: Machine, path: str, **kw) -> Tuple[str, str]:
     """Выгрузить машину в ДВА несжатых текстовых файла: <путь>.json (конверт) и <путь>.csv (таблицы).
 
     path — общий префикс, либо имя .json/.csv/.ssmachine (расширение заменяется парой .json + .csv).
     CSV: разделитель «;», кодировка UTF-8 с BOM (Excel), первая колонка table — имя таблицы
-    (instances/elements/...), остальные колонки — столбцы таблиц. Возврат (путь_json, путь_csv)."""
+    (instances/elements/...), остальные колонки — столбцы таблиц. Возврат (путь_json, путь_csv).
+    Если нужны явные имена и пути файлов — save_machine_json и save_machine_csv по отдельности."""
     jp, cp = _text_paths(path)
-    js, cs = machine_text(m, **kw)
-    with open(jp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(js)
-    with open(cp, "w", encoding="utf-8-sig", newline="") as fh:
-        fh.write(cs)
+    save_machine_json(m, jp, **kw)
+    save_machine_csv(m, cp, **kw)
     return jp, cp
 
 

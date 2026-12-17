@@ -21410,6 +21410,28 @@ class TestMachineTextExport(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(d)), ["out.csv", "out.json", "src.ssmachine"])
             self.assertEqual(dc.load_machine_text(out).fingerprint, m.fingerprint)
 
+    def test_separate_json_and_csv_methods(self):
+        import tempfile
+        from synchrotronsim import documents as dc
+        lat = self._lat()
+        m = lat.machine()
+        with tempfile.TemporaryDirectory() as d:
+            jp = os.path.join(d, "machine_meta.json")
+            cp = os.path.join(d, "tables_rows.csv")
+            self.assertEqual(lat.save_json(jp), jp)              # явные имена файлов
+            self.assertEqual(lat.save_csv(cp), cp)
+            self.assertEqual(dc.save_machine_json(m, os.path.join(d, "m.json")),
+                             os.path.join(d, "m.json"))
+            self.assertEqual(dc.save_machine_csv(m, os.path.join(d, "t.csv")),
+                             os.path.join(d, "t.csv"))
+            with open(jp, encoding="utf-8") as fh:
+                js = fh.read()
+            with open(cp, encoding="utf-8-sig", newline="") as fh:
+                cs = fh.read()
+            self.assertEqual(dc.machine_from_text(js, cs).fingerprint, m.fingerprint)
+            self.assertTrue(js.lstrip().startswith("{"))
+            self.assertTrue(cs.lstrip("\ufeff").startswith("table;"))
+
     def test_pack_two_text_files_to_ssmachine(self):
         import tempfile
         from synchrotronsim import documents as dc
