@@ -675,6 +675,32 @@ class FacilityScene:
             off = np.array([0.0, 0.0, self._label_height]) if label_offset is None else np.asarray(label_offset, float)
             self._extra_labels.append((c + off, name))
 
+    def add_start_finish_planes(self, width: float = 1.5, height: float = 1.5,
+                                start_label: str = "START", finish_label: str = "FINISH",
+                                start_color: str = "#2ca02c", finish_color: str = "#e15759",
+                                opacity: float = 0.35, label_offsets=None) -> dict:
+        """Добавить плоскости старта и финиша, определённые движком по решётке (s = 0 и s = C).
+
+        Маркеры в решётку добавлять не нужно. У замкнутого кольца плоскости старта и финиша совпадают,
+        поэтому подписи по умолчанию разведены в стороны; у открытой линии между ними — портал движка.
+        Возврат: {"start": центр старта, "finish": центр финиша, "line": линия ли это}."""
+        n = len(self._lat.elements)
+        marks = self._lat._walk(marks={0, n})
+        p0, (_, u0, v0) = marks[0]
+        p1, (_, u1, v1) = marks[n]
+        is_line = bool(self._lat.is_line())
+        if label_offsets is None:
+            if self._closed and not is_line:
+                label_offsets = (1.6 * np.asarray(u0, float) + 0.7 * np.asarray(v0, float),
+                                 -1.6 * np.asarray(u1, float) - 0.7 * np.asarray(v1, float))
+            else:
+                label_offsets = (None, None)
+        self.add_plane(start_label, p0, u0, v0, width=width, height=height,
+                       color=start_color, opacity=opacity, label_offset=label_offsets[0])
+        self.add_plane(finish_label, p1, u1, v1, width=width, height=height,
+                       color=finish_color, opacity=opacity, label_offset=label_offsets[1])
+        return dict(start=np.asarray(p0, float), finish=np.asarray(p1, float), line=is_line)
+
     def plotter(self, off_screen: bool = False, window_size: Tuple[int, int] = (1400, 900),
                 background: str = "white", show_axes: bool = True, grid: bool = True,
                 legend: bool = True, labels=None):

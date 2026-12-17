@@ -1328,8 +1328,9 @@ sc.show()                                  # окно pyvista (вид сверх
 sc.show(labels="QF*")                       # подписи только квадруполей (или labels=True, labels=False)
 sc.show(label_coverage=0.3)                 # меньше подписей на экране (по умолчанию 1.0 — не прячутся)
 sc.show(view="iso")                         # 3D-ракурс (по умолчанию xy — сверху)
+sc.add_start_finish_planes(width=2.0, height=1.5)   # старт/финиш движок определяет сам: s=0 и s=C (у линии — портал)
 sc.add_plane("START", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), width=2.0, height=1.5)
-                                            # поясняющая плоскость: подпись, центр, две оси, размеры; подпись/легенда/HTML
+                                            # произвольная поясняющая плоскость: подпись, центр, две оси, размеры
 sc.screenshot("facility.png", view="xy")   # кадр без окна (iso | xy | xz | yz)
 sc.to_html("facility.html")                # самодостаточный HTML (plotly): hover — имя, вид, параметры
 sc.attach_errors()                         # добавить неточности в сведения об элементах

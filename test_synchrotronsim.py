@@ -2538,6 +2538,20 @@ class TestFacilityScene(unittest.TestCase):
         np.testing.assert_allclose(scene._extra_labels[0][0], (1.0, 2.0, 2.0))
         self.assertEqual(scene._legend_entries()[-1], ("START", "#2ca02c"))
 
+    def test_start_finish_planes_from_engine(self):
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        scene = lt.FacilityScene(fac, labels=False)
+        info = scene.add_start_finish_planes(width=2.0, height=1.5)
+        self.assertFalse(info["line"])
+        self.assertEqual([p["label"] for p in scene._extra_planes], ["START", "FINISH"])
+        np.testing.assert_allclose(info["start"], info["finish"], atol=1e-9)   # кольцо: плоскости совпадают
+        line = lt.Lattice("line", [lt.Bend("B", 1.0, 0.1)], energy_mev=1000.0, line=True)
+        sc2 = lt.FacilityScene(lt.Facility(line), labels=False)
+        info2 = sc2.add_start_finish_planes()
+        self.assertTrue(info2["line"])                                         # открытая линия: между ними портал
+        self.assertGreater(float(np.linalg.norm(info2["finish"] - info2["start"])), 0.0)
+
     def test_labels_selection(self):
         from synchrotronsim import lattice as lt
         lat, fac = self._facility()
