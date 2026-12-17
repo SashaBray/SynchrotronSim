@@ -1324,10 +1324,10 @@ viz.save_frames(viz.heatmap_frames(frames, extent), "screen.mp4")   # тепло
 from synchrotronsim import lattice as lt
 fac = lt.Facility(lat, undulators=und, cavities=cav, screens=scr, errors=err, name="СИЛА-26")
 sc = lt.FacilityScene(fac)                 # show_drifts, show_screens, show_orbit, show_edges, labels="magnets"…
-sc.show()                                  # окно pyvista (вид сверху): имена над элементами; ЛКМ → фокус + полная подпись
+sc.show()                                  # окно pyvista (3D-ракурс iso): имена над элементами; ЛКМ → фокус + полная подпись
 sc.show(labels="QF*")                       # подписи только квадруполей (или labels=True, labels=False)
 sc.show(label_coverage=0.3)                 # меньше подписей на экране (по умолчанию 1.0 — не прячутся)
-sc.show(view="iso")                         # 3D-ракурс (по умолчанию xy — сверху)
+sc.show(view="iso")                         # 3D-ракурс (по умолчанию iso; "xy" — сверху)
                                             # красные плоскости START/FINISH включены по умолчанию:
                                             # движок сам берёт s=0 и s=C (у линии между ними — портал)
 # sc = lt.FacilityScene(fac, show_start_finish=False)   # отключить плоскости старта/финиша

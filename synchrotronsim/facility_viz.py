@@ -1106,8 +1106,8 @@ class FacilityScene:
         except Exception:
             pass
 
-    def show(self, view: str = "xy", **kw):
-        """Показать интерактивное окно. view: iso | xy (сверху, по умолчанию) | xz | yz. ЛКМ-клик по элементу —
+    def show(self, view: str = "iso", **kw):
+        """Показать интерактивное окно. view: iso (по умолчанию) | xy (сверху) | xz | yz. ЛКМ-клик по элементу —
         наведение камеры на него и его полная подпись; подписи имён висят постоянно (см. labels)."""
         pl = self.plotter(**kw)
         pl.reset_camera()
