@@ -2525,6 +2525,19 @@ class TestFacilityScene(unittest.TestCase):
         self.assertIsNotNone(s["source_point"])
         self.assertTrue(scene.show_screen_beams)
 
+    def test_extra_plane(self):
+        from synchrotronsim import lattice as lt
+        lat, fac = self._facility()
+        scene = lt.FacilityScene(fac, labels=False)
+        scene.add_plane("START", (1.0, 2.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                        width=2.0, height=1.0, color="#2ca02c", label_offset=(0.0, 0.0, 2.0))
+        self.assertEqual(len(scene._extra_planes), 1)
+        self.assertEqual(scene._extra_planes[0]["label"], "START")
+        self.assertEqual(len(scene._extra_planes[0]["vertices"]), 4)
+        self.assertEqual(scene._extra_labels[0][1], "START")
+        np.testing.assert_allclose(scene._extra_labels[0][0], (1.0, 2.0, 2.0))
+        self.assertEqual(scene._legend_entries()[-1], ("START", "#2ca02c"))
+
     def test_labels_selection(self):
         from synchrotronsim import lattice as lt
         lat, fac = self._facility()

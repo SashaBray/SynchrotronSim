@@ -324,6 +324,8 @@ class FacilityScene:
         self._meshes: List[dict] = []           # {vertices, faces, color, opacity, kind, element_indices}
         self._planes: List[dict] = []           # {vertices, faces, color, opacity, element_index}
         self._edge_planes: List[dict] = []
+        self._extra_planes: List[dict] = []         # поясняющие плоскости (add_plane: старт/финиш и т. п.)
+        self._extra_labels: List[Tuple[np.ndarray, str]] = []
         self._screens: List[dict] = []          # {name, center, u, v, w, h, source_point}
         self._orbit: Optional[np.ndarray] = None
         self._closed = False
@@ -650,6 +652,29 @@ class FacilityScene:
         poly.cell_data["elem"] = np.asarray(m["element_indices"], int)
         return poly
 
+    def add_plane(self, label: str, center, u, v, width: float = 1.5, height: float = 1.5,
+                  color: str = "#2ca02c", opacity: float = 0.35, label_offset=None) -> None:
+        """Добавить на сцену поясняющую плоскость (например, старт/финиш кольца).
+
+        center — центр плоскости, u/v — поперечные оси в плоскости (единичные векторы), width/height — размеры (м).
+        Подпись label показывается всегда (даже при labels=False) и попадает в легенду и HTML; label_offset —
+        куда сдвинуть подпись от центра (если None — центр плоскости поднимается на label_height)."""
+        c = np.asarray(center, float)
+        uu = np.asarray(u, float)
+        vv = np.asarray(v, float)
+        nu, nv = float(np.linalg.norm(uu)), float(np.linalg.norm(vv))
+        if nu > 0.0:
+            uu = uu / nu
+        if nv > 0.0:
+            vv = vv / nv
+        verts = _quad_vertices(c, uu, vv, float(width), float(height))
+        name = str(label)
+        self._extra_planes.append(dict(vertices=verts, faces=np.array([[0, 1, 2, 3]], int),
+                                       color=str(color), opacity=float(opacity), label=name))
+        if name:
+            off = np.array([0.0, 0.0, self._label_height]) if label_offset is None else np.asarray(label_offset, float)
+            self._extra_labels.append((c + off, name))
+
     def plotter(self, off_screen: bool = False, window_size: Tuple[int, int] = (1400, 900),
                 background: str = "white", show_axes: bool = True, grid: bool = True,
                 legend: bool = True, labels=None):
@@ -688,6 +713,13 @@ class FacilityScene:
         for pd in self._planes:
             pl.add_mesh(self._polydata(pd), color=pd["color"], opacity=pd["opacity"], show_edges=True,
                         edge_color=EDGE_COLOR, line_width=1, lighting=False, name=f"plane_{pd['kind']}")
+        # поясняющие плоскости (add_plane): старт/финиш и т. п.
+        for i, ep in enumerate(self._extra_planes):
+            faces_pv = np.hstack([np.full((len(ep["faces"]), 1), 4), ep["faces"]]).ravel()
+            epoly = pv.PolyData(ep["vertices"], faces_pv)
+            pl.add_mesh(epoly, color=ep["color"], opacity=ep["opacity"], show_edges=True,
+                        edge_color=EDGE_COLOR, line_width=2, lighting=False,
+                        name=f"extra_plane_{i}", pickable=False)
         # плоскости кромок диполей (e1/e2) — по сечению диполя
         for ep in self._edge_planes:
             pl.add_mesh(self._polydata(ep), color=ep["color"], opacity=ep["opacity"], show_edges=True,
@@ -758,6 +790,10 @@ class FacilityScene:
         except Exception:
             pass
         lp, ln = self._label_data(getattr(self, "_active_labels", None))
+        if self._extra_labels:                                  # подписи поясняющих плоскостей — всегда
+            for pt, text in self._extra_labels:
+                lp.append(np.asarray(pt, float))
+                ln.append(text)
         if getattr(self, "_active_labels", None) and self.show_screens and self._screens:
             for s in self._screens:                              # экраны — подписываем тоже
                 lp.append(np.asarray(s["center"], float) + np.array([0.0, 0.0, self._label_height]))
@@ -828,6 +864,9 @@ class FacilityScene:
                     out.append((k, m["color"]))
         if self._screens:
             out.append(("screen", SCREEN_COLOR))
+        for ep in self._extra_planes:
+            if ep.get("label"):
+                out.append((ep["label"], ep["color"]))
         return out
 
     # ---- picking: HOVER (жёлтая рамка) и ЛКМ-клик (камера на элемент), как в клиенте
@@ -1069,6 +1108,20 @@ class FacilityScene:
                     velem[vi] = pl_data["element_indices"][fi]
             hover = [self._hover_text(velem.get(vi)) for vi in range(len(V))]
             add_mesh_trace(V, F, pl_data["color"], opacity, pl_data.get("kind", "plane"), hover, showlegend=False)
+
+        for ep in self._extra_planes:
+            V, F = ep["vertices"], ep["faces"]
+            label = ep.get("label", "")
+            traces.append(go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=F[:, 0], j=F[:, 1], k=F[:, 2],
+                                    color=ep["color"], opacity=ep["opacity"], name=label,
+                                    hoverinfo="text", hovertext=[label] * len(V)))
+            traces.append(go.Mesh3d(x=V[:, 0], y=V[:, 1], z=V[:, 2], i=F[:, 0], j=F[:, 2], k=F[:, 3],
+                                    color=ep["color"], opacity=ep["opacity"], name=label, hoverinfo="skip",
+                                    showlegend=False))
+        for pt, text in self._extra_labels:
+            traces.append(go.Scatter3d(x=[float(pt[0])], y=[float(pt[1])], z=[float(pt[2])],
+                                       mode="text", text=[text], textfont=dict(size=14, color="black"),
+                                       hoverinfo="skip", showlegend=False))
 
         for s in self._screens:
             vb = _quad_vertices(s["center"], s["u"], s["v"], s["w"], s["h"])

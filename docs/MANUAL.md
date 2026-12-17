@@ -1327,6 +1327,9 @@ sc = lt.FacilityScene(fac)                 # show_drifts, show_screens, show_orb
 sc.show()                                  # окно pyvista (вид сверху): имена над элементами; ЛКМ → фокус + полная подпись
 sc.show(labels="QF*")                       # подписи только квадруполей (или labels=True, labels=False)
 sc.show(label_coverage=0.3)                 # меньше подписей на экране (по умолчанию 1.0 — не прячутся)
+sc.show(view="iso")                         # 3D-ракурс (по умолчанию xy — сверху)
+sc.add_plane("START", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), width=2.0, height=1.5)
+                                            # поясняющая плоскость: подпись, центр, две оси, размеры; подпись/легенда/HTML
 sc.screenshot("facility.png", view="xy")   # кадр без окна (iso | xy | xz | yz)
 sc.to_html("facility.html")                # самодостаточный HTML (plotly): hover — имя, вид, параметры
 sc.attach_errors()                         # добавить неточности в сведения об элементах
