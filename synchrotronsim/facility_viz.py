@@ -50,7 +50,7 @@ KIND_COLORS = {
     "quad": "#4e79a7", "dipole": "#e15759", "dq": "#f28e2b", "sext": "#59a14f", "oct": "#b07aa1",
     "multipole": "#76b7b2", "kicker": "#9c755f", "corrector": "#9c755f", "monitor": "#1f9e89",
     "marker": "#d0d0d0", "solenoid": "#edc948", "cavity": "#ff9da7", "undulator": "#2ca02c",
-    "device": "#8c564b", "screen": "#ffdd57", "drift": "#e8e8e8", "srot": "#cccccc",
+    "device": "#8c564b", "screen": "#ffdd57", "drift": "#e8e8e8", "srot": "#8c8c8c",
 }
 # Поперечные размеры (ширина, высота) примитивов, м — утрированы, чтобы объём читался на масштабе кольца.
 KIND_SIZES = {
@@ -58,7 +58,7 @@ KIND_SIZES = {
     "oct": (0.22, 0.22), "multipole": (0.22, 0.22), "kicker": (0.18, 0.18), "corrector": (0.18, 0.18),
     "monitor": (0.16, 0.16), "marker": (0.10, 0.10), "solenoid": (0.34, 0.34), "cavity": (0.34, 0.34),
     "undulator": (0.30, 0.10), "device": (0.28, 0.28), "screen": (0.60, 0.60), "drift": (0.12, 0.12),
-    "srot": (0.08, 0.08),
+    "srot": (0.80, 0.80),
 }
 EDGE_COLOR = "#3a3a3a"          # цвет рёбер (show_edges) — форма читается объёмно, а не «плоским пятном»
 EDGE_PLANE_COLOR = "#cc4444"
@@ -209,6 +209,8 @@ class ElementInfo:
             return f"{self.kind} (вставка {self.device})"
         if self.kind == "cavity":
             return "резонатор"
+        if self.kind == "srot":
+            return "поворот плоскости"
         return self.kind
 
     def text(self) -> str:
@@ -247,6 +249,8 @@ def _element_params(e) -> Dict[str, float]:
         p["phase_deg"] = float(e.phase_deg)
     if e.harmonic is not None:
         p["harmonic"] = float(e.harmonic)
+    if e.kind == "srot" and "tilt" in p:               # у Rotate угол хранится в tilt — показываем как angle
+        p["angle"] = p.pop("tilt")
     for n, v in sorted(e.knl.items()):
         p[f"knl[{n}]"] = float(v)
     for n, v in sorted(e.ksl.items()):

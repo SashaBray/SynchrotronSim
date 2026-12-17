@@ -2556,6 +2556,20 @@ class TestFacilityScene(unittest.TestCase):
         off = lt.FacilityScene(fac, labels=False, show_start_finish=False)
         self.assertEqual(off._extra_planes, [])
 
+    def test_rotate_plane_visible_and_hoverable(self):
+        from synchrotronsim import lattice as lt
+        lat = lt.Lattice("rot", [lt.Drift(1.0), lt.Rotate(0.5, "R1"), lt.Drift(1.0)],
+                         energy_mev=1000.0, line=True)
+        scene = lt.FacilityScene(lt.Facility(lat), labels=False, show_start_finish=False)
+        plane = next(p for p in scene._planes if p["kind"] == "srot")
+        span = plane["vertices"].max(0) - plane["vertices"].min(0)
+        self.assertGreater(float(span.max()), 0.7)                     # плоскость поворота крупная, её видно
+        info = [e for e in scene.elements if e.kind == "srot"][0]
+        self.assertEqual(info.kind_label(), "поворот плоскости")
+        self.assertAlmostEqual(info.params["angle"], 0.5, places=12)
+        self.assertIn("поворот плоскости", info.text())
+        self.assertIn("angle = 0.5", info.text())
+
     def test_labels_selection(self):
         from synchrotronsim import lattice as lt
         lat, fac = self._facility()
