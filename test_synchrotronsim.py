@@ -19179,6 +19179,27 @@ class TestStcResults(_StcBase):
         sp_half = b.screen_spectrum("SI", beam=False)
         self.assertGreater(sp_half["E1"], e1 * 1.5)                      # K вдвое меньше — гармоники выше
 
+    def test_spectrum_drift_screen_uses_live_beam(self):
+        """Спектр точки у экрана, привязанного к дрейфу: источник находится по свету, а спектр берёт пучок серии
+        (live_beam=True), а не модельный пучок."""
+        lat = _stc_lat(False)
+        E = lat.energy_mev
+        u5 = lt.UndulatorType("CPMU18", 0.018, 5, 1.1, 5.0)
+        ud = lt.DeviceType("UD5", lt.Lattice("seg", u5.elements(E, group="", set_model=False), energy_mev=E,
+                                             line=True))
+        f = lt.Facility(lat, devices=lt.DeviceSet([lt.DeviceGroup(ud, [dict(name="U1D", at="SP02.DS.2",
+                                                                              offset="center")])]),
+                        screens=lt.ScreenSet([lt.Screen("SD", "SP02.DS.2", 10.0, mode="orbit", width_mm=20.0,
+                                                        height_mm=20.0)]))
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("averages", "beam")
+        st, b = sim.run(b, _stc_beam(2), 2)
+        sp0 = b.screen_spectrum("SD", beam=False)
+        sp = b.screen_spectrum("SD")
+        self.assertEqual(sp.get("source"), "U1D")
+        self.assertTrue(sp.get("live_beam"))
+        self.assertFalse(np.allclose(sp["flux"], sp0["flux"], rtol=1e-6))
+
 
 # ============================================================================================ чёрный ящик
 _STC_CHILD = r'''

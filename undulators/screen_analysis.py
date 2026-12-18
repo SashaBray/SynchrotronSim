@@ -908,6 +908,41 @@ def series_power_map(lattice, screen_id, gaps, fields=None, mesh=61, beam=None, 
 
 
 # ─────────────────────────── спектр точки экрана по пучку серии ───────────────────────────
+def _point_spectrum_source(c, lattice, gaps, fields):
+    """Источник для спектра точки: scr["src"], а если экран привязан к дрейфу (src не группа источника) —
+    ближайший ондулятор/вставка, чей свет достаёт экран. None — источник не найден."""
+    src = str(c["scr"].get("src") or "")
+    if src in c["frames"] or src in c["ins"]:
+        return src
+    key = (src,
+           tuple(sorted((str(k), float(v)) for k, v in (gaps or {}).items())),
+           tuple(sorted((str(k), float(v)) for k, v in (fields or {}).items())))
+    cache = c.setdefault("_point_source_cache", {})
+    if key in cache:
+        return cache[key]
+    scr = c["scr"]
+    cands = []
+    for gid in c["frames"]:                               # ондуляторы-класс, чей свет достаёт экран
+        gap = float((gaps or {}).get(gid, 5.0))
+        p = und_params(lattice, gid)
+        em = make_emitters({gid: c["groups"][gid]}, c["ci"], c["byid"], gap, p=p)
+        if gid in em and find_illuminators(scr, {gid: em[gid]}):
+            P = c["frames"][gid][0]
+            cands.append((float(np.linalg.norm(scr["C"] - P)), gid))
+    for inst, d in c["ins"].items():                      # вставки DeviceType (класс с профилем — уже в frames)
+        if inst in c["frames"] or d.get("cls"):
+            continue
+        f = float((fields or {}).get(inst, 1.0))
+        if abs(f) < 1e-12:
+            continue
+        if insert_map(c, inst, f) is not None:
+            P = np.asarray(d["C"], float)
+            cands.append((float(np.linalg.norm(scr["C"] - P)), inst))
+    out = min(cands)[1] if cands else None
+    cache[key] = out
+    return out
+
+
 def _insert_spectrum_model(c, inst, field, g, E, ppp=64, per_period=32.0, particle=None):
     """Одноэлектронный спектр вставки DeviceType по траектории её полюсов при множителе field:
     (tr, scale, E1, K_eff, p) или None. Период и число периодов — из геометрии полюсов (плоский ондулятор:
@@ -972,7 +1007,7 @@ def series_point_spectrum(lattice, screen_id, u_mm, v_mm, gaps, fields=None, bea
     if c is None:
         return None
     scr = c["scr"]; g = float(c["g"]); E = machine_E(lattice)
-    src = str(scr.get("src") or "")
+    src = _point_spectrum_source(c, lattice, gaps, fields)
     ins_c = c["ins"].get(src) if src in c["frames"] else None
     if src in c["frames"] and ins_c is not None and ins_c.get("cls"):
         # ондулятор-класс с профилем поля: траектория по полюсам и профилю (амплитуда × масштаб зазора)
