@@ -564,7 +564,7 @@ class Run(_read_mixin()):
     def spectrum_video(self, channel: Optional[str] = None, path: Optional[str] = None, name: Optional[str] = None,
                        fps: float = 2.0, png: bool = False, gif: bool = True, mp4: bool = True) -> Dict[str, Any]:
         """Анимация истории СПЕКТРА из прогона: кадры канала `spectrum:<экран>[@u,v]` (x — энергия, кэВ; value —
-        поток, ф/с/мм²) — поток(E) от серии к серии, шкалы энергии и потока общие на всю историю; в подписи —
+        поток, ф/с/мрад²/0.1%BW) — поток(E) от серии к серии, шкалы энергии и потока общие на всю историю; в подписи —
         серия, оборот, время, точка и пик.
 
         channel — имя канала (можно без префикса `spectrum:`, напр. `SCR_A_U06@5,-2`); None — единственный канал

@@ -23,7 +23,7 @@
   "screen:<имя>"   тепловая карта экрана по пучку серии (board.screen_map; настройки — screen=dict(quantity, mesh,
                    point, beam)); ящик сам заказывает доске средние по строкам (averages)
   "spectrum:<имя>[@u,v]"  спектр в точке экрана (мм; по умолчанию центр карты) — канал kind=spectrum: x — энергия
-                   (кэВ), значение — поток (ф/с/мм²). Карта для него не нужна (board.screen_spectrum — миллисекунды),
+                   (кэВ), значение — поток (ф/с/мрад²/0.1%BW). Карта для него не нужна (board.screen_spectrum — миллисекунды),
                    поэтому спектр пишется на каждую серию дёшево; разные точки — разные каналы (spectrum:SC1@5,-2).
                    У диполя спектр сплошной по траектории (статический), у ондулятора-класса — гармоники по зазору на
                    доске, у вставки DeviceType — по траектории её полюсов при field на доске. Для ондулятора/вставки
@@ -277,8 +277,8 @@ class Recorder:
                 scr_name, at = _spectrum_arg(arg)
                 sp = board.screen_spectrum(scr_name, at, beam=True)
                 out.append((w, {"x": sp["E_keV"], "y": sp["flux"]},
-                            {"kind": "spectrum", "unit": "ф/с/мм²",
-                             "axes": {"x": "E, кэВ", "y": "ф/с/мм²", "point_mm": [at[0], at[1]]}}))
+                            {"kind": "spectrum", "unit": "ф/с/мрад²/0.1%BW",
+                             "axes": {"x": "E, кэВ", "y": "ф/с/мрад²/0.1%BW", "point_mm": [at[0], at[1]]}}))
             elif head == "tbt":
                 r = board.last.get("tbt")
                 if r is None:

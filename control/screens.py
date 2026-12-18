@@ -425,7 +425,7 @@ class SpectrumFrames:
     @classmethod
     def from_run(cls, run, channel: Optional[str] = None) -> "SpectrumFrames":
         """Кадры спектра ИЗ ПРОГОНА (`lt.Recorder` + `write`, чтение `lt.Recorder.read`): канал
-        `spectrum:<экран>[@u,v]` (x — энергия, кэВ; value — поток, ф/с/мм²; оси и точка — из axes канала).
+        `spectrum:<экран>[@u,v]` (x — энергия, кэВ; value — поток, ф/с/мрад²/0.1%BW; оси и точка — из axes канала).
         channel — имя канала (можно без префикса `spectrum:`); None — единственный канал spectrum: в прогоне."""
         names = run.channels()
         cand = [n for n in names if n.startswith("spectrum:")]
@@ -491,7 +491,7 @@ class SpectrumFrames:
         ymax = float(np.nanmax(F_all[np.isfinite(F_all)])) if np.isfinite(F_all).any() else 1.0
         if not np.isfinite(ymax) or ymax <= 0.0:
             ymax = 1.0
-        unit = str(self.axes.get("y") or "ф/с/мм²")
+        unit = str(self.axes.get("y") or "ф/с/мрад²/0.1%BW")
         xlab = str(self.axes.get("x") or "E, кэВ")
         pt = self.axes.get("point_mm")
         imgs = []
