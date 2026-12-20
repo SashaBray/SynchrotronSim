@@ -18628,6 +18628,19 @@ class TestStcBoard(_StcBase):
         b.request("rf.phase", delta=1.0)
         self.assertEqual(b.setpoint("rf.phase"), 151.0)
 
+    def test_tbt6_full_state(self):
+        """tbt6: полный 6D-вектор средних по оборотам совпадает с tbt по x/y."""
+        f = _stc_fac(cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("tbt:SP01.BPM.1", "tbt6:SP01.BPM.1")
+        S = np.array([[1e-4, 0.0, 1e-4, 0.0, 0.0, 0.0]], float)
+        st, b = sim.run(b, S, 5)
+        self.assertEqual(b.tbt6["address"], ["SP01.BPM.1"])
+        self.assertEqual(b.tbt6["mean"].shape, (5, 1, 6))
+        self.assertEqual(b.tbt6["n"].shape, (5, 1))
+        np.testing.assert_allclose(b.tbt6["mean"][:, 0, 0], b.tbt["x"][:, 0], rtol=0, atol=1e-17)
+        np.testing.assert_allclose(b.tbt6["mean"][:, 0, 2], b.tbt["y"][:, 0], rtol=0, atol=1e-17)
+
     def test_setpoint_rate_disturb_release_copy(self):
         """Одна уставка: величина, приращение, производная (рампа к цели, открытая, стоп), пакет по списку; возмущения
         по именам складываются и живут до release; copy — независимая."""

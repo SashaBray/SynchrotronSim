@@ -232,21 +232,31 @@ class Simulator:
         rows = "all" if all_rows else (mon if "bpm" in need else [])
         what = "xy" if "averages" in need else "mean"
         tbt_rows, tbt_addr = [], []
-        for x in sorted(n for n in need if n.startswith("tbt:")):
-            for a in x[4:].split(","):
+        tbt6_rows, tbt6_addr = [], []
+        for x in sorted(n for n in need if n.startswith("tbt:") or n.startswith("tbt6:")):
+            prefix = "tbt6:" if x.startswith("tbt6:") else "tbt:"
+            rows_out, addr_out = (tbt6_rows, tbt6_addr) if prefix == "tbt6:" else (tbt_rows, tbt_addr)
+            for a in x[len(prefix):].split(","):
                 a = a.strip()
-                if a not in tbt_addr:
-                    tbt_addr.append(a)
-                    tbt_rows.append(cat.row(a))
+                if a not in addr_out:
+                    addr_out.append(a)
+                    rows_out.append(cat.row(a))
+        if tbt6_rows and sched:                           # отдельный track_bpm_moments не умеет расписание
+            raise ValueError("tbt6: полный 6D TBT поддерживается только для постоянных настроек серии "
+                             "(без расписания меняющихся параметров)")
         self._apply_steps(steps, rowcmds)                 # ступеньки — до серии (транзит ядра)
         out = ring.track_accum(prev.particles, turns, rows=rows, what=what, every=board.every, turn0=board.turn,
                                ref="auto", tbt_rows=tbt_rows or None, schedule=sched or None)
+        tbt6_out = None
+        if tbt6_rows:                                     # полные 6D-средние в запрошенных строках
+            tbt6_out = ring.track_bpm_moments(prev.particles, turns, tbt6_rows, turn0=board.turn)
         self._applied.update(newapp)
         if rowlast:
             self._rows.update(rowlast)
             self._pose_tab = None
         new = self._beam_out(prev, out, turns)
-        res = self._results(need, out, rows, mon, tbt_addr, prev, new, board.turn, turns, board.every)
+        res = self._results(need, out, rows, mon, tbt_addr, tbt6_addr, tbt6_out, prev, new,
+                            board.turn, turns, board.every)
         if "averages" in need:                           # средние — в рамках элементов; экранам нужны их положения
             res["pose"] = self._pose_table(rowmean)
         if self._fac_fp is None:                         # строковый отпечаток 10⁴ элементов — ~0,1 с: не на каждой серии
@@ -427,7 +437,8 @@ class Simulator:
             self.ring.push_perturb(cmds)
 
     # ---- результаты на доску
-    def _results(self, need, out, rows, mon, tbt_addr, prev, new, turn0, turns, every) -> dict:
+    def _results(self, need, out, rows, mon, tbt_addr, tbt6_addr, tbt6_out, prev, new,
+                 turn0, turns, every) -> dict:
         cat = self._cat
         ring = self.ring
         n_s = int(np.sum(((turn0 + np.arange(turns)) % int(every)) == 0))
@@ -459,6 +470,10 @@ class Simulator:
             T = out["tbt"]
             res["tbt"] = {"address": list(tbt_addr), "x": np.asarray(T["mean"][..., 0], float),
                           "y": np.asarray(T["mean"][..., 1], float), "n": np.asarray(T["n"], float)}
+        if tbt6_addr:
+            T6 = tbt6_out
+            res["tbt6"] = {"address": list(tbt6_addr), "mean": np.asarray(T6["mean"], float),
+                           "n": np.asarray(T6["n"], float)}
         return res
 
 

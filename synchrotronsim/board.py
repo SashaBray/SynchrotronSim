@@ -68,7 +68,8 @@ dx…droll (элементов и вставок целиком), fse, зазо�
 каждого элемента и в плоскости старта, по живым частицам и оборотам серии — в рамке элемента; вместе с ними pose —
 положения сдвинутых элементов {rows, pose (n, 6)}, у меняющихся — среднее за серию), losses (alive — частиц на строке
 в среднем за оборот, lost — потери серии по элементам), beam (сводка пучка в начале и в конце серии), tbt:<адреса>
-(центры по оборотам выбранных строк), disturb (значения возмущений на последнем обороте серии: {адрес: {имя:
+(центры x/y по оборотам выбранных строк), tbt6:<адреса> (полный 6D-вектор средних x, px, y, py, t, δ по оборотам;
+только при постоянных настройках серии), disturb (значения возмущений на последнем обороте серии: {адрес: {имя:
 значение}}). Экран — screen_map(имя) по запросу: сумма всех источников, чей свет его достаёт (ондуляторы, вставки,
 диполи), каждый — по пучку последней серии у себя (центр, угол и размер — из средних серии, в номинальных рамках),
 зазоры и множители поля вставок — с доски. Истории доска не хранит:
@@ -107,7 +108,7 @@ CHANNEL = {"k1": ("DK", "add"), "k2": ("DK2", "add"), "k3": ("DK3", "add"), "hki
 UNITS = {"k1": "1/м²", "k2": "1/м³", "k3": "1/м⁴", "hkick": "рад", "vkick": "рад", "fse": "", "dx": "м", "dy": "м",
          "dz": "м", "dyaw": "рад", "dpitch": "рад", "droll": "рад", "volt": "МВ", "phase": "°", "gap": "мм",
          "field": ""}
-COMPUTE = ("bpm", "averages", "losses", "beam")              # + "tbt:<адрес>[,<адрес>…]"
+COMPUTE = ("bpm", "averages", "losses", "beam")              # + "tbt:<адрес>[,<адрес>…]", "tbt6:<адрес>[,<адрес>…]"
 BOARD_FORMAT = "synchrotronsim.board/1"
 
 
@@ -725,14 +726,19 @@ class Board:
     # ---- что считать
     def compute(self, *items: str, every: Optional[int] = None, replace: bool = False) -> "Board":
         """Что считать в сериях (кроме нужд подключённых ящиков): "bpm", "averages", "losses", "beam",
-        "tbt:<адрес>[,<адрес>…]" (строки — адреса элементов или plane). every — копить каждый every-й оборот
-        ((turn + k) mod every = 0). replace=True — заменить набор."""
-        bad = [x for x in items if not (x in COMPUTE or (isinstance(x, str) and x.startswith("tbt:")))]
+        "tbt:<адрес>[,<адрес>…]" — центры x/y по оборотам; "tbt6:<адрес>[,<адрес>…]" — полный 6D-вектор
+        средних (x, px, y, py, t, δ) по оборотам (только для постоянных настроек серии, без расписания).
+        Строки — адреса элементов или plane. every — копить каждый every-й оборот ((turn + k) mod every = 0).
+        replace=True — заменить набор."""
+        bad = [x for x in items if not (x in COMPUTE or (isinstance(x, str) and
+                                                          (x.startswith("tbt:") or x.startswith("tbt6:"))))]
         if bad:
-            raise ValueError(f"Board.compute: {bad} — допустимы {', '.join(COMPUTE)}, tbt:<адрес>[,<адрес>…]")
+            raise ValueError(f"Board.compute: {bad} — допустимы {', '.join(COMPUTE)}, "
+                             "tbt:<адрес>[,<адрес>…], tbt6:<адрес>[,<адрес>…]")
         for x in items:
-            if x.startswith("tbt:"):
-                for a in x[4:].split(","):
+            if x.startswith("tbt:") or x.startswith("tbt6:"):
+                prefix = "tbt6:" if x.startswith("tbt6:") else "tbt:"
+                for a in x[len(prefix):].split(","):
                     self._cat.row(a.strip())
         if replace:
             self._compute = set(items)
@@ -755,10 +761,11 @@ class Board:
     def _attach(self, token: str, items: Iterable[str]) -> None:
         items = frozenset(items)
         for x in items:
-            if not (x in COMPUTE or x.startswith("tbt:")):
+            if not (x in COMPUTE or x.startswith("tbt:") or x.startswith("tbt6:")):
                 raise ValueError(f"доска: нужда {x!r} неизвестна")
-            if x.startswith("tbt:"):
-                for a in x[4:].split(","):
+            if x.startswith("tbt:") or x.startswith("tbt6:"):
+                prefix = "tbt6:" if x.startswith("tbt6:") else "tbt:"
+                for a in x[len(prefix):].split(","):
                     self._cat.row(a.strip())
         self._attached[str(token)] = items
 
@@ -793,6 +800,12 @@ class Board:
     def tbt(self) -> Optional[dict]:
         """Центры по оборотам: {address, x, y (оборот, строка), n} или None."""
         return self.last.get("tbt")
+
+    @property
+    def tbt6(self) -> Optional[dict]:
+        """Полные 6D-средние по оборотам: {address, mean (оборот, строка, 6), n (оборот, строка)} или None.
+        Координаты mean — (x, px, y, py, t, δ); заказывается через compute("tbt6:<адрес>")."""
+        return self.last.get("tbt6")
 
     # ---- экраны
     def screen_map(self, name: str, quantity: str = "power", mesh: int = 61, point=(0.0, 0.0), beam: bool = True,
