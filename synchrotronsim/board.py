@@ -651,7 +651,10 @@ class Board:
                 b._set[a] = ("ramp", float(v["start"]), float(v["rate"]),
                              None if v.get("to") is None else float(v["to"]), float(v["t0"]))
             elif k == "signal":
-                b._set[a] = ("sig", signal_from_spec(v["signal"]), float(v.get("offset", 0.0)))
+                sig = v.get("signal")
+                if sig is None:
+                    raise ValueError(f"документ доски: уставка {a} вида signal не содержит ключа 'signal'")
+                b._set[a] = ("sig", signal_from_spec(sig), float(v.get("offset", 0.0)))
             else:
                 raise ValueError(f"документ доски: уставка {a} — вид {k!r} неизвестен (number, ramp, signal)")
         for a, dd in (d.get("disturbances") or {}).items():
@@ -727,7 +730,7 @@ class Board:
     def compute(self, *items: str, every: Optional[int] = None, replace: bool = False) -> "Board":
         """Что считать в сериях (кроме нужд подключённых ящиков): "bpm", "averages", "losses", "beam",
         "tbt:<адрес>[,<адрес>…]" — центры x/y по оборотам; "tbt6:<адрес>[,<адрес>…]" — полный 6D-вектор
-        средних (x, px, y, py, t, δ) по оборотам (только для постоянных настроек серии, без расписания).
+        средних (x, px, y, py, t, δ) по оборотам (только для постоянных настроек серии, без меняющихся внутри серии параметров).
         Строки — адреса элементов или plane. every — копить каждый every-й оборот ((turn + k) mod every = 0).
         replace=True — заменить набор."""
         bad = [x for x in items if not (x in COMPUTE or (isinstance(x, str) and

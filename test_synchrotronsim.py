@@ -18641,6 +18641,22 @@ class TestStcBoard(_StcBase):
         np.testing.assert_allclose(b.tbt6["mean"][:, 0, 0], b.tbt["x"][:, 0], rtol=0, atol=1e-17)
         np.testing.assert_allclose(b.tbt6["mean"][:, 0, 2], b.tbt["y"][:, 0], rtol=0, atol=1e-17)
 
+    def test_tbt6_constant_setting(self):
+        """tbt6: постоянная уставка серии допустима; меняющееся внутри серии расписание — нет."""
+        f = _stc_fac(cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        S = np.array([[1e-4, 0.0, 1e-4, 0.0, 0.0, 0.0]], float)
+        b = lt.Board(f).compute("tbt:SP01.BPM.1", "tbt6:SP01.BPM.1")
+        b.request("SP02.CH.hkick", 1e-6)                  # постоянная уставка, отличная от проектной
+        st, b = sim.run(b, S, 5)
+        np.testing.assert_allclose(b.tbt6["mean"][:, 0, 0], b.tbt["x"][:, 0], rtol=0, atol=1e-17)
+        np.testing.assert_allclose(b.tbt6["mean"][:, 0, 2], b.tbt["y"][:, 0], rtol=0, atol=1e-17)
+
+        b2 = lt.Board(f).compute("tbt6:SP01.BPM.1")
+        b2.request("SP02.CH.hkick", rate=1e-6)            # значение меняется по оборотам — расписание
+        with self.assertRaises(ValueError):
+            sim.run(b2, S, 5)
+
     def test_setpoint_rate_disturb_release_copy(self):
         """Одна уставка: величина, приращение, производная (рампа к цели, открытая, стоп), пакет по списку; возмущения
         по именам складываются и живут до release; copy — независимая."""

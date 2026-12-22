@@ -241,7 +241,8 @@ class Simulator:
                 if a not in addr_out:
                     addr_out.append(a)
                     rows_out.append(cat.row(a))
-        if tbt6_rows and sched:                           # отдельный track_bpm_moments не умеет расписание
+        # постоянная уставка (даже не равная проектной) допустима; мешает только меняющееся внутри серии расписание
+        if tbt6_rows and any(np.ptp(np.asarray(v, float)) > 0.0 for _, _, v in sched):
             raise ValueError("tbt6: полный 6D TBT поддерживается только для постоянных настроек серии "
                              "(без расписания меняющихся параметров)")
         self._apply_steps(steps, rowcmds)                 # ступеньки — до серии (транзит ядра)
