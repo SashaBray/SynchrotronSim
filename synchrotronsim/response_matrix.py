@@ -55,6 +55,13 @@ class ResponseMatrix:
         """Наименьшие квадраты: ручки, дающие отклик, ближайший к target."""
         return self.pinv(rcond) @ np.asarray(target, float)
 
+    def command_dict(self, values) -> dict:
+        """Вектор поправок по столбцам → словарь «адрес ручки → поправка»."""
+        values = np.asarray(values, float)
+        if values.shape != (len(self.cols),):
+            raise ValueError(f"ResponseMatrix.command_dict: вектор {values.shape}, ожидалось ({len(self.cols)},)")
+        return {address: float(value) for address, value in zip(self.cols, values)}
+
     @classmethod
     def from_csv(cls, path: str, delimiter: str = ";", encoding: str = "utf-8-sig") -> "ResponseMatrix":
         """Загружает матрицу из CSV с подписями.

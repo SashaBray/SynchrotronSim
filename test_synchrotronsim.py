@@ -21574,6 +21574,10 @@ class TestResponseMatrix(unittest.TestCase):
                              ["SP01.BPM.1.x", "SP02.BPM.1.x"], ["SP01.SH1A.hkick", "SP02.SH1A.hkick"])
         self.assertEqual(src.shape, (2, 2))
         np.testing.assert_allclose(src.solve([1.0, 2.0], rcond=0.0), np.array([0.0, 0.5]), atol=1e-15)
+        self.assertEqual(src.command_dict([1.0, 2.0]),
+                         {"SP01.SH1A.hkick": 1.0, "SP02.SH1A.hkick": 2.0})
+        with self.assertRaises(ValueError):
+            src.command_dict([1.0])
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "matrix.csv")
             src.to_csv(path)
