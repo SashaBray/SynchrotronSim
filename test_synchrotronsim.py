@@ -21563,5 +21563,27 @@ class TestMachineTextExport(unittest.TestCase):
                 dc.main(["pack", cp2, jp2, "--out", out3])
 
 
+class TestResponseMatrix(unittest.TestCase):
+    """Компактная матрица отклика: CSV-загрузка, подписи и проверка размеров."""
+
+    def test_csv_roundtrip(self):
+        import tempfile
+        from synchrotronsim import ResponseMatrix
+
+        src = ResponseMatrix(np.array([[1.0, 2.0], [3.0, 4.0]]),
+                             ["SP01.BPM.1.x", "SP02.BPM.1.x"], ["SP01.SH1A.hkick", "SP02.SH1A.hkick"])
+        self.assertEqual(src.shape, (2, 2))
+        np.testing.assert_allclose(src.solve([1.0, 2.0], rcond=0.0), np.array([0.0, 0.5]), atol=1e-15)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "matrix.csv")
+            src.to_csv(path)
+            dst = ResponseMatrix.from_csv(path)
+        self.assertEqual(dst.rows, src.rows)
+        self.assertEqual(dst.cols, src.cols)
+        np.testing.assert_allclose(dst.matrix, src.matrix)
+        with self.assertRaises(ValueError):
+            ResponseMatrix(np.zeros((2, 2)), ["r1"], ["c1", "c2"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
