@@ -28,6 +28,9 @@ from .model import Machine                    # noqa: E402
 from .field_profile import FieldProfile       # noqa: E402
 from .site import Site                        # noqa: E402  (площадка: где хранилище и вычислитель — этап 3)
 from .response_matrix import ResponseMatrix   # noqa: E402  (компактная матрица отклика с подписями)
+from .feedback import (Arbiter, ControlSystem, FeedbackLoop, Limits, LoopCheck, LoopVerdict,  # noqa: E402
+                       Observer, check_loop_rates)
 
 __all__ = ["ENGINE_AVAILABLE", "ENGINE_ERROR", "Repository", "open_db", "Machine", "FieldProfile", "Site",
-           "ResponseMatrix"]
+           "ResponseMatrix", "Observer", "FeedbackLoop", "Arbiter", "Limits", "ControlSystem",
+           "LoopCheck", "LoopVerdict", "check_loop_rates"]

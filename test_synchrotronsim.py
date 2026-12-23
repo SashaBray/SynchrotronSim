@@ -21589,5 +21589,39 @@ class TestResponseMatrix(unittest.TestCase):
             ResponseMatrix(np.zeros((2, 2)), ["r1"], ["c1", "c2"])
 
 
+class TestFeedbackTemplates(unittest.TestCase):
+    """Шаблоны обратной связи: Observer.analyse → params → пользовательский FeedbackLoop."""
+
+    def test_observer_analysis_passed_to_loop_params(self):
+        from synchrotronsim import Observer, FeedbackLoop, ControlSystem
+
+        class Ring:
+            T0 = 1.0
+
+        class MyObserver(Observer):
+            def analyse(self, ring, board):
+                return {"shared": 3.0}
+
+        class MyLoop(FeedbackLoop):
+            def compute(self, board):
+                return {"a": float(self.params["shared"])}
+
+        class Board:
+            t = 0.0
+
+            def __init__(self):
+                self.commands = []
+
+            def request(self, addresses, delta=None):
+                self.commands.append((addresses, delta))
+
+        loop = MyLoop("test", every=1)
+        board = Board()
+        result = ControlSystem(MyObserver(ring=Ring()), [loop]).update(board)
+        self.assertEqual(result, {"a": 3.0})
+        self.assertEqual(loop.last_command, {"a": 3.0})
+        self.assertEqual(board.commands, [(["a"], [3.0])])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
