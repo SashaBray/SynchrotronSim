@@ -21655,5 +21655,75 @@ class TestLimits(unittest.TestCase):
         self.assertEqual(unlimited.apply({"a": 2.0}), {"a": 2.0})
 
 
+class TestLoopUtilities(unittest.TestCase):
+    """Утилиты контуров: проверка частот и сборка по словарю LOOPS."""
+
+    def test_check_loop_rates(self):
+        from types import SimpleNamespace
+        from synchrotronsim import check_loop_rates
+
+        ring = SimpleNamespace(T0=0.001)
+        loops = [
+            SimpleNamespace(name="every_tick", every=1, rate_hz=None),
+            SimpleNamespace(name="half_rate", every=1, rate_hz=500.0),
+        ]
+        verdict = check_loop_rates(loops, ring, turns=1)
+        self.assertTrue(verdict)
+        self.assertTrue(verdict.ok)
+        self.assertEqual(verdict.warnings, [])
+        self.assertAlmostEqual(verdict.checks[0].actual_hz, 1000.0)
+        self.assertAlmostEqual(verdict.checks[1].actual_hz, 500.0)
+
+        too_fast = check_loop_rates([SimpleNamespace(name="fast", every=1, rate_hz=2000.0)], ring, 1)
+        self.assertFalse(too_fast)
+        self.assertFalse(too_fast.ok)
+        self.assertIn("выше максимальной", too_fast.warnings[0])
+
+    def test_build_loops_resources(self):
+        import os
+        import sys
+        import tempfile
+        from synchrotronsim import build_loops
+
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "dummy_loop_module.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "class Dummy:\n"
+                    "    def __init__(self, name, params=None, resources=None, enabled=True, every=1, rate_hz=None):\n"
+                    "        self.name = name\n"
+                    "        self.params = params\n"
+                    "        self.resources = resources\n"
+                    "        self.enabled = enabled\n"
+                    "        self.every = every\n"
+                    "        self.rate_hz = rate_hz\n"
+                )
+            sys.path.insert(0, d)
+            try:
+                loops = build_loops(
+                    {
+                        "x": {
+                            "file": "dummy_loop_module",
+                            "class": "Dummy",
+                            "enabled": False,
+                            "every": 3,
+                            "rate_hz": 123.0,
+                            "params": {"gain": 0.7},
+                        }
+                    },
+                    {"x": {"pinv": [1.0]}},
+                )
+            finally:
+                sys.path.remove(d)
+
+        self.assertEqual(len(loops), 1)
+        loop = loops[0]
+        self.assertEqual(loop.name, "x")
+        self.assertFalse(loop.enabled)
+        self.assertEqual(loop.every, 3)
+        self.assertEqual(loop.rate_hz, 123.0)
+        self.assertEqual(loop.params, {"gain": 0.7})
+        self.assertEqual(loop.resources, {"pinv": [1.0]})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
