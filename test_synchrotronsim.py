@@ -18657,6 +18657,21 @@ class TestStcBoard(_StcBase):
         with self.assertRaises(ValueError):
             sim.run(b2, S, 5)
 
+    def test_values_reads_parameters_and_bpm(self):
+        """Board.values: список имён параметров и BPM-координат → numpy-вектор; неизвестные имена — ошибка."""
+        f = _stc_fac(cav=False)
+        sim = self.sim(f, **_STC_OFF)
+        b = lt.Board(f).compute("bpm")
+        b.request("SP02.CH.hkick", 1e-6)
+        S = np.array([[1e-4, 0.0, 1e-4, 0.0, 0.0, 0.0]], float)
+        st, b = sim.run(b, S, 5)
+        values = b.values(["SP01.BPM.1.x", "SP02.CH.hkick", "SP01.BPM.1.y"])
+        np.testing.assert_allclose(values, [b.bpm["x"][0], b.value("SP02.CH.hkick"), b.bpm["y"][0]])
+        with self.assertRaises(ValueError):
+            b.values(["SP99.BPM.1.x"])
+        with self.assertRaises(ValueError):
+            b.values(["SP02.CH.k2"])
+
     def test_setpoint_rate_disturb_release_copy(self):
         """Одна уставка: величина, приращение, производная (рампа к цели, открытая, стоп), пакет по списку; возмущения
         по именам складываются и живут до release; copy — независимая."""

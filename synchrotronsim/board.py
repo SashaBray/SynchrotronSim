@@ -500,6 +500,38 @@ class Board:
         p = self._cat.param(addr)
         return self._act.get(p.addr, self.design(p.addr))
 
+    def values(self, names: Iterable[str]) -> np.ndarray:
+        """Вектор значений по списку имён: параметры доски и координаты BPM.
+
+        Имя параметра — обычный адрес доски (``SP05.QF1A.k1``, ``SP01.SH1A.hkick``);
+        имя BPM-координаты — ``SP01.BPM.1.x``, ``SP01.BPM.1.y`` или
+        ``SP01.BPM.1.sum``. Значения возвращаются в порядке names как float ndarray.
+        Если имени нет или BPM-координата ещё не посчитана — понятная ошибка.
+        """
+        if isinstance(names, str):
+            names = [names]
+        else:
+            names = list(names)
+
+        bpm = self.bpm
+        bpm_index = {} if bpm is None else {str(a): i for i, a in enumerate(bpm["address"])}
+        result = []
+        for name in names:
+            name = str(name)
+            if "." in name:
+                base, suffix = name.rsplit(".", 1)
+                if suffix in ("x", "y", "sum") and base in bpm_index:
+                    result.append(float(bpm[suffix][bpm_index[base]]))
+                    continue
+            try:
+                value = self.value(name)
+            except (KeyError, ValueError) as exc:
+                raise ValueError(f"Board.values: неизвестное имя {name!r}") from exc
+            if value is None:
+                raise ValueError(f"Board.values: значение {name!r} ещё не известно")
+            result.append(float(value))
+        return np.asarray(result, float)
+
     def disturbances(self, addr: str) -> Dict[str, object]:
         """Возмущения параметра: {имя: число | сигнал} (копия)."""
         p = self._cat.param(addr)
