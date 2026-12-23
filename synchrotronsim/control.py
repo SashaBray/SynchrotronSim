@@ -37,6 +37,16 @@ class FeedbackLoop:
         if self.rate_hz is not None and self.rate_hz <= 0.0:
             raise ValueError("rate_hz должен быть > 0")
 
+        self.initialize()                          # пользовательская инициализация объектов контура
+
+    def initialize(self):
+        """Пользовательская процедура инициализации ресурсов контура.
+
+        Вызывается один раз из __init__ после заполнения params/resources.
+        По умолчанию ничего не делает.
+        """
+        pass
+
     def compute(self, board, analysis):
         """По умолчанию контур ничего не делает."""
         return {}

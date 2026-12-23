@@ -21733,6 +21733,16 @@ class TestControlTemplates(unittest.TestCase):
 
         self.assertEqual(FeedbackLoop("l").compute(object(), {}), {})
 
+    def test_feedback_loop_initialize(self):
+        from synchrotronsim import FeedbackLoop
+
+        class L(FeedbackLoop):
+            def initialize(self):
+                self.resources["made"] = self.params["value"] + 1
+
+        loop = L("l", params={"value": 2})
+        self.assertEqual(loop.resources, {"made": 3})
+
     def test_orbiter_pipeline(self):
         from synchrotronsim import FeedbackLoop, Limits, Orbiter
 
