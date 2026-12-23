@@ -495,13 +495,14 @@ class Errors:
     save_survey — запись таблицы."""
 
     def __init__(self, tolerances: dict, seed: Optional[int] = None, cutoff: float = 2.5, note: str = "",
-                 survey: Optional[dict] = None):
+                 survey: Optional[dict] = None, disturbances: Optional[dict] = None):
         tolerances = dict(tolerances or {})
         if survey:
             both = sorted(set(survey) & set(tolerances))
             if both:
                 raise ValueError(f"неточности: адреса {both} заданы и таблицей измерений (survey), и допусками")
             tolerances.update({str(a): dict(sp, exact=True) for a, sp in dict(survey).items()})
+        self.disturbances = self._prepare_disturbances(disturbances)  # временные шумы и вибрации для доски
         tol = {}
         for sel, spec in dict(tolerances).items():
             sel = str(sel).strip()
@@ -534,10 +535,32 @@ class Errors:
             raise ValueError("неточности: cutoff > 0")
         self.tolerances, self.seed, self.cutoff, self.note = tol, (None if seed is None else int(seed)), float(cutoff), note
 
+    @staticmethod
+    def _prepare_disturbances(disturbances) -> dict:
+        """Приводит disturbances к виду {адрес: {имя: сигнал}}."""
+        from .board import signal_from_spec
+
+        out = {}
+        for address, slots in dict(disturbances or {}).items():
+            out[str(address)] = {}
+            for name, value in dict(slots or {}).items():
+                if isinstance(value, dict) and "type" in value:
+                    out[str(address)][str(name)] = signal_from_spec(value)
+                else:
+                    out[str(address)][str(name)] = value
+        return out
+
+    def attach(self, board):
+        """Навешивает временные шумы и вибрации из Errors на доску."""
+        for address, slots in self.disturbances.items():
+            for name, signal in slots.items():
+                board.disturb(address, signal, name=name)
+        return board
+
     def replace(self, tolerances=None, seed=None, cutoff=None) -> "Errors":
         """Копия с другими допусками / зерном / обрезкой (другая машина ансамбля — replace(seed=…))."""
         return Errors(self.tolerances if tolerances is None else tolerances, self.seed if seed is None else seed,
-                      self.cutoff if cutoff is None else cutoff, self.note)
+                      self.cutoff if cutoff is None else cutoff, self.note, disturbances=self.disturbances)
 
     def __repr__(self):
         return f"Errors({len(self.tolerances)} селекторов: {', '.join(self.tolerances) or '—'}; seed {self.seed})"
@@ -547,14 +570,26 @@ class Errors:
 
     # ---- файл
     def to_dict(self) -> dict:
-        return {"format": ERR_FORMAT, "seed": self.seed, "cutoff": self.cutoff, "note": self.note,
-                "tolerances": self.tolerances}
+        from .board import signal_spec
+
+        d = {"format": ERR_FORMAT, "seed": self.seed, "cutoff": self.cutoff, "note": self.note,
+             "tolerances": self.tolerances}
+        if self.disturbances:
+            d["disturbances"] = {
+                address: {
+                    name: signal_spec(signal, f"возмущение {address} [{name}]")
+                    for name, signal in slots.items()
+                }
+                for address, slots in self.disturbances.items()
+            }
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Errors":
         if not str(d.get("format", "")).startswith("synchrotronsim.errors/"):
             raise ValueError("не неточности установки SynchrotronSim (format synchrotronsim.errors/…)")
-        return cls(d["tolerances"], d.get("seed"), d.get("cutoff", 2.5), d.get("note", ""))
+        return cls(d["tolerances"], d.get("seed"), d.get("cutoff", 2.5), d.get("note", ""),
+                   disturbances=d.get("disturbances"))
 
     def save(self, path: str, lattice: Optional[Lattice] = None) -> str:
         """JSON: допуски, зерно, обрезка; с lattice (собранная решётка установки, Facility.build()) — ещё и

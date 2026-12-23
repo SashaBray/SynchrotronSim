@@ -21787,5 +21787,40 @@ class TestControlTemplates(unittest.TestCase):
         np.testing.assert_allclose(pid.update([2.0, 4.0], 1.0), [6.0, 12.0])
 
 
+class TestErrorsDisturbances(unittest.TestCase):
+    """Errors: временные шумы в JSON и перенос на доску."""
+
+    def test_json_and_attach(self):
+        import tempfile
+        from synchrotronsim import waveforms as wf
+
+        errors = lt.Errors(
+            {},
+            seed=None,
+            disturbances={
+                "SP03.QF.k1": {"ripple": wf.tone(1e-3, 10.0)},
+            },
+        )
+
+        class B:
+            def __init__(self):
+                self.calls = []
+
+            def disturb(self, address, signal, name="disturbance"):
+                self.calls.append((address, signal, name))
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "errors.json")
+            errors.save(path)
+            loaded = lt.Errors.load(path)
+
+        self.assertIn("disturbances", loaded.to_dict())
+        board = B()
+        loaded.attach(board)
+        self.assertEqual(board.calls[0][0], "SP03.QF.k1")
+        self.assertEqual(board.calls[0][2], "ripple")
+        self.assertIsInstance(board.calls[0][1], wf.Wave)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
