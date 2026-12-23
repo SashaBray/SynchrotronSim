@@ -18688,6 +18688,21 @@ class TestStcBoard(_StcBase):
         with self.assertRaises(ValueError):
             b.element("SP99.QF")
 
+    def test_request_global_shift(self):
+        """Board.request_global: глобальный сдвиг переводится в локальные dx/dy/dz по номинальной рамке."""
+        b = lt.Board(_stc_fac(und=True))
+        addr = "SP03.QF"
+        lat = b.lattice
+        k = lat.addresses().index(addr)
+        pose = lat.survey()[k]
+        D = np.array([2e-6, -3e-6, 4e-6])
+        b.request_global(addr, dX=D[0], dY=D[1], dZ=D[2])
+        expected = [float(D @ pose.uhat), float(D @ pose.vhat), float(D @ pose.axis), 0.0, 0.0, 0.0]
+        actual = [b.setpoint(addr + p) for p in (".dx", ".dy", ".dz", ".dyaw", ".dpitch", ".droll")]
+        np.testing.assert_allclose(actual, expected, atol=1e-18)
+        with self.assertRaises(ValueError):
+            b.request_global("SP99.QF", dX=1e-6)
+
     def test_setpoint_rate_disturb_release_copy(self):
         """Одна уставка: величина, приращение, производная (рампа к цели, открытая, стоп), пакет по списку; возмущения
         по именам складываются и живут до release; copy — независимая."""

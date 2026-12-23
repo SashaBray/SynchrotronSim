@@ -596,6 +596,25 @@ class Board:
             raise ValueError(f"доска: {who} — одно значение или {n} (по адресам), а не {len(xs)}")
         return xs
 
+    def request_global(self, addr: str, dX: float = 0.0, dY: float = 0.0, dZ: float = 0.0,
+                       rX: float = 0.0, rY: float = 0.0, rZ: float = 0.0) -> "Board":
+        """Задаёт статическую позу элемента в системе зала относительно номинала.
+
+        dX/dY/dZ — сдвиг центра в системе зала, м; rX/rY/rZ — вектор поворота
+        вокруг центра, рад. Переводит глобальную позу в локальные dx/dy/dz и
+        dyaw/dpitch/droll по номинальной рамке элемента и записывает их на доску.
+        """
+        lat = self.lattice
+        try:
+            k = lat.addresses().index(str(addr))
+        except ValueError:
+            raise ValueError(f"доска: нет элемента {addr!r}") from None
+        pose = lat.survey()[k]
+        from .facility import _global_to_local
+        local = _global_to_local([dX, dY, dZ, rX, rY, rZ], pose.axis, pose.uhat, pose.vhat)
+        self.request([addr + p for p in (".dx", ".dy", ".dz", ".dyaw", ".dpitch", ".droll")], value=local)
+        return self
+
     def request(self, addr, value=None, delta=None, rate=None, to=None) -> "Board":
         """Уставка параметра (адрес или список адресов) — ровно одно из value (число | сигнал), delta (прибавить),
         rate (производная, ед/с; to — цель, тогда скорость |rate| к ней; rate=0 — стоп на текущем). Значения для
