@@ -30,6 +30,9 @@ from .site import Site                        # noqa: E402  (площадка: �
 from .response_matrix import ResponseMatrix   # noqa: E402  (компактная матрица отклика с подписями)
 from .limits import Limits                     # noqa: E402  (ограничение команд по адресам)
 from .loops import LoopCheck, LoopVerdict, build_loops, check_loop_rates  # noqa: E402  (утилиты контуров)
+from .control import FeedbackLoop, Orbiter      # noqa: E402  (шаблоны контура и орбитера)
+from .pid import PID                           # noqa: E402  (векторный PID)
 
 __all__ = ["ENGINE_AVAILABLE", "ENGINE_ERROR", "Repository", "open_db", "Machine", "FieldProfile", "Site",
-           "ResponseMatrix", "Limits", "LoopCheck", "LoopVerdict", "build_loops", "check_loop_rates"]
+           "ResponseMatrix", "Limits", "LoopCheck", "LoopVerdict", "build_loops", "check_loop_rates",
+           "FeedbackLoop", "Orbiter", "PID"]

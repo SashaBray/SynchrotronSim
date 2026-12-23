@@ -21725,5 +21725,57 @@ class TestLoopUtilities(unittest.TestCase):
         self.assertEqual(loop.resources, {"pinv": [1.0]})
 
 
+class TestControlTemplates(unittest.TestCase):
+    """Шаблоны Orbiter/FeedbackLoop и векторный PID."""
+
+    def test_feedback_loop_default(self):
+        from synchrotronsim import FeedbackLoop
+
+        self.assertEqual(FeedbackLoop("l").compute(object(), {}), {})
+
+    def test_orbiter_pipeline(self):
+        from synchrotronsim import FeedbackLoop, Limits, Orbiter
+
+        class L(FeedbackLoop):
+            def compute(self, board, analysis):
+                self.seen_analysis = analysis
+                return {"a": 2.0}
+
+        class O(Orbiter):
+            def analyze(self, board):
+                return {"x": 1.0}
+
+            def postprocess(self, board, commands, analysis):
+                self.seen_commands = commands
+                return [{"a": 3.0}]
+
+        class B:
+            t = 0.0
+
+            def __init__(self):
+                self.requests = []
+
+            def request(self, addresses, delta=None):
+                self.requests.append((list(addresses), list(delta)))
+
+        b = B()
+        loop = L("l")
+        orbiter = O([loop], Limits(max_step=1.0))
+        result = orbiter.update(b)
+        self.assertIs(result, b)
+        self.assertEqual(loop.seen_analysis, {"x": 1.0})
+        self.assertEqual(orbiter.seen_commands, [{"a": 2.0}])
+        self.assertEqual(orbiter.last_commands, {"a": 1.0})
+        self.assertEqual(b.requests, [(["a"], [1.0])])
+        self.assertEqual(loop.calls, 1)
+
+    def test_pid_vector(self):
+        from synchrotronsim import PID
+
+        pid = PID(kp=2.0, ki=1.0, kd=0.0)
+        np.testing.assert_allclose(pid.update([1.0, 2.0], 0.0), [2.0, 4.0])
+        np.testing.assert_allclose(pid.update([2.0, 4.0], 1.0), [6.0, 12.0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
