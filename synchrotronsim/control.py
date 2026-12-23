@@ -53,8 +53,12 @@ class Orbiter:
         self.last_commands = {}
 
     def analyze(self, board):
-        """Пользовательский общий анализ. Возвращает JSON-совместимый dict."""
-        return {}
+        """Пользовательская процедура общего анализа.
+
+        Ничего не возвращает; результат при необходимости записывается в
+        self.analysis как JSON-совместимый dict.
+        """
+        pass
 
     def postprocess(self, board, commands, analysis):
         """Пользовательская обработка списка команд до суммирования."""
@@ -70,12 +74,10 @@ class Orbiter:
 
     def update(self, board):
         """Выполняет один такт и возвращает ту же доску."""
-        analysis = self.analyze(board)
-        if analysis is None:
-            analysis = {}
-        if not isinstance(analysis, dict):
-            raise TypeError("analyze должен возвращать dict или None")
-        self.analysis = analysis
+        self.analysis = {}                          # результат общего анализа на этот такт
+        self.analyze(board)                         # процедура заполняет self.analysis
+        if not isinstance(self.analysis, dict):
+            raise TypeError("analyze должен записать в self.analysis словарь")
 
         commands = []
         for loop in self.loops:

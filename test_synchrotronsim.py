@@ -21743,7 +21743,7 @@ class TestControlTemplates(unittest.TestCase):
 
         class O(Orbiter):
             def analyze(self, board):
-                return {"x": 1.0}
+                self.analysis = {"x": 1.0}
 
             def postprocess(self, board, commands, analysis):
                 self.seen_commands = commands
