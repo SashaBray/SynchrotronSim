@@ -170,10 +170,6 @@ class ControlSystem:
             loop.params.update(measurements)
             loop.params.update(self.observer.data)
             command = loop.compute(board)
-            if not isinstance(command, dict):
-                raise TypeError(f"контур {loop.name}: compute должен вернуть dict")
-            loop.last_command = command
-            loop.calls += 1
             if loop.rate_hz is not None:
                 loop.next_due = board.t + 1.0 / loop.rate_hz
             if command:
