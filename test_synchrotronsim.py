@@ -21635,5 +21635,25 @@ class TestResponseMatrix(unittest.TestCase):
             ResponseMatrix(np.zeros((2, 2)), ["r1"], ["c1", "c2"])
 
 
+class TestLimits(unittest.TestCase):
+    """Limits: общий предел, пределы по адресам и ограничение команды."""
+
+    def test_scalar_dict_and_none(self):
+        from synchrotronsim import Limits
+
+        scalar = Limits(max_step=5e-5)
+        self.assertEqual(scalar.limit_for("SP01.SH1A.hkick"), 5e-5)
+        self.assertEqual(scalar.apply({"a": 1e-4, "b": -2e-5}), {"a": 5e-5, "b": -2e-5})
+
+        by_address = Limits({"a": 1e-5})
+        self.assertEqual(by_address.limit_for("a"), 1e-5)
+        self.assertEqual(by_address.limit_for("b"), np.inf)
+        self.assertEqual(by_address.apply({"a": 3e-5, "b": 2.0}), {"a": 1e-5, "b": 2.0})
+
+        unlimited = Limits()
+        self.assertEqual(unlimited.limit_for("a"), np.inf)
+        self.assertEqual(unlimited.apply({"a": 2.0}), {"a": 2.0})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, warnings="ignore")
