@@ -532,6 +532,46 @@ class Board:
             result.append(float(value))
         return np.asarray(result, float)
 
+    def devices(self, pattern: Optional[str] = None) -> List[dict]:
+        """Список элементов/устройств кольца с базовыми полями.
+
+        pattern — необязательный шаблон адреса (например, ``"SP05.*"``).
+        Возвращает словари с ключами address, name, kind, length, device,
+        group, angle, k1, k2, k3.
+        """
+        lat = self.lattice
+        out = []
+        for k, e in enumerate(lat.elements):
+            address = lat.address(k)
+            if pattern is not None and not fnmatch.fnmatchcase(address, pattern):
+                continue
+            out.append({
+                "address": address,
+                "name": e.name,
+                "kind": e.kind,
+                "length": float(e.L),
+                "device": e.device,
+                "group": e.group,
+                "angle": float(e.angle),
+                "k1": float(e.k1),
+                "k2": float(e.k2),
+                "k3": float(e.k3),
+            })
+        return out
+
+    def element(self, addr: str):
+        """Объект Element по точному адресу элемента (не параметра).
+
+        Например, ``board.element("SP05.QF1A")``; у объекта доступны поля
+        kind, L, k1, k2, k3, angle, params и остальные поля Element.
+        """
+        lat = self.lattice
+        try:
+            k = lat.addresses().index(str(addr))
+        except ValueError:
+            raise ValueError(f"доска: нет элемента {addr!r}") from None
+        return lat.elements[k]
+
     def disturbances(self, addr: str) -> Dict[str, object]:
         """Возмущения параметра: {имя: число | сигнал} (копия)."""
         p = self._cat.param(addr)

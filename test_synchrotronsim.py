@@ -18672,6 +18672,22 @@ class TestStcBoard(_StcBase):
         with self.assertRaises(ValueError):
             b.values(["SP02.CH.k2"])
 
+    def test_devices_and_element(self):
+        """Board.devices: список элементов с длиной и силами; Board.element — доступ к самому Element."""
+        f = _stc_fac(und=True)
+        b = lt.Board(f)
+        devices = b.devices("SP03.*")
+        self.assertTrue(any(d["address"] == "SP03.QF" for d in devices))
+        d = next(d for d in devices if d["address"] == "SP03.QF")
+        e = b.element("SP03.QF")
+        self.assertEqual(d["kind"], "quad")
+        self.assertEqual(d["kind"], e.kind)
+        self.assertAlmostEqual(d["length"], e.L)
+        self.assertEqual(e.k1, 1.2)
+        self.assertEqual(d["k1"], e.k1)
+        with self.assertRaises(ValueError):
+            b.element("SP99.QF")
+
     def test_setpoint_rate_disturb_release_copy(self):
         """Одна уставка: величина, приращение, производная (рампа к цели, открытая, стоп), пакет по списку; возмущения
         по именам складываются и живут до release; copy — независимая."""
