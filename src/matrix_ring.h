@@ -1124,12 +1124,13 @@ inline bool samePlane(const PlaneSpec& p, const PlaneSpec& q, const Settings& st
 }
 
 // Результат сборки опыта: старт, путь (элементы + узлы-резонаторы), финиш, канон. состояния, кольцо/линия,
-// опорная длина пролёта, дуги входов. end_share — доля резонаторов в плоскости финиша (< 0 ⇒ нет).
+// опорная длина пролёта, дуги входов. end_share — доля резонаторов в плоскости финиша (< 0 ⇒ нет);
+// end_cav — отдельные резонаторы в этой плоскости со своими параметрами/ошибками (не сводятся в end_share).
 // kickers — импульсы на пути (узлы ordered ссылаются по kick_idx), kick_begin/kick_end — индексы кикеров в старте
 // разомкнутой линии (начало пролёта) / в плоскости финиша (конец пролёта); design — энергия часов кикеров.
 struct Injection { Node plane; std::vector<Node> ordered; Node finish; std::vector<State> states;
                    bool closed; double ring_len = 0.0; std::vector<double> entry_arc;
-                   double end_share = -1.0; int n_cav = 0; std::vector<std::string> skipped;
+                   double end_share = -1.0; std::vector<Node> end_cav; int n_cav = 0; std::vector<std::string> skipped;
                    std::vector<KickerPulse> kickers; std::vector<int> kick_begin, kick_end; int n_kick = 0;
                    std::vector<std::string> kick_skipped; double design = 6000.0;
                    double mass = MC2_MEV, qabs = 1.0; };                 // частица (масса МэВ, |q| в e)
@@ -1188,13 +1189,15 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
         try { hit = place(pl, ac); }
         catch (const std::exception& e) { throw std::runtime_error("резонатор " + cv.id + ": " + e.what()); }
         if (hit == -2) {
-            if (cv.own())
-                throw std::runtime_error("резонатор " + cv.id + " со своими параметрами стоит в плоскости наблюдения — "
-                                         "сдвиньте его с плоскости (или старт)");
-            if (cv.err)
-                throw std::runtime_error("резонатор " + cv.id + " с неточностями стоит в плоскости наблюдения — "
-                                         "сдвиньте его с плоскости (или старт)");
-            inj.end_share = (inj.end_share < 0 ? 0.0 : inj.end_share) + cv.share; continue;
+            // Резонатор в плоскости наблюдения — отдельный узел конца пролёта: его можно адресно
+            // настраивать (V/φ/h/freq, ошибки), а не сворачивать в общую долю end_share.
+            Node nd = makePlane(pl.c, pl.n);
+            nd.cavity = true; nd.cav_share = cv.share; nd.dev = "RF_CAVITY_" + cv.id;
+            nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm; nd.cav_freq = cv.freq;
+            nd.cav_crab = cv.crab;
+            if (cv.err) { nd.cav_err = true; nd.cav_dz = cv.dz; nd.cav_tx = cv.tx; nd.cav_ty = cv.ty; nd.cav_scale = cv.scale; }
+            inj.end_cav.push_back(nd);
+            continue;
         }
         if (hit < 0) { inj.skipped.push_back(cv.id); continue; }        // вне пути или в старте разомкнутой линии
         Node nd = makePlane(pl.c, pl.n);
@@ -1215,7 +1218,7 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
         nd.kicker = true; nd.kick_idx = idx; nd.dev = "PULSE_KICKER_" + kp.id;
         ins[hit].push_back({ ak, nd });
     }
-    if (rf && !cav.empty() && inj.end_share < 0) {
+    if (rf && !cav.empty() && inj.end_share < 0 && inj.end_cav.empty()) {
         bool any = false; for (auto& v : ins) for (auto& pr : v) if (pr.second.cavity) any = true;
         if (!any) throw std::runtime_error("ни один резонатор установки (rf_cavities.csv) не стоит на пути старт → финиш");
     }
@@ -1276,6 +1279,7 @@ struct RfClock { double t0 = 0, raw = 0, acc = 0; bool fired = false;
 struct RfSpec {
     enum Type { NONE = 0, IDEAL = 1, SINE = 2 } type = NONE;
     double volt = 0, h = 0, design = 6000.0, c_rf = 0, phase = 0, U0 = 0, L = 0, end_share = -1.0;
+    std::vector<Node> end_cav;                        // резонаторы в плоскости финиша со своими параметрами/ошибками
     double mass = MC2_MEV, qabs = 1.0;                // частица: масса, МэВ; |q|, e (удар |q|·V)
     double ideal_delta = 0.0;                        // ideal: δ после резонатора = E_ideal/E_design − 1
     double hn = 0, hvolt = 0, hphase = 0;            // активный гармонический резонатор: n, V_h (МВ), φ_h (рад)
@@ -1351,11 +1355,16 @@ struct RfSpec {
         crabKick(s, V, ph, hc, c_rf, design, c.cav_crab, tau, mass, qabs);
     }
     void endPass(State& s, RfClock& k, double Tabs = 0.0) const {
-        if (type == IDEAL) { if (end_share > 0) s.delta = ideal_delta; return; }
+        if (type == IDEAL) { if (end_share > 0 || !end_cav.empty()) s.delta = ideal_delta; return; }
         if (type != SINE) return;
         if (k.fired) s.t = k.t0 + (k.acc + (s.t - k.raw) / beta(s.delta)) - c_rf;
         else s.t = k.t0 + (s.t - k.t0) / beta(s.delta) - c_rf;
         if (end_share > 0) s.delta = kick(s.delta, s.t, end_share, Tabs);
+        for (const Node& c : end_cav) {
+            const double d0 = s.delta;
+            s.delta = c.cavOwn() ? kickOwn(s.delta, s.t, c, Tabs) : kick(s.delta, s.t, c.cav_share, Tabs, c.cav_scale);
+            if (c.cav_err) cavTilt(s, c, d0);
+        }
     }
 };
 
@@ -1400,7 +1409,7 @@ inline double kickPassEnd(const Injection& inj, State& s, const KickClock& kc) {
 // Длина ВЧ-оборота и (при auto) синхронная фаза φs = π − asin(U0/V) по потере опорной частицы (нули).
 inline void RfSpec::prepare(const Injection& inj, double freq_hz, bool phase_auto, double phase_deg) {
     const double PI = 3.14159265358979323846;
-    L = inj.ring_len; end_share = inj.end_share;
+    L = inj.ring_len; end_share = inj.end_share; end_cav = inj.end_cav;
     // f_RF по умолчанию = h·β0c/L (у электрона — h·c/L: прежнее соглашение, β0 ≈ 1)
     const bool el = (mass == MC2_MEV && qabs == 1.0);
     c_rf = (freq_hz > 0) ? h * C_LIGHT / freq_hz : (el ? inj.ring_len : inj.ring_len / beta(0.0));

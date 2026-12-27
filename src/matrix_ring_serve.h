@@ -216,6 +216,7 @@ struct RingModel {
     std::vector<std::vector<Node>> ev_before;        // события (резонаторы, кикеры) в промежутке ПЕРЕД mags[j]
     std::vector<Node> ev_tail;                       // после последнего магнита, до плоскости
     double end_share = -1.0;                         // доля резонаторов в плоскости наблюдения (< 0 ⇒ нет)
+    std::vector<Node> end_cav;                       // отдельные резонаторы в плоскости наблюдения
     bool has_cav = false;
     std::shared_ptr<const std::vector<KickerPulse>> kick_spec;   // импульсные кикеры опыта; переживают RESET
     std::vector<KickerPulse> kickers;                // на кольце (узлы ev_* ссылаются по kick_idx)
@@ -339,7 +340,7 @@ struct RingModel {
     // (старт = плоскость наблюдения, финиш = старт): события в своих промежутках в порядке хода (по номинальной
     // геометрии — nominalNodes).
     void setupEvents() {
-        ev_before.assign(mags.size(), {}); ev_tail.clear(); end_share = -1.0; has_cav = false;
+        ev_before.assign(mags.size(), {}); ev_tail.clear(); end_share = -1.0; end_cav.clear(); has_cav = false;
         kickers.clear(); kick_end.clear();
         std::vector<CavitySpec> cav = cav_spec ? *cav_spec : (spec ? std::vector<CavitySpec>() : readCavities(ws, cfg.lattice));
         std::vector<KickerPulse> kk = kick_spec ? *kick_spec : std::vector<KickerPulse>();
@@ -357,7 +358,7 @@ struct RingModel {
             if (nd.cavity || nd.kicker) { if (j < mags.size()) ev_before[j].push_back(nd); else ev_tail.push_back(nd); }
             else ++j;
         }
-        if (!cav.empty()) { end_share = path.end_share; has_cav = true; }
+        if (!cav.empty()) { end_share = path.end_share; end_cav = path.end_cav; has_cav = true; }
         kickers = path.kickers; kick_end = path.kick_end;
     }
 
@@ -641,6 +642,12 @@ struct RingModel {
             s.t = k.fired ? t0 + (k.acc + (s.t - k.raw) / beta(s.delta)) - c_rf
                           : t0 + (s.t - t0) / beta(s.delta) - c_rf;
             if (end_share > 0) s.delta = rfKick(s.t, s.delta, end_share, Tabs);
+            for (const Node& c : end_cav) {
+                const double d0 = s.delta;
+                s.delta = c.cavOwn() ? rfKickOwn(s.t, s.delta, c, Tabs)
+                                     : rfKick(s.t, s.delta, c.cav_share, Tabs, c.cav_scale);
+                if (c.cav_err) cavTilt(s, c, d0);
+            }
         } else {
             s.t = t0 + (s.t - t0) / beta(s.delta) - clockLen();   // запаздывание от часов ВЧ
             if (cfg.rf) s.delta = rfKick(s.t, s.delta, 1.0, Tabs);
@@ -1034,8 +1041,8 @@ struct RingModel {
                         const std::string dev = "RF_CAVITY_" + r.id;
                         for (auto& es : R.ev_before) for (auto& e : es) if (e.cavity && e.dev == dev) nd = &e;
                         for (auto& e : R.ev_tail) if (e.cavity && e.dev == dev) nd = &e;
-                        if (!nd) throw std::runtime_error("расписание: нет резонатора " + r.id + " на пути (в плоскости "
-                                                          "наблюдения свои V/φ не поддержаны)");
+                        for (auto& e : R.end_cav) if (e.cavity && e.dev == dev) nd = &e;
+                        if (!nd) throw std::runtime_error("расписание: нет резонатора " + r.id + " на пути");
                         cav.push_back({ r.id, nd, {} }); t = &cav.back();
                     }
                     t->rows.push_back(i);

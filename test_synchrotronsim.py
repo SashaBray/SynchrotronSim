@@ -11554,7 +11554,7 @@ class TestCavityOwnParams(unittest.TestCase):
     """Резонатор со своими параметрами (V, φ, кратность): с теми же, что общие, ≡ доле общего ВЧ бит-в-бит; кик ≡
     V·sin φ; set_cavity и ручка rf.<id>.volt|phase|harmonic переживают сброс и копию; таблица папкой ≡ документ
     (сервер pipe читает колонки volt_mv/phase_deg/harmonic); .lte с RFCA на третьей гармонике → свой резонатор;
-    резонатор со своими параметрами в плоскости наблюдения — ошибка."""
+    резонатор в плоскости наблюдения — отдельный узел конца пролёта со своими параметрами."""
 
     def _ring(self, cavs, volt, lid, backend="ext", phase=150.0, h=20, ws=None):
         import ring_cpp as rc
@@ -11628,12 +11628,18 @@ class TestCavityOwnParams(unittest.TestCase):
         b2, _ = self._ring([lt.Cavity("A", volt_mv=0.5), lt.Cavity("B", volt_mv=0.5, phase_deg=150.0, harmonic=20)],
                            0.5, 1805)
         np.testing.assert_array_equal(p.track(Z, 3), b2.track(Z, 3))
-        bad = _toy_cells(E=1000.0); bad.rf = (1.0, 20)
-        bad.add(lt.Cavity("END", volt_mv=0.1, harmonic=60))                     # в самом конце — плоскость наблюдения
-        with self.assertRaises(Exception):
-            import ring_cpp as rc
-            rc.CppRing(machine=bad.machine(1806), design_mev=1000.0, nsl=8, backend="ext",
-                       rf=dict(volt_mv=1.0, harmonic=20, phase_deg=150.0), start_before_first_m=0.5)
+        # Резонатор в самой плоскости наблюдения теперь отдельный узел конца пролёта: свои V/φ/h/freq
+        # поддерживаются, как и у резонаторов в промежутках.
+        end = _toy_cells(E=1000.0); end.rf = (1.0, 20)
+        end.add(lt.Cavity("END", volt_mv=0.1, harmonic=60))
+        import ring_cpp as rc
+        r_end = rc.CppRing(machine=end.machine(1806), design_mev=1000.0, nsl=8, backend="ext",
+                           rf=dict(volt_mv=1.0, harmonic=20, phase_deg=150.0), start_before_first_m=0.5)
+        self.addCleanup(r_end.close)
+        out_end = r_end.track(np.zeros((1, 6)), 3)
+        self.assertTrue(np.all(np.isfinite(out_end)))
+        r_end.set_cavity("END", freq_hz=float(r_end.cavities()[0]["freq_hz"]) + 5.0)
+        self.assertTrue(np.all(np.isfinite(r_end.track(np.zeros((1, 6)), 3))))
 
     def test_python_reference_parity(self):
         import tempfile, shutil, ring_cpp as rc, ring_analysis as ra
