@@ -589,106 +589,105 @@ def expand_knobs(ring, knobs, step=None, idx=None):
 
 def _knob_from_addr(s, ring, idx, mags, sv, step, out):
     """Ручка(и) по адресу s — в список out."""
-    if True:
-        area, obj, attr = _split_addr(s)
-        if area == "element":
-            ea = _element_attr(attr)
-            if ea is None:
-                raise ValueError(f"{s}: атрибут {attr!r} элемента не поддержан (допустимы {', '.join(ELEMENT_ATTRS)}, "
-                                 f"b<n>/a<n> — мультиполь порядка n)")
-            js, expand = idx.select(obj)
-            h = _step(step, s, attr, ea[0])
-            if expand:
-                for j in js:
-                    nm = f"element.{idx.name(j)}.{attr}"
-                    out.append(_element_knob(nm, [j], attr, ring, sv, mags, _step(step, nm, attr, h)))
-            else:
-                out.append(_element_knob(s, js, attr, ring, sv, mags, h))
-        elif area == "rf" and obj and attr in ("volt", "phase", "harmonic"):   # один резонатор (свои V, φ, h)
-            if not ring.rf:
-                raise ValueError(f"{s}: кольцо без ВЧ (make_ring(..., rf=True))")
-            cur = {c["id"]: c for c in ring.cavities()}
-            if obj not in cur:
-                raise ValueError(f"{s}: нет резонатора {obj}")
-            key = {"volt": "volt_mv", "phase": "phase_deg", "harmonic": "harmonic"}[attr]
-            v0 = float(cur[obj][key])
-            hh = _step(step, s, attr, {"volt": 1e-3, "phase": 1e-2, "harmonic": 1e-3}[attr])
-            ap = (lambda r, v, obj=obj, key=key, v0=v0: r.set_cavity(obj, **{key: v0 + v}))
-            out.append(Knob(s, ap, hh, {"volt": "МВ", "phase": "°", "harmonic": ""}[attr]))
-        elif area == "rf":
-            attr = obj or attr
-            if attr not in RF_ATTRS:
-                raise ValueError(f"{s}: ручка ВЧ — rf.freq | rf.volt | rf.phase")
-            if not ring.rf:
-                raise ValueError(f"{s}: кольцо без ВЧ (make_ring(..., rf=True))")
-            h = _step(step, s, attr, RF_ATTRS[attr][0])
-            if attr == "freq":
-                f0 = float(ring.rf_frequency())
-                ap = (lambda r, v, f0=f0: r.set_rf(freq_hz=f0 + v))
-            elif attr == "volt":
-                v0 = float(ring.rf.get("volt_mv") or 0.0)
-                ap = (lambda r, v, v0=v0: r.set_rf(volt_mv=v0 + v))
-            else:
-                p0 = float(ring.rf.get("phase_deg") or 0.0)
-                ap = (lambda r, v, p0=p0: r.set_rf(phase_deg=p0 + v))
-            out.append(Knob(f"rf.{attr}", ap, h, RF_ATTRS[attr][1]))
-        elif area == "beam" and (obj or attr) == "delta":
-            out.append(Knob("beam.delta", None, _step(step, s, "delta", DELTA_STEP), "", context="delta"))
-        elif area == "undulator":
-            if attr not in UND_ATTRS:
-                raise ValueError(f"{s}: ручка ондулятора — undulator.<und_NN>.gap | .field")
-            und = dict(idx.undulators())
-            gids = sorted(und) if obj in ("*", "all") else [obj]
-            for gid in gids:
-                if gid not in und:
-                    raise ValueError(f"{s}: нет ондулятора {gid} (есть {', '.join(sorted(und)[:5])}…)")
-                poles = tuple(und[gid])
-                f0 = sv.get(("BSCALE", poles[0]), 1.0)
-                nm = f"undulator.{gid}.{attr}"
-                h = _step(step, nm, attr, UND_ATTRS[attr][0])
-                if attr == "field":
-                    ap = (lambda r, v, poles=poles, f0=f0: r.push_perturb([("BSCALE", j, f0 + v) for j in poles]))
-                else:
-                    up = und_params(ring, gid)                 # тип ЭТОГО ондулятора (машина конструктора)
-                    fn = _gap_scale_fn(up)
-                    g0 = _gap_from_scale(f0, fn, *_gap_domain(up), ref=_gap_ref(up))
-                    ap = (lambda r, v, poles=poles, g0=g0, fn=fn:
-                          r.push_perturb([("BSCALE", j, fn(g0 + v)) for j in poles]))
-                out.append(Knob(nm, ap, h, UND_ATTRS[attr][1]))
-        elif area == "design":
-            if attr not in DESIGN_ATTRS:
-                raise ValueError(f"{s}: проектная сила — design.<instance_id>.mat_G | mat_Gv | mat_S | mat_O")
-            j = idx.element_of_instance(obj)
-            d0, unit, cmd = DESIGN_ATTRS[attr]
-            import matrix_tracker as mt
-            qp = float(mt.QP)                           # k = QP·поле — побитово как сборка ядра (edits.strengths)
-
-            def ap(r, v, j=j, cmd=cmd, qp=qp):
-                r.push_perturb([(cmd, j, qp * v)])
-            out.append(Knob(s, ap, _step(step, s, attr, d0), unit))
-        elif area in ("device", "insert"):
-            # Вставка (DeviceType) — жёсткое тело из полюсов-диполей: её «поле» — это BSCALE всех её изгибов,
-            # как у ондулятора-класса, только без зазора (зазор → множитель поля делает lt.GapLaw, а в ручку
-            # идёт уже множитель). Имя — экземпляр из манифеста мест (U01I), адрес на доске — <экземпляр>.field.
-            if attr != "field":
-                raise ValueError(f"{s}: ручка вставки — device.<экземпляр>.field (множитель поля её изгибов)")
-            bends_map = getattr(ring, "device_bends", None)
-            if not bends_map:
-                raise ValueError(f"{s}: у кольца нет описи вставок — стройте его через Facility.ring(...), "
-                                 f"тогда device.<экземпляр>.field работает")
-            if obj not in bends_map:
-                raise ValueError(f"{s}: нет вставки {obj!r} (есть: {', '.join(sorted(bends_map)[:6]) or 'нет'})")
-            bends = [int(j) for j in bends_map[obj]]
-            if not bends:
-                raise ValueError(f"{s}: у вставки {obj!r} нет изгибов — поле масштабировать нечего")
-            base = {j: sv.get(("BSCALE", j), 1.0) for j in bends}
-            nm = f"device.{obj}.field"
-            ap = (lambda r, v, bends=bends, base=base:
-                  r.push_perturb([("BSCALE", j, base[j] + v) for j in bends]))
-            out.append(Knob(nm, ap, _step(step, nm, "field", 1e-3), "отн."))
+    area, obj, attr = _split_addr(s)
+    if area == "element":
+        ea = _element_attr(attr)
+        if ea is None:
+            raise ValueError(f"{s}: атрибут {attr!r} элемента не поддержан (допустимы {', '.join(ELEMENT_ATTRS)}, "
+                             f"b<n>/a<n> — мультиполь порядка n)")
+        js, expand = idx.select(obj)
+        h = _step(step, s, attr, ea[0])
+        if expand:
+            for j in js:
+                nm = f"element.{idx.name(j)}.{attr}"
+                out.append(_element_knob(nm, [j], attr, ring, sv, mags, _step(step, nm, attr, h)))
         else:
-            raise ValueError(f"ручка {s!r}: область {area!r} не поддержана (element, rf, beam.delta, undulator, "
-                             f"device, design)")
+            out.append(_element_knob(s, js, attr, ring, sv, mags, h))
+    elif area == "rf" and obj and attr in ("volt", "phase", "harmonic"):   # один резонатор (свои V, φ, h)
+        if not ring.rf:
+            raise ValueError(f"{s}: кольцо без ВЧ (make_ring(..., rf=True))")
+        cur = {c["id"]: c for c in ring.cavities()}
+        if obj not in cur:
+            raise ValueError(f"{s}: нет резонатора {obj}")
+        key = {"volt": "volt_mv", "phase": "phase_deg", "harmonic": "harmonic"}[attr]
+        v0 = float(cur[obj][key])
+        hh = _step(step, s, attr, {"volt": 1e-3, "phase": 1e-2, "harmonic": 1e-3}[attr])
+        ap = (lambda r, v, obj=obj, key=key, v0=v0: r.set_cavity(obj, **{key: v0 + v}))
+        out.append(Knob(s, ap, hh, {"volt": "МВ", "phase": "°", "harmonic": ""}[attr]))
+    elif area == "rf":
+        attr = obj or attr
+        if attr not in RF_ATTRS:
+            raise ValueError(f"{s}: ручка ВЧ — rf.freq | rf.volt | rf.phase")
+        if not ring.rf:
+            raise ValueError(f"{s}: кольцо без ВЧ (make_ring(..., rf=True))")
+        h = _step(step, s, attr, RF_ATTRS[attr][0])
+        if attr == "freq":
+            f0 = float(ring.rf_frequency())
+            ap = (lambda r, v, f0=f0: r.set_rf(freq_hz=f0 + v))
+        elif attr == "volt":
+            v0 = float(ring.rf.get("volt_mv") or 0.0)
+            ap = (lambda r, v, v0=v0: r.set_rf(volt_mv=v0 + v))
+        else:
+            p0 = float(ring.rf.get("phase_deg") or 0.0)
+            ap = (lambda r, v, p0=p0: r.set_rf(phase_deg=p0 + v))
+        out.append(Knob(f"rf.{attr}", ap, h, RF_ATTRS[attr][1]))
+    elif area == "beam" and (obj or attr) == "delta":
+        out.append(Knob("beam.delta", None, _step(step, s, "delta", DELTA_STEP), "", context="delta"))
+    elif area == "undulator":
+        if attr not in UND_ATTRS:
+            raise ValueError(f"{s}: ручка ондулятора — undulator.<und_NN>.gap | .field")
+        und = dict(idx.undulators())
+        gids = sorted(und) if obj in ("*", "all") else [obj]
+        for gid in gids:
+            if gid not in und:
+                raise ValueError(f"{s}: нет ондулятора {gid} (есть {', '.join(sorted(und)[:5])}…)")
+            poles = tuple(und[gid])
+            f0 = sv.get(("BSCALE", poles[0]), 1.0)
+            nm = f"undulator.{gid}.{attr}"
+            h = _step(step, nm, attr, UND_ATTRS[attr][0])
+            if attr == "field":
+                ap = (lambda r, v, poles=poles, f0=f0: r.push_perturb([("BSCALE", j, f0 + v) for j in poles]))
+            else:
+                up = und_params(ring, gid)                 # тип ЭТОГО ондулятора (машина конструктора)
+                fn = _gap_scale_fn(up)
+                g0 = _gap_from_scale(f0, fn, *_gap_domain(up), ref=_gap_ref(up))
+                ap = (lambda r, v, poles=poles, g0=g0, fn=fn:
+                      r.push_perturb([("BSCALE", j, fn(g0 + v)) for j in poles]))
+            out.append(Knob(nm, ap, h, UND_ATTRS[attr][1]))
+    elif area == "design":
+        if attr not in DESIGN_ATTRS:
+            raise ValueError(f"{s}: проектная сила — design.<instance_id>.mat_G | mat_Gv | mat_S | mat_O")
+        j = idx.element_of_instance(obj)
+        d0, unit, cmd = DESIGN_ATTRS[attr]
+        import matrix_tracker as mt
+        qp = float(mt.QP)                           # k = QP·поле — побитово как сборка ядра (edits.strengths)
+
+        def ap(r, v, j=j, cmd=cmd, qp=qp):
+            r.push_perturb([(cmd, j, qp * v)])
+        out.append(Knob(s, ap, _step(step, s, attr, d0), unit))
+    elif area in ("device", "insert"):
+        # Вставка (DeviceType) — жёсткое тело из полюсов-диполей: её «поле» — это BSCALE всех её изгибов,
+        # как у ондулятора-класса, только без зазора (зазор → множитель поля делает lt.GapLaw, а в ручку
+        # идёт уже множитель). Имя — экземпляр из манифеста мест (U01I), адрес на доске — <экземпляр>.field.
+        if attr != "field":
+            raise ValueError(f"{s}: ручка вставки — device.<экземпляр>.field (множитель поля её изгибов)")
+        bends_map = getattr(ring, "device_bends", None)
+        if not bends_map:
+            raise ValueError(f"{s}: у кольца нет описи вставок — стройте его через Facility.ring(...), "
+                             f"тогда device.<экземпляр>.field работает")
+        if obj not in bends_map:
+            raise ValueError(f"{s}: нет вставки {obj!r} (есть: {', '.join(sorted(bends_map)[:6]) or 'нет'})")
+        bends = [int(j) for j in bends_map[obj]]
+        if not bends:
+            raise ValueError(f"{s}: у вставки {obj!r} нет изгибов — поле масштабировать нечего")
+        base = {j: sv.get(("BSCALE", j), 1.0) for j in bends}
+        nm = f"device.{obj}.field"
+        ap = (lambda r, v, bends=bends, base=base:
+              r.push_perturb([("BSCALE", j, base[j] + v) for j in bends]))
+        out.append(Knob(nm, ap, _step(step, nm, "field", 1e-3), "отн."))
+    else:
+        raise ValueError(f"ручка {s!r}: область {area!r} не поддержана (element, rf, beam.delta, undulator, "
+                         f"device, design)")
 
 
 # ============================================================================== наблюдаемые
@@ -1089,11 +1088,8 @@ def _workers(ring, n_tasks, workers):
         return max(1, min(int(env), n_tasks))
     if getattr(ring, "backend", None) != "ext":
         return 1
-    try:
-        import synchrotronsim
-        nt = int(synchrotronsim._engine.omp_threads())
-    except Exception:
-        return 1
+    import synchrotronsim
+    nt = int(synchrotronsim._engine.omp_threads())
     return max(1, min(max(1, nt // 2), n_tasks))
 
 
@@ -1191,12 +1187,9 @@ def response(ring, knobs, observables, *, method="central", step=None, around="c
                             method, dims, repr(float(delta)), around, bool(check), sorted((opts or {}).items())))
                 path = os.path.join(CACHE_DIR, f"resp_{hashlib.md5(key.encode()).hexdigest()[:16]}.pkl")
                 if os.path.exists(path):
-                    try:
-                        res = Response.load(path)
-                        res.info = dict(res.info, cached=path)
-                        return res
-                    except Exception:
-                        pass
+                    res = Response.load(path)
+                    res.info = dict(res.info, cached=path)
+                    return res
         # ---- база
         ctx0 = Ctx(ring, delta, dims, None, opts)
         base_vals = [np.asarray(o.fn(ctx0)) for o in O]
@@ -1297,7 +1290,8 @@ def _cav_restore(ring, saved):
     cur = dict(getattr(ring, "_cav_over", None) or {})
     if cur == saved:
         return
-    mach = {c.cavity_id: (c.volt_mv, c.phase_deg, c.harmonic) for c in getattr(ring.machine, "cavities", ())}
+    ring_mach = getattr(ring, "machine", None)
+    mach = {c.cavity_id: (c.volt_mv, c.phase_deg, c.harmonic) for c in getattr(ring_mach, "cavities", ())}
     for cid, now in cur.items():
         want = saved.get(cid, mach.get(cid))
         if want is not None and tuple(want) != tuple(now):

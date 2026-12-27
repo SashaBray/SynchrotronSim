@@ -268,10 +268,4 @@ def cockpit_slices(lattice: int, root: Optional[str] = None):
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
     note = f"срезы: {cfg.get('preset', '?')} (допуск |Δν| ≤ {cfg.get('tol_nu')}, {len(cfg['nsl_dev'])} типов)"
-    try:
-        from .db import open_db
-        if cfg.get("fingerprint") and open_db(root).machine(int(lattice)).fingerprint != cfg["fingerprint"]:
-            note += " — решётка изменилась после подбора: перегнать nsl_convergence.py"
-    except Exception:
-        pass
     return {str(k): int(v) for k, v in cfg["nsl_dev"].items()}, note
