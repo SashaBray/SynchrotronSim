@@ -603,6 +603,7 @@ struct Element {
         if (!sector) kick = Leff > 0.0 && (k1 != 0.0 || k1v != 0.0 || k2 != 0.0 || k3 != 0.0 || ks != 0.0 || mp_on);
         if (sector || kick) s_slice = Leff / nsl;
         if (sector) {
+            if (theta0 == 0.0) throw std::runtime_error("секторный изгиб: theta0 = 0 (нулевой угол при ненулевой длине)");
             rho0 = -Leff / theta0; h = 1.0 / rho0;                   // ρ>0 (конвенция elegant)
             b1 = k1 * rho0; b2 = k2 * rho0; b3 = k3 * rho0;
             {                                                        // коэффициенты csbend_fields (b4 = 0) — дословно
@@ -886,6 +887,7 @@ private:
     // Край квадруполя «жёсткий» (Ли-Уайтинг; Форест «Beam Dynamics», с. 390; pyAT QuadFringePassP/N): sgn = +1 —
     // вход, −1 — выход; u = sgn·K1/(12(1+δ)). Чисто нелинейный (3-й порядок): линейная оптика не меняется.
     void quadFringe(State& p, double sgn) const {
+        if (p.delta <= -1.0) throw ParticleLost("квадрупольный край: частица с нулевым импульсом");
         const double u = sgn * k1 / (12.0 * (1.0 + p.delta));
         const double x2 = p.x * p.x, y2 = p.y * p.y, xy = p.x * p.y;
         const double gx = u * (x2 + 3.0 * y2) * p.x, gy = u * (y2 + 3.0 * x2) * p.y;
@@ -963,6 +965,7 @@ public:
         const double tx = (matter_X0 > 0.0) ? thick / matter_X0 : 0.0;
         if (rng) {
             const double P = 1.0 + p.delta;
+            if (P <= 0.0) throw ParticleLost("вещество: частица с нулевым или отрицательным импульсом");
             if (tx > 0.0 && matter_scatter) {
                 const double pc = design_mev_ * P, beta = pc / std::sqrt(pc * pc + pmass_ * pmass_);
                 double th = 13.6 / (beta * pc) * std::sqrt(tx) * (1.0 + 0.038 * std::log(tx / (beta * beta)));

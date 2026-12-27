@@ -65,21 +65,21 @@ static int runElement(int argc, char* argv[]) {
                      " <nsl> <design_mev> <sr> <x> <px> <y> <py> <t> <delta>" << std::endl;
         return 2;
     }
-    std::string kind = argv[2];
-    double Leff = std::stod(argv[3]);
-    double B = std::stod(argv[4]), G = std::stod(argv[5]), Gv = std::stod(argv[6]);
-    double S = std::stod(argv[7]), O = std::stod(argv[8]);
-    double e1 = std::stod(argv[9]), e2 = std::stod(argv[10]);
-    int nsl = std::stoi(argv[11]);
-    double design = std::stod(argv[12]);
-    bool sr = (std::stoi(argv[13]) != 0);
-    mc::State st{ std::stod(argv[14]), std::stod(argv[15]), std::stod(argv[16]),
-                  std::stod(argv[17]), std::stod(argv[18]), std::stod(argv[19]) };
-    // необязательный хвост [lf1 lf2] — длины зоны спада торцов L_f (фриндж HGAP/FINT), м
-    double lf1 = (argc >= 22) ? std::stod(argv[20]) : 0.0, lf2 = (argc >= 22) ? std::stod(argv[21]) : 0.0;
-    // nsl_box = nsl: «ящик» корректора режет на те же N, что box-тело Python (n_slices строки) — паритет теста
     mc::Element el;
+    mc::State st{};
     try {                                       // make бросает на недопустимом элементе (nsl < 1, mat_G/S/O при L = 0)
+        std::string kind = argv[2];
+        double Leff = std::stod(argv[3]);
+        double B = std::stod(argv[4]), G = std::stod(argv[5]), Gv = std::stod(argv[6]);
+        double S = std::stod(argv[7]), O = std::stod(argv[8]);
+        double e1 = std::stod(argv[9]), e2 = std::stod(argv[10]);
+        int nsl = std::stoi(argv[11]);
+        double design = std::stod(argv[12]);
+        bool sr = (std::stoi(argv[13]) != 0);
+        st = mc::State{ std::stod(argv[14]), std::stod(argv[15]), std::stod(argv[16]),
+                        std::stod(argv[17]), std::stod(argv[18]), std::stod(argv[19]) };
+        // необязательный хвост [lf1 lf2] — длины зоны спада торцов L_f (фриндж HGAP/FINT), м
+        double lf1 = (argc >= 22) ? std::stod(argv[20]) : 0.0, lf2 = (argc >= 22) ? std::stod(argv[21]) : 0.0;
         el = mc::Element::make(kind, Leff, B, G, Gv, S, O, e1, e2, nsl, design, sr, 4, false, nsl, lf1, lf2);
     } catch (const std::exception& e) {
         std::printf("ERR %s\n", e.what());

@@ -84,12 +84,14 @@ struct IonPoint {
         double gy = (1 - a) * (1 - b) * at(Gy, i, j) + a * (1 - b) * at(Gy, i + 1, j) + (1 - a) * b * at(Gy, i, j + 1)
                     + a * b * at(Gy, i + 1, j + 1);
         fx = (dx < 0 ? -gx : gx) / sx;
-        fy = (dy < 0 ? -gy : gy) / sx;
+        fy = (dy < 0 ? -gy : gy) / sy;
     }
 
     // Пролёт M сгустков (по времени): t — моменты [с], Ne — электронов, xb, yb — центроиды в точке [м];
     // dxp, dyp — удары по центроидам [рад] (прибавляются).
     void pass(int M, const double* t, const double* Ne, const double* xb, const double* yb, double* dxp, double* dyp) {
+        if (A.empty()) throw std::runtime_error("ионы: не заданы сорта (A пуст)");
+        if (n_macro <= 0) throw std::runtime_error("ионы: n_macro должен быть > 0");
         const double ke = 2.0 * R_E / gamma;
         for (int b = 0; b < M; ++b) {
             if (Ne[b] <= 0.0) continue;
