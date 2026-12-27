@@ -156,10 +156,11 @@ constexpr const char* DESCRIBE_COLS =
 // Каналы расписания. Элементы (цель — номер магнита j): DK…DK3 — приращения к значению на начало серии; KICK, VKICK,
 // FSE, BSCALE, DX…DROLL — задать (как одноимённые команды). Затем общий ВЧ и свои V/φ резонаторов.
 enum SchedCode { SC_DK, SC_DKV, SC_DSK, SC_DK2, SC_DK3, SC_KICK, SC_VKICK, SC_FSE, SC_BSCALE, SC_DX, SC_DY, SC_DZ,
-                 SC_DYAW, SC_DPITCH, SC_DROLL, SC_RF_VOLT, SC_RF_PHASE, SC_CAV_VOLT, SC_CAV_PHASE, SC_COUNT };
+                 SC_DYAW, SC_DPITCH, SC_DROLL, SC_RF_VOLT, SC_RF_PHASE, SC_RF_FREQ, SC_CAV_VOLT, SC_CAV_PHASE,
+                 SC_CAV_FREQ, SC_COUNT };
 constexpr const char* SCHED_NAMES[SC_COUNT] = { "DK", "DKV", "DSK", "DK2", "DK3", "KICK", "VKICK", "FSE", "BSCALE",
                                                 "DX", "DY", "DZ", "DYAW", "DPITCH", "DROLL", "RF_VOLT",
-                                                "RF_PHASE", "CAV_VOLT", "CAV_PHASE" };
+                                                "RF_PHASE", "RF_FREQ", "CAV_VOLT", "CAV_PHASE", "CAV_FREQ" };
 struct SchedRow { int code = 0; long j = -1; std::string id; size_t off = 0, len = 0; };
 struct Schedule {
     std::vector<SchedRow> rows;
@@ -181,8 +182,8 @@ inline Schedule makeSchedule(const std::vector<std::string>& names, const std::v
         r.code = -1;
         for (int c = 0; c < SC_COUNT; ++c) if (names[i] == SCHED_NAMES[c]) r.code = c;
         if (r.code < 0) throw std::runtime_error("расписание: канал " + names[i] + " неизвестен (DK DKV DSK DK2 DK3 KICK "
-                                                 "VKICK FSE BSCALE DX DY DZ DYAW DPITCH DROLL RF_VOLT RF_PHASE "
-                                                 "CAV_VOLT CAV_PHASE)");
+                                                 "VKICK FSE BSCALE DX DY DZ DYAW DPITCH DROLL RF_VOLT RF_PHASE RF_FREQ "
+                                                 "CAV_VOLT CAV_PHASE CAV_FREQ)");
         if (lens[i] < 1) throw std::runtime_error("расписание: у строки " + names[i] + " нет значений");
         r.j = js[i]; r.id = (ids[i] == "-") ? std::string() : ids[i];
         r.off = off; r.len = (size_t)lens[i]; off += r.len;
@@ -556,18 +557,20 @@ struct RingModel {
             ph += rfmod.phase.empty() ? 0.0 : rfmod.phase(ts);
             V = rfmod.amp.empty() ? V : V * (1.0 + rfmod.amp(ts));
         }
-        double dE = V * std::sin(ph * PI / 180.0 + 2.0 * PI * hc * t / c_rf);
+        const bool own_freq = !std::isnan(c.cav_freq);
+        const double w = own_freq ? 2.0 * PI * c.cav_freq / C_LIGHT : 2.0 * PI * hc / c_rf;
+        double dE = V * std::sin(ph * PI / 180.0 + w * t);
         if (c.cav_scale != 1.0) dE *= c.cav_scale;                // неточности резонатора: (1 + field)·n_a
         double pc = cfg.design_mev * (1.0 + d);
         if (cfg.charge != -1.0 && cfg.charge != 1.0) dE *= std::fabs(cfg.charge);   // удар |q|·V
         double E = std::sqrt(pc * pc + cfg.mass_mev * cfg.mass_mev) + dE;
         return std::sqrt(E * E - cfg.mass_mev * cfg.mass_mev) / cfg.design_mev - 1.0;
     }
-    // CAV id V φ h — свои параметры резонатора id (NaN — общие ВЧ); переживает RESET. Узлы пути — заново.
-    void setCavity(const std::string& id, double v, double ph, double hc) {
+    // CAV id V φ h f — свои параметры резонатора id (NaN — общие ВЧ / частота по общей ВЧ); переживает RESET.
+    void setCavity(const std::string& id, double v, double ph, double hc, double freq_hz = std::numeric_limits<double>::quiet_NaN()) {
         std::vector<CavitySpec> cav = cav_spec ? *cav_spec : (spec ? std::vector<CavitySpec>() : readCavities(ws, cfg.lattice));
         bool hit = false;
-        for (auto& c : cav) if (c.id == id) { c.volt = v; c.phase = ph; c.harm = hc; hit = true; }
+        for (auto& c : cav) if (c.id == id) { c.volt = v; c.phase = ph; c.harm = hc; c.freq = freq_hz; hit = true; }
         if (!hit) throw std::runtime_error("CAV: нет резонатора " + id);
         auto old = cav_spec;                         // сбой (свой резонатор в плоскости наблюдения) — прежние события
         cav_spec = std::make_shared<const std::vector<CavitySpec>>(std::move(cav));
@@ -1019,7 +1022,7 @@ struct RingModel {
                     if (!t) { el.push_back({ r.j, false, Element(), {} }); t = &el.back(); }
                     t->rows.push_back(i);
                     if (r.code <= SC_DK3) t->add = true;
-                } else if (r.code <= SC_RF_PHASE) {                // общий ВЧ
+                } else if (r.code <= SC_RF_FREQ) {                 // общий ВЧ
                     if (!R.cfg.rf) throw std::runtime_error("расписание ВЧ: кольцо без ВЧ");
                     rf.push_back(i);
                 } else {                                            // резонатор id: узел пути
@@ -1082,21 +1085,26 @@ struct RingModel {
             if (!rf.empty() && changed(rf, k))
                 for (size_t i : rf) {
                     const SchedRow& r = S.rows[i];
-                    (r.code == SC_RF_VOLT ? R.cfg.volt_mv : R.cfg.phase_deg) = S.v[S.col(r, k)];
+                    if (r.code == SC_RF_VOLT) R.cfg.volt_mv = S.v[S.col(r, k)];
+                    else if (r.code == SC_RF_PHASE) R.cfg.phase_deg = S.v[S.col(r, k)];
+                    else { R.cfg.freq_hz = S.v[S.col(r, k)]; R.updateRf(); }
                 }
             for (auto& t : cav) {
                 if (!changed(t.rows, k)) continue;
                 for (size_t i : t.rows) {
                     const SchedRow& r = S.rows[i];
-                    (r.code == SC_CAV_VOLT ? t.nd->cav_v : t.nd->cav_ph) = S.v[S.col(r, k)];
+                    if (r.code == SC_CAV_VOLT) t.nd->cav_v = S.v[S.col(r, k)];
+                    else if (r.code == SC_CAV_PHASE) t.nd->cav_ph = S.v[S.col(r, k)];
+                    else t.nd->cav_freq = S.v[S.col(r, k)];
                 }
             }
         }
         void finish() {                                     // узлы пути пересобираются — указатели больше не нужны
             if (!applied) return;
-            std::vector<std::array<double, 3>> vals;
-            for (auto& t : cav) vals.push_back({ t.nd->cav_v, t.nd->cav_ph, t.nd->cav_h });
-            for (size_t i = 0; i < cav.size(); ++i) R.setCavity(cav[i].id, vals[i][0], vals[i][1], vals[i][2]);
+            std::vector<std::array<double, 4>> vals;
+            for (auto& t : cav) vals.push_back({ t.nd->cav_v, t.nd->cav_ph, t.nd->cav_h, t.nd->cav_freq });
+            for (size_t i = 0; i < cav.size(); ++i)
+                R.setCavity(cav[i].id, vals[i][0], vals[i][1], vals[i][2], vals[i][3]);
             cav.clear();
         }
     };
@@ -1762,11 +1770,12 @@ inline int serveRing(RingModel& R) {
                 std::string tok; is >> tok;
                 if (is.fail()) throw std::runtime_error("FINISH: ожидается расстояние, м (nan — кольцо)");
                 R.setFinish(tok == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(tok)); sendText({});
-            } else if (cmd == "CAV") {                       // свои параметры резонатора: id V φ h (nan — общие)
-                std::string id, a, b, c; is >> id >> a >> b >> c;
-                if (is.fail()) throw std::runtime_error("CAV: ожидается id V φ h (nan — общие ВЧ)");
+            } else if (cmd == "CAV") {                       // свои параметры резонатора: id V φ h [f] (nan — общие)
+                std::string id, a, b, c, d; is >> id >> a >> b >> c;
+                if (is.fail()) throw std::runtime_error("CAV: ожидается id V φ h [freq_hz] (nan — общие ВЧ)");
+                if (!(is >> d)) d = "nan";
                 auto num = [](const std::string& x) { return x == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(x); };
-                R.setCavity(id, num(a), num(b), num(c)); sendText({});
+                R.setCavity(id, num(a), num(b), num(c), num(d)); sendText({});
             } else if (cmd == "CAVERR") {                    // неточности резонатора: id dz yaw pitch field
                 std::string id; double dz, yaw, pitch, field; is >> id >> dz >> yaw >> pitch >> field;
                 if (is.fail()) throw std::runtime_error("CAVERR: ожидается id dz yaw pitch field (м, рад, рад, отн.)");

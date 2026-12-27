@@ -208,6 +208,28 @@ class Catalog:
         self.beta0 = float(en.beta(lat.energy_mev, lat.particle))
         self.T0 = self.C / (self.beta0 * C_LIGHT)
         self.name = fac.name
+        # Проектные частоты: общая ВЧ и каждая резонаторная (по кратности и общей частоте).
+        self.rf_freq0 = None
+        self.cav_freq0 = {}
+        if self.has_rf:
+            rf0 = getattr(lat, "rf", None)
+            if isinstance(rf0, (tuple, list)) and len(rf0) > 1:
+                h_main = float(rf0[1])
+            elif isinstance(rf0, dict):
+                h_main = float(rf0.get("harmonic", 0.0))
+            else:
+                h_main = 0.0
+            if h_main > 0.0:
+                p = getattr(lat, "particle", None)
+                electron = (p is not None and abs(float(getattr(p, "mass_mev", 0.0)) - 0.51099895069) < 1e-9
+                            and abs(abs(float(getattr(p, "charge", 0.0))) - 1.0) < 1e-12)
+                rf_len = self.C if electron else self.C / self.beta0   # как revLen ядра: электрон — периметр
+                f_main = h_main * C_LIGHT / rf_len
+                self.rf_freq0 = f_main
+                for c in (getattr(lat, "cavities", []) or []):
+                    h = c.get("harmonic")
+                    h = h_main if h in (None, 0, 0.0) else float(h)
+                    self.cav_freq0[str(c.get("name"))] = float(h) * C_LIGHT / rf_len
         self._params: Dict[str, Param] = {}
 
     def param(self, addr: str) -> Param:
@@ -219,14 +241,22 @@ class Catalog:
     def _resolve(self, s: str) -> Param:
         if s.startswith("rf."):
             rest = s[3:]
-            if rest in ("volt", "phase"):
+            if rest in ("volt", "phase", "freq"):
                 if not self.has_rf:
                     raise ValueError(f"доска: {s} — у установки {self.name} нет общего ВЧ (резонаторов-долей)")
-                return Param(s, rest, "rf", "RF_" + rest.upper(), None, None, UNITS[rest], "rf")
+                unit = "Гц" if rest == "freq" else UNITS[rest]
+                design = self.rf_freq0 if rest == "freq" else None
+                cmd = "RF_FREQ" if rest == "freq" else "RF_" + rest.upper()
+                return Param(s, rest, "rf", cmd, None, design, unit, "rf")
             name, _, p = rest.rpartition(".")
-            if p in ("volt", "phase") and name in self.cavities:
-                return Param(s, p, "cav", "CAV_" + p.upper(), name, None, UNITS[p], "cavity")
-            raise ValueError(f"доска: {s!r} — ВЧ: rf.volt, rf.phase или rf.<резонатор>.volt|phase (резонаторы: "
+            if p in ("volt", "phase", "freq") and name in self.cavities:
+                unit = "Гц" if p == "freq" else UNITS[p]
+                design = self.cav_freq0.get(name) if p == "freq" else None
+                cmd = "CAV_FREQ" if p == "freq" else "CAV_" + p.upper()
+                mode = "cavf" if p == "freq" else "cav"
+                return Param(s, p, mode, cmd, name, design, unit, "cavity")
+            raise ValueError(f"доска: {s!r} — ВЧ: rf.volt, rf.phase, rf.freq или "
+                             f"rf.<резонатор>.volt|phase|freq (резонаторы: "
                              f"{', '.join(self.cavities) or 'нет'})")
         if s.startswith("undulator."):
             name, _, p = s[len("undulator."):].rpartition(".")
@@ -260,8 +290,8 @@ class Catalog:
         for a, j in self.j_of.items():
             out += [f"{a}.{p}" for p in ELEMENT_PARAMS.get(self.kind_of[j], POSE)]
         if self.has_rf:
-            out += ["rf.volt", "rf.phase"]
-        out += [f"rf.{c}.{p}" for c in self.cavities for p in ("volt", "phase")]
+            out += ["rf.volt", "rf.phase", "rf.freq"]
+        out += [f"rf.{c}.{p}" for c in self.cavities for p in ("volt", "phase", "freq")]
         out += [f"undulator.{u}.gap" for u in self.und_gid]
         out += [f"{d}.field" for d in self.dev_bends]
         out += [f"{d}.{p}" for d in self.dev_rows for p in POSE]

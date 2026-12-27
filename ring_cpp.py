@@ -241,8 +241,8 @@ ACCUM_WHAT = {"mean": 1, "sigma": 2, "xy": 3}                  # что копи
 ACCUM_WIDTH = {1: 3, 2: 5, 3: 6}
 SCHED_ADDITIVE = ("DK", "DKV", "DSK", "DK2", "DK3")             # приращения к значению на начало серии
 SCHED_SET = ("KICK", "VKICK", "FSE", "BSCALE", "DX", "DY", "DZ", "DYAW", "DPITCH", "DROLL")   # задать (как команды)
-SCHED_RF = ("RF_VOLT", "RF_PHASE")                              # общие V (МВ), φ (°) ВЧ — задать
-SCHED_CAV = ("CAV_VOLT", "CAV_PHASE")                           # свои V, φ резонатора id — задать
+SCHED_RF = ("RF_VOLT", "RF_PHASE", "RF_FREQ")                   # общие V (МВ), φ (°), частота (Гц) ВЧ — задать
+SCHED_CAV = ("CAV_VOLT", "CAV_PHASE", "CAV_FREQ")               # свои V, φ, частота (Гц) резонатора id — задать
 SCHED_CHANNELS = SCHED_ADDITIVE + SCHED_SET + SCHED_RF + SCHED_CAV
 
 
@@ -455,9 +455,9 @@ class _PipeBackend:
     def edge_order(self, k):
         self._text(f"EDGE {int(k)}")
 
-    def cavity(self, cid, v, ph, h):
+    def cavity(self, cid, v, ph, h, freq_hz=None):
         f = lambda x: "nan" if x is None else repr(float(x))
-        self._text(f"CAV {cid} {f(v)} {f(ph)} {f(h)}")
+        self._text(f"CAV {cid} {f(v)} {f(ph)} {f(h)} {f(freq_hz)}")
 
     def cavity_error(self, cid, dz, yaw, pitch, field):
         self._text(f"CAVERR {cid} {float(dz)!r} {float(yaw)!r} {float(pitch)!r} {float(field)!r}")
@@ -677,10 +677,11 @@ class _ExtBackend:
     def edge_order(self, k):
         self.x._r.set_edge_order(int(k))
 
-    def cavity(self, cid, v, ph, h):
+    def cavity(self, cid, v, ph, h, freq_hz=None):
         nan = float("nan")
         self.x._r.set_cavity(str(cid), nan if v is None else float(v), nan if ph is None else float(ph),
-                             nan if h is None else float(h))
+                             nan if h is None else float(h),
+                             nan if freq_hz is None else float(freq_hz))
 
     def cavity_error(self, cid, dz, yaw, pitch, field):
         self.x._r.set_cavity_error(str(cid), float(dz), float(yaw), float(pitch), float(field))
@@ -924,8 +925,11 @@ class CppRing:
         self._kmaps_pending = dict(self._kmaps)                      # кик-карты — после базовых возмущений (BSCALE)
         if self.kickers:
             self._send_kickers()
-        for cid, (v, ph, h) in dict(getattr(self, "_cav_over", {})).items():   # свои параметры резонаторов
-            self._be.cavity(cid, v, ph, h)
+        cav_over = dict(getattr(self, "_cav_over", {}) or {})
+        cav_freq = dict(getattr(self, "_cav_freq", {}) or {})
+        for cid in sorted(set(cav_over) | set(cav_freq)):             # свои параметры резонаторов
+            v, ph, h = cav_over.get(cid, (None, None, None))
+            self._be.cavity(cid, v, ph, h, cav_freq.get(cid))
         for cid, e in dict(getattr(self, "_cav_err", {})).items():           # неточности резонаторов
             self._be.cavity_error(cid, *e)
         for (j, key), v in dict(getattr(self, "_param_over", {})).items():   # параметры элементов на ходу
@@ -959,34 +963,49 @@ class CppRing:
         return self
 
     def cavities(self):
-        """Резонаторы машины с ДЕЙСТВУЮЩИМИ параметрами: [{id, share, volt_mv, phase_deg, harmonic, own}] — свои
-        (set_cavity / таблица) или общие ВЧ кольца (V·доля, φ, h)."""
+        """Резонаторы машины с ДЕЙСТВУЮЩИМИ параметрами: [{id, share, volt_mv, phase_deg, harmonic, freq_hz, own}] —
+        свои (set_cavity / таблица) или общие ВЧ кольца (V·доля, φ, h, частота по общей ВЧ и кратности)."""
         rf = self.rf or {}
+        main_h = float(rf.get("harmonic", 0.0) or 0.0)
+        f_rf = float(self.rf_frequency()) if self.rf else 0.0
         out = []
         for c in getattr(self.machine, "cavities", ()):
             v, ph, h = getattr(self, "_cav_over", {}).get(c.cavity_id, (c.volt_mv, c.phase_deg, c.harmonic))
+            f = getattr(self, "_cav_freq", {}).get(c.cavity_id)
+            h_eff = float(rf.get("harmonic", 0.0)) if h is None else float(h)
+            h_nom = (c.harmonic if c.harmonic is not None else main_h)
+            freq_nom = f_rf * float(h_nom) / main_h if main_h > 0 else 0.0
             out.append(dict(id=c.cavity_id, share=float(c.volt_share),
                             volt_mv=float(rf.get("volt_mv", 0.0)) * float(c.volt_share) if v is None else float(v),
                             phase_deg=float(rf.get("phase_deg", 0.0)) if ph is None else float(ph),
-                            harmonic=float(rf.get("harmonic", 0.0)) if h is None else float(h),
-                            own=any(x is not None for x in (v, ph, h)),
+                            harmonic=h_eff,
+                            freq_hz=freq_nom if f is None else float(f),
+                            own=any(x is not None for x in (v, ph, h, f)),
                             crab_deg=getattr(c, "crab_deg", None)))
         return out
 
-    def set_cavity(self, cavity_id, volt_mv=..., phase_deg=..., harmonic=...):
-        """Свои параметры резонатора cavity_id на ходу: напряжение (МВ), фаза (°), кратность (гармонический —
-        n·h); ... — оставить как есть, None — вернуть общий ВЧ кольца. Переживает RESET и копии. Возврат self."""
+    def set_cavity(self, cavity_id, volt_mv=..., phase_deg=..., harmonic=..., freq_hz=...):
+        """Свои параметры резонатора cavity_id на ходу: напряжение (МВ), фаза (°), кратность, частота (Гц);
+        ... — оставить как есть, None — вернуть общий ВЧ / частоту по кратности. Переживает RESET и копии."""
         ids = [c.cavity_id for c in getattr(self.machine, "cavities", ())]
         if str(cavity_id) not in ids:
             raise ValueError(f"нет резонатора {cavity_id} (есть: {', '.join(ids) or 'нет'})")
         if not self.rf:
             raise ValueError("set_cavity: кольцо без ВЧ (rf=None)")
-        cur = {c["id"]: c for c in self.cavities()}[str(cavity_id)]
-        m = {c.cavity_id: c for c in self.machine.cavities}[str(cavity_id)]
-        old = getattr(self, "_cav_over", {}).get(str(cavity_id), (m.volt_mv, m.phase_deg, m.harmonic))
+        cid = str(cavity_id)
+        m = {c.cavity_id: c for c in self.machine.cavities}[cid]
+        old = getattr(self, "_cav_over", {}).get(cid, (m.volt_mv, m.phase_deg, m.harmonic))
         new = tuple(o if x is ... else x for o, x in zip(old, (volt_mv, phase_deg, harmonic)))
-        self._be.cavity(str(cavity_id), *new)
-        self._cav_over = dict(getattr(self, "_cav_over", {}), **{str(cavity_id): new})
+        f_old = getattr(self, "_cav_freq", {}).get(cid)
+        f_new = f_old if freq_hz is ... else (None if freq_hz is None else float(freq_hz))
+        self._be.cavity(cid, new[0], new[1], new[2], f_new)
+        self._cav_over = dict(getattr(self, "_cav_over", {}), **{cid: new})
+        cf = dict(getattr(self, "_cav_freq", {}))
+        if f_new is None:
+            cf.pop(cid, None)
+        else:
+            cf[cid] = f_new
+        self._cav_freq = cf
         self._py = None
         return self
 
@@ -1455,7 +1474,7 @@ class CppRing:
         """Ядро после серии с расписанием — в состоянии последнего оборота: то же — в описание кольца, как если бы
         значения поставили командами (приращения DK… ≠ 0 и задающие KICK…DROLL — транзитными, ВЧ — в rf, резонаторы —
         в свои параметры)."""
-        new, rf_kw, cav = [], {}, {}
+        new, rf_kw, cav, cav_f = [], {}, {}, {}
         for nm, j, cid, v in schedule_last(sch, n_turns):
             if nm in SCHED_ADDITIVE:
                 if v != 0.0:
@@ -1466,6 +1485,10 @@ class CppRing:
                 rf_kw["volt_mv"] = v
             elif nm == "RF_PHASE":
                 rf_kw["phase_deg"] = v
+            elif nm == "RF_FREQ":
+                rf_kw["freq_hz"] = v
+            elif nm == "CAV_FREQ":
+                cav_f[cid] = v
             else:
                 cav.setdefault(cid, {})[0 if nm == "CAV_VOLT" else 1] = v
         if new:
@@ -1480,6 +1503,10 @@ class CppRing:
                 old = over.get(cid, (m.volt_mv, m.phase_deg, m.harmonic) if m is not None else (None, None, None))
                 over[cid] = (d.get(0, old[0]), d.get(1, old[1]), old[2])
             self._cav_over = over
+        if cav_f:
+            cf = dict(getattr(self, "_cav_freq", {}))
+            cf.update(cav_f)
+            self._cav_freq = cf
         self._py = None
 
     def track_pieces(self, states):
@@ -1836,6 +1863,9 @@ class CppRing:
         cav = getattr(self, "_cav_over", {})            # свои параметры резонаторов (set_cavity)
         if cav:
             h.update(b"CAV" + repr(sorted(cav.items())).encode())
+        cf = getattr(self, "_cav_freq", {})             # свои частоты резонаторов
+        if cf:
+            h.update(b"CAVF" + repr(sorted(cf.items())).encode())
         cer = getattr(self, "_cav_err", {})             # неточности резонаторов (set_cavity_error)
         if cer:
             h.update(b"CAVERR" + repr(sorted(cer.items())).encode())

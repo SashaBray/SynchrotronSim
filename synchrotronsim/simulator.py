@@ -173,10 +173,12 @@ class Simulator:
             r = self.facility.ring(self.model)
             self._base = dict(r.set_values())
             if self.facility.rf_mode["kind"] == "sine" and r.rf:
-                self._rf0 = {"rf.volt": float(r.rf["volt_mv"]), "rf.phase": float(r.rf["phase_deg"])}
+                self._rf0 = {"rf.volt": float(r.rf["volt_mv"]), "rf.phase": float(r.rf["phase_deg"]),
+                             "rf.freq": float(r.rf_frequency())}
                 for c in r.cavities():
                     self._rf0[f"rf.{c['id']}.volt"] = float(c["volt_mv"])
                     self._rf0[f"rf.{c['id']}.phase"] = float(c["phase_deg"])
+                    self._rf0[f"rf.{c['id']}.freq"] = float(c["freq_hz"])
             self._ring = r
         return self._ring
 
@@ -295,7 +297,7 @@ class Simulator:
     # ---- расписание
     def _design0(self, p) -> float:
         """Значение параметра в ядре после сборки (единицы доски)."""
-        if p.mode in ("rf", "cav"):
+        if p.mode in ("rf", "cav", "cavf"):
             v = self._rf0.get(p.addr)
             if v is None:
                 raise ValueError(f"Simulator: {p.addr} — у кольца нет этого ВЧ (нужны настоящие резонаторы установки; "

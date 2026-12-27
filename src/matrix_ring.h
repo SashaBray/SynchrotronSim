@@ -112,9 +112,11 @@ struct Node {
     double yaw_a = 0;                                // накопленный поворот рамок YAW (вокруг v входа; не секторный)
     bool   cavity = false;                           // узел-резонатор пути (плоскость, кик делает трекер ВЧ)
     double cav_share = 0, s_c = 0;                   // доля напряжения, опорная дуга от старт-плоскости
-    // свои параметры резонатора: напряжение (МВ), фаза (°), кратность; NaN — общие ВЧ (V·доля, φ, h)
+    // свои параметры резонатора: напряжение (МВ), фаза (°), кратность, частота (Гц);
+    // NaN — общие ВЧ (V·доля, φ, h) / частота по кратности и общей ВЧ
     double cav_v = std::numeric_limits<double>::quiet_NaN(), cav_ph = std::numeric_limits<double>::quiet_NaN(), cav_h = std::numeric_limits<double>::quiet_NaN();
-    bool cavOwn() const { return !(std::isnan(cav_v) && std::isnan(cav_ph) && std::isnan(cav_h)); }
+    double cav_freq = std::numeric_limits<double>::quiet_NaN();
+    bool cavOwn() const { return !(std::isnan(cav_v) && std::isnan(cav_ph) && std::isnan(cav_h) && std::isnan(cav_freq)); }
     double cav_crab = std::numeric_limits<double>::quiet_NaN();   // краб: плоскость отклонения ψ, рад; NaN — ускоряющий
     bool crab() const { return !std::isnan(cav_crab); }
     // неточности резонатора (CavitySpec::setErr): узел стоит в s_c = s_ном + cav_dz (фаза — по номинальному месту
@@ -671,11 +673,12 @@ inline ExpPlanes readExpPlanes(const Table& ex, const std::vector<std::string>& 
 
 struct CavitySpec { std::string id; PlaneSpec pl; double share = 1.0;
                     double volt = std::numeric_limits<double>::quiet_NaN(), phase = std::numeric_limits<double>::quiet_NaN(), harm = std::numeric_limits<double>::quiet_NaN();   // свои V (МВ), φ (°), h; NaN — общие
+                    double freq = std::numeric_limits<double>::quiet_NaN();   // своя частота резонатора, Гц; NaN — по общей ВЧ и кратности
                     double crab = std::numeric_limits<double>::quiet_NaN();   // краб (ВЧ-дефлектор): плоскость отклонения ψ, рад
                     // неточности (CAVERR): сдвиг вдоль пучка dz (м), рыскание/тангаж оси (рад), ошибка напряжения field
                     double dz = 0, yaw = 0, pitch = 0, field = 0;
                     double tx = 0, ty = 0, scale = 1.0; bool err = false;     // производные — setErr
-                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm)) || !std::isnan(crab); }
+                    bool own() const { return !(std::isnan(volt) && std::isnan(phase) && std::isnan(harm) && std::isnan(freq)) || !std::isnan(crab); }
                     void setErr(double dz_, double yaw_, double pitch_, double field_); };
 
 // НЕТОЧНОСТИ РЕЗОНАТОРА (тонкий: в точке s_c частица получает ΔE = |q|·V·sin(φ + 2πh·τ/C_RF) вдоль оси резонатора n).
@@ -1196,7 +1199,7 @@ inline Injection buildPath(const std::vector<Node>& mags, const ExpPlanes& ep, c
         if (hit < 0) { inj.skipped.push_back(cv.id); continue; }        // вне пути или в старте разомкнутой линии
         Node nd = makePlane(pl.c, pl.n);
         nd.cavity = true; nd.cav_share = cv.share; nd.dev = "RF_CAVITY_" + cv.id;
-        nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm; nd.cav_crab = cv.crab;
+        nd.cav_v = cv.volt; nd.cav_ph = cv.phase; nd.cav_h = cv.harm; nd.cav_freq = cv.freq; nd.cav_crab = cv.crab;
         if (cv.err) { nd.cav_err = true; nd.cav_dz = cv.dz; nd.cav_tx = cv.tx; nd.cav_ty = cv.ty; nd.cav_scale = cv.scale; }
         ins[hit].push_back({ ac, nd });
     }
@@ -1315,7 +1318,8 @@ struct RfSpec {
             ph += mod.phase.empty() ? 0.0 : mod.phase(ts) * PI / 180.0;
             V = mod.amp.empty() ? V : V * (1.0 + mod.amp(ts));
         }
-        double dE = V * std::sin(ph + 2.0 * PI * hc * tau / c_rf);
+        const double w = !std::isnan(c.cav_freq) ? 2.0 * PI * c.cav_freq / C_LIGHT : 2.0 * PI * hc / c_rf;
+        double dE = V * std::sin(ph + w * tau);
         if (c.cav_scale != 1.0) dE *= c.cav_scale;                  // неточности резонатора: (1 + field)·n_a
         double pc = design * (1.0 + d);
         if (qabs != 1.0) dE *= qabs;
