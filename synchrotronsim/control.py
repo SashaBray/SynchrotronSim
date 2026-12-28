@@ -2,7 +2,7 @@
 """Шаблоны контура и орбитера для систем обратной связи.
 
 Пользователь наследует FeedbackLoop и Orbiter, переопределяя только нужные
-методы: compute у контура, analyze и postprocess у орбитера.
+методы: observe и compute у контура, analyze и postprocess у орбитера.
 """
 from __future__ import annotations
 
@@ -47,6 +47,16 @@ class FeedbackLoop:
         """
         pass
 
+    def observe(self, board, analysis) -> None:
+        """Вызывается каждый такт и позволяет контуру накапливать измерения.
+
+        Метод вызывается до проверки расписания, поэтому контур получает данные
+        даже тогда, когда до его очередного compute() ещё далеко. Контур сам решает,
+        что накапливать и нужно ли это делать, пока он выключен. По умолчанию метод
+        ничего не делает.
+        """
+        pass
+
     def compute(self, board, analysis):
         """По умолчанию контур ничего не делает."""
         return {}
@@ -88,6 +98,9 @@ class Orbiter:
         self.analyze(board)                         # процедура заполняет self.analysis
         if not isinstance(self.analysis, dict):
             raise TypeError("analyze должен записать в self.analysis словарь")
+
+        for loop in self.loops:
+            loop.observe(board, self.analysis)      # каждый такт: контур успевает накопить измерения между срабатываниями
 
         commands = []
         for loop in self.loops:
